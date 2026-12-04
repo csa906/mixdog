@@ -143,8 +143,10 @@ function lockClosure(lock, roots, target) {
       for (const name of Object.keys(group ?? {})) {
         const found = lookup(path, name);
         if (found) {
-          if (fitsTarget(name, lock.packages[found], target)) visit(found);
-          else inapplicable.add(name);
+          // npm ci (11.13+) checks the lock against every declared optional dependency whatever --os/--cpu
+          // say, so a variant that does not fit stays in the lock with its closure; npm skips installing it.
+          if (!fitsTarget(name, lock.packages[found], target)) inapplicable.add(name);
+          visit(found);
         } else if (kind === 'peer dependency' && entry.peerDependenciesMeta?.[name]?.optional) {
           // The package itself says this peer is not required.
         } else {

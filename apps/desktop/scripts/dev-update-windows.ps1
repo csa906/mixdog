@@ -214,6 +214,11 @@ function Start-DetachedDeployWorker {
     $workerCommand = "& $(ConvertTo-PowerShellLiteral $PSCommandPath)$WorkerArguments"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($workerCommand))
     $commandLine = "`"$pwsh`" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand $encoded"
+    # A Store-installed pwsh resolves to an app execution alias under WindowsApps, which
+    # Win32_Process.Create cannot start (return 8); cmd.exe can, and stays its parent until it exits.
+    if ($pwsh -like '*\WindowsApps\*') {
+        $commandLine = "cmd.exe /d /c `"$commandLine`""
+    }
     # WMI owns the deployment worker, not Mixdog's shell process tree. Stopping
     # the app/daemon therefore cannot kill the worker before the swap it runs --
     # the installed directory for FastDirect.

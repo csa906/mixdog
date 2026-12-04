@@ -287,8 +287,11 @@ test('the trim keeps the roots and what they reach, resolving nested copies, for
   const linux = trimManifest({ manifest, lock, roots: ['a'], target: { os: 'linux', cpu: 'x64', libc: 'glibc' } });
   assert.deepEqual(Object.keys(linux.lock.packages).sort(), [
     '',
+    'node_modules/@img/sharp-wasm32',
     'node_modules/a',
+    'node_modules/a-darwin-arm64',
     'node_modules/a-linux-x64',
+    'node_modules/a-linuxmusl-x64',
     'node_modules/b',
     'node_modules/b/node_modules/c',
   ]);
@@ -298,7 +301,8 @@ test('the trim keeps the roots and what they reach, resolving nested copies, for
   assert.equal(linux.manifest.scripts, undefined);
   const mac = trimManifest({ manifest, lock, roots: ['a'], target: { os: 'darwin', cpu: 'arm64' } });
   assert.ok(mac.lock.packages['node_modules/a-darwin-arm64']);
-  assert.equal(mac.lock.packages['node_modules/a-linux-x64'], undefined);
+  assert.ok(mac.inapplicable.has('a-linux-x64'));
+  assert.ok(!mac.inapplicable.has('a-darwin-arm64'));
 });
 
 test('a reached package that is not a dependency, or not locked, stops the stage', () => {
