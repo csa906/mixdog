@@ -100,6 +100,7 @@ export const METHOD_ARGS = Object.freeze({
   'config/setCacheWarmingEnabled': { thread: true, args: ["enabled"] },
   'config/setCompactionSettings': { thread: true, args: ["input"] },
   'config/setDeveloperOption': { thread: true, args: ["id","enabled"] },
+  'config/setEffortJudge': { thread: true, args: ["model","apiKey"] },
   'config/setExtensionScope': { thread: true, args: ["kind","name","projects"] },
   'config/setHeartbeatEnabled': { thread: true, args: ["enabled"] },
   'config/setHeartbeatInterval': { thread: true, args: ["minutes"] },

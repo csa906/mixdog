@@ -53,6 +53,22 @@ const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const RUNTIME_TAKES_NO_MODEL: &str = "runtime installation does not accept modelId.";
 const EFFORT_JUDGE_KEY_MAX: usize = 4_096;
 
+/// `setEffortJudge`: `local` or a model id of 1 to 200 ASCII letters, digits and `._/:-`, and an optional key string.
+fn effort_judge(p: &Fields) -> Result<(), ErrorData> {
+    let model_valid = p
+        .get("model")
+        .and_then(Value::as_str)
+        .is_some_and(|model| (1..=200).contains(&model.len()) && model.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/:-".contains(&b)));
+    if !model_valid {
+        return Err(invalid("/model", "setEffortJudge requires local or a model id of 1-200 letters, digits, and . _ / : -."));
+    }
+    match p.get("apiKey") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(key)) if utf16_len(key) <= EFFORT_JUDGE_KEY_MAX => Ok(()),
+        Some(_) => Err(invalid("/apiKey", format!("setEffortJudge apiKey must be a string of at most {EFFORT_JUDGE_KEY_MAX} characters."))),
+    }
+}
+
 /// `None`: this group does not own `method`.
 pub fn check(method: &str, params: Option<&Value>) -> Option<Result<(), ErrorData>> {
     let p = Fields(params.and_then(Value::as_object));

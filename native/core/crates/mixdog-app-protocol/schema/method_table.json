@@ -4241,6 +4241,30 @@
     },
     {
       "class": "C2",
+      "method": "config/setEffortJudge",
+      "mutation": {
+        "domain": "config",
+        "kind": "op"
+      },
+      "opScope": {
+        "domain": "config",
+        "field": "threadId",
+        "kind": "threadOrDomain"
+      },
+      "origins": [
+        "local",
+        "ssh"
+      ],
+      "params": "ConfigSetEffortJudgeParams",
+      "result": "JsonValue",
+      "scope": {
+        "field": "threadId",
+        "key": "config",
+        "kind": "threadOrGlobal"
+      }
+    },
+    {
+      "class": "C2",
       "method": "config/setBuiltinToolEnabled",
       "mutation": {
         "domain": "config",

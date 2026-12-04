@@ -3051,6 +3051,37 @@
       ],
       "type": "object"
     },
+    "ConfigSetEffortJudgeParams": {
+      "additionalProperties": false,
+      "description": "Params of `config/setEffortJudge`.",
+      "properties": {
+        "apiKey": {
+          "description": "The remote judge's API key, saved in the secret store: absent keeps the saved one, empty forgets it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "description": "`local` for the built-in judge, else a remote TypeSafe model id (`jev-1.14.0`).",
+          "type": "string"
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "model",
+        "opId"
+      ],
+      "type": "object"
+    },
     "ConfigSetExtensionScopeParams": {
       "additionalProperties": false,
       "description": "Params of `config/setExtensionScope`.",
@@ -25082,6 +25113,12 @@
     "config/setDeveloperOption": {
       "params": {
         "$ref": "#/definitions/ConfigSetDeveloperOptionParams"
+      },
+      "result": true
+    },
+    "config/setEffortJudge": {
+      "params": {
+        "$ref": "#/definitions/ConfigSetEffortJudgeParams"
       },
       "result": true
     },

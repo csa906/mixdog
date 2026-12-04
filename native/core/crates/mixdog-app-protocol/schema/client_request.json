@@ -2564,6 +2564,37 @@
       ],
       "type": "object"
     },
+    "ConfigSetEffortJudgeParams": {
+      "additionalProperties": false,
+      "description": "Params of `config/setEffortJudge`.",
+      "properties": {
+        "apiKey": {
+          "description": "The remote judge's API key, saved in the secret store: absent keeps the saved one, empty forgets it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "description": "`local` for the built-in judge, else a remote TypeSafe model id (`jev-1.14.0`).",
+          "type": "string"
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "model",
+        "opId"
+      ],
+      "type": "object"
+    },
     "ConfigSetExtensionScopeParams": {
       "additionalProperties": false,
       "description": "Params of `config/setExtensionScope`.",
@@ -19304,6 +19335,29 @@
         },
         "params": {
           "$ref": "#/definitions/ConfigSetAutoEffortBaseParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Today's session configure action `setEffortJudge`: the judge Auto effort asks.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "config/setEffortJudge"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ConfigSetEffortJudgeParams"
         }
       },
       "required": [
