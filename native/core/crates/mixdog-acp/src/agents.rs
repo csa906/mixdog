@@ -225,20 +225,35 @@ impl Agents {
     /// `check.model` exhausted, with that window's reset time. A read that is stopped, times out or fails leaves the
     /// failure as it is, as does every failure with no `check`: none of them starts a CLI.
     pub async fn failure(self: &Arc<Self>, preset: &AgentPreset, message: String, code: Option<i64>, data: Value, check: Option<QuotaCheck<'_>>) -> TurnError {
+        self.failure_on(preset, None, message, code, data, check).await.0
+    }
+
+    /// [`Self::failure`] of a turn of `thread`, whose quota is read of the pool account the thread runs on where the
+    /// preset is started from an account pool; with the reset of the spent window (`Some(None)` when the report names
+    /// none) where the failure is a spent quota.
+    pub(crate) async fn failure_on(
+        self: &Arc<Self>,
+        preset: &AgentPreset,
+        thread: Option<&ThreadId>,
+        message: String,
+        code: Option<i64>,
+        data: Value,
+        check: Option<QuotaCheck<'_>>,
+    ) -> (TurnError, Option<Option<u64>>) {
         if code == Some(AUTH_REQUIRED) {
-            return auth_turn_error(message, &preset.provider, data);
+            return (auth_turn_error(message, &preset.provider, data), None);
         }
         // The window is the one of the model the agent runs; the stop is the route's, which the session names.
         let stopped = async {
             let check = check?;
             let on = if check.model == DEFAULT_MODEL { check.current? } else { check.model };
-            let report = self.usage_until(preset, check.stop).await?.ok()?;
+            let report = self.usage_for(preset, check.stop, thread).await?.ok()?;
             exhausted_until(&report, on, check.now_ms).map(|reset_at| (check.model, reset_at))
         }
         .await;
         match stopped {
-            Some((model, reset_at)) => quota_turn_error(message, &preset.provider, model, reset_at, data),
-            None => TurnError { message, data, provider_error: None },
+            Some((model, reset_at)) => (quota_turn_error(message, &preset.provider, model, reset_at, data), Some(reset_at)),
+            None => (TurnError { message, data, provider_error: None }, None),
         }
     }
 }
@@ -363,6 +378,12 @@ pub struct Agents {
     wake: OnceLock<Arc<Wake>>,
     /// The sessions' tools, handed to every agent started once they are bound; unbound, an agent is handed none.
     tools: OnceLock<Arc<dyn crate::mcp::SessionTools>>,
+    /// Mixdog's account pools, which a preset that names one starts its CLI under ([`crate::pool`]).
+    pub(crate) account_pool: OnceLock<Arc<dyn crate::pool::AccountPool>>,
+    /// The pool account each thread's agent was last started under, by its id in the pool.
+    pub(crate) pooled_threads: Mutex<HashMap<ThreadId, String>>,
+    /// The pool accounts that spent their quota, by (preset id, account id): passed over until then, epoch milliseconds.
+    pub(crate) spent_accounts: Mutex<HashMap<(String, String), i64>>,
     cancel_close_grace_ms: AtomicU64,
 }
 
@@ -465,6 +486,9 @@ impl Agents {
             quota_unread: Mutex::default(),
             wake: OnceLock::new(),
             tools: OnceLock::new(),
+            account_pool: OnceLock::new(),
+            pooled_threads: Mutex::default(),
+            spent_accounts: Mutex::default(),
             cancel_close_grace_ms: AtomicU64::new(CANCEL_CLOSE_GRACE.as_millis() as u64),
         })
     }
@@ -1061,7 +1085,7 @@ impl Agents {
         // The CLI is checked before its ACP mode is started: one too old for it is never run in it. The start is
         // held against an update of the CLI until the session is among those the update looks at.
         let checking = tokio::time::Instant::now();
-        let (program, _starting) = self.ready_program(preset).await?;
+        let (program, _starting) = self.ready_program_for(preset, Some(thread)).await?;
         mixdog_rt::turn_trace!("[acp] {}'s program was ready after {}ms", preset.id, checking.elapsed().as_millis());
         let grants = {
             let _sessions = lock(&self.sessions);

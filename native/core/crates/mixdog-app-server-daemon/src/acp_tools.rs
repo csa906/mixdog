@@ -552,6 +552,57 @@ impl OutsideAgents for AgentTurns {
     }
 }
 
+/// The `antigravity-oauth` pool as the Antigravity CLI preset starts its sessions from it ([`mixdog_acp::pool`]): each
+/// account's credential file, its access token refreshed through the Antigravity sign-in before the CLI is handed it.
+pub struct AntigravityPool {
+    pub accounts: mixdog_ai::accounts::AccountStore,
+    pub http: Arc<dyn mixdog_ai::transport::HttpSend>,
+    pub now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl AntigravityPool {
+    const POOL: &'static str = "antigravity-oauth";
+
+    fn auth(&self, id: &str) -> Result<mixdog_ai::providers::google::auth::antigravity::AntigravityAuth, String> {
+        use mixdog_ai::providers::google::auth::antigravity::AntigravityAuth;
+        use mixdog_ai::providers::google::auth::antigravity::FileTokenStore;
+        let file = self.accounts.credential_file(Self::POOL, id).map_err(|error| error.to_string())?;
+        let now_ms = self.now_ms.clone();
+        Ok(AntigravityAuth::new(self.http.clone(), Arc::new(FileTokenStore(file)), Box::new(move || now_ms())))
+    }
+}
+
+#[async_trait]
+impl mixdog_acp::pool::AccountPool for AntigravityPool {
+    async fn accounts(&self, pool: &str) -> Vec<mixdog_acp::pool::PoolAccount> {
+        if pool != Self::POOL {
+            return Vec::new();
+        }
+        // A pool with no roster yet is its provider's own sign-in alone.
+        let ids: Vec<String> = match self.accounts.accounts(pool).await {
+            Ok(accounts) if !accounts.is_empty() => accounts.into_iter().map(|account| account.id).collect(),
+            _ => vec!["default".to_owned()],
+        };
+        let mut signed_in = Vec::new();
+        for id in ids {
+            let Ok(auth) = self.auth(&id) else { continue };
+            if let Ok(doc) = auth.current().await {
+                let email = if doc.email.is_empty() { id.clone() } else { doc.email };
+                signed_in.push(mixdog_acp::pool::PoolAccount { id, email });
+            }
+        }
+        signed_in
+    }
+
+    async fn token(&self, pool: &str, id: &str) -> Result<mixdog_acp::pool::PoolToken, String> {
+        if pool != Self::POOL {
+            return Err(format!("{pool} is not a pool of Antigravity sign-ins"));
+        }
+        let doc = self.auth(id)?.fresh().await.map_err(|error| error.message.clone())?;
+        Ok(mixdog_acp::pool::PoolToken { access_token: doc.access_token, refresh_token: doc.refresh_token, expires_at_ms: doc.expires_at_ms, email: doc.email })
+    }
+}
+
 /// What the agents keep across a restart of the app, in files of the data folder: their refusals of the signed-in account,
 /// and the context window each last reported.
 pub struct KeptRefusals {
