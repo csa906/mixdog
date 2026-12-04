@@ -285,6 +285,7 @@ export const SESSION_CONFIGURE_ACTIONS = Object.freeze([
   'setWebSearchEnabled',
   'setInstructionFiles',
   'setAutoEffortBase',
+  'setEffortJudge',
   'setWebhookConfig',
   'setWebhookEnabled',
   'setWorkflow',

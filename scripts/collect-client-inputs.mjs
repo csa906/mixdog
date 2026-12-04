@@ -235,6 +235,7 @@ const SAMPLE_ARGS = {
   setInstructionFiles: { mode: 'all' },
   setHeartbeatInterval: { minutes: 30 },
   setAutoEffortBase: { level: 'medium' },
+  setEffortJudge: { model: 'jev-1.14.0', apiKey: 'tsk-sample' },
   setBuiltinToolEnabled: { name: 'git' },
   installBuiltinFeature: { name: 'tidy', options: { engines: ['ruff'] } },
   setNetworkProxy: { patch: { mode: 'system' } },

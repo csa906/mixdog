@@ -237,7 +237,8 @@ pub struct JudgeOptions {
     pub progress: Option<ProgressSink>,
     /// The waits of a step's judgment ([`EffortJudgeModel::probs`]); a turn passes its own.
     pub timing: JudgeTiming,
-    /// A remote decision model asked in place of the local one ([`RemoteConfig::from_env`]).
+    /// A remote decision model asked in place of the local one ([`RemoteConfig::from_env`]); the
+    /// settings change it later ([`EffortJudgeModel::set_remote`]).
     pub remote: Option<RemoteConfig>,
     /// The host process the model loads in, for tests that start a real one.
     #[cfg(test)]
@@ -294,8 +295,9 @@ pub struct EffortJudgeModel {
     idle: Idle,
     /// [`JudgeOptions::keep_warm`].
     keep_warm: Duration,
-    /// When set, every judgment asks this model; the local one is never loaded or installed.
-    remote: Option<RemoteJudge>,
+    /// When set, every judgment asks this model; the local one is neither loaded nor installed for it.
+    /// Held for a clone only, never across an await.
+    remote: std::sync::RwLock<Option<Arc<RemoteJudge>>>,
     #[cfg(test)]
     script: Option<Script>,
     #[cfg(test)]
@@ -443,7 +445,7 @@ impl EffortJudgeModel {
             cancel: CancellationToken::new(),
             idle: Idle::default(),
             keep_warm: options.keep_warm,
-            remote: options.remote.map(RemoteJudge::new),
+            remote: std::sync::RwLock::new(options.remote.map(|config| Arc::new(RemoteJudge::new(config)))),
             #[cfg(test)]
             script: None,
             #[cfg(test)]
@@ -458,8 +460,20 @@ impl EffortJudgeModel {
     }
 
     /// The remote model judgments go to, when one is configured.
-    pub fn remote(&self) -> Option<&RemoteConfig> {
-        self.remote.as_ref().map(RemoteJudge::config)
+    pub fn remote(&self) -> Option<RemoteConfig> {
+        self.remote_judge().map(|remote| remote.config().clone())
+    }
+
+    fn remote_judge(&self) -> Option<Arc<RemoteJudge>> {
+        self.remote.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Points judgments at `remote`, or back at the local model. The last error belonged to the judge
+    /// replaced, so it is cleared.
+    pub fn set_remote(&self, remote: Option<RemoteConfig>) {
+        let judge = remote.map(|config| Arc::new(RemoteJudge::new(config)));
+        *self.remote.write().unwrap_or_else(std::sync::PoisonError::into_inner) = judge;
+        self.set_load_state(String::new());
     }
 
     /// `effortJudgeInstalling()`.
@@ -470,12 +484,12 @@ impl EffortJudgeModel {
     /// `effortJudgeAvailable()`: the platform has a binding, the files hold
     /// data and, for a release install, it is stamped. A remote judge is always available.
     pub fn is_available(&self) -> bool {
-        self.remote.is_some() || (self.config.runtime_supported() && available(&self.config))
+        self.remote_judge().is_some() || (self.config.runtime_supported() && available(&self.config))
     }
 
     /// `effortJudgeReady()`: the model is loaded on the thread taking jobs; a remote one has its key.
     pub fn is_ready(&self) -> bool {
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote_judge() {
             return remote.config().api_key.is_some();
         }
         matches!(self.loaded(), Some(Ok(_)))
@@ -506,7 +520,7 @@ impl EffortJudgeModel {
     /// names its backbone in `calibration.json`; older packs predate the field.
     #[allow(clippy::disallowed_methods, reason = "a lane-job body: the host's info reader runs `status` as a read-lane job")]
     pub fn info(&self) -> Value {
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote_judge() {
             return remote.info();
         }
         let model_bytes = std::fs::metadata(self.config.dir.join("model.onnx")).map_or(0, |m| m.len());
@@ -529,7 +543,7 @@ impl EffortJudgeModel {
     /// tool-result steps (`steps: 1` in `calibration.json`). Like Node, it is
     /// read once per instance; a lane refusal is not remembered.
     pub async fn supports_steps(&self) -> bool {
-        if self.remote.is_some() {
+        if self.remote_judge().is_some() {
             return true;
         }
         if let Some(steps) = self.steps.get() {
@@ -703,8 +717,8 @@ impl EffortJudgeModel {
     /// A request that finds its thread unloaded for being idle is asked again from the start, and so
     /// answered by a fresh load.
     async fn ask(self: &Arc<Self>, ask: Ask, timing: JudgeTiming) -> Result<(Vec<f64>, u64), JudgeError> {
-        if let Some(remote) = &self.remote {
-            return self.ask_remote(remote, &ask).await;
+        if let Some(remote) = self.remote_judge() {
+            return self.ask_remote(&remote, &ask).await;
         }
         let ask = Arc::new(ask);
         loop {
@@ -717,15 +731,17 @@ impl EffortJudgeModel {
     }
 
     /// A judgment of the remote model: no load, queue or warm wait, only the remote's own deadline.
-    /// Its failure is the judge's last error until a judgment succeeds.
-    async fn ask_remote(&self, remote: &RemoteJudge, ask: &Ask) -> Result<(Vec<f64>, u64), JudgeError> {
+    /// Its failure is the judge's last error until a judgment succeeds, unless the settings replaced
+    /// the remote meanwhile.
+    async fn ask_remote(&self, remote: &Arc<RemoteJudge>, ask: &Ask) -> Result<(Vec<f64>, u64), JudgeError> {
         let began = std::time::Instant::now();
         let answer = match ask {
             Ask::Turn(input) => remote.turn_probs(input).await,
             Ask::Step(input) => remote.step_probs(input).await,
         };
         let error = answer.as_ref().err().map_or_else(String::new, ToString::to_string);
-        if self.last_error() != error {
+        let current = self.remote_judge().is_some_and(|now| Arc::ptr_eq(&now, remote));
+        if current && self.last_error() != error {
             self.set_load_state(error);
         }
         answer.map(|probs| (probs, u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX)))
@@ -1002,7 +1018,7 @@ impl EffortJudgeModel {
 
     /// Installs or updates the model unless it is already the current release.
     pub async fn install(&self, manifest: &Manifest, progress: Option<&ProgressSink>, cancel: &CancellationToken) -> Result<(), InstallError> {
-        if self.remote.is_some() {
+        if self.remote_judge().is_some() {
             return Ok(());
         }
         self.replacing_files(None, cancel, install::ensure_installed(&self.config, manifest, self.lanes.bulk, progress, cancel)).await
@@ -1011,7 +1027,7 @@ impl EffortJudgeModel {
     /// Re-verifies the files against the manifest and fetches only the damaged
     /// ones. Returns their names; nothing is unloaded when none is damaged.
     pub async fn repair(&self, manifest: &Manifest, progress: Option<&ProgressSink>, cancel: &CancellationToken) -> Result<Vec<String>, InstallError> {
-        if self.remote.is_some() {
+        if self.remote_judge().is_some() {
             return Ok(Vec::new());
         }
         self.repair_damaged(None, manifest, progress, cancel).await

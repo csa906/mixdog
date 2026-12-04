@@ -209,6 +209,8 @@ pub(super) async fn build(inputs: &DomainInputs, config: &Config) -> Result<Loca
             fetcher: Arc::new(ReqwestFetcher::default()),
             effects: inputs.seams.feature_effects.clone(),
             read_lane: tokens.interactive_io,
+            // The key the Auto reasoning judge setting saves; a saved or forgotten key announces itself on the config's signal.
+            secrets: mixdog_core_config::config::AnnouncingStore::new(mixdog_secrets::default_store(tokens.durability_io, data_dir), inputs.secrets.clone()),
         },
         inputs.cancel.clone(),
     );

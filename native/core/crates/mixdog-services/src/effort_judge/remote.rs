@@ -1,6 +1,8 @@
 //! A remote decision model as the effort judge: TypeSafe's System One API (`POST {base}/v1/systemone`),
-//! the API `typesafe/jev-1.14.0` answers on. `MIXDOG_EFFORT_JUDGE_REMOTE` names the model; the judge
-//! then asks it instead of loading the local ONNX model.
+//! the API `typesafe/jev-1.14.0` answers on. Settings → Work style → Auto reasoning judge names the
+//! model (the agent config's `effortJudge`) and saves its key in the secret store
+//! ([`REMOTE_KEY_ACCOUNT`]); `MIXDOG_EFFORT_JUDGE_REMOTE` names it where the settings have not. The
+//! judge then asks it instead of loading the local ONNX model.
 //!
 //! The model gets one `choice` question over the four levels the local judge rates (easy, normal,
 //! hard, very hard) and answers a probability for each, so its answer feeds the same ladder
@@ -9,8 +11,8 @@
 //!
 //! | variable | meaning | default |
 //! |---|---|---|
-//! | `MIXDOG_EFFORT_JUDGE_REMOTE` | the model, `typesafe/jev-1.14.0` or `jev-1.14.0` | unset: the local judge |
-//! | `MIXDOG_EFFORT_JUDGE_REMOTE_KEY` | the API key | `TYPESAFE_API_KEY` |
+//! | `MIXDOG_EFFORT_JUDGE_REMOTE` | the model, `typesafe/jev-1.14.0` or `jev-1.14.0`, where the settings name none | unset: the local judge |
+//! | `MIXDOG_EFFORT_JUDGE_REMOTE_KEY` | the API key, where the settings saved none | `TYPESAFE_API_KEY` |
 //! | `MIXDOG_EFFORT_JUDGE_REMOTE_URL` | the API base URL | `TYPESAFE_BASE_URL`, else `https://api.typesafe.ai` |
 //! | `MIXDOG_EFFORT_JUDGE_REMOTE_TIMEOUT_MS` | one judgment's deadline | 3000 |
 //!
@@ -27,6 +29,9 @@ use crate::effort_judge::input::{TurnInput, clean, clip_turn, head, step_call_re
 use crate::effort_judge::ladder::LEVELS;
 
 pub use mixdog_ai::effort::EFFORT_JUDGE_REMOTE_ENV;
+
+/// The secret-store account of the remote judge's API key the settings save.
+pub const REMOTE_KEY_ACCOUNT: &str = "effortJudge.remote.apiKey";
 
 const DEFAULT_BASE_URL: &str = "https://api.typesafe.ai";
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(3000);
@@ -62,7 +67,7 @@ pub struct RemoteConfig {
     pub model: String,
     /// The API base URL, without a trailing slash.
     pub base_url: String,
-    /// None when neither key variable is set: every judgment then skips with that reason.
+    /// None when no key is saved or set: every judgment then skips with that reason.
     pub api_key: Option<String>,
     pub timeout: Duration,
 }
@@ -81,25 +86,37 @@ impl std::fmt::Debug for RemoteConfig {
 impl RemoteConfig {
     /// The remote judge `env` names, or None when `MIXDOG_EFFORT_JUDGE_REMOTE` is unset or blank.
     pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
-        let set = |name: &str| env(name).map(|v| mixdog_js::js_trim(&v).to_owned()).filter(|v| !v.is_empty());
-        let model = set(EFFORT_JUDGE_REMOTE_ENV)?;
+        let model = set_var(env, EFFORT_JUDGE_REMOTE_ENV)?;
+        Some(Self::for_model(model, None, env))
+    }
+
+    /// The judge asking `model`, with `saved_key` (the settings' key) else the environment's; its URL and
+    /// deadline come from the environment.
+    pub fn for_model(model: String, saved_key: Option<String>, env: &dyn Fn(&str) -> Option<String>) -> Self {
+        let set = |name: &str| set_var(env, name);
         let base_url = set("MIXDOG_EFFORT_JUDGE_REMOTE_URL").or_else(|| set("TYPESAFE_BASE_URL")).unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
         let timeout = set("MIXDOG_EFFORT_JUDGE_REMOTE_TIMEOUT_MS")
             .and_then(|ms| ms.parse::<u64>().ok())
             .filter(|ms| *ms > 0)
             .map_or(DEFAULT_TIMEOUT, Duration::from_millis);
-        Some(Self {
+        let saved_key = saved_key.map(|key| mixdog_js::js_trim(&key).to_owned()).filter(|key| !key.is_empty());
+        Self {
             model,
             base_url: base_url.trim_end_matches('/').to_owned(),
-            api_key: set("MIXDOG_EFFORT_JUDGE_REMOTE_KEY").or_else(|| set("TYPESAFE_API_KEY")),
+            api_key: saved_key.or_else(|| set("MIXDOG_EFFORT_JUDGE_REMOTE_KEY")).or_else(|| set("TYPESAFE_API_KEY")),
             timeout,
-        })
+        }
     }
 
     /// The model id on the wire: the configured one without its `typesafe/` prefix.
     pub fn wire_model(&self) -> &str {
         self.model.strip_prefix(PROVIDER_PREFIX).unwrap_or(&self.model)
     }
+}
+
+/// `name`'s value, trimmed, when it is set and not blank.
+fn set_var(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+    env(name).map(|v| mixdog_js::js_trim(&v).to_owned()).filter(|v| !v.is_empty())
 }
 
 /// The remote judge: one HTTP client shared by every judgment.
@@ -117,13 +134,15 @@ impl RemoteJudge {
         &self.config
     }
 
-    /// What the settings card shows.
+    /// What the settings card shows, in the local judge's shape (`EffortJudgeInfo`); `ready` is
+    /// whether a key is there to ask with.
     pub fn info(&self) -> Value {
         json!({
             "model": self.config.model,
+            "quantization": "",
             "engine": "TypeSafe System One",
             "device": "remote",
-            "url": self.config.base_url,
+            "modelBytes": 0,
             "ready": self.config.api_key.is_some(),
         })
     }
@@ -140,7 +159,7 @@ impl RemoteJudge {
 
     async fn ask(&self, state: Value, instructions: &str) -> Result<Vec<f64>, JudgeError> {
         let Some(key) = &self.config.api_key else {
-            return Err(JudgeError::Load("no API key for the remote effort judge: set TYPESAFE_API_KEY or MIXDOG_EFFORT_JUDGE_REMOTE_KEY".to_owned()));
+            return Err(JudgeError::Load("no API key for the remote effort judge: save one in Settings → Work style, or set TYPESAFE_API_KEY".to_owned()));
         };
         let body = request_body(self.config.wire_model(), state, instructions);
         let send = async {

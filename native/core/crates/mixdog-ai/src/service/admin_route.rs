@@ -317,8 +317,8 @@ pub fn config_default_auto_effort_with(config: &Obj, env_var: Option<&str>, onnx
 }
 
 pub fn config_default_auto_effort(config: &Obj) -> bool {
-    let judge_supported =
-        !(cfg!(target_os = "macos") && cfg!(target_arch = "x86_64")) || crate::effort::remote_effort_judge_named(&|name| std::env::var(name).ok());
+    let judge_supported = !(cfg!(target_os = "macos") && cfg!(target_arch = "x86_64"))
+        || crate::effort::remote_effort_judge_model(&|name| std::env::var(name).ok(), config).is_some();
     let env_val = std::env::var("MIXDOG_FEATURE_AUTO_EFFORT").ok();
     config_default_auto_effort_with(config, env_val.as_deref(), judge_supported)
 }

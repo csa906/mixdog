@@ -58,6 +58,15 @@ impl ToolModulesHost for MockHost {
         // Node's call goes to the real judge client, which the recorder does not observe.
     }
 
+    async fn save_effort_judge_key(&self, key: &str) -> Result<(), String> {
+        self.record(json!(["saveJudgeKey", key]));
+        Ok(())
+    }
+
+    async fn apply_effort_judge(&self, model: Option<String>) {
+        self.record(json!(["applyJudge", model]));
+    }
+
     fn invalidate_context_status_cache(&self) {
         self.record(json!(["invalidateContext"]));
     }
@@ -128,6 +137,42 @@ async fn runtime_completion_activates_unless_off_was_saved_after_the_start() {
         assert_eq!(calls, expected);
         cancel.cancel();
     }
+}
+
+#[tokio::test]
+async fn the_effort_judge_setting_outranks_the_environment_and_keeps_its_key_out_of_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let env: FeatureEnv = Arc::new(|name| match name {
+        "MIXDOG_EFFORT_JUDGE_REMOTE" => Some("jev-env".into()),
+        "MIXDOG_FEATURE_AUTO_EFFORT" => Some("1".into()),
+        _ => None,
+    });
+    let (modules, host, _, config, cancel) = service(&dir, None, plain_external(), env).await;
+    modules.sync_effort_judge().await;
+
+    let error = modules.set_effort_judge("jev 1", Some("k")).await.unwrap_err();
+    assert!(matches!(error, ToolModulesError::InvalidArgument(_)), "{error}");
+    modules.set_effort_judge(" typesafe/jev-1.14.0 ", Some(" k ")).await.unwrap();
+    assert_eq!(config.agent()["effortJudge"], "typesafe/jev-1.14.0");
+    assert!(!Value::Object(config.agent()).to_string().contains("\"k\""), "the key is never in the config");
+    // No key: the saved one stays.
+    modules.set_effort_judge("jev-2", None).await.unwrap();
+    // Back to local with Auto on: the key is forgotten and the local model fetched.
+    modules.set_effort_judge("local", Some("")).await.unwrap();
+    assert_eq!(config.agent()["effortJudge"], "local");
+    assert_eq!(
+        *host.calls.lock().unwrap(),
+        [
+            json!(["applyJudge", "jev-env"]),
+            json!(["saveJudgeKey", "k"]),
+            json!(["applyJudge", "typesafe/jev-1.14.0"]),
+            json!(["applyJudge", "jev-2"]),
+            json!(["saveJudgeKey", ""]),
+            json!(["applyJudge", null]),
+            json!(["prepare", "autoEffort"]),
+        ]
+    );
+    cancel.cancel();
 }
 
 fn plain_external() -> External {

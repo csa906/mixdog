@@ -15,8 +15,10 @@ use mixdog_rt::CancellationToken;
 use mixdog_rt::InteractiveIo;
 use mixdog_rt::LaneToken;
 use mixdog_rt::TaskClass;
+use mixdog_secrets::SecretStore;
 use mixdog_services::effort_judge::install::Manifest;
 use mixdog_services::effort_judge::judge::EffortJudgeModel;
+use mixdog_services::effort_judge::remote::{REMOTE_KEY_ACCOUNT, RemoteConfig};
 use mixdog_services::local_provider::assets::Fetcher;
 use mixdog_services::local_provider::installations::wait;
 use mixdog_services::local_provider::provider::LocalProvider;
@@ -28,7 +30,7 @@ use mixdog_services::tidy::core_install::run_core_install;
 use mixdog_services::tidy::process::Processes;
 use mixdog_services::tool_state::JudgeStatus;
 use mixdog_services::tool_state::StateTick;
-use mixdog_services::tool_state::effort_judge_supported;
+use mixdog_services::tool_state::onnx_runtime_supported;
 use serde_json::Value;
 use tokio::sync::watch;
 
@@ -76,8 +78,10 @@ pub struct HostParts {
     pub processes: Processes,
     pub fetcher: Arc<dyn Fetcher>,
     pub effects: Arc<dyn FeatureEffects>,
-    /// Reads of metadata files run on this lane.
+    /// Reads metadata files run on this lane.
     pub read_lane: InteractiveIo,
+    /// Where the remote effort judge's API key is saved ([`REMOTE_KEY_ACCOUNT`]).
+    pub secrets: Arc<dyn SecretStore>,
 }
 
 pub struct ServicesToolModulesHost {
@@ -156,7 +160,7 @@ impl ToolModulesHost for ServicesToolModulesHost {
         External {
             embedding_info,
             // What the Auto effort card goes by: a remote judge needs no ONNX Runtime binding.
-            onnx_supported: effort_judge_supported(&|name| std::env::var(name).ok()),
+            onnx_supported: onnx_runtime_supported() || parts.judge.remote().is_some(),
             git_available,
             // A catalog that cannot be read yet reads as nothing; the next tick reads again.
             local_provider: parts.local_provider.status().await.unwrap_or(Value::Null),
@@ -222,6 +226,27 @@ impl ToolModulesHost for ServicesToolModulesHost {
 
     async fn shutdown_effort_judge(&self) {
         self.parts.judge.shutdown().await;
+    }
+
+    async fn save_effort_judge_key(&self, key: &str) -> Result<(), String> {
+        let secrets = &self.parts.secrets;
+        let saved = if key.is_empty() { secrets.delete(REMOTE_KEY_ACCOUNT).await } else { secrets.set(REMOTE_KEY_ACCOUNT, key).await };
+        saved.map_err(|error| format!("The API key could not be saved: {error}"))
+    }
+
+    async fn apply_effort_judge(&self, model: Option<String>) {
+        let remote = match model {
+            None => None,
+            Some(model) => {
+                // An unreadable store leaves the environment's key, if any: the card then shows the judge's error.
+                let saved = self.parts.secrets.get(REMOTE_KEY_ACCOUNT).await.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "effort judge: the saved API key could not be read");
+                    None
+                });
+                Some(RemoteConfig::for_model(model, saved, &|name| std::env::var(name).ok()))
+            }
+        };
+        self.parts.judge.set_remote(remote);
     }
 
     fn invalidate_context_status_cache(&self) {

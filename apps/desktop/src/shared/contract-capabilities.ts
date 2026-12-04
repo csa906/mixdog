@@ -40,6 +40,7 @@ export const DESKTOP_CAPABILITIES = [
   'setWebSearchEnabled',
   'setInstructionFiles',
   'setAutoEffortBase',
+  'setEffortJudge',
   'setMemoryToolsEnabled',
   'getDeveloperSettings',
   'setDeveloperOption',

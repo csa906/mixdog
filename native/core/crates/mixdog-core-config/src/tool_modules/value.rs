@@ -221,6 +221,11 @@ pub fn auto_effort_base(value: Option<&Value>) -> &'static str {
     AUTO_EFFORT_BASES.into_iter().find(|base| *base == effort).unwrap_or("medium")
 }
 
+/// `setEffortJudge`'s model: `local`, or a remote model id of 1 to 200 ASCII letters, digits and `._/:-`.
+pub fn effort_judge_model_valid(model: &str) -> bool {
+    (1..=200).contains(&model.len()) && model.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/:-".contains(&b))
+}
+
 /// `getToolModuleSettings()`, key for key.
 pub fn tool_module_settings(doc: &Doc, external: &External, env: Env<'_>) -> Value {
     let onnx = external.onnx_supported;

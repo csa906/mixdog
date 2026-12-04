@@ -343,7 +343,7 @@ impl SkillSettingsSource for ConfigSkillSettings {
         let agent = self.config.agent();
         let doc = adopted_stored_agent(&agent);
         let env = |name: &str| (self.env)(name);
-        let onnx = mixdog_services::tool_state::effort_judge_supported(&env);
+        let onnx = mixdog_services::tool_state::effort_judge_supported(&env, &doc);
         let mut active: HashSet<String> = CONFIG_FEATURES.iter().filter(|id| builtin_feature_active(&doc, id, &env, onnx)).map(|id| (*id).to_owned()).collect();
         // The script launcher is written wherever this runs, so skills that need a script runtime are offered.
         active.insert(mixdog_mcp::skills::FEATURE_JS_RUNTIME.to_owned());

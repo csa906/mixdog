@@ -51,6 +51,7 @@ const MEDIA_BOARD_MOVE_MAX: usize = 10_000;
 const SECRET_MAX: usize = 65_536;
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const RUNTIME_TAKES_NO_MODEL: &str = "runtime installation does not accept modelId.";
+const EFFORT_JUDGE_KEY_MAX: usize = 4_096;
 
 /// `None`: this group does not own `method`.
 pub fn check(method: &str, params: Option<&Value>) -> Option<Result<(), ErrorData>> {
@@ -63,6 +64,7 @@ pub fn check(method: &str, params: Option<&Value>) -> Option<Result<(), ErrorDat
             one_of(&p, "mode", &["all", "agents", "claude", "off"], "setInstructionFiles requires all, agents, claude, or off.")
         }
         "config/setAutoEffortBase" => one_of(&p, "level", &["low", "medium", "high"], "setAutoEffortBase requires low, medium, or high."),
+        "config/setEffortJudge" => effort_judge(&p),
         "config/setBuiltinToolEnabled" => builtin_tool(&p, method),
         "config/setDeveloperOption" => developer_option(&p, method),
         "config/setNetworkProxy" => network_proxy_set(&p),

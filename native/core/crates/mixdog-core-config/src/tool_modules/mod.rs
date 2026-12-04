@@ -35,6 +35,8 @@ use tokio::sync::watch;
 
 use crate::config::Config;
 use crate::config::ConfigError;
+use mixdog_ai::effort::EFFORT_JUDGE_SETTING;
+use mixdog_ai::effort::LOCAL_EFFORT_JUDGE;
 use mixdog_core_base::state::change_of;
 
 pub use value::AUTO_EFFORT_BASES;
@@ -54,6 +56,8 @@ pub const EFFORT_JUDGE_UNSUPPORTED: &str = "Auto effort is unsupported on darwin
 const TOGGLEABLE_BUILTINS: [&str; 8] = ["git", "office", "tidy", "localProvider", "autoEffort", "visualize", "media", "acpAgents"];
 const INSTALLABLE_BUILTINS: [&str; 7] = ["git", "memory", "office", "tidy", "localProvider", "autoEffort", "acpAgents"];
 const ACP_AGENTS_OFF: &str = "Antigravity ACP is off. Turn it on in Settings > Providers to install it.";
+/// The longest remote effort judge API key `setEffortJudge` saves.
+const EFFORT_JUDGE_KEY_MAX: usize = 4096;
 
 /// What the config cannot tell and the side effects the setters trigger. The owners of the
 /// local provider, the effort judge, the embedder and the session surface implement it; reads
@@ -76,6 +80,13 @@ pub trait ToolModulesHost: Send + Sync + 'static {
     async fn stop_local_provider_server(&self);
     async fn sync_local_provider_registry(&self, enabled: bool);
     async fn shutdown_effort_judge(&self);
+    /// Saves the remote effort judge's API key in the secret store; `""` forgets it. A host without a
+    /// judge keeps nothing.
+    async fn save_effort_judge_key(&self, _key: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Points the effort judge at the remote `model` (with the saved key) or, for `None`, at the local model.
+    async fn apply_effort_judge(&self, _model: Option<String>) {}
     fn invalidate_context_status_cache(&self);
     fn invalidate_pre_session_tool_surface(&self);
 
@@ -268,6 +279,41 @@ impl ToolModules {
         })
         .await?;
         Ok(self.refresh().await)
+    }
+
+    /// `setEffortJudge`: the judge Auto effort asks, `local` or a remote decision model (TypeSafe Jev),
+    /// and its API key: `None` keeps the saved one, `""` forgets it.
+    pub async fn set_effort_judge(&self, model: &str, api_key: Option<&str>) -> Result<Value, ToolModulesError> {
+        let model = mixdog_js::js_trim(model).to_owned();
+        if !value::effort_judge_model_valid(&model) {
+            return Err(ToolModulesError::InvalidArgument(format!(
+                "Auto reasoning judge must be `{LOCAL_EFFORT_JUDGE}` or a TypeSafe model id such as jev-1.14.0."
+            )));
+        }
+        if let Some(key) = api_key {
+            if key.len() > EFFORT_JUDGE_KEY_MAX {
+                return Err(ToolModulesError::InvalidArgument(format!("The API key is longer than {EFFORT_JUDGE_KEY_MAX} characters.")));
+            }
+            self.host.save_effort_judge_key(mixdog_js::js_trim(key)).await.map_err(ToolModulesError::Failed)?;
+        }
+        let local = model == LOCAL_EFFORT_JUDGE;
+        self.write(move |doc| {
+            doc.insert(EFFORT_JUDGE_SETTING.into(), Value::String(model));
+        })
+        .await?;
+        self.sync_effort_judge().await;
+        // Back on the local judge with Auto on: its model may never have been fetched while the remote one judged.
+        let onnx_supported = self.host.external().await.onnx_supported;
+        if local && value::builtin_feature_active(&self.config.agent(), "autoEffort", &*self.env, onnx_supported) {
+            self.prepare("autoEffort", None).await?;
+        }
+        Ok(self.refresh().await)
+    }
+
+    /// Points the effort judge at what the settings (else the environment) name: at start and after a change.
+    pub async fn sync_effort_judge(&self) {
+        let model = mixdog_ai::effort::remote_effort_judge_model(&*self.env, &self.config.agent());
+        self.host.apply_effort_judge(model).await;
     }
 
     /// `setRecapEnabled`: gates only the background memory cycles; not part of the value.

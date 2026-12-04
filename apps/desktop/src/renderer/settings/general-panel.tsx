@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   getUiLanguagePreference,
   resolveUiLanguage,
@@ -372,6 +372,126 @@ export function GeneralPanel({ data, pending, run }: PanelContext) {
   );
 }
 
+const EFFORT_JUDGE_DEFAULT_MODEL = 'jev-1.14.0';
+// The same rule as the desktop's and the core's `setEffortJudge` validation.
+const EFFORT_JUDGE_MODEL = /^[A-Za-z0-9._/:-]{1,200}$/;
+
+/** Auto reasoning judge: the built-in local one or a remote TypeSafe model. The remote form saves the model id and,
+ *  when typed, the API key (kept in the OS secret store; an empty field keeps the saved one). */
+function EffortJudgeSettings({
+  autoEffort,
+  busy,
+  run,
+}: {
+  autoEffort: Record<string, unknown>;
+  busy: boolean;
+  run: PanelContext['run'];
+}) {
+  const info = record(autoEffort.info);
+  const remote = info.device === 'remote';
+  const remoteModel = remote ? String(info.model || '') : '';
+  const keySaved = remote && info.ready === true;
+  const lastError = remote ? String(autoEffort.lastError || '') : '';
+  const [choice, setChoice] = useState(remote ? 'jev' : 'local');
+  const [model, setModel] = useState(remoteModel || EFFORT_JUDGE_DEFAULT_MODEL);
+  const [apiKey, setApiKey] = useState('');
+  useEffect(() => setChoice(remote ? 'jev' : 'local'), [remote]);
+  useEffect(() => setModel(remoteModel || EFFORT_JUDGE_DEFAULT_MODEL), [remoteModel]);
+  const trimmedModel = model.trim();
+  const modelValid = EFFORT_JUDGE_MODEL.test(trimmedModel);
+  const save = () => {
+    if (busy || !modelValid) return;
+    const key = apiKey.trim();
+    setApiKey('');
+    void run('setEffortJudge', key ? [trimmedModel, key] : [trimmedModel]);
+  };
+  const onEnter = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    save();
+  };
+  return (
+    <>
+      <SelectRow
+        title={t('Auto reasoning judge')}
+        description={t(
+          'Who decides the reasoning effort for each request. The built-in judge runs on this PC; TypeSafe Jev is a remote model that receives the request text for every judgment.'
+        )}
+        showDescription
+        value={choice}
+        disabled={busy}
+        options={[
+          { value: 'local', label: t('Built-in (on this PC)') },
+          { value: 'jev', label: t('TypeSafe Jev (remote)') },
+        ]}
+        onChange={(next) => {
+          setChoice(next);
+          if (next === 'local' && remote) void run('setEffortJudge', ['local']);
+        }}
+      />
+      {choice === 'jev' && (
+        <div className="mixdog-settings__row">
+          <div className="mixdog-settings__copy">
+            <span className="mixdog-settings__row-title">{t('Remote judge')}</span>
+            <span className="mixdog-settings__row-desc">
+              {t('The API key stays in the OS secret store. Leave the key empty to keep the saved one.')}
+            </span>
+            {lastError && (
+              <span className="settings-error" role="alert">
+                {lastError}
+              </span>
+            )}
+            {!modelValid && (
+              <span className="settings-error" role="alert">
+                {t('A model id uses only letters, digits, and . _ / : - characters.')}
+              </span>
+            )}
+          </div>
+          <div className="settings-row-control">
+            <div className="settings-provider-secret">
+              <input
+                aria-label={t('Judge model')}
+                value={model}
+                spellCheck={false}
+                autoComplete="off"
+                disabled={busy}
+                aria-invalid={!modelValid || undefined}
+                onChange={(event) => setModel(event.currentTarget.value)}
+                onKeyDown={onEnter}
+              />
+              <input
+                type="password"
+                aria-label={t('TypeSafe API key')}
+                value={apiKey}
+                autoComplete="off"
+                placeholder={keySaved ? t('A key is saved') : t('TypeSafe API key')}
+                disabled={busy}
+                onChange={(event) => setApiKey(event.currentTarget.value)}
+                onKeyDown={onEnter}
+              />
+              <button type="button" disabled={busy || !modelValid} onClick={save}>
+                {t('Save')}
+              </button>
+              {keySaved && (
+                <button
+                  type="button"
+                  disabled={busy || !modelValid}
+                  onClick={() => {
+                    setApiKey('');
+                    void run('setEffortJudge', [trimmedModel, '']);
+                  }}
+                >
+                  {t('Forget key')}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
 /** Settings → Work style: how sessions work (tools, instruction files, Auto
  *  reasoning); worktrees have their own page (worktrees-panel.tsx). */
 export function WorkPanel({ data, pending, run }: PanelContext) {
@@ -422,6 +542,7 @@ export function WorkPanel({ data, pending, run }: PanelContext) {
         ]}
         onChange={(level) => void run('setAutoEffortBase', [level])}
       />
+      <EffortJudgeSettings autoEffort={record(record(data.toolModules).autoEffort)} busy={busy} run={run} />
     </Group>
   );
 }

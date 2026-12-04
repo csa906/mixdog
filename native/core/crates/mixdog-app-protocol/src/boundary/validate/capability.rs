@@ -113,6 +113,7 @@ const CAPABILITIES: &[(&str, &str, &[&str])] = &[
     ("config/setCacheWarmingEnabled", "setCacheWarmingEnabled", &["enabled"]),
     ("config/setCompactionSettings", "setCompactionSettings", &[]),
     ("config/setDeveloperOption", "setDeveloperOption", &["id", "enabled"]),
+    ("config/setEffortJudge", "setEffortJudge", &["model"]),
     ("config/setExtensionScope", "setExtensionScope", &["kind", "name"]),
     ("config/setHeartbeatEnabled", "setHeartbeatEnabled", &["enabled"]),
     ("config/setHeartbeatInterval", "setHeartbeatInterval", &["minutes"]),

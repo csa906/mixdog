@@ -50,8 +50,8 @@ impl ConfigAutoEffort {
     ///   (`legacy_switch_on && old autoEffort != false`).
     /// - A Manual route never runs the judge.
     /// - For an Auto route, explicit `MIXDOG_AUTO_EFFORT` env overrides (`off`, `observe`, `on`),
-    ///   else runs when the effort judge can run here: an ONNX Runtime binding or a remote judge
-    ///   (`MIXDOG_EFFORT_JUDGE_REMOTE`); the legacy switch is never re-checked for explicit `effortAuto: true`.
+    ///   else runs when the effort judge can run here: an ONNX Runtime binding or a remote judge (the agent
+    ///   config's `effortJudge` or `MIXDOG_EFFORT_JUDGE_REMOTE`); the legacy switch is never re-checked for explicit `effortAuto: true`.
     pub fn route_mode(&self, header: &Header) -> &'static str {
         let legacy_switch_on = mixdog_ai::service::admin_route::config_default_auto_effort(&self.config.agent());
         if !mixdog_ai::effort::EffortAuto::resolve(header, legacy_switch_on).is_auto() {
@@ -65,7 +65,7 @@ impl ConfigAutoEffort {
                 _ => "off",
             };
         }
-        if !mixdog_services::tool_state::effort_judge_supported(&*self.env) {
+        if !mixdog_services::tool_state::effort_judge_supported(&*self.env, &self.config.agent()) {
             return "off";
         }
         "on"

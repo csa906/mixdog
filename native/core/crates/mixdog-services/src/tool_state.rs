@@ -11,10 +11,10 @@ pub fn onnx_runtime_supported() -> bool {
     !(cfg!(target_os = "macos") && cfg!(target_arch = "x86_64"))
 }
 
-/// Auto effort can judge here: the local judge has an ONNX Runtime binding, or `env` names a remote
-/// judge (`MIXDOG_EFFORT_JUDGE_REMOTE`).
-pub fn effort_judge_supported(env: &dyn Fn(&str) -> Option<String>) -> bool {
-    onnx_runtime_supported() || mixdog_ai::effort::remote_effort_judge_named(env)
+/// Auto effort can judge here: the local judge has an ONNX Runtime binding, or a remote judge is
+/// named (the agent config's `effortJudge`, else `MIXDOG_EFFORT_JUDGE_REMOTE`).
+pub fn effort_judge_supported(env: &dyn Fn(&str) -> Option<String>, agent: &serde_json::Map<String, Value>) -> bool {
+    onnx_runtime_supported() || mixdog_ai::effort::remote_effort_judge_model(env, agent).is_some()
 }
 
 /// Ticks whenever embedder or judge state changes (load finished or failed,

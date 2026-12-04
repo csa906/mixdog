@@ -2145,6 +2145,28 @@ impl crate::common::HasOpId for ConfigSetAutoEffortBaseParams {
     }
 }
 
+/// Params of `config/setEffortJudge`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(feature = "codegen", ts(optional_fields))]
+pub struct ConfigSetEffortJudgeParams {
+    pub op_id: OpId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    /// `local` for the built-in judge, else a remote TypeSafe model id (`jev-1.14.0`).
+    pub model: String,
+    /// The remote judge's API key, saved in the secret store: absent keeps the saved one, empty forgets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+}
+
+impl crate::common::HasOpId for ConfigSetEffortJudgeParams {
+    fn op_id(&self) -> &OpId {
+        &self.op_id
+    }
+}
+
 /// Params of `config/setBuiltinToolEnabled`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]

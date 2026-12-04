@@ -168,8 +168,17 @@ auto to the first request of each turn.
 ## Remote judge (TypeSafe Jev)
 
 Instead of the local model, the judgment can go to a remote decision model:
-TypeSafe's System One API, which `typesafe/jev-1.14.0` answers on. Set the
-model before starting Mixdog:
+TypeSafe's System One API, which `typesafe/jev-1.14.0` answers on.
+
+Choose it in **Settings → Work style → Auto reasoning judge**: pick
+**TypeSafe Jev (remote)**, keep or edit the model id, paste the API key and
+save. The key is kept in the OS secret store (Windows: DPAPI), never in the
+config file; leaving the key field empty keeps the saved key, and **Forget
+key** removes it. The change applies to the next judgment without a restart.
+Picking **Built-in** goes back to the local model.
+
+Without a choice in Settings, the environment decides, read when Mixdog
+starts:
 
 | Variable                                | Meaning                                      | Default                                             |
 | --------------------------------------- | -------------------------------------------- | --------------------------------------------------- |
@@ -177,6 +186,10 @@ model before starting Mixdog:
 | `MIXDOG_EFFORT_JUDGE_REMOTE_KEY`        | API key                                      | `TYPESAFE_API_KEY`                                  |
 | `MIXDOG_EFFORT_JUDGE_REMOTE_URL`        | API base URL                                 | `TYPESAFE_BASE_URL`, else `https://api.typesafe.ai` |
 | `MIXDOG_EFFORT_JUDGE_REMOTE_TIMEOUT_MS` | Deadline of one judgment                     | `3000`                                              |
+
+A choice in Settings wins over `MIXDOG_EFFORT_JUDGE_REMOTE`, and a key saved
+in Settings wins over the key variables. The URL and deadline always come
+from the environment.
 
 The remote model gets the same four levels (easy, normal, hard, very hard)
 as a `choice` question and answers a probability for each, so the decision

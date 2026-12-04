@@ -8683,6 +8683,18 @@
   },
   {
     "client": "protocol-client",
+    "method": "config/setEffortJudge",
+    "params": {
+      "threadId": "thread-1",
+      "model": "jev-1.14.0",
+      "apiKey": "tsk-sample",
+      "opId": "0190f3c2-7a31-7c00-8000-000000000922"
+    },
+    "source": "packages/protocol-client/src/actions/action-namespaces.mjs:setEffortJudge",
+    "case": "session action setEffortJudge"
+  },
+  {
+    "client": "protocol-client",
     "method": "config/setMemoryToolsEnabled",
     "params": {
       "threadId": "thread-1",

@@ -46,6 +46,12 @@ fn the_remote_judge_is_named_by_its_variable_and_falls_back_to_typesafes_own() {
         ("jev-latest", "http://127.0.0.1:9", Some("k2"), Duration::from_millis(800))
     );
     assert!(!format!("{own:?}").contains("k2"), "the key stays out of logs");
+
+    // The key saved in Settings wins over the environment's; a blank one does not count.
+    let env = env_of(&[("MIXDOG_EFFORT_JUDGE_REMOTE_KEY", "k2"), ("TYPESAFE_API_KEY", "k1")]);
+    assert_eq!(RemoteConfig::for_model("jev-1.14.0".into(), Some(" saved ".into()), &env).api_key.as_deref(), Some("saved"));
+    assert_eq!(RemoteConfig::for_model("jev-1.14.0".into(), Some("  ".into()), &env).api_key.as_deref(), Some("k2"));
+    assert_eq!(RemoteConfig::for_model("jev-1.14.0".into(), None, &env_of(&[("TYPESAFE_API_KEY", "k1")])).api_key.as_deref(), Some("k1"));
 }
 
 #[test]
@@ -195,6 +201,30 @@ async fn a_failing_remote_skips_the_turn_and_shows_why_until_it_answers() {
     assert!(!judge.is_ready());
     let TurnVerdict::Skipped(why) = judge.judge_turn(turn("hi"), JudgeTiming::default()).await else { panic!("no key is no answer") };
     assert!(why.contains("TYPESAFE_API_KEY"), "{why}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_judge_switches_between_local_and_remote_while_running() {
+    let answer = json!({ "answers": { "level": { "probabilities": { "easy": 1.0, "normal": 0.0, "hard": 0.0, "very_hard": 0.0 } } } });
+    let (url, received) = stand_in(200, answer, Duration::ZERO).await;
+    let (bad, _) = stand_in(401, json!({ "error": "invalid api key" }), Duration::ZERO).await;
+    let judge = remote_judge(&bad, Some("bad"), Duration::from_secs(5));
+    assert!(matches!(judge.judge_turn(turn("hi"), JudgeTiming::default()).await, TurnVerdict::Skipped(_)));
+    assert!(!judge.status().last_error.is_empty());
+
+    // A new model and key apply to the next judgment, and the old judge's error goes with it.
+    let config = RemoteConfig { model: "jev-2".into(), base_url: url, api_key: Some("good".into()), timeout: Duration::from_secs(5) };
+    judge.set_remote(Some(config));
+    assert_eq!(judge.status().last_error, "");
+    assert_eq!(judge.info()["model"], "jev-2");
+    let TurnVerdict::Probs { probs, .. } = judge.judge_turn(turn("rename cnt"), JudgeTiming::default()).await else { panic!("the new judge answers") };
+    assert_eq!(probs, vec![1.0, 0.0, 0.0, 0.0]);
+    let sent = received.lock().unwrap()[0].clone();
+    assert!(sent.head.to_ascii_lowercase().contains("authorization: bearer good") && sent.body["model"] == "jev-2");
+
+    // Back on the local judge: with no model files and no binding, there is nothing to ask.
+    judge.set_remote(None);
+    assert!(judge.remote().is_none() && !judge.is_available());
 }
 
 /// Expected level index (0 = easy) of a distribution.

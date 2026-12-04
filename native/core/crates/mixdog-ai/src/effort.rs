@@ -23,12 +23,24 @@ use crate::service::admin_route::truthy;
 pub const ALL_EFFORT_LEVELS: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 /// Names a remote decision model (`typesafe/jev-1.14.0`) as the effort judge in place of the local
-/// ONNX one. Auto effort then needs no ONNX Runtime binding.
+/// ONNX one. Auto effort then needs no ONNX Runtime binding. The agent config's
+/// [`EFFORT_JUDGE_SETTING`] wins over it.
 pub const EFFORT_JUDGE_REMOTE_ENV: &str = "MIXDOG_EFFORT_JUDGE_REMOTE";
 
-/// Whether `env` names a remote effort judge.
-pub fn remote_effort_judge_named(env: &dyn Fn(&str) -> Option<String>) -> bool {
-    env(EFFORT_JUDGE_REMOTE_ENV).is_some_and(|model| !mixdog_js::js_trim(&model).is_empty())
+/// The agent config key the settings write the judge to: [`LOCAL_EFFORT_JUDGE`] or a remote model id.
+pub const EFFORT_JUDGE_SETTING: &str = "effortJudge";
+
+/// [`EFFORT_JUDGE_SETTING`]'s value for the built-in local judge.
+pub const LOCAL_EFFORT_JUDGE: &str = "local";
+
+/// The remote judge model in force: the agent config's [`EFFORT_JUDGE_SETTING`] when it is set
+/// ([`LOCAL_EFFORT_JUDGE`] for none), else `MIXDOG_EFFORT_JUDGE_REMOTE`.
+pub fn remote_effort_judge_model(env: &dyn Fn(&str) -> Option<String>, agent: &serde_json::Map<String, Value>) -> Option<String> {
+    let setting = match agent.get(EFFORT_JUDGE_SETTING).and_then(Value::as_str) {
+        Some(model) => Some(model.to_owned()),
+        None => env(EFFORT_JUDGE_REMOTE_ENV),
+    };
+    setting.map(|model| mixdog_js::js_trim(&model).to_owned()).filter(|model| !model.is_empty() && model != LOCAL_EFFORT_JUDGE)
 }
 
 /// Per-provider request fields that can carry the effort next to `effort`.

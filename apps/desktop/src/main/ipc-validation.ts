@@ -472,6 +472,7 @@ export const CAPABILITY_ARITY = {
   setWebSearchEnabled: [1, 1],
   setInstructionFiles: [1, 1],
   setAutoEffortBase: [1, 1],
+  setEffortJudge: [1, 2],
   setMemoryToolsEnabled: [1, 1],
   getDeveloperSettings: [0, 0],
   getNetworkProxy: [0, 1],
@@ -726,6 +727,10 @@ export const CUSTOM_MAX_HEADERS = 64;
 export const CUSTOM_MAX_MODEL_ID = 256;
 export const CUSTOM_MAX_NAME = 200;
 export const CUSTOM_MAX_WIRE_VALUE = 64;
+// `local` or a remote TypeSafe model id (core: config/setEffortJudge).
+const EFFORT_JUDGE_MODEL = /^[A-Za-z0-9._/:-]{1,200}$/;
+const EFFORT_JUDGE_MAX_API_KEY = 4_096;
+
 // Same transport rules as provider-admin.mjs (validateCustomTransportFields).
 export const CUSTOM_MAX_API_KEY = 65_536;
 const CUSTOM_PROVIDER_ID = /^custom-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -1537,6 +1542,14 @@ function validateSettingCapabilityArgs(capability: DesktopCapability, args: read
   }
   if (capability === 'setAutoEffortBase' && !['low', 'medium', 'high'].includes(args[0] as string)) {
     throw new TypeError('setAutoEffortBase requires low, medium, or high.');
+  }
+  if (capability === 'setEffortJudge') {
+    if (typeof args[0] !== 'string' || !EFFORT_JUDGE_MODEL.test(args[0])) {
+      throw new TypeError('setEffortJudge requires local or a model id of 1-200 letters, digits, and . _ / : -.');
+    }
+    if (args[1] !== undefined && (typeof args[1] !== 'string' || args[1].length > EFFORT_JUDGE_MAX_API_KEY)) {
+      throw new TypeError(`setEffortJudge apiKey must be a string of at most ${EFFORT_JUDGE_MAX_API_KEY} characters.`);
+    }
   }
   if (BOOLEAN_SECOND_CAPABILITIES.has(capability) && typeof args[1] !== 'boolean') {
     throw new TypeError(`${capability} requires a boolean value.`);
