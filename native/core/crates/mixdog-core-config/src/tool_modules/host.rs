@@ -28,7 +28,7 @@ use mixdog_services::tidy::core_install::run_core_install;
 use mixdog_services::tidy::process::Processes;
 use mixdog_services::tool_state::JudgeStatus;
 use mixdog_services::tool_state::StateTick;
-use mixdog_services::tool_state::onnx_runtime_supported;
+use mixdog_services::tool_state::effort_judge_supported;
 use serde_json::Value;
 use tokio::sync::watch;
 
@@ -155,7 +155,8 @@ impl ToolModulesHost for ServicesToolModulesHost {
         };
         External {
             embedding_info,
-            onnx_supported: onnx_runtime_supported(),
+            // What the Auto effort card goes by: a remote judge needs no ONNX Runtime binding.
+            onnx_supported: effort_judge_supported(&|name| std::env::var(name).ok()),
             git_available,
             // A catalog that cannot be read yet reads as nothing; the next tick reads again.
             local_provider: parts.local_provider.status().await.unwrap_or(Value::Null),

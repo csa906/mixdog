@@ -11,6 +11,12 @@ pub fn onnx_runtime_supported() -> bool {
     !(cfg!(target_os = "macos") && cfg!(target_arch = "x86_64"))
 }
 
+/// Auto effort can judge here: the local judge has an ONNX Runtime binding, or `env` names a remote
+/// judge (`MIXDOG_EFFORT_JUDGE_REMOTE`).
+pub fn effort_judge_supported(env: &dyn Fn(&str) -> Option<String>) -> bool {
+    onnx_runtime_supported() || mixdog_ai::effort::remote_effort_judge_named(env)
+}
+
 /// Ticks whenever embedder or judge state changes (load finished or failed,
 /// install started or ended). Cheap to clone; every clone shares the counter.
 #[derive(Clone)]

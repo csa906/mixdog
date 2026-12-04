@@ -10,6 +10,7 @@ pub mod install;
 pub mod judge;
 pub mod ladder;
 pub mod model;
+pub mod remote;
 pub mod tokenizer;
 mod worker;
 
@@ -17,10 +18,14 @@ pub use input::TurnInput;
 pub use judge::{EffortJudge, EffortJudgeModel, JudgeLanes, JudgeTiming, TurnVerdict};
 pub use ladder::{AutoLadder, CustomLadder, StepLadder};
 pub use model::ModelConfig;
+pub use remote::RemoteConfig;
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, reason = "test setup")]
 pub(crate) mod host_tests;
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "test setup")]
+mod remote_tests;
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "test setup")]
 mod tests;

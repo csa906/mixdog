@@ -22,6 +22,15 @@ use crate::service::admin_route::truthy;
 /// and the rejection store's `EFFORT_ORDER`).
 pub const ALL_EFFORT_LEVELS: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
+/// Names a remote decision model (`typesafe/jev-1.14.0`) as the effort judge in place of the local
+/// ONNX one. Auto effort then needs no ONNX Runtime binding.
+pub const EFFORT_JUDGE_REMOTE_ENV: &str = "MIXDOG_EFFORT_JUDGE_REMOTE";
+
+/// Whether `env` names a remote effort judge.
+pub fn remote_effort_judge_named(env: &dyn Fn(&str) -> Option<String>) -> bool {
+    env(EFFORT_JUDGE_REMOTE_ENV).is_some_and(|model| !mixdog_js::js_trim(&model).is_empty())
+}
+
 /// Per-provider request fields that can carry the effort next to `effort`.
 const EFFORT_OPT_KEYS: [&str; 3] = ["xaiReasoningEffort", "openRouterReasoningEffort", "deepseekReasoningEffort"];
 

@@ -13,6 +13,6 @@ pub fn auto_effort_mode(env_mode: Option<&str>, agent: &Map<String, Value>, feat
         let mode = mixdog_js::js_trim(raw).to_lowercase();
         return AUTO_EFFORT_MODES.into_iter().find(|m| *m == mode).unwrap_or("off");
     }
-    let onnx = mixdog_services::tool_state::onnx_runtime_supported();
+    let onnx = mixdog_services::tool_state::effort_judge_supported(feature_env);
     if mixdog_core_config::tool_modules::builtin_feature_active(agent, "autoEffort", feature_env, onnx) { "on" } else { "off" }
 }

@@ -80,7 +80,8 @@ The model is downloaded once from the Mixdog GitHub release named in
 [`model-manifest.json`](../src/runtime/effort-judge/model-manifest.json) and
 checked against its sha256 values. A newer manifest replaces the installed
 files in place; a partially updated folder is never loaded. Nothing you type
-is sent anywhere for this judgment.
+is sent anywhere for this judgment, unless you switch to a
+[remote judge](#remote-judge-typesafe-jev).
 
 ## Accuracy
 
@@ -163,6 +164,32 @@ Auto reasoning effort is a built-in under **Extensions → Built-in**. For
 diagnostics, `MIXDOG_AUTO_EFFORT=off|observe|on` overrides it (`observe`
 judges and logs without applying), and `MIXDOG_AUTO_EFFORT_STEPS=off` keeps
 auto to the first request of each turn.
+
+## Remote judge (TypeSafe Jev)
+
+Instead of the local model, the judgment can go to a remote decision model:
+TypeSafe's System One API, which `typesafe/jev-1.14.0` answers on. Set the
+model before starting Mixdog:
+
+| Variable                                | Meaning                                      | Default                                             |
+| --------------------------------------- | -------------------------------------------- | --------------------------------------------------- |
+| `MIXDOG_EFFORT_JUDGE_REMOTE`            | Model, `typesafe/jev-1.14.0` or `jev-1.14.0` | unset: the local judge                              |
+| `MIXDOG_EFFORT_JUDGE_REMOTE_KEY`        | API key                                      | `TYPESAFE_API_KEY`                                  |
+| `MIXDOG_EFFORT_JUDGE_REMOTE_URL`        | API base URL                                 | `TYPESAFE_BASE_URL`, else `https://api.typesafe.ai` |
+| `MIXDOG_EFFORT_JUDGE_REMOTE_TIMEOUT_MS` | Deadline of one judgment                     | `3000`                                              |
+
+The remote model gets the same four levels (easy, normal, hard, very hard)
+as a `choice` question and answers a probability for each, so the decision
+rule above is unchanged. With a remote judge set, the local model is not
+downloaded or loaded, and Auto works on platforms without ONNX Runtime.
+
+The request text, the previous request and the end of the previous reply
+(for a step: the agent's text and up to three tool calls with their results)
+are sent to the API. A judgment takes one network round trip (about 0.4 s
+median for Jev 1.13); a missing key, an HTTP error, a malformed answer or a
+missed deadline leaves the turn at its default effort, and the settings card
+shows the error. On the held-out set above, Jev 1.13 agreed less often with
+the reference than the local judge v7.
 
 ## Training data
 

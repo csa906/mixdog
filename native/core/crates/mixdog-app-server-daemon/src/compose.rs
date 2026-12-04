@@ -947,8 +947,14 @@ pub(crate) fn build_models(tokens: &LaneTokens, data_dir: &Path, ort_library: Or
     let effort_judge = EffortJudgeModel::with_options(
         ModelConfig::for_core(data_dir, ort_library),
         mixdog_services::effort_judge::JudgeLanes::of(tokens),
-        // A step's judgment waits as a turn's: Node's step path calls `judgeTurn` too.
-        JudgeOptions { tick: tick.clone(), timing: JudgeTiming::from_env(&|name| std::env::var(name).ok()), ..JudgeOptions::default() },
+        // A step's judgment waits as a turn's: Node's step path calls `judgeTurn` too. `MIXDOG_EFFORT_JUDGE_REMOTE` swaps the
+        // local model for a remote decision model (TypeSafe Jev).
+        JudgeOptions {
+            tick: tick.clone(),
+            timing: JudgeTiming::from_env(&|name| std::env::var(name).ok()),
+            remote: mixdog_services::effort_judge::RemoteConfig::from_env(&|name| std::env::var(name).ok()),
+            ..JudgeOptions::default()
+        },
     )
     .map_err(ComposeError::EffortJudge)?;
     Ok(Models { tick, embeddings, effort_judge })

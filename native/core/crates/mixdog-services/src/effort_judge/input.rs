@@ -76,7 +76,7 @@ fn shorten_hex(text: &str) -> String {
     out
 }
 
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     let text = CRLF.replace_all_with(text, |_| "\n".into());
     let text = ANSI.replace_all_with(&text, |_| String::new());
     let text = FENCE.replace_all_with(&text, |_| " [code] ".into());
@@ -87,11 +87,11 @@ fn clean(text: &str) -> String {
     mixdog_js::js_trim(&text).to_owned()
 }
 
-fn head(text: &str, n: usize) -> String {
+pub(crate) fn head(text: &str, n: usize) -> String {
     text.chars().take(n).collect()
 }
 
-fn tail(text: &str, n: usize) -> String {
+pub(crate) fn tail(text: &str, n: usize) -> String {
     let count = text.chars().count();
     text.chars().skip(count.saturating_sub(n)).collect()
 }
@@ -221,11 +221,20 @@ pub fn step_judge_text(input: &StepInput) -> String {
     if !said.is_empty() {
         parts.push(format!("plan: {said}"));
     }
-    for call in input.calls.iter().take(STEP_CALLS) {
+    for call in step_calls(input) {
         parts.push(format!("call: {} {}", call.name, clean(&head(&call.args, 160))));
-        let result = clean(&step_result_window(&step_result_window(&call.result)));
-        let shown = if result.chars().count() > 500 { format!("{} … {}", head(&result, 300), tail(&result, 200)) } else { result };
-        parts.push(format!("result: {shown}"));
+        parts.push(format!("result: {}", step_call_result(&call.result)));
     }
     parts.join("\n")
+}
+
+/// A call's result as the judge reads it: cleaned, its start and end kept, at most 500 code points.
+pub(crate) fn step_call_result(result: &str) -> String {
+    let result = clean(&step_result_window(&step_result_window(result)));
+    if result.chars().count() > 500 { format!("{} … {}", head(&result, 300), tail(&result, 200)) } else { result }
+}
+
+/// The calls of a step the judge reads.
+pub(crate) fn step_calls(input: &StepInput) -> &[mixdog_agent::step_effort::StepCall] {
+    &input.calls[..input.calls.len().min(STEP_CALLS)]
 }
