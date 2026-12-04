@@ -111,6 +111,9 @@ pub struct Quirks {
     /// Fallback context window cap used on the `"default"` route when the active model id does not match a specific
     /// prefix in [`Self::context_window_caps`].
     pub default_context_window_cap: Option<u64>,
+    /// The Mixdog account pool (an OAuth provider's roster) whose Google sign-ins the CLI is started under, one account
+    /// per session ([`crate::pool`]); `None` runs it under the sign-in the CLI keeps itself.
+    pub account_pool: Option<String>,
 }
 
 /// Which of the models an agent lists a preset runs, by the start of a model's id.
@@ -505,6 +508,7 @@ fn antigravity_quirks() -> Quirks {
         fs_read_text_file: true,
         context_window_caps: vec![("gpt-oss".into(), 128_000), ("gemini-4-".into(), 256_000), ("gemini-".into(), 256_000), ("claude-".into(), 256_000)],
         default_context_window_cap: None,
+        account_pool: None,
     }
 }
 
@@ -658,7 +662,8 @@ pub fn builtin() -> Vec<AgentPreset> {
         same_quota_as: Some("antigravity-oauth".into()),
         // Below it the CLI lists only Gemini models to a client that is not an allowed editor.
         minimum_version: Version::new(1, 5, 1),
-        quirks: antigravity_quirks(),
+        // Each session runs under one of the `antigravity-oauth` pool's accounts, as long as the pool holds one.
+        quirks: Quirks { account_pool: Some("antigravity-oauth".into()), ..antigravity_quirks() },
     };
     vec![official, cli]
 }

@@ -2132,6 +2132,12 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     });
     // The window each agent reported before this start is the one its routes are sized by until it reports again.
     acp_agents.restore_windows().await;
+    // The Antigravity CLI starts each session under one account of the `antigravity-oauth` pool, as long as it holds one.
+    acp_agents.bind_account_pool(Arc::new(crate::acp_tools::AntigravityPool {
+        accounts: account_store.clone(),
+        http: http_send.clone(),
+        now_ms: now_ms_epoch.clone(),
+    }));
     // A profile from when the agents ran unless switched off keeps them on only where it used them.
     let acp_providers: Vec<String> = acp_agents.presets().iter().map(|preset| preset.provider.clone()).collect();
     match mixdog_core_config::tool_modules::carry_acp_agents(&config, &acp_providers, acp_agents.used_before()).await {

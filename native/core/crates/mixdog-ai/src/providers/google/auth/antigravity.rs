@@ -574,6 +574,13 @@ impl AntigravityAuth {
         self.store.load_checked().await?.ok_or_else(|| reauth("not signed in — sign in in Providers"))
     }
 
+    /// The signed-in document with its access token refreshed where it expires soon: what a program started under the
+    /// sign-in is handed.
+    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
+    pub async fn fresh(&self) -> Result<TokenDoc, ProviderError> {
+        self.tokens(false).await
+    }
+
     /// [`RequestAuth::authorize`] with the sign-in it authorises.
     #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub(crate) async fn authorized(&self) -> Result<(Authorization, TokenDoc), ProviderError> {

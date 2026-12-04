@@ -1337,7 +1337,7 @@ pub struct AgentTurn {
 }
 
 /// The folders the agent writes what it makes in: the home Mixdog keeps for an agent it installs, and the agent/user
-/// homes for a CLI.
+/// homes for a CLI, the homes of its pool's accounts among them where it is started from an account pool.
 fn agent_homes(agents: &Agents, preset: &AgentPreset) -> Vec<AbsPath> {
     let mut homes = Vec::new();
     match preset.distribution {
@@ -1345,6 +1345,9 @@ fn agent_homes(agents: &Agents, preset: &AgentPreset) -> Vec<AbsPath> {
         Distribution::Cli { .. } => {
             for key in ["GEMINI_HOME", if cfg!(windows) { "USERPROFILE" } else { "HOME" }] {
                 homes.extend((agents.parts.env)(key).and_then(AbsPath::new));
+            }
+            if agents.pools(preset) {
+                homes.extend(AbsPath::new(agents.home(preset)));
             }
         }
     }
@@ -1410,25 +1413,61 @@ pub async fn drive(agents: &Arc<Agents>, preset: &AgentPreset, now_ms: Arc<dyn F
         fit: agents.parts.fit.clone(),
     };
     let stop = context.cancel.clone();
-    match serve_with_refusal(agents, preset, request, surface, context).await {
-        (TurnEnd::Failed { message, code, reported }, pre_prompt_refusal) => {
-            // Only what the agent itself reported for the prompt is the account's quota speaking; a lost session is not.
-            let current = agents.running(&thread_id).and_then(|session| session.models().current);
-            let now_ms = clock();
-            let check = (reported && code != Some(crate::turn::SESSION_NOT_FOUND)).then(|| crate::agents::QuotaCheck {
-                model: &model,
-                current: current.as_deref(),
-                now_ms,
-                stop: &stop,
-            });
-            let data = if pre_prompt_refusal {
-                json!({ "reason": "acpAgent", "code": code, "prePromptRefusal": true })
-            } else {
-                json!({ "reason": "acpAgent", "code": code })
-            };
-            RunOutcome::Failed(agents.failure(preset, message, code, data, check).await)
+    // A preset started from an account pool goes on once under another of its accounts where the one the turn ran on spent
+    // its quota: in a new agent session, the conversation handed over to it.
+    let mut again = agents.pools(preset).then(|| {
+        let request = TurnRequest {
+            thread: request.thread.clone(),
+            cwd: request.cwd.clone(),
+            stored: None,
+            rules: request.rules.clone(),
+            input: request.input.clone(),
+            conversation: request.conversation.clone(),
+            attachments: request.attachments.clone(),
+            last_context_tokens: None,
+            context_window: request.context_window,
+        };
+        (request, clone_turn_context(&context, None, None), surface.clone())
+    });
+    let mut attempt = (request, context, surface);
+    loop {
+        let (request, context, surface) = attempt;
+        match serve_with_refusal(agents, preset, request, surface.clone(), context).await {
+            (TurnEnd::Failed { message, code, reported }, pre_prompt_refusal) => {
+                // Only what the agent itself reported for the prompt is the account's quota speaking; a lost session is not.
+                let current = agents.running(&thread_id).and_then(|session| session.models().current);
+                let now_ms = clock();
+                let check = (reported && code != Some(crate::turn::SESSION_NOT_FOUND)).then(|| crate::agents::QuotaCheck {
+                    model: &model,
+                    current: current.as_deref(),
+                    now_ms,
+                    stop: &stop,
+                });
+                let data = if pre_prompt_refusal {
+                    json!({ "reason": "acpAgent", "code": code, "prePromptRefusal": true })
+                } else {
+                    json!({ "reason": "acpAgent", "code": code })
+                };
+                let (error, spent) = agents.failure_on(preset, Some(&thread_id), message, code, data, check).await;
+                let other = match spent {
+                    Some(reset_at) => agents.account_spent(preset, &thread_id, reset_at).await,
+                    None => false,
+                };
+                if other
+                    && !stop.is_cancelled()
+                    && let Some(next) = again.take()
+                {
+                    agents.end_process(&thread_id);
+                    let _ = surface.save_header(unset_session_change()).await;
+                    let notice = format!("{}'s account ran out of quota: the turn goes on under another account of its pool.", preset.label);
+                    let _ = next.2.notice(notice, false).await;
+                    attempt = next;
+                    continue;
+                }
+                return RunOutcome::Failed(error);
+            }
+            (end, _) => return outcome(&preset.provider, end, transcript.as_ref()),
         }
-        (end, _) => outcome(&preset.provider, end, transcript.as_ref()),
     }
 }
 

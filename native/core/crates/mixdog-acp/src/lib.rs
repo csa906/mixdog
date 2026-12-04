@@ -8,7 +8,7 @@
 //! - [`turn`], [`rows`], [`surface`]: one turn, reported to the run's port as any other run's.
 //! - [`agents`]: the feature's switch and the agent of every session.
 //! - [`upkeep`], [`registry`], [`login`]: each agent's readiness, install and update (a CLI's own, or a build of the ACP
-//!   registry), and its sign-in.
+//!   registry), and its sign-in; [`pool`]: the Mixdog accounts a preset's CLI is started under, one per session.
 //! - [`runs`], [`routes`]: a begun turn run in the agent, and the route services over a session on an agent.
 //! - [`mcp`], [`mcp_bridge`]: the session's tools handed to its agent, and the stdio end of that
 //!   server for an agent that takes no HTTP one.
@@ -21,6 +21,7 @@ pub mod image;
 pub mod login;
 pub mod mcp;
 pub mod mcp_bridge;
+pub mod pool;
 pub mod preset;
 mod quota;
 pub mod registry;

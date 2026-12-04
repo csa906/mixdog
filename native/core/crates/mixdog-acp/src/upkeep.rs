@@ -849,8 +849,10 @@ impl Agents {
             return Readiness::VersionTooOld { version };
         }
         // In the bound the registry agent's probe has: an ACP mode that never answers fails the check, which a check again retries.
+        // A preset started from an account pool is asked under the pool's first account with quota left.
         let opened = async {
-            let (connection, _incoming) = Connection::start(self.parts.processes.clone(), launch(preset, &program, cwd.clone())).await?;
+            let pooled = self.pooled(preset, program.clone(), None).await.map_err(Fault::Start)?;
+            let (connection, _incoming) = Connection::start(self.parts.processes.clone(), launch(preset, &pooled, cwd.clone())).await?;
             let opened = tokio::select! {
                 biased;
                 () = mixdog_rt::time::sleep(PROBE_LIMIT) => Err(Fault::Start(format!("it did not open a session within {} s", PROBE_LIMIT.as_secs()))),
@@ -1409,8 +1411,25 @@ impl Agents {
     /// looked at once more first: the user may have installed or signed in outside the app. A stalled installer or update
     /// holds no turn: the turn holds the CLI against an update from its start, so none begins while it waits and one
     /// under way is ended (the CLI left as a failed update leaves it); a CLI being installed is not there to start; and a
-    /// check of a CLI found ready before leaves it to the turn at once.
+    /// check of a CLI found ready before leaves it to the turn at once. A preset started from an account pool starts
+    /// under the pool's first account with quota left.
     pub(crate) async fn ready_program(self: &Arc<Self>, preset: &AgentPreset) -> Result<(Program, Starting), crate::agents::Refusal> {
+        self.ready_program_for(preset, None).await
+    }
+
+    /// [`Self::ready_program`] for `thread`'s session: a preset started from an account pool starts under the account the
+    /// thread runs on while it has quota ([`Self::pooled`]).
+    pub(crate) async fn ready_program_for(
+        self: &Arc<Self>,
+        preset: &AgentPreset,
+        thread: Option<&mixdog_core_api::ids::ThreadId>,
+    ) -> Result<(Program, Starting), crate::agents::Refusal> {
+        let (program, held) = self.ready_cli(preset).await?;
+        let program = self.pooled(preset, program, thread).await.map_err(|why| crate::agents::Refusal::Fault(Fault::Start(why)))?;
+        Ok((program, held))
+    }
+
+    async fn ready_cli(self: &Arc<Self>, preset: &AgentPreset) -> Result<(Program, Starting), crate::agents::Refusal> {
         use crate::agents::Refusal;
         let held = self.hold_program(preset);
         let mut looked = false;
@@ -1620,12 +1639,25 @@ impl Agents {
 
     /// [`Self::usage`], ended by `stop` (`None`) and by the time a provider's own usage request is given (`Some(Err)`).
     pub async fn usage_until(self: &Arc<Self>, preset: &AgentPreset, stop: &CancellationToken) -> Option<Result<Value, String>> {
+        self.usage_for(preset, stop, None).await
+    }
+
+    /// [`Self::usage_until`] of the account `thread` runs on, where the CLI is started from an account pool: the quota of
+    /// the pool's first account with quota left for none. A pooled CLI is asked itself, under that account, never a
+    /// server signed in with an account of its own.
+    pub(crate) async fn usage_for(
+        self: &Arc<Self>,
+        preset: &AgentPreset,
+        stop: &CancellationToken,
+        thread: Option<&mixdog_core_api::ids::ThreadId>,
+    ) -> Option<Result<Value, String>> {
         let (source, args, env_remove, no_child_processes) = self.usage_command(preset)?;
         if !self.enabled() {
             return None;
         }
         let cwd = AbsPath::new(self.parts.probe_cwd.clone())?;
         let (read, cancel) = (self.next_check.fetch_add(1, Ordering::Relaxed), CancellationToken::new());
+        let pooled = self.pools(source);
         // A run of the CLI is held against an update of it, as a session's start is.
         let (program, restrict_children, server, _starting) = {
             let mut slots = lock(&self.slots);
@@ -1633,7 +1665,7 @@ impl Agents {
                 return None;
             }
             // The server that answers the quota itself, where it is ready: asked first, while it serves a session.
-            let server = source.usage_server.as_ref().and_then(|server| {
+            let server = source.usage_server.as_ref().filter(|_| !pooled).and_then(|server| {
                 let ready = matches!(slots.get(&server.preset_id).and_then(|slot| slot.readiness.as_ref()), Some(Readiness::Ready { .. }));
                 let preset = self.parts.presets.iter().find(|other| other.id == server.preset_id)?;
                 ready.then_some((preset, server.command.as_str()))
@@ -1667,22 +1699,23 @@ impl Agents {
             (program, restrict_children, server, starting)
         };
         let asked_preset = server.map(|(server, _)| server.id.as_str());
-        let mut full_args = program.args;
-        full_args.extend(args.iter().cloned());
-        let launch = Launch {
-            program: program.path,
-            args: full_args,
-            env: source.env.clone(),
-            env_remove: env_remove.to_vec(),
-            cwd,
-            no_child_processes: restrict_children,
-        };
+        let account = if pooled { self.pooled(source, Program::default(), thread).await.map(|account| account.env) } else { Ok(Vec::new()) };
         let asked = async {
             if let Some((server, command)) = server
                 && let Some(report) = self.asked_report(server, command).await
             {
                 return Ok(report);
             }
+            let mut full_args = program.args;
+            full_args.extend(args.iter().cloned());
+            let launch = Launch {
+                program: program.path,
+                args: full_args,
+                env: source.env.iter().cloned().chain(account?).collect(),
+                env_remove: env_remove.to_vec(),
+                cwd,
+                no_child_processes: restrict_children,
+            };
             command_report(run_to_exit(&self.parts.processes, launch).await)
         };
         // An ended read drops the run, which ends the CLI's process.
