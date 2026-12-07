@@ -1,8 +1,21 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronLeft, ChevronRight } from 'lucide-react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  ChartPie,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  CircleDollarSign,
+  CircleDot,
+  Gauge,
+  Hash,
+  TimerOff,
+} from 'lucide-react';
+import { Coin } from './composer-usage-readout';
 import type { DayRange } from './DateRangePicker';
 import { ErrorNotice } from './ErrorNotice';
-import { t } from './i18n';
+import { t, uiFormatLocale } from './i18n';
+import { timeFormatOptions } from './time-format-preference';
+import { useMediaBand } from './use-responsive-shell-bands';
 import { OpenSelect } from './OpenSelect';
 import { customProviderDisplayNames, resolveProviderDisplayName } from './model-catalog';
 import { ProviderIcon } from './provider-display';
@@ -31,7 +44,16 @@ import { record, rows } from './record-utils';
 import { usageMoney, usageProviderLabel } from './usage-format';
 import { UsagePeriodControls, usagePeriodOptions } from './UsagePeriodControls';
 import { formatUsageResetRemaining } from './usage-reset-time';
-import { ModelNameCell, RouteCells, StatCard, usageModelTitle } from './UsageStatsSurface';
+import {
+  BlankRouteCells,
+  FigureMark,
+  figureName,
+  ModelNameCell,
+  PHONE_TABLE_QUERY,
+  RouteCells,
+  StatCard,
+  usageModelTitle,
+} from './UsageStatsSurface';
 import { usageModelKey } from './usage-model-tier';
 import { subscriptionLabel, subscriptionRank } from './subscription-providers';
 import {
@@ -74,7 +96,27 @@ function quotaArgs(query: QuotaQuery): Row {
   };
 }
 
-function rangeLabel(fromMs: unknown, toMs: unknown): string {
+/** The width below which the window history spells its dates in numbers (the stylesheet's 900px block). */
+const COMPACT_HISTORY_QUERY = '(max-width: 900px)';
+
+/** A window's span; compact spells the dates in numbers, without years or the hour's leading zero, so a narrow row keeps it short. */
+function rangeLabel(fromMs: unknown, toMs: unknown, compact = false): string {
+  if (compact) {
+    const format = new Intl.DateTimeFormat(uiFormatLocale(), {
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      ...timeFormatOptions(),
+    });
+    const from = new Date(statsNumber(fromMs));
+    const to = new Date(statsNumber(toMs));
+    if (from.getFullYear() === to.getFullYear()) return format.formatRange(from, to);
+    // A span across New Year makes formatRange spell both years; a window lasts
+    // days, so its dates alone are unambiguous.
+    const separator = format.formatRangeToParts(from, to).find((part) => part.source === 'shared')?.value;
+    return `${format.format(from)}${separator}${format.format(to)}`;
+  }
   return trendPeriodLabel({
     fromMs: statsNumber(fromMs),
     toMs: statsNumber(toMs),
@@ -157,6 +199,56 @@ function QuotaMix({
   );
 }
 
+function ShareCell({ value, figures }: { value: unknown; figures: boolean }) {
+  const share = quotaPercent(value);
+  return (
+    <td className="stats-share-cell" aria-label={figureName(figures, t('Share'), share)}>
+      {figures && <FigureMark mark={ChartPie} label={t('Share')} />}
+      {share}
+    </td>
+  );
+}
+
+/** Marks a subscription table's shell `data-tight` with the first step whose
+ *  columns fit, none while they fit as they are: "wrap" lets headers and a
+ *  window's range wrap between words and the first column hug its content,
+ *  "break" also lets a header break inside a word. Auto table layout cannot rank
+ *  that itself: a header allowed to break hands the width it frees to the first
+ *  column's share before its own words, at every width. */
+function useTightColumns<T extends HTMLElement>() {
+  const ref = useRef<T>(null);
+  useLayoutEffect(() => {
+    const shell = ref.current;
+    if (!shell) return undefined;
+    const fit = () => {
+      shell.removeAttribute('data-tight');
+      for (const step of ['wrap', 'break']) {
+        if (shell.scrollWidth <= shell.clientWidth) return;
+        shell.setAttribute('data-tight', step);
+      }
+    };
+    fit();
+    document.fonts?.addEventListener('loadingdone', fit);
+    // A resize refits a frame later: refitting changes the shell's height, which
+    // inside the observer's own delivery is a resize loop.
+    let frame = 0;
+    const observer =
+      typeof ResizeObserver === 'undefined'
+        ? null
+        : new ResizeObserver(() => {
+            cancelAnimationFrame(frame);
+            frame = requestAnimationFrame(fit);
+          });
+    observer?.observe(shell);
+    return () => {
+      cancelAnimationFrame(frame);
+      observer?.disconnect();
+      document.fonts?.removeEventListener('loadingdone', fit);
+    };
+  });
+  return ref;
+}
+
 /** Laid out like token usage: the subscription's own row with its totals,
  *  its models beneath it, each with the share of the limit it used. */
 function QuotaTable({
@@ -182,14 +274,19 @@ function QuotaTable({
   loading: boolean;
 }) {
   const [open, setOpen] = useState(true);
+  // On a phone each row reads as two lines; the header band then only keys the
+  // marks, and each figure names itself to assistive technology.
+  const figures = useMediaBand(PHONE_TABLE_QUERY);
+  const outsideValue = summary.outsideCostUsd == null ? '—' : usageMoney(summary.outsideCostUsd);
+  const shell = useTightColumns<HTMLDivElement>();
   return (
-    <div className="usage-table-shell">
+    <div className="usage-table-shell" ref={shell}>
       <table
-        className="usage-table stats-table quota-table"
+        className={`usage-table stats-table quota-table${figures ? ' usage-two-line' : ''}`}
         aria-label={t('OAuth usage')}
         inert={loading ? true : undefined}
       >
-        <thead>
+        <thead aria-hidden={figures || undefined}>
           <tr>
             <th scope="col">{t('Provider')}</th>
             <th
@@ -197,10 +294,15 @@ function QuotaTable({
               className="stats-share-col"
               title={t('Model shares are estimates split by list-price value.')}
             >
+              {figures && <FigureMark mark={ChartPie} label={t('Share')} />}
               {t('Share')}
             </th>
-            <th scope="col">{t('Requests')}</th>
+            <th scope="col">
+              {figures && <FigureMark mark={Hash} label={t('Requests')} />}
+              {t('Requests')}
+            </th>
             <th scope="col" className="stats-optional" title={t('Speed')}>
+              {figures && <FigureMark mark={Gauge} label="tok/s" />}
               tok/s
             </th>
             <th scope="col" className="stats-breakdown" title={t('Fresh input plus cache writes')}>
@@ -216,6 +318,7 @@ function QuotaTable({
               {t('Hit rate')}
             </th>
             <th scope="col" className="stats-total-cell">
+              {figures && <FigureMark mark={Coin} label={t('Tokens')} />}
               {t('Tokens')}
             </th>
             <th scope="col" className="stats-cost-cell" title={t('List-price value')}>
@@ -245,24 +348,28 @@ function QuotaTable({
                   </i>
                 </div>
               </td>
-              <td className="stats-share-cell">{quotaPercent(consumed)}</td>
-              <RouteCells route={totals} costValue={quotaValue(summary)} speed />
+              <ShareCell value={consumed} figures={figures} />
+              <RouteCells route={totals} costValue={quotaValue(summary)} speed figures={figures} />
             </tr>
             {open &&
               models.map((row) => (
                 <tr className="stats-model-row" key={usageModelKey(row)}>
                   <ModelNameCell row={row} provider={provider} />
-                  <td className="stats-share-cell">{quotaPercent(row.consumed)}</td>
-                  <RouteCells route={row} speed />
+                  <ShareCell value={row.consumed} figures={figures} />
+                  <RouteCells route={row} speed figures={figures} />
                 </tr>
               ))}
             {open && outside > 0 && (
               <tr className="stats-model-row">
                 <td className="stats-model-cell">{t('Outside Mixdog')}</td>
-                <td className="stats-share-cell">{quotaPercent(outside)}</td>
-                <td colSpan={7} />
-                <td className="stats-cost-cell" title={quotaValueCaution()}>
-                  {summary.outsideCostUsd == null ? '—' : usageMoney(summary.outsideCostUsd)}
+                <ShareCell value={outside} figures={figures} />
+                <BlankRouteCells />
+                <td
+                  className="stats-cost-cell"
+                  title={quotaValueCaution()}
+                  aria-label={figureName(figures, t('Est. value'), outsideValue)}
+                >
+                  {outsideValue}
                 </td>
               </tr>
             )}
@@ -271,9 +378,11 @@ function QuotaTable({
                 <td className="stats-model-cell" title={quotaUnattributedNote()}>
                   {t('Unattributed')}
                 </td>
-                <td className="stats-share-cell">{quotaPercent(unattributed)}</td>
-                <td colSpan={7} />
-                <td className="stats-cost-cell">—</td>
+                <ShareCell value={unattributed} figures={figures} />
+                <BlankRouteCells />
+                <td className="stats-cost-cell" aria-label={figureName(figures, t('Est. value'), '—')}>
+                  —
+                </td>
               </tr>
             )}
           </tbody>
@@ -328,22 +437,42 @@ function QuotaHistory({
   onOpen: (key: string) => void;
   onPage: (page: number) => void;
 }) {
+  // On a phone each row reads as two lines; from a split window down the dates
+  // are spelled in numbers so six columns fit.
+  const figures = useMediaBand(PHONE_TABLE_QUERY);
+  const compact = useMediaBand(COMPACT_HISTORY_QUERY);
+  const shell = useTightColumns<HTMLElement>();
   if (!windows.length) return null;
+  const perMark = quotaPercent(1);
+  const fullMark = quotaPercent(100);
   return (
     // Headed by its column labels like the model table above; past one page a
     // pager sits below the rows.
-    <section className="usage-table-shell quota-history" aria-busy={turning ? 'true' : undefined}>
-      <table className="usage-table stats-table quota-history-table" aria-label={t('Window history')}>
-        <thead>
+    <section className="usage-table-shell quota-history" aria-busy={turning ? 'true' : undefined} ref={shell}>
+      <table
+        className={`usage-table stats-table quota-history-table${figures ? ' usage-two-line' : ''}`}
+        aria-label={t('Window history')}
+      >
+        <thead aria-hidden={figures || undefined}>
           <tr>
             <th scope="col">{t('Period')}</th>
             <th scope="col">{t('Used')}</th>
-            <th scope="col">{t('Maxed out')}</th>
+            <th scope="col">
+              {figures && <FigureMark mark={TimerOff} label={t('Maxed out')} />}
+              {t('Maxed out')}
+            </th>
             <th scope="col" title={t('List-price value')}>
+              {figures && <FigureMark mark={CircleDollarSign} label={t('Est. value')} />}
               {t('Est. value')}
             </th>
-            <th scope="col">{t('Per 1%')}</th>
-            <th scope="col">{t('At 100%')}</th>
+            <th scope="col">
+              {figures && <FigureMark mark={perMark} label={t('Per 1%')} />}
+              {t('Per 1%')}
+            </th>
+            <th scope="col">
+              {figures && <FigureMark mark={fullMark} label={t('At 100%')} />}
+              {t('At 100%')}
+            </th>
           </tr>
         </thead>
         <tbody>
@@ -352,27 +481,66 @@ function QuotaHistory({
             const exhaustedAt = statsNumber(row.exhaustedAt);
             const estimated = !exhaustedAt && row.current === true && forecastAt > 0;
             let maxed = '—';
-            if (exhaustedAt) maxed = quotaClock(exhaustedAt, now);
-            else if (estimated) maxed = quotaClock(forecastAt, now);
+            if (exhaustedAt) maxed = quotaClock(exhaustedAt, now, compact);
+            else if (estimated) maxed = quotaClock(forecastAt, now, compact);
             // What the window's requests cost at list price: in all, per
             // percent of the limit, and the whole limit at Mixdog's rate.
             const perPercent = row.costPerPercent == null ? null : statsNumber(row.costPerPercent);
+            const used = quotaPercent(row.peak);
+            const value = quotaValue(row);
+            const per = perPercent === null ? '—' : usageMoney(perPercent);
+            const full = quotaValue(row, true);
+            const range = rangeLabel(row.startMs, row.endMs);
             return (
               <tr key={key} data-active={key === anchor ? 'true' : undefined}>
                 <td>
-                  <button type="button" className="quota-history-open" onClick={() => onOpen(key)}>
-                    {rangeLabel(row.startMs, row.endMs)}
-                    {row.current === true && <span className="usage-plan">{t('In progress')}</span>}
+                  <button
+                    type="button"
+                    className="quota-history-open"
+                    title={compact ? range : undefined}
+                    onClick={() => onOpen(key)}
+                  >
+                    {compact ? rangeLabel(row.startMs, row.endMs, true) : range}
+                    {row.current === true &&
+                      (figures ? (
+                        <span className="quota-history-live" title={t('In progress')}>
+                          <CircleDot aria-hidden="true" />
+                          <span className="sr-only">{t('In progress')}</span>
+                        </span>
+                      ) : (
+                        <span className="usage-plan">{t('In progress')}</span>
+                      ))}
                   </button>
                 </td>
-                <td>{quotaPercent(row.peak)}</td>
-                <td>
+                <td aria-label={figureName(figures, t('Used'), used)}>{used}</td>
+                <td aria-label={figureName(figures, t('Maxed out'), estimated ? `${maxed} ${t('Estimated')}` : maxed)}>
+                  {figures && <FigureMark mark={TimerOff} label={t('Maxed out')} />}
+                  {/* A forecast reads as approximate: on a two-line row "≈" stands for the word. */}
+                  {estimated && figures && (
+                    <span className="quota-history-approx" title={t('Estimated')} aria-hidden="true">
+                      ≈
+                    </span>
+                  )}
                   {maxed}
-                  {estimated && <span className="quota-history-estimate">{t('Estimated')}</span>}
+                  {estimated && (
+                    <span className={figures ? 'sr-only' : 'quota-history-estimate'}>{t('Estimated')}</span>
+                  )}
                 </td>
-                <td title={`${quotaValueBreakdown(row)}\n${quotaValueCaution()}`}>{quotaValue(row)}</td>
-                <td>{perPercent === null ? '—' : usageMoney(perPercent)}</td>
-                <td>{quotaValue(row, true)}</td>
+                <td
+                  title={`${quotaValueBreakdown(row)}\n${quotaValueCaution()}`}
+                  aria-label={figureName(figures, t('Est. value'), value)}
+                >
+                  {figures && <FigureMark mark={CircleDollarSign} label={t('Est. value')} />}
+                  {value}
+                </td>
+                <td aria-label={figureName(figures, t('Per 1%'), per)}>
+                  {figures && <FigureMark mark={perMark} label={t('Per 1%')} />}
+                  {per}
+                </td>
+                <td aria-label={figureName(figures, t('At 100%'), full)}>
+                  {figures && <FigureMark mark={fullMark} label={t('At 100%')} />}
+                  {full}
+                </td>
               </tr>
             );
           })}

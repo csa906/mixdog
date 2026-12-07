@@ -357,6 +357,48 @@ test('a discovery file left by a process that no longer runs names no core: one 
   assert.equal(launches, 0);
 });
 
+test('a serving discovery whose pid now belongs to another process names no core: one is started', async () => {
+  const stale = { state: 'serving', rpcPort: 5151, blocked: null, pid: 3184, controlPort: 5152, token: 'old' };
+  const started = { state: 'serving', rpcPort: 6060, blocked: null, pid: 99, controlPort: 6061, token: 'new' };
+  let clock = 0;
+  let launches = 0;
+  const served = await ensureCore({
+    readDiscovery: async () => (launches && clock >= 300 ? started : stale),
+    launch: async () => {
+      launches += 1;
+    },
+    sleep: async (ms) => {
+      clock += ms;
+    },
+    now: () => clock,
+    readyTimeoutMs: DESKTOP_CORE_READY_TIMEOUT_MS,
+    // Both pids run: 3184 is some other program's by now.
+    runs: () => true,
+    ping: async (discovery) => ({
+      answered: discovery.controlPort === 6061,
+      stalledMs: 0,
+      refused: discovery.controlPort !== 6061,
+    }),
+  });
+  assert.deepEqual(served, started);
+  assert.equal(launches, 1);
+
+  // A live core too busy to answer is still the core: it is attached to, not started against.
+  launches = 0;
+  const busy = await ensureCore({
+    readDiscovery: async () => stale,
+    launch: async () => {
+      launches += 1;
+    },
+    sleep: async () => {},
+    readyTimeoutMs: DESKTOP_CORE_READY_TIMEOUT_MS,
+    runs: () => true,
+    ping: async () => ({ answered: false, stalledMs: 0 }),
+  });
+  assert.deepEqual(busy, stale);
+  assert.equal(launches, 0);
+});
+
 test('live legacy discovery starts one Rust contender and reports its prior-owner verdict', async (context) => {
   const root = mkdtempSync(join(tmpdir(), 'local-core-'));
   context.after(() => rmSync(root, { recursive: true, force: true }));
@@ -1031,7 +1073,16 @@ test('resolveLocalCore reports each call as one attempt and rethrows what the la
 /** A launcher over fake cores: `ensure` launches, then the core it started serves (or `outcome` says otherwise). The clock moves only
  *  by the waits it is asked for (or `hold` keeps each wait until `release`). */
 function launcherWorld({ reports, hold = false, ...options } = {}) {
-  const world = { clock: 0, waits: [], children: [], spawnedAt: [], outcome: 'serve', servingPid: null, release: null, onWait: null };
+  const world = {
+    clock: 0,
+    waits: [],
+    children: [],
+    spawnedAt: [],
+    outcome: 'serve',
+    servingPid: null,
+    release: null,
+    onWait: null,
+  };
   const exit = (child, code) => {
     child.exitCode = code;
     child.emit('exit', code, null);
@@ -1069,12 +1120,21 @@ function launcherWorld({ reports, hold = false, ...options } = {}) {
     if (world.outcome === 'blocked') {
       throw Object.assign(new Error('core is not ready: the data directory is held by an earlier process (pid 41)'), {
         coreDiscovery: { state: 'blocked' },
-        coreBlocked: { pid: 41, kind: 'waitExit', image: null, commandLine: null, releasable: false, legacy: false, retire: null },
+        coreBlocked: {
+          pid: 41,
+          kind: 'waitExit',
+          image: null,
+          commandLine: null,
+          releasable: false,
+          legacy: false,
+          retire: null,
+        },
         coreBlockedAccess: { core: null, legacy: null },
       });
     }
     await launch({ log() {} });
-    if (world.outcome === 'serve') return { state: 'serving', rpcPort: 1, pid: world.servingPid ?? world.children.at(-1).pid };
+    if (world.outcome === 'serve')
+      return { state: 'serving', rpcPort: 1, pid: world.servingPid ?? world.children.at(-1).pid };
     exit(world.children.at(-1), 3);
     throw Object.assign(new Error('core is not ready: the core ended before serving (exited with code 3)'), {
       coreExit: { code: 3, signal: null, reason: 'exited with code 3', stderrPath: `p${world.children.length}` },
@@ -1179,7 +1239,8 @@ test('a relaunch reads the file after its delay: a core that came up meanwhile i
       sleep: async (ms) => {
         world.clock += ms;
       },
-      runs: (pid) => (pid === 999 ? foreign !== null : world.children.some((child) => child.pid === pid && !child.exitCode)),
+      runs: (pid) =>
+        pid === 999 ? foreign !== null : world.children.some((child) => child.pid === pid && !child.exitCode),
     });
   world.crash(2_000);
   world.onWait = () => {
