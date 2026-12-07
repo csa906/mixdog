@@ -89,7 +89,7 @@
 /* An empty table stays a table: its one body row takes the card's height
    under the header (the extra height goes to the body, not the header), and
    the line rides the card's visible width, so a table wider than the card
-   (the request log's 908px) still shows it centred in view. */
+   (the request log's 1208px) still shows it centred in view. */
 .usage-table:has(> tbody > tr > .usage-empty) {
   height: 100%;
 }
@@ -139,7 +139,8 @@
 }
 
 /* Usage dialog (/usage, ℹ️ in the usage flyout): what was SPENT and what is
-   LEFT. Eight numeric columns need more room than the quota table, and the
+   LEFT. Its tables need more room than the quota table (eight numeric
+   columns of token usage, eleven columns of the request log), and the
    provider rows expand in place into their models. */
 .mixdog-settings-layer:has(> .command-surface[data-surface="stats"]) {
   /* The layer's insets on every window size: the caption bar above stays
@@ -149,7 +150,7 @@
   place-items: center;
 }
 .command-surface[data-surface="stats"] {
-  width: min(1040px, calc(100vw - 32px));
+  width: min(1280px, calc(100vw - 32px));
   /* Stops at 760 on a tall window; the body scrolls. */
   height: min(760px, var(--settings-panel-height));
   max-height: 100%;
@@ -936,7 +937,7 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
 }
 /* Session has no width: it takes whatever the fixed columns leave. */
 .request-log-table {
-  min-width: 908px;
+  min-width: 1208px;
 }
 /* Room for an earlier day's date beside a clock with seconds. */
 .request-log-table .request-log-col-time {
@@ -945,6 +946,21 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
 /* Wide enough for a full model name ("Claude Sonnet 4.5") and its fallback line. */
 .request-log-table .request-log-col-model {
   width: 232px;
+}
+/* A request's tokens by part (input, cache read, cache write, output), then
+   their total. A label of two words wraps in its header, bottom-aligned with
+   the one-line labels beside it. */
+.request-log-table
+  :is(.request-log-col-input, .request-log-col-cache-read, .request-log-col-cache-write, .request-log-col-output) {
+  width: 76px;
+}
+.request-log-table th {
+  vertical-align: bottom;
+}
+/* A right-aligned label needs no left padding (the column before keeps its
+   own right one): the room goes to a long word ("Escritura"). */
+.request-log-table th.request-log-num {
+  padding-left: 0;
 }
 .request-log-table .request-log-col-tokens {
   width: 72px;

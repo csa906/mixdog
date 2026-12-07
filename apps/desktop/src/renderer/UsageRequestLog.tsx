@@ -45,6 +45,10 @@ const COLUMNS = [
   { key: 'time', label: 'Time' },
   { key: 'session', label: 'Session' },
   { key: 'model', label: 'Model' },
+  { key: 'input', label: 'Input', numeric: true },
+  { key: 'cache-read', label: 'Cache read', numeric: true },
+  { key: 'cache-write', label: 'Cache write', numeric: true },
+  { key: 'output', label: 'Output', numeric: true },
   { key: 'tokens', label: 'Tokens', numeric: true },
   { key: 'cost', label: 'Cost', numeric: true },
   { key: 'duration', label: 'Time taken', numeric: true },
@@ -78,24 +82,24 @@ function requestCost(row: Row): string {
   return row.costUsd == null ? '—' : usageMoney(row.costUsd);
 }
 
+// A request's tokens as the provider counted them, one column a part, then
+// their total; a part the provider did not report reads as a dash, not zero.
 function RequestTokens({ row }: { row: Row }) {
   const input = usageNumber(row.input);
   const read = usageNumber(row.cacheRead);
   const write = usageNumber(row.cacheWrite);
   const prompt = input !== null && read !== null && write !== null ? input + read + write : null;
   const hit = read !== null && prompt !== null && prompt > 0 ? `${Math.round((read / prompt) * 100)}%` : '—';
-  const output = `${t('Output')}: ${statsTokens(row.output)}`;
-  const detail = [
-    `${t('Input')}: ${statsTokens(row.input)}`,
-    `${t('Cache read')}: ${statsTokens(row.cacheRead)}`,
-    `${t('Cache write')}: ${statsTokens(row.cacheWrite)}`,
-    `${t('Cache hit rate')}: ${hit}`,
-    output,
-  ].join(' · ');
   return (
-    <td className="request-log-num" title={detail}>
-      {row.tokens == null && row.output != null ? output : statsTokens(row.tokens)}
-    </td>
+    <>
+      <td className="request-log-num">{statsTokens(row.input)}</td>
+      <td className="request-log-num" title={`${t('Cache hit rate')}: ${hit}`}>
+        {statsTokens(row.cacheRead)}
+      </td>
+      <td className="request-log-num">{statsTokens(row.cacheWrite)}</td>
+      <td className="request-log-num">{statsTokens(row.output)}</td>
+      <td className="request-log-num">{statsTokens(row.tokens)}</td>
+    </>
   );
 }
 
