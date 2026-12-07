@@ -316,8 +316,11 @@ async function saveProjectAction({ args, api, mutate, projects, saved }: SetupAc
   const input = record(args.project);
   const path = String(input.path || '');
   if (!path.trim()) throw new Error('project.path is required');
-  if (!(await projects()).some((project) => project.path === path)) await mutate(() => api.addProject(path));
-  if (Object.hasOwn(input, 'alias')) await mutate(() => api.renameProject(path, String(input.alias)));
+  // The registry keeps the folder's real path; the alias is set on that path, not on a junction's spelling.
+  const registered = (await projects()).some((project) => project.path === path)
+    ? path
+    : ((await mutate(() => api.addProject(path)))?.path ?? path);
+  if (Object.hasOwn(input, 'alias')) await mutate(() => api.renameProject(registered, String(input.alias)));
   return { ...saved({ projects: await projects() }), scope: 'installation' };
 }
 

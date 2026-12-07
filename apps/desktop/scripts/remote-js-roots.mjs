@@ -106,11 +106,13 @@ export function trimManifest({ manifest, lock, roots, target }) {
       throw new Error(`${name} is reached from the remote entry points but is not in package-lock.json`);
     dependencies[name] = wanted;
   }
-  const { keep, inapplicable } = lockClosure(lock, Object.keys(dependencies), target);
+  const { keep, skipped, inapplicable } = lockClosure(lock, Object.keys(dependencies), target);
   const packages = { '': { ...lock.packages[''], dependencies } };
   delete packages[''].devDependencies;
   delete packages[''].optionalDependencies;
-  for (const path of Object.keys(lock.packages)) if (keep.has(path)) packages[path] = lock.packages[path];
+  // Variants for other platforms stay in the lockfile (their parents still list them, and npm ci refuses a lockfile that
+  // lacks them); `--os`/`--cpu` keep npm from installing them.
+  for (const path of Object.keys(lock.packages)) if (keep.has(path) || skipped.has(path)) packages[path] = lock.packages[path];
   const trimmed = {
     ...manifest,
     dependencies,
@@ -135,6 +137,18 @@ function lockClosure(lock, roots, target) {
   };
   const keep = new Set();
   const inapplicable = new Set();
+  const skipped = new Set();
+  // A variant left uninstalled still needs its own lockfile closure for npm ci to accept the lockfile.
+  const skip = (path) => {
+    if (keep.has(path) || skipped.has(path)) return;
+    skipped.add(path);
+    for (const [, group] of dependencyGroups(lock.packages[path])) {
+      for (const name of Object.keys(group ?? {})) {
+        const found = lookup(path, name);
+        if (found) skip(found);
+      }
+    }
+  };
   const visit = (path) => {
     if (keep.has(path)) return;
     keep.add(path);
@@ -143,10 +157,11 @@ function lockClosure(lock, roots, target) {
       for (const name of Object.keys(group ?? {})) {
         const found = lookup(path, name);
         if (found) {
-          // npm ci (11.13+) checks the lock against every declared optional dependency whatever --os/--cpu
-          // say, so a variant that does not fit stays in the lock with its closure; npm skips installing it.
-          if (!fitsTarget(name, lock.packages[found], target)) inapplicable.add(name);
-          visit(found);
+          if (fitsTarget(name, lock.packages[found], target)) visit(found);
+          else {
+            inapplicable.add(name);
+            skip(found);
+          }
         } else if (kind === 'peer dependency' && entry.peerDependenciesMeta?.[name]?.optional) {
           // The package itself says this peer is not required.
         } else {
@@ -158,7 +173,7 @@ function lockClosure(lock, roots, target) {
     }
   };
   for (const name of roots) visit(`node_modules/${name}`);
-  return { keep, inapplicable };
+  return { keep, skipped, inapplicable };
 }
 
 const dependencyGroups = (manifest) => [

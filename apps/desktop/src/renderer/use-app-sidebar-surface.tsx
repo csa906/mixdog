@@ -145,15 +145,15 @@ function useSidebarProjectActions({
   const projectsCreate = useStableEvent(async (path: string, name?: string) => {
     const host = window.mixdogDesktop;
     if (!host) throw new Error('Desktop bridge is unavailable.');
-    await host.addProject(path);
-    if (name) await host.renameProject(path, name);
+    const registered = (await host.addProject(path))?.path ?? path;
+    if (name) await host.renameProject(registered, name);
     await refreshProjects();
     // The Sessions tab expands and scrolls to the added (or already known) folder.
-    setRevealedProject((current) => ({ path, nonce: current.nonce + 1 }));
+    setRevealedProject((current) => ({ path: registered, nonce: current.nonce + 1 }));
     // "Move to project → New project…" finishes by moving its session here.
     const onAdded = onProjectAddedRef.current;
     onProjectAddedRef.current = null;
-    onAdded?.(path);
+    onAdded?.(registered);
   });
   // Project rows carry no open action — the panel lists
   // and edits projects; NEW TASK is minted from its own entries only.

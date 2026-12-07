@@ -28,8 +28,12 @@ function fixture() {
       return settings;
     },
     listProjects: async () => projects.map((project) => ({ ...project })),
-    addProject: async (path) => {
-      projects.push({ path, name: path, alias: null });
+    // The core registers a folder's real path: '/link' is a junction to '/real'.
+    addProject: async (given) => {
+      const path = given === '/link' ? '/real' : given;
+      const project = { path, name: path, alias: null };
+      projects.push(project);
+      return { ...project };
     },
     renameProject: async (path, alias) => {
       projects = projects.map((project) => (project.path === path ? { ...project, alias } : project));
@@ -170,6 +174,15 @@ test('Project registration, alias and removal do not expose a file-deletion oper
     false
   );
   assert.match(removed.recovery, /files remain/);
+});
+
+test('A project added through a junction gets its alias on the registered real path', async () => {
+  const { run } = fixture();
+  const saved = await run({ action: 'save_project', project: { path: '/link', alias: 'Linked' } });
+  assert.deepEqual(
+    saved.projects.find((project) => project.path === '/real'),
+    { path: '/real', name: '/real', alias: 'Linked' }
+  );
 });
 
 test('Connection reads and revocation never return pairing URLs or QR credentials', async () => {

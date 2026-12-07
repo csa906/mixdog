@@ -198,8 +198,8 @@ function ConvertTo-PowerShellLiteral {
     return "'" + $Value.Replace("'", "''") + "'"
 }
 
-# Both deploy modes hand the swap to the same kind of worker: a hidden pwsh
-# re-running THIS script with mode switches. Only the argument tail and the
+# Both deploy modes hand the swap to the same kind of worker: a hidden copy of
+# the running PowerShell re-running THIS script with mode switches. Only the argument tail and the
 # wording differ, so the launch itself lives here once.
 function Start-DetachedDeployWorker {
     param(
@@ -210,7 +210,9 @@ function Start-DetachedDeployWorker {
     if ([string]::IsNullOrWhiteSpace($ReceiptPath)) {
         throw "$ModeName worker receipt path is required."
     }
-    $pwsh = (Get-Command pwsh.exe -ErrorAction Stop).Source
+    # The host running this script, not `pwsh.exe` from PATH: a Store-installed pwsh is an app execution
+    # alias that Win32_Process.Create cannot start (return 8; its real exe under WindowsApps returns 2).
+    $pwsh = (Get-Process -Id $PID).Path
     $workerCommand = "& $(ConvertTo-PowerShellLiteral $PSCommandPath)$WorkerArguments"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($workerCommand))
     $commandLine = "`"$pwsh`" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand $encoded"

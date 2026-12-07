@@ -262,8 +262,10 @@ export interface DesktopApi {
   startProjectTask(projectPath: string): Promise<SessionSnapshot>;
   startTask(): Promise<SessionSnapshot>;
   listProjects(): Promise<DesktopProjectSummary[]>;
-  /** Register a folder without entering it (Projects page add dialog). */
-  addProject(projectPath: string): Promise<void>;
+  /** Register a folder without entering it (Projects page add dialog). Answers the registered project, whose `path` is the
+   *  folder's real path (a junction or link resolved): later project calls must name it by that path. A remote host answers null;
+   *  its folder browser already hands out real paths. */
+  addProject(projectPath: string): Promise<DesktopProjectSummary | null>;
   openProjectInExplorer(projectPath: string): Promise<void>;
   openMediaAsset?(assetId: string): Promise<void>;
   openMediaFolder?(assetId: string): Promise<void>;

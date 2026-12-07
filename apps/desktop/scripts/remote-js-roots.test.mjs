@@ -285,6 +285,7 @@ const manifest = { dependencies: { a: '^1', unused: '^1' }, overrides: { a: '^1'
 
 test('the trim keeps the roots and what they reach, resolving nested copies, for one platform', () => {
   const linux = trimManifest({ manifest, lock, roots: ['a'], target: { os: 'linux', cpu: 'x64', libc: 'glibc' } });
+  // Other platforms' variants stay listed (npm ci refuses a lockfile missing a listed optional dependency); `unused` goes.
   assert.deepEqual(Object.keys(linux.lock.packages).sort(), [
     '',
     'node_modules/@img/sharp-wasm32',
@@ -295,6 +296,7 @@ test('the trim keeps the roots and what they reach, resolving nested copies, for
     'node_modules/b',
     'node_modules/b/node_modules/c',
   ]);
+  assert.ok(linux.inapplicable.has('a-darwin-arm64'));
   assert.deepEqual(linux.manifest.dependencies, { a: '^1' });
   assert.deepEqual(linux.lock.packages[''].dependencies, { a: '^1' });
   assert.deepEqual(linux.manifest.overrides, { a: '^1' });
