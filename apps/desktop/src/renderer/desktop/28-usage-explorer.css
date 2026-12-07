@@ -935,6 +935,10 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
   gap: 8px;
   margin-inline-start: auto;
 }
+/* A session's title can be long: its filter keeps to this width and cuts the title. */
+.request-log-filter-session {
+  max-width: 240px;
+}
 /* Session has no width: it takes whatever the fixed columns leave. */
 .request-log-table {
   min-width: 1208px;

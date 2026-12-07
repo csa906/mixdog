@@ -787,6 +787,9 @@ pub struct UsageRequestsOptions {
     pub status: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// A session id: only the requests of that session and of the sessions run for it.
+    #[serde(default)]
+    pub session: Option<String>,
     #[serde(default)]
     pub cursor: Option<String>,
     #[serde(default)]
@@ -794,9 +797,10 @@ pub struct UsageRequestsOptions {
 }
 
 /// `getUsageRequests`: one page of requests in a statistics period (the 24-hour view by
-/// default), newest first, optionally of one status and one answering model, with the models
-/// that answered in the period. Each request still carries `ownerSessionId` and `sourceType`;
-/// the caller names its sessions (it owns session titles) and drops those two fields.
+/// default), newest first, optionally of one status, one answering model and one session, with
+/// the models that answered and the sessions that asked in the period. Each request, and each
+/// listed session, still carries what the caller names sessions by (`ownerSessionId` and
+/// `sourceType`, `sourceTypes`); the caller owns session titles and drops those fields.
 pub(crate) fn requests_plan(options: &UsageRequestsOptions, real_now: i64) -> Result<RequestsPlan> {
     let as_of = options.as_of.map(|a| if a.is_nan() { f64::NAN } else { a });
     if let Some(as_of) = as_of
@@ -820,11 +824,13 @@ pub(crate) fn requests_plan(options: &UsageRequestsOptions, real_now: i64) -> Re
     let text = |value: &Option<String>| mixdog_js::slice_utf16(value.as_deref().unwrap_or(""), 200);
     let model = text(&options.model);
     let cursor = text(&options.cursor);
+    let session = text(&options.session);
     let query = crate::requests::RequestQuery {
         from_ms: period["fromMs"].as_i64().unwrap_or(0),
         to_ms: period["toMs"].as_i64().unwrap_or(now),
         status: text(&options.status),
         model: (!model.is_empty()).then_some(model),
+        session: (!session.is_empty()).then_some(session),
         cursor: (!cursor.is_empty()).then_some(cursor),
         limit: options.limit.map_or(0, |l| if l.is_finite() { l.floor() as i64 } else { 0 }),
     };
@@ -839,7 +845,7 @@ pub(crate) struct RequestsPlan {
 }
 
 impl RequestsPlan {
-    /// The answer around a page (`{requests, nextCursor, models}`).
+    /// The answer around a page (`{requests, nextCursor, models, sessions}`).
     pub(crate) fn envelope(self, page: &Value) -> Value {
         let mut out = Map::new();
         out.insert("generatedAt".into(), js_number(self.generated_at));
@@ -847,6 +853,7 @@ impl RequestsPlan {
         out.insert("requests".into(), page["requests"].clone());
         out.insert("nextCursor".into(), page["nextCursor"].clone());
         out.insert("models".into(), page["models"].clone());
+        out.insert("sessions".into(), page["sessions"].clone());
         Value::Object(out)
     }
 }

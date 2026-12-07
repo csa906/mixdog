@@ -41,7 +41,7 @@ const MAX_USAGE_REQUEST_CURSOR_LENGTH: usize = 200;
 const MAX_USAGE_REQUEST_MODEL_LENGTH: usize = 300;
 const USAGE_REQUEST_STATUSES: &[&str] = &["completed", "substituted", "retried", "failed"];
 const USAGE_PERIOD_VIEWS: &[&str] = &["hour", "7d", "day", "week", "month", "year", "all", "custom"];
-const USAGE_REQUEST_KEYS: &[&str] = &["view", "anchor", "startDay", "endDay", "startTime", "endTime", "status", "model", "cursor", "limit", "asOf"];
+const USAGE_REQUEST_KEYS: &[&str] = &["view", "anchor", "startDay", "endDay", "startTime", "endTime", "status", "model", "session", "cursor", "limit", "asOf"];
 const MAX_SESSION_USAGE_IDS: usize = 64;
 const MAX_SESSION_ID_LENGTH: usize = 256;
 
@@ -333,6 +333,9 @@ fn usage_requests(p: &Fields) -> Result<(), ErrorData> {
     choice("status", USAGE_REQUEST_STATUSES, "request log status is unknown.")?;
     if let Some(model) = request.get("model") {
         required_string(Some(model), "/options/model", "request log model", MAX_USAGE_REQUEST_MODEL_LENGTH)?;
+    }
+    if let Some(session) = request.get("session") {
+        required_string(Some(session), "/options/session", "request log session", MAX_SESSION_ID_LENGTH)?;
     }
     if let Some(cursor) = request.get("cursor") {
         required_string(Some(cursor), "/options/cursor", "request log cursor", MAX_USAGE_REQUEST_CURSOR_LENGTH)?;

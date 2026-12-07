@@ -47,6 +47,9 @@ pub struct RequestQuery {
     pub status: String,
     #[serde(default)]
     pub model: Option<String>,
+    /// A session id: the requests of that session and of the sessions run for it.
+    #[serde(default)]
+    pub session: Option<String>,
     #[serde(default)]
     pub cursor: Option<String>,
     #[serde(default)]
@@ -176,6 +179,16 @@ pub const SESSION_SQL: &str = "SELECT value FROM usage_sessions WHERE id=?";
 pub const OWNER_SQL: &str = "SELECT s.value FROM usage_session_owners o JOIN usage_sessions s ON s.id=o.owner WHERE o.session=?";
 /// Every route: the models list visits all of them, so it is not a bounded read.
 pub const MODELS_ROUTES_SQL: &str = "SELECT id,json_extract(signature,'$[1]') FROM usage_routes";
+/// A session and, through their owners, every session run for it.
+pub const SESSION_GROUP_SQL: &str = "WITH RECURSIVE owned(id) AS (
+        SELECT id FROM usage_sessions WHERE value=?1
+        UNION
+        SELECT o.session FROM usage_session_owners o JOIN owned ON o.owner=owned.id
+    ) SELECT id FROM owned";
+pub const SESSION_OWNER_SQL: &str = "SELECT owner FROM usage_session_owners WHERE session=?";
+pub const ROUTE_SOURCE_SQL: &str = "SELECT json_extract(signature,'$[3]') FROM usage_routes WHERE id=?";
+/// The sessions the session menu lists: the most recently active of the period.
+const MAX_LISTED_SESSIONS: usize = 100;
 
 /// One indexed probe per route: does any request of it fall in the period?
 pub fn models_probe_sql() -> String {
@@ -185,10 +198,53 @@ pub fn models_probe_sql() -> String {
     )
 }
 
+/// A page of one session group. `usage_events_session` is not ordered by time, so the page sorts
+/// the group's requests of the period: its cost grows with the group, not with the ledger, and
+/// the reader runs it on the maintenance lane. `status` is one of [`REQUEST_STATUSES`] or empty.
+pub fn session_page_sql(sessions: usize, cursor: bool, status: &str, routes: usize) -> String {
+    let marks = |count: usize| vec!["?"; count].join(",");
+    let mut wheres = vec![format!("e.session IN ({})", marks(sessions)), "e.ts>=?".to_string(), "e.ts<=?".to_string()];
+    if cursor {
+        wheres.push("(e.ts<? OR e.id<?)".to_string());
+    }
+    wheres.push(NOT_ABANDONED.to_string());
+    wheres.push(match status {
+        "" => LISTED.to_string(),
+        "completed" => COMPLETED.to_string(),
+        _ => "r.status=?".to_string(),
+    });
+    if routes > 0 {
+        wheres.push(format!("e.route IN ({})", marks(routes)));
+    }
+    format!(
+        "SELECT {COLUMNS} FROM usage_events e INDEXED BY usage_events_session LEFT JOIN usage_requests r ON r.id=e.id
+             WHERE {} ORDER BY e.ts DESC, e.id DESC LIMIT ?",
+        wheres.join(" AND ")
+    )
+}
+
+/// The latest listed request of every session and route of the period, read off the covering
+/// time index. A cancelled request is not listed; its `usage_requests` row carries the record's
+/// own time, so the period's cancelled ids come from the status index.
+pub fn period_sessions_sql() -> String {
+    format!(
+        "SELECT e.session,e.route,MAX(e.ts) FROM usage_events e INDEXED BY usage_events_time_usage
+             WHERE e.ts>=?1 AND e.ts<=?2 AND {NOT_ABANDONED}
+               AND e.id NOT IN (SELECT r.id FROM usage_requests r INDEXED BY usage_requests_status_time
+                   WHERE r.status='cancelled' AND r.status<>'completed' AND r.ts>=?1 AND r.ts<=?2)
+             GROUP BY e.session,e.route"
+    )
+}
+
 impl RequestQuery {
-    /// The first page (no usable cursor) also carries the models list.
+    /// The first page (no usable cursor) also carries the models and sessions lists.
     pub fn is_first_page(&self) -> bool {
         decode_cursor(self.cursor.as_deref()).is_none()
+    }
+
+    /// The session whose group the page is read from, when one is asked for.
+    pub fn session(&self) -> Option<&str> {
+        self.session.as_deref().filter(|session| !session.is_empty())
     }
 }
 
@@ -212,8 +268,83 @@ pub(crate) fn read_request_models(conn: &Connection, from_ms: i64, to_ms: i64) -
     Ok(Value::from(found))
 }
 
-/// `{requests, nextCursor}` for one page, read through the time-ordered indexes and stopping
-/// after the page: bounded by the page size, whatever the ledger holds.
+/// The session a session was run for, followed to the one run for no other.
+fn session_root(owner: &mut rusqlite::Statement<'_>, roots: &mut BTreeMap<i64, i64>, session: i64) -> Result<i64> {
+    let mut chain = vec![session];
+    let root = loop {
+        let at = chain[chain.len() - 1];
+        if let Some(known) = roots.get(&at) {
+            break *known;
+        }
+        match owner.query_row([at], |r| r.get::<_, i64>(0)).optional()? {
+            Some(next) if !chain.contains(&next) => chain.push(next),
+            _ => break at,
+        }
+    };
+    for id in chain {
+        roots.insert(id, root);
+    }
+    Ok(root)
+}
+
+/// The sessions with a listed request in the period, the most recent first:
+/// `{sessionId, sourceTypes, lastTs}`. A session run for another (an agent's) counts under the
+/// one it ran for, as the session filter reads them; `sourceTypes` are those of the named
+/// session's own requests. It reads every record of the period, so its cost grows with the
+/// period: the reader runs it on the maintenance lane.
+pub(crate) fn read_request_sessions(conn: &Connection, from_ms: i64, to_ms: i64) -> Result<Value> {
+    struct Group {
+        last_ts: i64,
+        routes: Vec<i64>,
+    }
+    let mut owner = conn.prepare(SESSION_OWNER_SQL)?;
+    let mut roots: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut groups: BTreeMap<i64, Group> = BTreeMap::new();
+    let mut latest = conn.prepare(&period_sessions_sql())?;
+    let mut rows = latest.query([from_ms, to_ms])?;
+    while let Some(row) = rows.next()? {
+        let (session, route, ts): (i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        let root = session_root(&mut owner, &mut roots, session)?;
+        let group = groups.entry(root).or_insert(Group { last_ts: ts, routes: Vec::new() });
+        group.last_ts = group.last_ts.max(ts);
+        if root == session && !group.routes.contains(&route) {
+            group.routes.push(route);
+        }
+    }
+    let mut recent: Vec<(i64, Group)> = groups.into_iter().collect();
+    recent.sort_by_key(|(id, group)| (Reverse(group.last_ts), *id));
+    recent.truncate(MAX_LISTED_SESSIONS);
+    let mut sources: BTreeMap<i64, String> = BTreeMap::new();
+    let mut sessions = Vec::with_capacity(recent.len());
+    for (id, group) in recent {
+        let name: Option<String> = conn.prepare_cached(SESSION_SQL)?.query_row([id], |r| r.get(0)).optional()?;
+        // A session without a name cannot be asked for.
+        let Some(name) = name.filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        let mut source_types: Vec<Value> = Vec::new();
+        for route in group.routes {
+            if let std::collections::btree_map::Entry::Vacant(slot) = sources.entry(route) {
+                let source: Option<String> = conn.prepare_cached(ROUTE_SOURCE_SQL)?.query_row([route], |r| r.get(0)).optional()?.flatten();
+                slot.insert(source.unwrap_or_default());
+            }
+            let source = Value::from(sources[&route].as_str());
+            if !source_types.contains(&source) {
+                source_types.push(source);
+            }
+        }
+        let mut out = Map::new();
+        out.insert("sessionId".into(), Value::from(name));
+        out.insert("sourceTypes".into(), Value::Array(source_types));
+        out.insert("lastTs".into(), Value::from(group.last_ts));
+        sessions.push(Value::Object(out));
+    }
+    Ok(Value::Array(sessions))
+}
+
+/// `{requests, nextCursor}` for one page. Without a session it is read through the time-ordered
+/// indexes and stops after the page: bounded by the page size, whatever the ledger holds. A
+/// session's page sorts that session's requests (see [`session_page_sql`]).
 pub(crate) fn read_request_rows(conn: &Connection, query: &RequestQuery) -> Result<Value> {
     let (rows, more) = fetch_request_page(conn, query)?;
     let mut route_cache: BTreeMap<i64, RouteInfo> = BTreeMap::new();
@@ -244,21 +375,37 @@ fn fetch_request_page(conn: &Connection, query: &RequestQuery) -> Result<(Vec<Ro
         Some(model) => Some(conn.prepare(MODEL_ROUTES_SQL)?.query_map([model], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?),
         None => None,
     };
+    let group: Option<Vec<i64>> = match query.session() {
+        Some(session) => Some(conn.prepare(SESSION_GROUP_SQL)?.query_map([session], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?),
+        None => None,
+    };
     let has_cursor = cursor.is_some();
     let run = |source: Source, completed: bool, routes: usize, mut params: Vec<Sql>| -> Result<Vec<Row>> {
         params.push(Sql::Integer(limit + 1));
         run_page(conn, &page_sql(source, has_cursor, completed, routes), params)
     };
-    let mut rows = match &model_routes {
-        Some(routes) if routes.is_empty() => Vec::new(),
-        routes if !status.is_empty() && status != "completed" => {
+    let mut rows = match (&group, &model_routes) {
+        (Some(group), _) if group.is_empty() => Vec::new(),
+        (_, Some(routes)) if routes.is_empty() => Vec::new(),
+        (Some(group), routes) => {
+            let routes = routes.as_deref().unwrap_or(&[]);
+            let mut params: Vec<Sql> = group.iter().map(|session| Sql::Integer(*session)).collect();
+            params.extend(range.clone());
+            if !status.is_empty() && status != "completed" {
+                params.push(Sql::Text(status.to_string()));
+            }
+            params.extend(routes.iter().map(|r| Sql::Integer(*r)));
+            params.push(Sql::Integer(limit + 1));
+            run_page(conn, &session_page_sql(group.len(), has_cursor, status, routes.len()), params)?
+        }
+        (None, routes) if !status.is_empty() && status != "completed" => {
             let routes = routes.as_deref().unwrap_or(&[]);
             let mut params = vec![Sql::Text(status.to_string())];
             params.extend(range.clone());
             params.extend(routes.iter().map(|r| Sql::Integer(*r)));
             run(Source::Status, false, routes.len(), params)?
         }
-        Some(routes) => {
+        (None, Some(routes)) => {
             let mut all = Vec::new();
             for route in routes {
                 let mut params = vec![Sql::Integer(*route)];
@@ -269,7 +416,7 @@ fn fetch_request_page(conn: &Connection, query: &RequestQuery) -> Result<(Vec<Ro
             all.truncate(usize::try_from(limit + 1).unwrap_or(usize::MAX));
             all
         }
-        None => run(Source::Time, !status.is_empty(), 0, range.clone())?,
+        (None, None) => run(Source::Time, !status.is_empty(), 0, range.clone())?,
     };
     let more = rows.len() as i64 > limit;
     rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));

@@ -124,6 +124,10 @@ impl UsageService {
         let mut page = ledger.get_usage_requests(options, now_ms()).await.map_err(|e| ledger_failure(e, DOMAIN))?;
         let requests = page["requests"].as_array().cloned().unwrap_or_default();
         page["requests"] = Value::Array(self.describe(requests).await);
+        // The first page's sessions of the period (absent after it).
+        if let Some(sessions) = page["sessions"].as_array().cloned() {
+            page["sessions"] = Value::Array(self.describe_sessions(sessions).await);
+        }
         Ok(page)
     }
 
@@ -151,6 +155,34 @@ impl UsageService {
                 map.insert("backgroundKind".into(), label.get("backgroundKind").cloned().unwrap_or(json!("")));
             }
             out.push(request);
+        }
+        out
+    }
+
+    /// The sessions of the period a request log can be asked for, each named as its requests are:
+    /// `{id, title, agent, agentRole, lastTs}`. The session of an internal run (a memory cycle, a
+    /// title run) is not one of them: all of its own requests are internal and nothing stored opens it.
+    async fn describe_sessions(&self, sessions: Vec<Value>) -> Vec<Value> {
+        let mut cache: Vec<(String, Option<Value>)> = Vec::new();
+        let mut out = Vec::new();
+        for session in sessions {
+            let id = session["sessionId"].as_str().unwrap_or("");
+            let mut sources: Vec<&str> = session["sourceTypes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            // Only its agents asked in the period: the session is named by its stored source.
+            if sources.is_empty() {
+                sources.push("");
+            }
+            let mut named = None;
+            for source in sources {
+                let label = self.label(&mut cache, id, "", source).await;
+                if label.get("internalKind").is_none() {
+                    named = Some(label);
+                    break;
+                }
+            }
+            if let Some(label) = named {
+                out.push(json!({ "id": id, "title": label["title"], "agent": label["agent"], "agentRole": label["role"], "lastTs": session["lastTs"] }));
+            }
         }
         out
     }

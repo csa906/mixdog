@@ -22,6 +22,8 @@ use mixdog_ledger::requests::SESSION_SQL;
 use mixdog_ledger::requests::Source;
 use mixdog_ledger::requests::models_probe_sql;
 use mixdog_ledger::requests::page_sql;
+use mixdog_ledger::requests::period_sessions_sql;
+use mixdog_ledger::requests::session_page_sql;
 use mixdog_ledger::rollup::RollupQuery;
 use mixdog_ledger::schema::prepare;
 use mixdog_ledger::stats::UsageStatsOptions;
@@ -116,7 +118,8 @@ fn interactive_statements_do_not_scan_a_table() {
     assert!(failed.is_empty(), "full table scans:\n{}", failed.join("\n"));
 }
 /// A later page is an interactive, index-bounded read. The first page also lists the models,
-/// which visits every route, so the whole first page is one maintenance job (one snapshot).
+/// which visits every route, and the sessions of the period, so the whole first page is one
+/// maintenance job (one snapshot).
 #[test]
 fn first_page_is_one_maintenance_job() {
     let first = RequestQuery::default();
@@ -129,4 +132,24 @@ fn first_page_is_one_maintenance_job() {
     let conn = Connection::open(upgraded(dir.path())).unwrap();
     assert!(!scans(&conn, MODELS_ROUTES_SQL).is_empty());
     assert!(scans(&conn, &models_probe_sql()).is_empty());
+}
+/// A page of one session, whichever page it is, sorts that session's requests: the session
+/// index is not ordered by time. It visits that session only, never a whole table.
+#[test]
+fn a_page_of_one_session_is_a_maintenance_read_bounded_by_the_session() {
+    let later = RequestQuery { session: Some("s".into()), cursor: Some("1:ab".into()), ..RequestQuery::default() };
+    assert_eq!(UsageReader::requests_lane(&later), ReadLane::Maintenance);
+
+    let dir = tempfile::tempdir().unwrap();
+    let conn = Connection::open(upgraded(dir.path())).unwrap();
+    for status in ["", "completed", "failed"] {
+        for routes in [0, 2] {
+            let plan = scans(&conn, &session_page_sql(2, true, status, routes));
+            assert!(plan.iter().any(|row| row.contains("TEMP B-TREE")), "{status}/{routes}: {plan:?}");
+            assert!(!plan.iter().any(|row| row.starts_with("SCAN ")), "{status}/{routes}: {plan:?}");
+        }
+    }
+    // The sessions list reads the period through the time index, and its cancelled ids through the status index.
+    let plan = scans(&conn, &period_sessions_sql());
+    assert!(!plan.iter().any(|row| row.starts_with("SCAN ")), "{plan:?}");
 }

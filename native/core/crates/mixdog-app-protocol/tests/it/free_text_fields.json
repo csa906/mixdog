@@ -1296,7 +1296,8 @@
       "/endDay",
       "/startTime",
       "/endTime",
-      "/cursor"
+      "/cursor",
+      "/session"
      ]
     }
    },
@@ -4881,6 +4882,7 @@
     "request update/runUpdateNow /threadId",
     "request usage/getUsageDashboard /threadId",
     "request usage/getUsageRequests /options/cursor",
+    "request usage/getUsageRequests /options/session",
     "request usage/getUsageRequests /threadId",
     "request usage/getUsageStats /threadId",
     "request visualize/command /input/renderId",

@@ -54,9 +54,10 @@ const SESSIONS = {
   agent: { sessionTitle: 'Dev session', agent: true, agentRole: 'reviewer' },
 };
 
-/** The request log as the core answers it: newest first, `limit` rows a page behind an offset cursor, the status and model filters
- *  applied, and the models of the whole period for the filter menu. */
-function pagedLog(rows) {
+/** The request log as the core answers it: newest first, `limit` rows a page behind an offset cursor, the status, model and
+ *  session filters applied, and the models (and, from a host that lists them, the `sessions`) of the whole period for the
+ *  filter menus. A row belongs to the session it names as its `group`, else to its own. */
+function pagedLog(rows, sessions) {
   const generatedAt = Date.now();
   const asked = [];
   const control = { failFirstPage: false, failPage: false };
@@ -65,7 +66,10 @@ function pagedLog(rows) {
     if (control.failFirstPage && !question.cursor) throw new Error('first page failed');
     if (control.failPage && question.cursor) throw new Error('page failed');
     const matching = rows.filter(
-      (row) => (!question.status || row.status === question.status) && (!question.model || row.model === question.model)
+      (row) =>
+        (!question.status || row.status === question.status) &&
+        (!question.model || row.model === question.model) &&
+        (!question.session || (row.group ?? row.sessionId) === question.session)
     );
     const from = question.cursor ? Number(question.cursor) : 0;
     const page = matching.slice(from, from + question.limit);
@@ -74,6 +78,7 @@ function pagedLog(rows) {
       generatedAt,
       period: {},
       models: [...new Set(rows.map((row) => row.model))].sort(),
+      ...(sessions ? { sessions } : {}),
       ...(from + question.limit < matching.length ? { nextCursor: String(from + question.limit) } : {}),
     };
   };
@@ -253,6 +258,75 @@ test('the request log filters by status and by model', async (context) => {
   await act(async () => option('gpt-5.6-luna').click());
   assert.equal(asked.at(-1).model, 'gpt-5.6-luna');
   assert.equal(bodyRows()[0].textContent, t('No requests recorded in this period.'));
+});
+
+test('the request log lists the sessions of the period and shows one of them alone', async (context) => {
+  const { render } = harness(context);
+  window.localStorage.setItem('mixdog.desktop.usage-surface-mode.v1', 'requests');
+  const now = Date.now();
+  const request = (index, sessionId, fields) => ({
+    id: `request-${index}`,
+    ts: now - index * 60_000,
+    provider: 'openai',
+    model: 'gpt-5.6',
+    sessionId,
+    input: 1,
+    output: 1,
+    tokens: 2,
+    status: index === 1 ? 'failed' : 'completed',
+    ...fields,
+  });
+  const { api, asked } = pagedLog(
+    [
+      request(1, 'dev', { sessionTitle: 'Dev session' }),
+      request(2, 'dev-agent', { sessionTitle: 'Dev session', agent: true, agentRole: 'reviewer', group: 'dev' }),
+      request(3, 'gone', { sessionTitle: '' }),
+    ],
+    [
+      { id: 'dev', title: 'Dev session', agent: false, agentRole: '', lastTs: now - 60_000 },
+      { id: 'gone', title: '', agent: false, agentRole: '', lastTs: now - 180_000 },
+    ]
+  );
+  await render({ surface: 'stats', open: true, onClose() {}, api });
+  const triggers = () =>
+    [...document.querySelectorAll('.request-log-filter .mx-select-trigger')].map((node) => node.textContent);
+  assert.equal(triggers().length, 3);
+  assert.equal(triggers()[0], `${t('Session')}: ${t('All')}`);
+  assert.equal(bodyRows().length, 3);
+
+  await openFilter(0);
+  assert.deepEqual(
+    [...document.querySelectorAll('.mx-menu [role="option"]')].map((node) => node.textContent),
+    [t('All'), 'Dev session', t('Untitled session')],
+    'each session once, an untitled one named as its rows are'
+  );
+  await act(async () => option('Dev session').click());
+  assert.equal(asked.at(-1).session, 'dev');
+  assert.equal(triggers()[0], `${t('Session')}: Dev session`);
+  assert.deepEqual(
+    bodyRows().map((row) => row.children[1].textContent),
+    ['Dev session', 'Dev session · Reviewer'],
+    'the session and the agents that ran for it'
+  );
+
+  // The other filters narrow the session's requests.
+  await openFilter(1);
+  await act(async () => option(t('Failed')).click());
+  assert.deepEqual(asked.at(-1), { view: 'hour', status: 'failed', session: 'dev', limit: 50 });
+  assert.equal(bodyRows().length, 1);
+
+  await openFilter(0);
+  await act(async () => option(t('All')).click());
+  assert.equal('session' in asked.at(-1), false, 'every session again');
+  assert.equal(triggers()[0], `${t('Session')}: ${t('All')}`);
+});
+
+test('a host that lists no sessions offers no session filter', async (context) => {
+  await openRequestLog(context);
+  assert.deepEqual(
+    [...document.querySelectorAll('.request-log-filter .mx-select-trigger')].map((node) => node.textContent),
+    [`${t('Status')}: ${t('All')}`, `${t('Model')}: ${t('All')}`]
+  );
 });
 
 test('request token columns distinguish unmeasured Cursor usage from measured zero', async (context) => {

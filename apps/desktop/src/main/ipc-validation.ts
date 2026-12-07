@@ -1433,6 +1433,7 @@ function validateContextStatusArgs(options: unknown): void {
 const MAX_USAGE_REQUEST_PAGE = 200;
 const MAX_USAGE_REQUEST_CURSOR_LENGTH = 200;
 const MAX_USAGE_REQUEST_MODEL_LENGTH = 300;
+const MAX_USAGE_REQUEST_SESSION_LENGTH = 256;
 const USAGE_REQUEST_STATUSES = new Set(['completed', 'substituted', 'retried', 'failed']);
 // The statistics periods (usage-stats-period.mjs); the runtime checks the
 // calendar itself, this keeps the shapes.
@@ -1453,6 +1454,7 @@ function validateUsageRequestsArgs(options: unknown): void {
       'endTime',
       'status',
       'model',
+      'session',
       'cursor',
       'limit',
       'asOf',
@@ -1484,6 +1486,8 @@ function validateUsageRequestsArgs(options: unknown): void {
     throw new TypeError('request log status is unknown.');
   }
   if (request.model !== undefined) requiredString(request.model, 'request log model', MAX_USAGE_REQUEST_MODEL_LENGTH);
+  if (request.session !== undefined)
+    requiredString(request.session, 'request log session', MAX_USAGE_REQUEST_SESSION_LENGTH);
   if (request.cursor !== undefined)
     requiredString(request.cursor, 'request log cursor', MAX_USAGE_REQUEST_CURSOR_LENGTH);
   if (

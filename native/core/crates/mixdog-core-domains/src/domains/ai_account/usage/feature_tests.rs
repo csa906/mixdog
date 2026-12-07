@@ -151,3 +151,79 @@ async fn a_dashboard_row_says_what_its_provider_could_be_asked() {
     assert_eq!(preview["refresh"], false);
     assert_eq!(preview["checking"], true);
 }
+
+struct Stored(Vec<(&'static str, Value)>);
+
+#[async_trait::async_trait]
+impl super::SessionMetadata for Stored {
+    async fn metadata(&self, session_id: &str) -> Option<Value> {
+        self.0.iter().find(|(id, _)| *id == session_id).map(|(_, row)| row.clone())
+    }
+}
+
+struct NoLedger;
+
+#[async_trait::async_trait]
+impl super::LedgerAccess for NoLedger {
+    async fn ledger(&self) -> Result<std::sync::Arc<mixdog_ledger::ledger::UsageLedger>, mixdog_ledger::error::LedgerError> {
+        Err(mixdog_ledger::error::LedgerError::UnrecognizedSchema)
+    }
+}
+
+struct NoSetup;
+
+#[async_trait::async_trait]
+impl super::super::dashboards::SetupSource for NoSetup {
+    async fn setup(&self, _: bool, _: bool) -> Result<Value, String> {
+        Err("no setup".into())
+    }
+    async fn display_config(&self) -> Result<Value, String> {
+        Err("no config".into())
+    }
+}
+
+#[tokio::test]
+async fn the_sessions_of_a_request_log_are_those_the_user_can_name_never_an_internal_run() {
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = mixdog_rt::testing::tokens();
+    let accounts = mixdog_ai::accounts::AccountStore::new(
+        dir.path().to_path_buf(),
+        mixdog_ai::oauth::CredentialIo { read: tokens.interactive_io, write: tokens.durability_io },
+    );
+    let stored = Stored(vec![
+        ("dev", json!({ "id": "dev", "title": "Dev session", "sourceType": "lead" })),
+        ("review", json!({ "id": "review", "agent": "reviewer", "ownerSessionId": "dev", "sourceType": "agent" })),
+        ("titles", json!({ "id": "titles", "title": "Name this session", "sourceType": "session-title" })),
+    ]);
+    let service = super::UsageService::new(
+        Arc::new(NoLedger),
+        Arc::new(stored),
+        Arc::new(Quotas),
+        accounts,
+        super::super::dashboards::Dashboards::new(Arc::new(NoSetup)),
+    );
+    let listed = service
+        .describe_sessions(vec![
+            // A warm-up on a session the user can open does not make it internal.
+            json!({ "sessionId": "dev", "sourceTypes": ["cache-warm", "lead"], "lastTs": 5 }),
+            // An agent the ledger recorded no owner for: named by the session it ran for.
+            json!({ "sessionId": "review", "sourceTypes": ["agent"], "lastTs": 4 }),
+            json!({ "sessionId": "titles", "sourceTypes": ["session-title"], "lastTs": 3 }),
+            // Not stored: a deleted conversation is still one, a run whose every request is internal is not.
+            json!({ "sessionId": "deleted", "sourceTypes": ["lead", "session-title"], "lastTs": 2 }),
+            json!({ "sessionId": "cycle", "sourceTypes": ["session-title"], "lastTs": 1 }),
+            // Only its agents asked in the period.
+            json!({ "sessionId": "dev", "sourceTypes": [], "lastTs": 0 }),
+        ])
+        .await;
+    assert_eq!(
+        listed,
+        [
+            json!({ "id": "dev", "title": "Dev session", "agent": false, "agentRole": "", "lastTs": 5 }),
+            json!({ "id": "review", "title": "Dev session", "agent": true, "agentRole": "reviewer", "lastTs": 4 }),
+            json!({ "id": "deleted", "title": "", "agent": false, "agentRole": "", "lastTs": 2 }),
+            json!({ "id": "dev", "title": "Dev session", "agent": false, "agentRole": "", "lastTs": 0 }),
+        ]
+    );
+}

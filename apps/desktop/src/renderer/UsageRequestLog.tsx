@@ -28,7 +28,16 @@ const PAGE_SIZE = 50;
 const STATUSES = ['completed', 'substituted', 'retried', 'failed'] as const;
 const REFERENCE_KEYS = ['providerSetup'] as const satisfies readonly SidebarReferenceKey[];
 
-type Question = { view: string; anchor?: string; dates?: DayRange; status: string; model: string };
+// `sessionName` is what the chosen session was listed as: a later period's list may not hold it.
+type Question = {
+  view: string;
+  anchor?: string;
+  dates?: DayRange;
+  status: string;
+  model: string;
+  session: string;
+  sessionName: string;
+};
 
 function statusLabel(status: string): string {
   if (status === 'substituted') return t('Substituted');
@@ -201,10 +210,22 @@ function RequestRow({ row, today, providerNames }: { row: Row; today: string; pr
   );
 }
 
+// A session as its requests are named: an agent's by the session it ran for, then its role.
+function listedSessionName(session: Row): string {
+  const title = String(session.title || '') || t('Untitled session');
+  return session.agent === true ? `${title} · ${agentRoleLabel(session.agentRole)}` : title;
+}
+
 export function UsageRequestLog({ api }: { api: QuotaApi }) {
   const { values: references } = useSidebarReferences(window.mixdogDesktop, REFERENCE_KEYS, true);
   const providerNames = useMemo(() => customProviderDisplayNames(references.providerSetup), [references.providerSetup]);
-  const [question, setQuestion] = useState<Question>({ view: 'hour', status: '', model: '' });
+  const [question, setQuestion] = useState<Question>({
+    view: 'hour',
+    status: '',
+    model: '',
+    session: '',
+    sessionName: '',
+  });
   const [answer, setAnswer] = useState<Row | null>(null);
   const [requests, setRequests] = useState<Row[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -222,6 +243,7 @@ export function UsageRequestLog({ api }: { api: QuotaApi }) {
     ...current.dates,
     ...(current.status ? { status: current.status } : {}),
     ...(current.model ? { model: current.model } : {}),
+    ...(current.session ? { session: current.session } : {}),
     limit: PAGE_SIZE,
   });
   // `asOf` pins later pages to the first page's time, so a rolling period
@@ -284,9 +306,43 @@ export function UsageRequestLog({ api }: { api: QuotaApi }) {
   const today = localDayKey(now);
   const loading = !answer;
   const models = (Array.isArray(loaded.models) ? loaded.models : []).map(String);
+  // The sessions that asked in the period; a host that predates the session filter lists none.
+  const sessions = Array.isArray(loaded.sessions) ? rows(loaded.sessions) : null;
+  const sessionOptions = (sessions ?? []).map((session, index) => ({
+    value: String(session.id || ''),
+    label: listedSessionName(session),
+    description: requestTime(statsNumber(session.lastTs), today),
+    separatorBefore: index === 0,
+  }));
+  // The chosen session stays in the menu when the period shown no longer lists it.
+  if (question.session && !sessionOptions.some((option) => option.value === question.session)) {
+    sessionOptions.unshift({
+      value: question.session,
+      label: question.sessionName,
+      description: '',
+      separatorBefore: true,
+    });
+    if (sessionOptions[1]) sessionOptions[1].separatorBefore = false;
+  }
   const change = (next: Partial<Question>) => setQuestion((current) => ({ ...current, ...next }));
   const filters = (
     <div className="request-log-filters">
+      {sessions && (
+        <OpenSelect
+          className="request-log-filter request-log-filter-session"
+          ariaLabel={t('Session')}
+          displayValue={`${t('Session')}: ${question.session ? question.sessionName : t('All')}`}
+          value={question.session}
+          menuMinWidth={280}
+          options={[{ value: '', label: t('All') }, ...sessionOptions]}
+          onChange={(session) =>
+            change({
+              session,
+              sessionName: sessionOptions.find((option) => option.value === session)?.label ?? '',
+            })
+          }
+        />
+      )}
       <OpenSelect
         className="request-log-filter"
         ariaLabel={t('Status')}
