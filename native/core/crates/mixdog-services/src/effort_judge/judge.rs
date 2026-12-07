@@ -32,7 +32,7 @@ use crate::effort_judge::input::{TurnInput, clip_turn};
 use crate::effort_judge::install::{self, Manifest};
 use crate::effort_judge::ladder::StepLadder;
 use crate::effort_judge::model::{JudgeModel, ModelConfig, available, available_on, steps_in};
-use crate::effort_judge::remote::{RemoteConfig, RemoteJudge};
+use crate::effort_judge::remote::{RemoteCall, RemoteConfig, RemoteJudge};
 use crate::effort_judge::worker::{Alarm, JudgeWorker, Seat, Stopper, TickerAlarm, deadline};
 use crate::model_install::{InstallError, ProgressSink};
 use crate::tool_state::{JudgeStatus, StateTick};
@@ -702,29 +702,38 @@ impl EffortJudgeModel {
     /// Calibrated probabilities over the four levels for one step: Node's `judgeTurn({ step })`,
     /// with this judge's waits.
     pub async fn probs(self: &Arc<Self>, input: StepInput) -> Result<Vec<f64>, JudgeError> {
-        self.ask(Ask::Step(input), self.timing).await.map(|(probs, _)| probs)
+        self.ask(Ask::Step(input), self.timing).await.0.map(|(probs, _)| probs)
     }
 
     /// `judgeTurn`: the turn's calibrated probabilities, or why the judge cannot answer in time.
     pub async fn judge_turn(self: &Arc<Self>, input: TurnInput, timing: JudgeTiming) -> TurnVerdict {
-        match self.ask(Ask::Turn(input), timing).await {
-            Ok((probs, ms)) => TurnVerdict::Probs { probs, ms },
-            Err(error) => TurnVerdict::skipped(skip_reason(&error)),
-        }
+        self.judge_turn_with_call(input, timing).await.0
     }
 
-    /// The probabilities and the milliseconds from sending, or why the judge cannot answer in time.
+    /// [`Self::judge_turn`], with the request a remote judge sent for it (none from the local model,
+    /// or without a key): what the usage ledger records.
+    pub async fn judge_turn_with_call(self: &Arc<Self>, input: TurnInput, timing: JudgeTiming) -> (TurnVerdict, Option<RemoteCall>) {
+        let (answer, call) = self.ask(Ask::Turn(input), timing).await;
+        let verdict = match answer {
+            Ok((probs, ms)) => TurnVerdict::Probs { probs, ms },
+            Err(error) => TurnVerdict::skipped(skip_reason(&error)),
+        };
+        (verdict, call)
+    }
+
+    /// The probabilities and the milliseconds from sending, or why the judge cannot answer in time,
+    /// with the request a remote judge sent for it.
     /// A request that finds its thread unloaded for being idle is asked again from the start, and so
     /// answered by a fresh load.
-    async fn ask(self: &Arc<Self>, ask: Ask, timing: JudgeTiming) -> Result<(Vec<f64>, u64), JudgeError> {
+    async fn ask(self: &Arc<Self>, ask: Ask, timing: JudgeTiming) -> (Result<(Vec<f64>, u64), JudgeError>, Option<RemoteCall>) {
         if let Some(remote) = self.remote_judge() {
             return self.ask_remote(&remote, &ask).await;
         }
         let ask = Arc::new(ask);
         loop {
             match self.ask_once(&ask, timing).await {
-                Ok(answer) => return Ok(answer),
-                Err(Stop::Fail(error)) => return Err(error),
+                Ok(answer) => return (Ok(answer), None),
+                Err(Stop::Fail(error)) => return (Err(error), None),
                 Err(Stop::Retry) => {}
             }
         }
@@ -733,9 +742,9 @@ impl EffortJudgeModel {
     /// A judgment of the remote model: no load, queue or warm wait, only the remote's own deadline.
     /// Its failure is the judge's last error until a judgment succeeds, unless the settings replaced
     /// the remote meanwhile.
-    async fn ask_remote(&self, remote: &Arc<RemoteJudge>, ask: &Ask) -> Result<(Vec<f64>, u64), JudgeError> {
+    async fn ask_remote(&self, remote: &Arc<RemoteJudge>, ask: &Ask) -> (Result<(Vec<f64>, u64), JudgeError>, Option<RemoteCall>) {
         let began = std::time::Instant::now();
-        let answer = match ask {
+        let (answer, call) = match ask {
             Ask::Turn(input) => remote.turn_probs(input).await,
             Ask::Step(input) => remote.step_probs(input).await,
         };
@@ -744,7 +753,7 @@ impl EffortJudgeModel {
         if current && self.last_error() != error {
             self.set_load_state(error);
         }
-        answer.map(|probs| (probs, u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX)))
+        (answer.map(|probs| (probs, u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX))), call)
     }
 
     async fn ask_once(self: &Arc<Self>, ask: &Arc<Ask>, timing: JudgeTiming) -> Result<(Vec<f64>, u64), Stop> {
