@@ -25,6 +25,7 @@ use crate::repair::select_candidates;
 use crate::requests::RequestQuery;
 use crate::requests::read_request_models;
 use crate::requests::read_request_rows;
+use crate::requests::read_request_sessions;
 use crate::rollup::RollupQuery;
 use crate::rollup::rollup_usage;
 use crate::stats::UsageRequestsOptions;
@@ -262,23 +263,26 @@ impl UsageReader {
         Ok(plan.envelope(&page))
     }
 
-    /// One page of the request log for explicit bounds: `{requests, nextCursor, models}`
-    /// (`models` is `null` after the first page).
+    /// One page of the request log for explicit bounds: `{requests, nextCursor, models, sessions}`
+    /// (`models` and `sessions` are `null` after the first page).
     pub async fn requests_page(self: &Arc<Self>, query: RequestQuery) -> Result<Value> {
         let lane = Self::requests_lane(&query);
         self.run_named("requests_page", lane, move |conn| {
             let mut page = read_request_rows(conn, &query)?;
-            page["models"] = if query.is_first_page() { read_request_models(conn, query.from_ms, query.to_ms)? } else { Value::Null };
+            let first = query.is_first_page();
+            page["models"] = if first { read_request_models(conn, query.from_ms, query.to_ms)? } else { Value::Null };
+            page["sessions"] = if first { read_request_sessions(conn, query.from_ms, query.to_ms)? } else { Value::Null };
             Ok(page)
         })
         .await
     }
 
-    /// The lane of a request page. A later page is an index-bounded interactive read. The first
-    /// page also lists the models, which visits every route, so it is one maintenance job: its
-    /// rows and its models list come from one snapshot.
+    /// The lane of a request page. A later page of every session is an index-bounded interactive
+    /// read. The first page also lists the models and the sessions, which visits every route and
+    /// every record of the period, so it is one maintenance job: its rows and its lists come from
+    /// one snapshot. A page of one session sorts that session's requests, a maintenance read too.
     pub fn requests_lane(query: &RequestQuery) -> ReadLane {
-        if query.is_first_page() { ReadLane::Maintenance } else { ReadLane::Interactive }
+        if query.is_first_page() || query.session().is_some() { ReadLane::Maintenance } else { ReadLane::Interactive }
     }
 
     /// A rollup document (`{days, hourly?}`).

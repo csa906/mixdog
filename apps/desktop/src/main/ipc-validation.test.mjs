@@ -233,7 +233,7 @@ test('the turn review bar reaches its diff with only a boolean refresh option', 
   }
 });
 
-test('the request log takes a bounded page, a known status, bounded model and cursor, and period fields', () => {
+test('the request log takes a bounded page, a known status, bounded model, session and cursor, and period fields', () => {
   const read = (args) => requiredDesktopCapabilityRequest({ capability: 'getUsageRequests', args });
   for (const args of [
     [],
@@ -241,6 +241,7 @@ test('the request log takes a bounded page, a known status, bounded model and cu
     [{ view: 'hour', limit: 50 }],
     [{ view: 'custom', startDay: '2026-10-01', endDay: '2026-10-31', startTime: '09:00', endTime: '18:00:30' }],
     [{ view: 'week', anchor: '2026-10-31', status: 'failed', model: 'gpt-5.6', cursor: '1789:01ab', limit: 200 }],
+    [{ view: 'hour', session: 'agent-home:reviewer', status: 'failed', limit: 50 }],
     [{ limit: 1 }],
   ]) {
     assert.doesNotThrow(() => read(args), JSON.stringify(args));
@@ -259,6 +260,9 @@ test('the request log takes a bounded page, a known status, bounded model and cu
     [{ status: 1 }],
     [{ model: 'm'.repeat(10_000) }],
     [{ model: 5 }],
+    [{ session: 's'.repeat(257) }],
+    [{ session: '' }],
+    [{ session: ['sess_a'] }],
     [{ view: 'decade' }],
     [{ anchor: '31/10/2026' }],
     [{ startDay: 20261001 }],

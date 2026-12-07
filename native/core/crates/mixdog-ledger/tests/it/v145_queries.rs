@@ -70,6 +70,7 @@ async fn the_request_list_of_a_145_ledger_is_newest_first_and_pages_by_cursor() 
         to_ms: 2_000_000_000_000,
         status: String::new(),
         model: None,
+        session: None,
         cursor: cursor.map(str::to_owned),
         limit,
     };
@@ -126,6 +127,70 @@ async fn the_request_list_separates_unknown_prompt_and_missing_usage_from_measur
     assert_eq!(counts(&rows[2]), [const { Value::Null }; 5]);
     assert_eq!(counts(&rows[3]), [Value::Null, Value::Null, Value::Null, json!(0), Value::Null]);
     assert_eq!(counts(&rows[4]), [Value::Null, Value::Null, Value::Null, json!(27), Value::Null]);
+}
+
+#[tokio::test]
+async fn the_request_list_of_one_session_holds_it_and_the_sessions_run_for_it() {
+    let (_dir, writer, reader) = upgraded().await;
+    for (index, session, owner, status) in [
+        (1, "lead", None, "completed"),
+        (2, "lead-agent", Some("lead"), "completed"),
+        (3, "other", None, "completed"),
+        (4, "gone", None, "cancelled"),
+        (5, "other", None, "cancelled"),
+        (6, "lead", None, "failed"),
+    ] {
+        let record: UsageRecord = serde_json::from_value(json!({
+            "id": format!("session-{index}"), "ts": NOW + index, "day": "2026-11-05",
+            "provider": "p", "model": "m", "kind": "api", "sessionId": session, "ownerSessionId": owner,
+            "sourceType": if index == 6 { "cache-warm" } else { "lead" },
+            "input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0,
+            "costUsd": null, "costSource": "catalog", "rates": "{}", "origin": "live",
+            "durationMs": 0, "status": status
+        }))
+        .unwrap();
+        writer.record_queued(record).await.unwrap();
+    }
+    let ask = |session: &str, status: &str, limit, cursor: Option<&str>| RequestQuery {
+        from_ms: NOW,
+        to_ms: NOW + 10,
+        status: status.to_owned(),
+        session: Some(session.to_owned()),
+        cursor: cursor.map(str::to_owned),
+        limit,
+        ..RequestQuery::default()
+    };
+    let times = |page: &Value| -> Vec<i64> { page["requests"].as_array().unwrap().iter().map(|r| r["ts"].as_i64().unwrap() - NOW).collect() };
+
+    let lead = reader.requests_page(ask("lead", "", 10, None)).await.unwrap();
+    assert_eq!(times(&lead), [6, 2, 1], "its own requests and its agent's, newest first");
+    assert_eq!(lead["nextCursor"], Value::Null);
+    assert_eq!(times(&reader.requests_page(ask("lead-agent", "", 10, None)).await.unwrap()), [2], "an agent's session alone");
+    assert_eq!(times(&reader.requests_page(ask("lead", "failed", 10, None)).await.unwrap()), [6]);
+    assert_eq!(times(&reader.requests_page(ask("lead", "completed", 10, None)).await.unwrap()), [2, 1]);
+    assert_eq!(times(&reader.requests_page(ask("other", "", 10, None)).await.unwrap()), [3], "a cancelled request is not listed");
+    assert!(times(&reader.requests_page(ask("nobody", "", 10, None)).await.unwrap()).is_empty());
+
+    let head = reader.requests_page(ask("lead", "", 2, None)).await.unwrap();
+    assert_eq!(times(&head), [6, 2]);
+    let tail = reader.requests_page(ask("lead", "", 2, head["nextCursor"].as_str())).await.unwrap();
+    assert_eq!(times(&tail), [1]);
+    assert_eq!((&tail["nextCursor"], &tail["sessions"]), (&Value::Null, &Value::Null), "the lists come with the first page only");
+
+    // The sessions of the period, whatever session is asked for: an agent's under its owner, by their latest listed request.
+    assert_eq!(
+        lead["sessions"],
+        json!([
+            { "sessionId": "lead", "sourceTypes": ["lead", "cache-warm"], "lastTs": NOW + 6 },
+            { "sessionId": "other", "sourceTypes": ["lead"], "lastTs": NOW + 3 },
+        ])
+    );
+    let options: UsageRequestsOptions = serde_json::from_value(json!({"view": "hour", "session": "lead", "status": "failed"})).unwrap();
+    let page = reader.usage_requests(options, NOW + 10).await.unwrap();
+    assert_eq!(times(&page), [6]);
+    // The last 24 hours also hold the 1.4.5 ledger's request of the 5th.
+    let listed: Vec<&str> = page["sessions"].as_array().unwrap().iter().map(|s| s["sessionId"].as_str().unwrap()).collect();
+    assert_eq!(listed, ["lead", "other", "a"]);
 }
 
 #[tokio::test]
