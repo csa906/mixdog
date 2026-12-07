@@ -845,7 +845,11 @@ pub fn turn_path_parts(process: &ProcessServices, facts: Arc<dyn RouteFacts>, ea
     let clock = owed.clock.clone();
     ready.settings.first_auto_effort = Some(Arc::new(super::auto_effort::TurnAutoEffort::new(
         ready.auto_effort,
-        Arc::new(super::turn_judge::ModelTurnJudge::new(owed.effort_judge.clone(), &env)),
+        Arc::new(super::turn_judge::ModelTurnJudge::new(owed.effort_judge.clone(), &env).with_ledger(super::turn_judge::JudgeLedger {
+            sink: process.ledger.clone(),
+            pricing: Arc::new(mixdog_ai::catalog::CatalogPricing(process.catalog.clone())),
+            clock: owed.clock.clone(),
+        })),
         ready.ladder.clone(),
         Arc::new(super::auto_effort::RouteConfiguration::new(
             facts.clone(),

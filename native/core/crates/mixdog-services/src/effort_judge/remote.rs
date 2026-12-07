@@ -119,6 +119,26 @@ fn set_var(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<String> {
     env(name).map(|v| mixdog_js::js_trim(&v).to_owned()).filter(|v| !v.is_empty())
 }
 
+/// The response header naming the request (`req_…`).
+const REQUEST_ID_HEADER: &str = "x-typesafe-request-id";
+
+/// One request the remote judge sent, as the usage ledger records it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteCall {
+    /// The model id on the wire.
+    pub model: String,
+    /// From sending to the answer, the failure or the deadline.
+    pub duration_ms: u64,
+    /// No usable answer: a transport or HTTP error, a malformed answer or a missed deadline.
+    pub failed: bool,
+    /// The answer's `usage.input_tokens`, when it reported one.
+    pub input_tokens: Option<u64>,
+    /// The answer's `usage.output_tokens`, when it reported one.
+    pub output_tokens: Option<u64>,
+    /// The API's id of the request; empty when no response came.
+    pub request_id: String,
+}
+
 /// The remote judge: one HTTP client shared by every judgment.
 pub struct RemoteJudge {
     config: RemoteConfig,
@@ -147,21 +167,25 @@ impl RemoteJudge {
         })
     }
 
-    /// The turn's distribution over the four levels.
-    pub async fn turn_probs(&self, input: &TurnInput) -> Result<Vec<f64>, JudgeError> {
+    /// The turn's distribution over the four levels, with the request sent for it.
+    pub async fn turn_probs(&self, input: &TurnInput) -> (Result<Vec<f64>, JudgeError>, Option<RemoteCall>) {
         self.ask(turn_state(input), TURN_INSTRUCTIONS).await
     }
 
-    /// A tool-result step's distribution over the four levels.
-    pub async fn step_probs(&self, input: &StepInput) -> Result<Vec<f64>, JudgeError> {
+    /// A tool-result step's distribution over the four levels, with the request sent for it.
+    pub async fn step_probs(&self, input: &StepInput) -> (Result<Vec<f64>, JudgeError>, Option<RemoteCall>) {
         self.ask(step_state(input), STEP_INSTRUCTIONS).await
     }
 
-    async fn ask(&self, state: Value, instructions: &str) -> Result<Vec<f64>, JudgeError> {
+    /// The answer, and the request it took: none without a key, when nothing is sent.
+    async fn ask(&self, state: Value, instructions: &str) -> (Result<Vec<f64>, JudgeError>, Option<RemoteCall>) {
         let Some(key) = &self.config.api_key else {
-            return Err(JudgeError::Load("no API key for the remote effort judge: save one in Settings → Work style, or set TYPESAFE_API_KEY".to_owned()));
+            let error = JudgeError::Load("no API key for the remote effort judge: save one in Settings → Work style, or set TYPESAFE_API_KEY".to_owned());
+            return (Err(error), None);
         };
         let body = request_body(self.config.wire_model(), state, instructions);
+        let mut call = RemoteCall { model: self.config.wire_model().to_owned(), ..RemoteCall::default() };
+        let began = std::time::Instant::now();
         let send = async {
             let response = self
                 .client
@@ -174,15 +198,23 @@ impl RemoteJudge {
                 .await
                 .map_err(|error| JudgeError::Run(format!("remote effort judge: {error}")))?;
             let status = response.status();
+            if let Some(id) = response.headers().get(REQUEST_ID_HEADER).and_then(|id| id.to_str().ok()) {
+                id.clone_into(&mut call.request_id);
+            }
             let bytes = response.bytes().await.map_err(|error| JudgeError::Run(format!("remote effort judge: {error}")))?;
             if !status.is_success() {
                 let text = String::from_utf8_lossy(&bytes);
                 return Err(JudgeError::Run(format!("remote effort judge: HTTP {}: {}", status.as_u16(), head(mixdog_js::js_trim(&text), 300))));
             }
             let answer: Value = serde_json::from_slice(&bytes).map_err(|error| JudgeError::Run(format!("remote effort judge: bad JSON: {error}")))?;
+            call.input_tokens = answer["usage"]["input_tokens"].as_u64();
+            call.output_tokens = answer["usage"]["output_tokens"].as_u64();
             level_probs(&answer)
         };
-        mixdog_rt::time::timeout(self.config.timeout, send).await.map_err(|_| JudgeError::Timeout)?
+        let answer = mixdog_rt::time::timeout(self.config.timeout, send).await.unwrap_or(Err(JudgeError::Timeout));
+        call.duration_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        call.failed = answer.is_err();
+        (answer, Some(call))
     }
 }
 

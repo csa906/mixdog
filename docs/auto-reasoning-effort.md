@@ -204,6 +204,11 @@ missed deadline leaves the turn at its default effort, and the settings card
 shows the error. On the held-out set above, Jev 1.13 agreed less often with
 the reference than the local judge v7.
 
+Each request to the remote judge is listed in **Usage → Request log** under
+the session it judged, marked **Auto reasoning judge**, with the model, the
+tokens the API reported, the time taken and whether it failed. The built-in
+judge sends no request and is not listed.
+
 ## Training data
 
 The judge is fine-tuned from EmbeddingGemma 2 (Apache License 2.0). Its

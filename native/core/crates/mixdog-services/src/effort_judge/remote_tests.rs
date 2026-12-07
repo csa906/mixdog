@@ -124,8 +124,10 @@ async fn stand_in(status: u16, body: Value, delay: Duration) -> (String, Arc<Mut
                 }
                 log.lock().unwrap().push(Received { head, body: serde_json::from_slice(&bytes).unwrap() });
                 mixdog_rt::time::sleep(delay).await;
-                let response =
-                    format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\nx-typesafe-request-id: req_1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
                 drop(socket.write_all(response.as_bytes()).await);
             });
         }
@@ -147,13 +149,19 @@ fn turn(request: &str) -> TurnInput {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_is_judged_by_the_remote_model_without_any_local_model() {
-    let answer = json!({ "model": "jev-1.14.0", "answers": { "level": { "type": "choice", "choice": "hard", "probabilities": { "easy": 0.05, "normal": 0.15, "hard": 0.7, "very_hard": 0.1 }, "confidence": 0.7 } } });
+    let answer = json!({ "model": "jev-1.14.0", "answers": { "level": { "type": "choice", "choice": "hard", "probabilities": { "easy": 0.05, "normal": 0.15, "hard": 0.7, "very_hard": 0.1 }, "confidence": 0.7 } }, "usage": { "input_tokens": 318, "output_tokens": 31 } });
     let (url, received) = stand_in(200, answer, Duration::ZERO).await;
     let judge = remote_judge(&url, Some("secret"), Duration::from_secs(5));
     assert!(judge.is_available() && judge.is_ready() && judge.supports_steps().await);
     assert_eq!(judge.info()["model"], "typesafe/jev-1.14.0");
 
-    let verdict = judge.judge_turn(turn("the cache returns stale rows under concurrent writes"), JudgeTiming::default()).await;
+    let (verdict, call) = judge.judge_turn_with_call(turn("the cache returns stale rows under concurrent writes"), JudgeTiming::default()).await;
+    // The request is reported with what the API said of it, for the usage ledger.
+    let call = call.expect("a request was sent");
+    assert_eq!(
+        (call.model.as_str(), call.failed, call.input_tokens, call.output_tokens, call.request_id.as_str()),
+        ("jev-1.14.0", false, Some(318), Some(31), "req_1")
+    );
     let TurnVerdict::Probs { probs, .. } = verdict else { panic!("{verdict:?}") };
     assert!(probs.iter().zip([0.05, 0.15, 0.7, 0.1]).all(|(got, want)| (got - want).abs() < 1e-9), "{probs:?}");
     // The ladder moves one step up from the base, as for the local judge.
@@ -189,17 +197,24 @@ async fn a_step_sends_its_calls_and_results() {
 async fn a_failing_remote_skips_the_turn_and_shows_why_until_it_answers() {
     let (url, _) = stand_in(401, json!({ "error": "invalid api key" }), Duration::ZERO).await;
     let judge = remote_judge(&url, Some("bad"), Duration::from_secs(5));
-    let TurnVerdict::Skipped(why) = judge.judge_turn(turn("hi"), JudgeTiming::default()).await else { panic!("a 401 is no answer") };
+    let (verdict, call) = judge.judge_turn_with_call(turn("hi"), JudgeTiming::default()).await;
+    let TurnVerdict::Skipped(why) = verdict else { panic!("a 401 is no answer") };
+    let call = call.expect("the refused request was still sent");
+    assert_eq!((call.failed, call.input_tokens, call.request_id.as_str()), (true, None, "req_1"));
     assert!(why.contains("HTTP 401") && why.contains("invalid api key"), "{why}");
     assert!(judge.status().last_error.contains("HTTP 401"));
 
     let (slow, _) = stand_in(200, json!({}), Duration::from_secs(5)).await;
     let judge = remote_judge(&slow, Some("k"), Duration::from_millis(200));
-    assert_eq!(judge.judge_turn(turn("hi"), JudgeTiming::default()).await, TurnVerdict::Skipped("timeout".into()));
+    let (verdict, call) = judge.judge_turn_with_call(turn("hi"), JudgeTiming::default()).await;
+    assert_eq!(verdict, TurnVerdict::Skipped("timeout".into()));
+    assert!(call.is_some_and(|call| call.failed && call.request_id.is_empty() && call.duration_ms >= 200), "a missed deadline is a failed request");
 
     let judge = remote_judge(&url, None, Duration::from_secs(5));
     assert!(!judge.is_ready());
-    let TurnVerdict::Skipped(why) = judge.judge_turn(turn("hi"), JudgeTiming::default()).await else { panic!("no key is no answer") };
+    let (verdict, call) = judge.judge_turn_with_call(turn("hi"), JudgeTiming::default()).await;
+    let TurnVerdict::Skipped(why) = verdict else { panic!("no key is no answer") };
+    assert_eq!(call, None, "nothing is sent without a key");
     assert!(why.contains("TYPESAFE_API_KEY"), "{why}");
 }
 

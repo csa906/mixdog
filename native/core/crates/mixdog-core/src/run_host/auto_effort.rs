@@ -100,6 +100,9 @@ pub struct TurnJudgeInput {
     pub prev: String,
     /// The last non-empty user text of the session.
     pub prev_request: String,
+    /// The session the turn runs in, and the session that owns it: who the usage ledger bills a remote judge's request to.
+    pub session_id: String,
+    pub owner_session_id: String,
 }
 
 /// `judgeTurn`'s answer: the distribution over the four levels, or why the judge cannot answer.
@@ -472,6 +475,11 @@ impl TurnAutoEffort {
             request: request.to_owned(),
             prev: last_text(turn.messages, "assistant", turn.content_text),
             prev_request: last_text(turn.messages, "user", turn.content_text),
+            session_id: turn.session_id.to_owned(),
+            owner_session_id: Some(text(turn.header, "ownerSessionId"))
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| text(turn.header, "parentSessionId"))
+                .to_owned(),
         };
         let (probs, ms) = match self.judge.judge(input).await {
             JudgeAnswer::Probs { probs, ms } => (probs, ms),

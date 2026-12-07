@@ -80,7 +80,7 @@ fn agent_id_of_home_session(id: &str) -> String {
 /// What internal run a source names; empty for the user's own conversation.
 fn internal_kind(source: &str) -> String {
     let id = mixdog_js::js_trim(source).to_lowercase();
-    if id == "session-title" {
+    if id == "session-title" || id == "effort-judge" {
         return id;
     }
     let hidden = !id.is_empty() && !is_lead_visible(&id);
