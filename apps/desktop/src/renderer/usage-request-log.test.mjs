@@ -176,7 +176,19 @@ test('the request log tab lists requests with every column', async (context) => 
   assert.deepEqual(asked[0], { view: 'hour', limit: 50 });
   assert.deepEqual(
     [...document.querySelectorAll('.request-log-table thead th')].map((node) => node.textContent),
-    ['Time', 'Session', 'Model', 'Tokens', 'Cost', 'Time taken', 'Status'].map((label) => t(label))
+    [
+      'Time',
+      'Session',
+      'Model',
+      'Input',
+      'Cache read',
+      'Cache write',
+      'Output',
+      'Tokens',
+      'Cost',
+      'Time taken',
+      'Status',
+    ].map((label) => t(label))
   );
   assert.equal(
     document.querySelector('.stats-ranges [aria-pressed="true"]').textContent,
@@ -189,20 +201,26 @@ test('the request log tab lists requests with every column', async (context) => 
   const cells = (row) => [...bodyRows()[row].children];
   assert.equal(cells(0)[1].textContent, 'Dev session · Reviewer', 'an agent names the session it ran for and its role');
   assert.equal(cells(1)[1].textContent, 'Dev session');
-  assert.equal(cells(0)[3].textContent, '1.5K');
-  assert.equal(cells(0)[4].textContent, '$0.04');
+  assert.deepEqual(
+    cells(0)
+      .slice(3, 8)
+      .map((cell) => cell.textContent),
+    ['1K', '0', '0', '500', '1.5K'],
+    'input, cache read, cache write and output each in a column, then their total'
+  );
+  assert.equal(cells(0)[8].textContent, '$0.04');
   // An OAuth route shows its list-price (API) value like any API row; this
   // fixture model has no catalog price, so its value is unknown, not "Subscription".
-  assert.equal(cells(1)[4].textContent, '—', 'an OAuth route shows its list-price (API) value');
-  assert.match(cells(1)[4].title, new RegExp(`^${t('Est. value')}`), 'and says it is a value, not a bill');
+  assert.equal(cells(1)[8].textContent, '—', 'an OAuth route shows its list-price (API) value');
+  assert.match(cells(1)[8].title, new RegExp(`^${t('Est. value')}`), 'and says it is a value, not a bill');
   assert.match(cells(0)[0].textContent, /\d{2}:\d{2}:\d{2}/, 'the time reads to the second');
   const pair = (selector) => [...cells(3)[2].querySelectorAll(selector)].map((node) => node.textContent);
   assert.match(pair('b').join(' '), /astra → .*5\.6/i, 'a substituted row pairs the asked-for model with the answer');
   assert.equal(pair('small').length, 3, 'and each model sits over its provider');
   assert.equal(pair('small')[1], '→');
-  assert.equal(cells(2)[6].dataset.status, 'failed');
-  assert.equal(cells(2)[6].textContent, t('Failed'));
-  assert.equal(cells(3)[6].textContent, t('Substituted'));
+  assert.equal(cells(2)[10].dataset.status, 'failed');
+  assert.equal(cells(2)[10].textContent, t('Failed'));
+  assert.equal(cells(3)[10].textContent, t('Substituted'));
   assert.equal(cells(3)[2].title, 'gpt-6-astra → gpt-5.6', 'a substituted row names the requested model');
   assert.equal(cells(0)[2].title, 'gpt-5.6');
   const hop = [...cells(4)[2].querySelectorAll('small')].map((node) => node.textContent);
@@ -237,7 +255,7 @@ test('the request log filters by status and by model', async (context) => {
   assert.equal(bodyRows()[0].textContent, t('No requests recorded in this period.'));
 });
 
-test('request token details distinguish unmeasured Cursor usage from measured zero', async (context) => {
+test('request token columns distinguish unmeasured Cursor usage from measured zero', async (context) => {
   const { render } = harness(context);
   window.localStorage.clear();
   const ts = 1_793_900_000_000;
@@ -272,16 +290,19 @@ test('request token details distinguish unmeasured Cursor usage from measured ze
   };
   await render({ surface: 'stats', open: true, onClose() {}, api });
   await act(async () => tab('Request log').click());
-  const cells = bodyRows().map((row) => row.cells[3]);
+  // Input, cache read, cache write, output, total.
+  const tokens = bodyRows().map((row) => [...row.cells].slice(3, 8));
   assert.deepEqual(
-    cells.map((cell) => cell.textContent),
-    ['—', `${t('Output')}: 0`, '200']
+    tokens.map((cells) => cells.map((cell) => cell.textContent)),
+    [
+      ['—', '—', '—', '—', '—'],
+      ['—', '—', '—', '0', '—'],
+      ['60', '40', '0', '100', '200'],
+    ]
   );
-  assert.ok(cells[0].title.includes(`${t('Output')}: —`));
-  assert.ok(cells[1].title.includes(`${t('Input')}: —`));
-  assert.ok(cells[1].title.includes(`${t('Cache hit rate')}: —`));
-  assert.ok(cells[2].title.includes(`${t('Cache write')}: 0`));
-  assert.ok(cells[2].title.includes(`${t('Cache hit rate')}: 40%`));
+  const hitRate = (row) => tokens[row][1].title;
+  assert.equal(hitRate(1), `${t('Cache hit rate')}: —`);
+  assert.equal(hitRate(2), `${t('Cache hit rate')}: 40%`, 'the cache read names its share of the prompt');
 });
 
 test('a failed first page of a new filter clears the old rows and pages nothing on scroll', async (context) => {
