@@ -31,14 +31,22 @@ the lane discovers (one shard per 250 files, at most three; one today).
   flags forward to `node --test`. Every run ends with the slowest files.
 - `npm test -- --changed [filter...]` runs only discovered files whose relative
   references (`import … from`, `export … from`, `import()`, `require()`,
-  `new URL(…, import.meta.url)`) reach a repository change, including deletions
-  and untracked files. For computed inputs, put `// @test-input ./relative/path`
-  in the reader; a trailing slash declares a directory's contents. References
-  can cross package boundaries, but test discovery and lanes stay local.
-  Unreached changes in the current scope are listed; if none of the selected
-  tests reaches a change and that list is nonempty, the command exits nonzero.
-  Use a test path filter **without** `--changed` for an undeclared input.
-  The full lanes still gate the push.
+  `new URL(…, import.meta.url)`) reach a repository change against `HEAD`,
+  including deletions and untracked files. To state the change set explicitly
+  instead of diffing the whole working tree, pass `--changed-since <ref>` (a
+  commit range like `A..B` omits untracked files), `--changed-paths
+  <path[,path...]|@file>` (repeatable), or `--changed-paths-file <file>` (one
+  path per line or NUL-separated; `-` reads stdin); explicit paths may be
+  cwd-relative, repo-relative, or absolute. For computed inputs, put
+  `// @test-input ./relative/path` in the reader; a trailing slash declares a
+  directory's contents. References can cross package boundaries, and a changed
+  `--import` preload (or any file it transitively reaches) selects every test
+  of the lane, while test discovery and lanes stay local. Every changed path
+  not accounted for by the selection is listed on stderr with why (`outside
+  this package`, `no test reaches it`, `only reached in <lane> lane`, etc.);
+  the exit code reflects only test results (0 when no tests run). Use a test
+  path filter **without** `--changed` for an undeclared input. The full lanes
+  still gate the push.
 - `node scripts/test-direct.mjs [Node test options] <files...>` takes exact
   paths or globs with no discovery or lane filtering, the same summary and
   full-log reporting, and forwards Node options unchanged (heap limits,
@@ -94,7 +102,7 @@ it runs.
 cd native/core
 cargo nextest run --workspace --profile ci            # the tracked feature tests, as CI runs them (no retries)
 cargo nextest run -p <crate>                           # one crate, `default` profile
-cargo nextest run --profile agent --workspace         # `default` without the heavy matrices
+cargo nextest run --profile agent --workspace         # the build gate's profile; runs what `default` runs
 ```
 
 The commands above run exactly the tracked suite in any working tree that holds no untracked test file (see above).
@@ -111,7 +119,7 @@ The list at the top of `native/core/.config/nextest.toml` is the one place that 
 | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------ |
 | `default`                                                                 | every test that is not `#[ignore]`d                                                  | locally; the merge check |
 | `ci`                                                                      | `default` with no retries and a log that names slow and failing tests                | CI `core-tests-*`        |
-| `agent`                                                                   | `default` without the heavy real-git and migration matrices                          | locally                  |
+| `agent`                                                                   | the build gate's profile; runs what `default` runs                                   | locally                  |
 | `pg`                                                                      | `#[ignore]`d composed-core tests of `mixdog-app-server-daemon` (needs Postgres)      | CI `core-pg*`, locally   |
 | `services-pg`                                                             | `#[ignore]`d memory tests of `mixdog-services` (needs Postgres)                      | CI `core-pg*`, locally   |
 | `services-models`, `migration-corpus`, `office-throughput`, `pwsh-50-mib` | `#[ignore]`d tests that need models, a user's data, LibreOffice or a 414 MiB command | by hand only             |
@@ -384,7 +392,7 @@ container's kept `/tmp/target` (`mixdogd-build.yml`) and `linux-arm-push.yml`'s 
 the names there are hashed. A hosted runner never has the case: its checkout is new and the dependency cache holds no workspace
 file (`prune-core-target.mjs`).
 
-`release-gate-wiring.test.mjs` reads every workflow: a job whose build folder outlives the run (a checkout that keeps ignored
+`release-gate-wiring.slow.test.mjs` reads every workflow: a job whose build folder outlives the run (a checkout that keeps ignored
 files, or `CARGO_TARGET_DIR`) and whose steps start `cargo build`, `test`, `run`, `nextest run`, `nextest archive` or a `nextest list` that is not given a build must run the
 removal after the stamp and before each build, naming the manifest each build reads (its `--manifest-path`, else the one cargo
 finds from the step's working directory). It does not read a build's profile or target, which the removal does not depend on;
@@ -436,12 +444,12 @@ toolchain pin, this workflow, its actions and scripts (`scripts/ci`, `scripts/ru
 build script or test reads (the Node runtime and protocol packages its tests start, the manifests and shipped files it embeds, the
 benchmark fixtures and the relay pages). They were found by a scan of the core's sources (`include_str!`/`include_bytes!`,
 `#[path]`, the testkit's `fixture!` macros, the `..` joins and `ancestors()`/`parent()` climbs of `CARGO_MANIFEST_DIR`), and
-`release-gate-wiring.test.mjs` runs the scan: a core source that reads a path outside the set fails it, and a reach to the
+`release-gate-wiring.slow.test.mjs` runs the scan: a core source that reads a path outside the set fails it, and a reach to the
 repository root it cannot resolve fails it until `REVIEWED` says what that code reads.
 
 The `complete` job covers every other job: one whose own `if` selected it must have
 succeeded, so a selected job that ends skipped fails the gate; a job that was not selected may be skipped. Each job's `if` is
-repeated in `complete` and compared by `scripts/ci/release-gate-wiring.test.mjs`, so a job added without its line fails that
+repeated in `complete` and compared by `scripts/ci/release-gate-wiring.slow.test.mjs`, so a job added without its line fails that
 test. A change to `rust-toolchain.toml`, to `release-gate.yml` or to the core's `Cargo.toml`/`Cargo.lock` selects every job that
 consumes it (the test runs the selection over a table of paths).
 
@@ -457,7 +465,7 @@ consumes it (the test runs the selection over a table of paths).
   Each system's archive is one build on one runner; the workspace crates compile with the parallel front end
   (`-Zthreads=4` through `scripts/ci/rustc-threads.rs`, the test archive only), and `core-lint` compiles the same selection on
   plain stable. A build of part of the workspace unifies the features of fewer crates, so on its own it would compile some
-  crates otherwise than the whole: `mixdog-protocol` and `mixdog-app-protocol` without `codegen`, `mixdog-imaging` without
+  crates otherwise than the whole: `mixdog-protocol`, `mixdog-app-protocol`, `mixdog-app-wire`, `mixdog-app-protocol-params`, and `mixdog-app-protocol-host` without `codegen`, `mixdog-imaging` without
   `test-support`, `mixdog-cli` with optional dependencies the whole leaves off. So `changes` resolves a push's or a pull
   request's selection once (`scripts/ci/core-align.mjs`), and the archive and `core-lint` both take that result: it compares
   `cargo tree` of the selection with `cargo tree --workspace`, each crate in each of its roles (built for the host, as a build
@@ -472,9 +480,8 @@ consumes it (the test runs the selection over a table of paths).
   the whole dependency graph, and nextest runs each test in a process of its own whatever binary holds it. A test's name
   carries its suite (`perf_pty::first_frame_is_not_slower_than_node`), and a test that starts its own executable on
   another test names that test with the path. A new suite file is a module of the root: the inventory fails a file no
-  target reaches. `mixdog-migrate`'s `tests/long_log.rs` stays a binary of its own, since its counting
-  `#[global_allocator]` would become the allocator of every suite, and so do `mixdog-workspace`'s `tests/read_admission.rs`
-  (it boots and fills the process-wide executors) and `tests/no_polling.rs` (it counts every lane job of its process), which
+  target reaches. `mixdog-workspace`'s `tests/read_admission.rs` (it boots and fills the process-wide executors) and
+  `tests/no_polling.rs` (it counts every lane job of its process) stay binaries of their own, which
   need a process of their own under a plain `cargo test` too. The development `mixdogd` (dev controls, with the `mixdog` terminal
   program and the ssh helper) is built by `mixdogd-linux` when a slow Node lane or the entry scenarios need it, and by
   `mixdogd-windows` for the app boot in `desktop-computer`: runners of their own beside the archive builds, checking their
@@ -486,7 +493,7 @@ consumes it (the test runs the selection over a table of paths).
   plain compiler; a compile again without the flag when the compiler crashes (exit 101), with a warning in the log and a line in
   the job summary. Nothing a release ships, nor the mixdogd `core-real` or the dev daemon jobs build, goes through it, and
   `core-lint` compiles the archive's selection, every target, on plain stable on each system the archive is built for
-  (`release-gate-wiring.test.mjs` pins both). `core-lint` runs on Linux for a pull request and on the three systems in
+  (`release-gate-wiring.slow.test.mjs` pins both). `core-lint` runs on Linux for a pull request and on the three systems in
   the full gate; the format check (`rustfmt`) runs inside `changes` before downstream jobs fan out (selected by the files it
   formats on a pull request and run in every full run, stopping the gate early on a format failure). The source inventory runs on
   every run; the reconciliation against it only in the full gate. A pull request selects against its base, both sides of a

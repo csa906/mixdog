@@ -1,5 +1,6 @@
 import { CapabilityIcon } from '../CapabilityIcon';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { OpenSelect } from '../OpenSelect';
 
 import type { DesktopGitCliStatus, DesktopLibreOfficeStatus } from '../../shared/contract';
 import { t } from '../i18n';
@@ -16,6 +17,8 @@ import { sectionError, sectionLoaded, type PanelContext, type RecordValue } from
 import {
   ExtensionAction,
   ExtensionDetailDialog,
+  ExtensionItemList,
+  ExtensionItemRow,
   ExtensionNote,
   ExtensionRow,
   ExtensionSection,
@@ -24,11 +27,13 @@ import { BUILT_IN_FEATURES, type BuiltInFeatureDefinition, type BuiltInFeatureId
 import { subscribeBuiltInFeatureRequest, takeRequestedBuiltInFeature } from './built-in-feature-request';
 import { SlotProgress } from './built-in-install-progress';
 import { LocalProviderModels } from './local-provider-models';
+import { LocalRuntimeUpdate } from './local-runtime-update';
 import { BuiltInFeatureInfo, featureRequirement } from './built-in-feature-info';
 import {
   installationActive,
   installationPercent,
   localProviderInstallation,
+  runtimeLineJob,
   useLocalProviderStatus,
 } from './local-provider-status';
 import { useLocalProviderActions } from './local-provider-actions';
@@ -265,6 +270,164 @@ function FeatureControl({
   return <span className="built-in-feature-control">{control}</span>;
 }
 
+const AUTO_EFFORT_BASES = ['low', 'medium', 'high'];
+
+function AutoEffortBaseSetting({
+  value,
+  disabled,
+  onChange,
+}: {
+  value: unknown;
+  disabled: boolean;
+  onChange(level: string): void;
+}) {
+  const title = t('Auto reasoning base');
+  return (
+    <ExtensionSection title={t('Settings')}>
+      <ExtensionItemList>
+        <ExtensionItemRow
+          title={title}
+          description={t(
+            'The reasoning effort Auto works around: it goes lower for easy requests and higher for hard ones.'
+          )}
+          control={
+            <OpenSelect
+              className="extensions-select"
+              ariaLabel={title}
+              value={AUTO_EFFORT_BASES.includes(String(value)) ? String(value) : 'high'}
+              disabled={disabled}
+              options={[
+                { value: 'low', label: t('Low') },
+                { value: 'medium', label: t('Medium') },
+                { value: 'high', label: t('High') },
+              ]}
+              onChange={onChange}
+            />
+          }
+        />
+      </ExtensionItemList>
+    </ExtensionSection>
+  );
+}
+
+const EFFORT_JUDGE_DEFAULT_MODEL = 'jev-1.14.0';
+// The same rule as the desktop's and the core's `setEffortJudge` validation.
+const EFFORT_JUDGE_MODEL = /^[A-Za-z0-9._/:-]{1,200}$/;
+
+/** Auto reasoning judge: the built-in local one or a remote TypeSafe model. The remote form saves the model id and,
+ *  when typed, the API key (kept in the OS secret store; an empty field keeps the saved one). */
+function EffortJudgeSettings({
+  autoEffort,
+  disabled,
+  onSave,
+}: {
+  autoEffort: RecordValue;
+  disabled: boolean;
+  onSave(args: string[]): void;
+}) {
+  const info = record(autoEffort.info);
+  const remote = info.device === 'remote';
+  const remoteModel = remote ? String(info.model || '') : '';
+  const keySaved = remote && info.ready === true;
+  const lastError = remote ? String(autoEffort.lastError || '') : '';
+  const [choice, setChoice] = useState(remote ? 'jev' : 'local');
+  const [model, setModel] = useState(remoteModel || EFFORT_JUDGE_DEFAULT_MODEL);
+  const [apiKey, setApiKey] = useState('');
+  useEffect(() => setChoice(remote ? 'jev' : 'local'), [remote]);
+  useEffect(() => setModel(remoteModel || EFFORT_JUDGE_DEFAULT_MODEL), [remoteModel]);
+  const trimmedModel = model.trim();
+  const modelValid = EFFORT_JUDGE_MODEL.test(trimmedModel);
+  const save = () => {
+    if (disabled || !modelValid) return;
+    const key = apiKey.trim();
+    setApiKey('');
+    onSave(key ? [trimmedModel, key] : [trimmedModel]);
+  };
+  const onEnter = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    save();
+  };
+  const title = t('Auto reasoning judge');
+  const fault = [lastError, modelValid ? '' : t('A model id uses only letters, digits, and . _ / : - characters.')]
+    .filter(Boolean)
+    .join(' ');
+  return (
+    <ExtensionSection title={title}>
+      <ExtensionItemList>
+        <ExtensionItemRow
+          title={title}
+          description={t(
+            'Who decides the reasoning effort for each request. The built-in judge runs on this PC; TypeSafe Jev is a remote model that receives the request text for every judgment.'
+          )}
+          control={
+            <OpenSelect
+              className="extensions-select"
+              ariaLabel={title}
+              value={choice}
+              disabled={disabled}
+              options={[
+                { value: 'local', label: t('Built-in (on this PC)') },
+                { value: 'jev', label: t('TypeSafe Jev (remote)') },
+              ]}
+              onChange={(next) => {
+                setChoice(next);
+                if (next === 'local' && remote) onSave(['local']);
+              }}
+            />
+          }
+        />
+        {choice === 'jev' ? (
+          <ExtensionItemRow
+            title={t('Remote judge')}
+            description={t('The API key stays in the OS secret store. Leave the key empty to keep the saved one.')}
+            fault={fault || undefined}
+            control={
+              <span className="settings-provider-secret">
+                <input
+                  aria-label={t('Judge model')}
+                  value={model}
+                  spellCheck={false}
+                  autoComplete="off"
+                  disabled={disabled}
+                  aria-invalid={!modelValid || undefined}
+                  onChange={(event) => setModel(event.currentTarget.value)}
+                  onKeyDown={onEnter}
+                />
+                <input
+                  type="password"
+                  aria-label={t('TypeSafe API key')}
+                  value={apiKey}
+                  autoComplete="off"
+                  placeholder={keySaved ? t('A key is saved') : t('TypeSafe API key')}
+                  disabled={disabled}
+                  onChange={(event) => setApiKey(event.currentTarget.value)}
+                  onKeyDown={onEnter}
+                />
+                <button type="button" disabled={disabled || !modelValid} onClick={save}>
+                  {t('Save')}
+                </button>
+                {keySaved && (
+                  <button
+                    type="button"
+                    disabled={disabled || !modelValid}
+                    onClick={() => {
+                      setApiKey('');
+                      onSave([trimmedModel, '']);
+                    }}
+                  >
+                    {t('Forget key')}
+                  </button>
+                )}
+              </span>
+            }
+          />
+        ) : null}
+      </ExtensionItemList>
+    </ExtensionSection>
+  );
+}
+
 /** The parent feature owns activation; bundled skills are read-only children. */
 function FeatureDetailDialog({
   state,
@@ -282,9 +445,17 @@ function FeatureDetailDialog({
   onInstallTidyEngine,
   computerReadiness,
   media,
+  autoEffortBase,
+  onAutoEffortBase,
+  autoEffortStatus,
+  onEffortJudge,
 }: {
   api: PanelContext['api'];
   media: MediaGenerationData;
+  autoEffortBase: unknown;
+  onAutoEffortBase(level: string): void;
+  autoEffortStatus: RecordValue;
+  onEffortJudge(args: string[]): void;
   state: FeatureState;
   computerReadiness: ReturnType<typeof useComputerReadiness>;
   gitStatus: DesktopGitCliStatus | null;
@@ -334,6 +505,21 @@ function FeatureDetailDialog({
       ) : null}
       {ready && feature.id === 'autoEffort' && !state.supported ? (
         <ExtensionNote>{t('Auto effort is not supported on Intel Macs.')}</ExtensionNote>
+      ) : null}
+      {ready && installed && feature.id === 'autoEffort' && state.supported ? (
+        <AutoEffortBaseSetting
+          value={autoEffortBase}
+          disabled={state.busy || Boolean(state.statusError)}
+          onChange={onAutoEffortBase}
+        />
+      ) : null}
+      {/* A remote judge needs no local install, so the choice is offered before one. */}
+      {ready && feature.id === 'autoEffort' ? (
+        <EffortJudgeSettings
+          autoEffort={autoEffortStatus}
+          disabled={state.busy || Boolean(state.statusError)}
+          onSave={onEffortJudge}
+        />
       ) : null}
       {ready && feature.id === 'git' && state.info.localGitAvailable === false
         ? (() => {
@@ -413,6 +599,11 @@ function FeatureDetailDialog({
         gitStatus={gitStatus}
         officeDependency={officeDependency}
         linux={computerReadiness.readiness?.linux}
+        renderRuntime={
+          feature.id === 'localProvider' && installed
+            ? (label) => <LocalRuntimeUpdate label={label} status={state.localProvider} actions={localActions} />
+            : undefined
+        }
       />
     </ExtensionDetailDialog>
   );
@@ -519,7 +710,9 @@ export function BuiltInFeaturesPanel({
   const localJobActive =
     Array.isArray(localProvider.installations) &&
     localProvider.installations.some((entry) => installationActive(record(entry)));
-  const localRuntimeInstall = localProviderInstallation(localProvider, 'runtime');
+  const runtimeJob = localProviderInstallation(localProvider, 'runtime');
+  // An update or pin migration runs on the runtime's own Info line, not as the feature installing.
+  const localRuntimeInstall = runtimeLineJob(runtimeJob) ? {} : runtimeJob;
   const pollLegacy =
     active &&
     ((!record(toolModulesSection).localProvider &&
@@ -844,6 +1037,10 @@ export function BuiltInFeaturesPanel({
       onInstallTidyEngine={installTidyEngine}
       computerReadiness={computerReadiness}
       media={media}
+      autoEffortBase={toolModules.autoEffortBase}
+      onAutoEffortBase={(level) => void run('setAutoEffortBase', [level])}
+      autoEffortStatus={autoEffort}
+      onEffortJudge={(args) => void run('setEffortJudge', args)}
       onInstall={() => install(open.id)}
       onToggle={(next) => toggle(open.id, next)}
       onClose={onDetailClose ?? (() => setOpenId(null))}

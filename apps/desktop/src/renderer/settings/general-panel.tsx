@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import {
   getUiLanguagePreference,
   resolveUiLanguage,
@@ -6,7 +6,15 @@ import {
   SUPPORTED_UI_LANGUAGES,
   t,
   type UiLanguagePreference,
+  uiFormatLocale,
 } from '../i18n';
+import {
+  DEFAULT_TERMINAL_SCROLLBACK,
+  getTerminalScrollback,
+  setTerminalScrollback,
+  subscribeTerminalScrollback,
+  TERMINAL_SCROLLBACK_CHOICES,
+} from '../terminal-scrollback-preference';
 import type { DesktopApi, DesktopEditorSettings } from '../../shared/contract';
 import { DEFAULT_DESKTOP_EDITOR_SETTINGS } from '../../shared/editor-settings';
 import { getLinkPreview, setLinkPreview, subscribeLinkPreview } from '../link-preview-preference';
@@ -31,6 +39,8 @@ import {
   type SidePanelMode,
   type SidePanelPosition,
 } from '../side-panel-preferences';
+import { setSessionTabMode, useSessionTabMode, type SessionTabMode } from '../session-tab-mode';
+import { useMobileRemoteSurface } from '../mobile-surface';
 import { followHostDisplay } from '../host-display-sync';
 import { ActionButton, AutoSaveRow, Group, ResourceRow, SelectRow, ToggleRow } from './capability-controls';
 import { label, rows, type PanelContext } from './capability-data';
@@ -253,7 +263,29 @@ function SidePanelChoices({ pending }: Pick<PanelContext, 'pending'>) {
         ]}
         onChange={(next) => setSidePanelPosition(next as SidePanelPosition)}
       />
+      <SessionTabModeChoice pending={pending} />
     </>
+  );
+}
+
+/** Renderer-only; applies to open panes at once and keeps every tab they hold. */
+function SessionTabModeChoice({ pending }: Pick<PanelContext, 'pending'>) {
+  const mode = useSessionTabMode();
+  const phone = useMobileRemoteSurface();
+  if (phone) return null;
+  return (
+    <SelectRow
+      title={t('Session tabs')}
+      description={t('Show every open session as a tab, or only the current session.')}
+      showDescription
+      value={mode}
+      disabled={Boolean(pending)}
+      options={[
+        { value: 'multiple', label: t('Multiple tabs') },
+        { value: 'single', label: t('Single tab') },
+      ]}
+      onChange={(next) => setSessionTabMode(next as SessionTabMode)}
+    />
   );
 }
 
@@ -295,6 +327,36 @@ export function DisplayPanel({ pending }: PanelContext) {
   );
 }
 
+/** Per-device; applies to open terminals at once. A failed save keeps the previous value. */
+export function TerminalScrollbackGroup({ pending }: Pick<PanelContext, 'pending'>) {
+  const lines = useSyncExternalStore(subscribeTerminalScrollback, getTerminalScrollback, getTerminalScrollback);
+  const [error, setError] = useState('');
+  const locale = uiFormatLocale();
+  return (
+    <Group title={t('Terminal')}>
+      <SelectRow
+        title={t('Scrollback')}
+        description={t('Lines of output each tab keeps to scroll back through')}
+        showDescription
+        value={String(lines)}
+        disabled={Boolean(pending)}
+        options={TERMINAL_SCROLLBACK_CHOICES.map((choice) => {
+          const text = t('{{count}} lines', { count: choice.toLocaleString(locale) });
+          return {
+            value: String(choice),
+            label: choice === DEFAULT_TERMINAL_SCROLLBACK ? `${text} ${t('(default)')}` : text,
+          };
+        })}
+        onChange={(next) => {
+          if (Number(next) === lines) return;
+          setError(setTerminalScrollback(Number(next)) ? '' : t('The setting could not be saved.'));
+        }}
+      />
+      {error && <p role="alert">{error}</p>}
+    </Group>
+  );
+}
+
 /** Opens the dialog that copies Codex / Claude Code / Cowork conversations into new sessions. */
 function ImportConversationsRow({ pending }: Pick<PanelContext, 'pending'>) {
   const [open, setOpen] = useState(false);
@@ -303,9 +365,7 @@ function ImportConversationsRow({ pending }: Pick<PanelContext, 'pending'>) {
       <div className="mixdog-settings__row">
         <div className="mixdog-settings__copy">
           <span className="mixdog-settings__row-title">{t('Import conversations from other apps')}</span>
-          <span className="mixdog-settings__row-desc">
-            {t('Continue Codex, Claude Code, or Cowork chats here.')}
-          </span>
+          <span className="mixdog-settings__row-desc">{t('Continue Codex, Claude Code, or Cowork chats here.')}</span>
         </div>
         <div className="settings-row-control">
           <ActionButton disabled={Boolean(pending)} onClick={() => setOpen(true)}>
@@ -367,139 +427,17 @@ export function GeneralPanel({ data, pending, run }: PanelContext) {
           <MarkdownDefaultViewChoice pending={pending} />
         </Group>
       )}
+      <TerminalScrollbackGroup pending={pending} />
       <SessionRetentionSettings pending={pending} />
     </>
   );
 }
 
-const EFFORT_JUDGE_DEFAULT_MODEL = 'jev-1.14.0';
-// The same rule as the desktop's and the core's `setEffortJudge` validation.
-const EFFORT_JUDGE_MODEL = /^[A-Za-z0-9._/:-]{1,200}$/;
-
-/** Auto reasoning judge: the built-in local one or a remote TypeSafe model. The remote form saves the model id and,
- *  when typed, the API key (kept in the OS secret store; an empty field keeps the saved one). */
-function EffortJudgeSettings({
-  autoEffort,
-  busy,
-  run,
-}: {
-  autoEffort: Record<string, unknown>;
-  busy: boolean;
-  run: PanelContext['run'];
-}) {
-  const info = record(autoEffort.info);
-  const remote = info.device === 'remote';
-  const remoteModel = remote ? String(info.model || '') : '';
-  const keySaved = remote && info.ready === true;
-  const lastError = remote ? String(autoEffort.lastError || '') : '';
-  const [choice, setChoice] = useState(remote ? 'jev' : 'local');
-  const [model, setModel] = useState(remoteModel || EFFORT_JUDGE_DEFAULT_MODEL);
-  const [apiKey, setApiKey] = useState('');
-  useEffect(() => setChoice(remote ? 'jev' : 'local'), [remote]);
-  useEffect(() => setModel(remoteModel || EFFORT_JUDGE_DEFAULT_MODEL), [remoteModel]);
-  const trimmedModel = model.trim();
-  const modelValid = EFFORT_JUDGE_MODEL.test(trimmedModel);
-  const save = () => {
-    if (busy || !modelValid) return;
-    const key = apiKey.trim();
-    setApiKey('');
-    void run('setEffortJudge', key ? [trimmedModel, key] : [trimmedModel]);
-  };
-  const onEnter = (event: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
-    event.preventDefault();
-    save();
-  };
-  return (
-    <>
-      <SelectRow
-        title={t('Auto reasoning judge')}
-        description={t(
-          'Who decides the reasoning effort for each request. The built-in judge runs on this PC; TypeSafe Jev is a remote model that receives the request text for every judgment.'
-        )}
-        showDescription
-        value={choice}
-        disabled={busy}
-        options={[
-          { value: 'local', label: t('Built-in (on this PC)') },
-          { value: 'jev', label: t('TypeSafe Jev (remote)') },
-        ]}
-        onChange={(next) => {
-          setChoice(next);
-          if (next === 'local' && remote) void run('setEffortJudge', ['local']);
-        }}
-      />
-      {choice === 'jev' && (
-        <div className="mixdog-settings__row">
-          <div className="mixdog-settings__copy">
-            <span className="mixdog-settings__row-title">{t('Remote judge')}</span>
-            <span className="mixdog-settings__row-desc">
-              {t('The API key stays in the OS secret store. Leave the key empty to keep the saved one.')}
-            </span>
-            {lastError && (
-              <span className="settings-error" role="alert">
-                {lastError}
-              </span>
-            )}
-            {!modelValid && (
-              <span className="settings-error" role="alert">
-                {t('A model id uses only letters, digits, and . _ / : - characters.')}
-              </span>
-            )}
-          </div>
-          <div className="settings-row-control">
-            <div className="settings-provider-secret">
-              <input
-                aria-label={t('Judge model')}
-                value={model}
-                spellCheck={false}
-                autoComplete="off"
-                disabled={busy}
-                aria-invalid={!modelValid || undefined}
-                onChange={(event) => setModel(event.currentTarget.value)}
-                onKeyDown={onEnter}
-              />
-              <input
-                type="password"
-                aria-label={t('TypeSafe API key')}
-                value={apiKey}
-                autoComplete="off"
-                placeholder={keySaved ? t('A key is saved') : t('TypeSafe API key')}
-                disabled={busy}
-                onChange={(event) => setApiKey(event.currentTarget.value)}
-                onKeyDown={onEnter}
-              />
-              <button type="button" disabled={busy || !modelValid} onClick={save}>
-                {t('Save')}
-              </button>
-              {keySaved && (
-                <button
-                  type="button"
-                  disabled={busy || !modelValid}
-                  onClick={() => {
-                    setApiKey('');
-                    void run('setEffortJudge', [trimmedModel, '']);
-                  }}
-                >
-                  {t('Forget key')}
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-    </>
-  );
-}
-
-/** Settings → Work style: how sessions work (tools, instruction files, Auto
- *  reasoning); worktrees have their own page (worktrees-panel.tsx). */
+/** Settings → Work style: how sessions work (tools, instruction files);
+ *  worktrees have their own page (worktrees-panel.tsx). */
 export function WorkPanel({ data, pending, run }: PanelContext) {
   const webSearchModule = record(record(data.toolModules).webSearch);
   const rawInstructionFiles = record(data.toolModules).instructionFiles;
-  const autoEffortBase = ['low', 'medium', 'high'].includes(String(record(data.toolModules).autoEffortBase))
-    ? String(record(data.toolModules).autoEffortBase)
-    : 'medium';
   const instructionFilesMode = ['all', 'agents', 'claude', 'off'].includes(String(rawInstructionFiles))
     ? String(rawInstructionFiles)
     : 'off';
@@ -528,21 +466,6 @@ export function WorkPanel({ data, pending, run }: PanelContext) {
         ]}
         onChange={(mode) => void run('setInstructionFiles', [mode])}
       />
-      <SelectRow
-        title={t('Auto reasoning base')}
-        description={t(
-          'The reasoning effort Auto works around: it goes lower for easy requests and higher for hard ones.'
-        )}
-        value={autoEffortBase}
-        disabled={busy}
-        options={[
-          { value: 'low', label: t('Low') },
-          { value: 'medium', label: t('Medium') },
-          { value: 'high', label: t('High') },
-        ]}
-        onChange={(level) => void run('setAutoEffortBase', [level])}
-      />
-      <EffortJudgeSettings autoEffort={record(record(data.toolModules).autoEffort)} busy={busy} run={run} />
     </Group>
   );
 }

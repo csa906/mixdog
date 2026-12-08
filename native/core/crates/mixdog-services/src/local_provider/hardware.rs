@@ -42,6 +42,11 @@ pub fn platform_key(os: &str, arch: &str) -> &'static str {
     }
 }
 
+/// The host a manifest runtime is built for: the inverse of [`platform_key`].
+pub fn host_of_platform_key(key: &str) -> Option<(&'static str, &'static str)> {
+    [("windows", "x86_64"), ("macos", "aarch64")].into_iter().find(|(os, arch)| platform_key(os, arch) == key)
+}
+
 /// Metal wires the `iogpu.wired_limit_mb` override when set, else two thirds of RAM, and
 /// reports that whole working set as free.
 pub fn apple_silicon_gpu(name: &str, total_bytes: i64, wired_limit_mb: i64) -> Gpu {
@@ -63,7 +68,7 @@ pub fn parse_nvidia_gpus(output: &str) -> Vec<Gpu> {
             }
             let index = index as i64;
             let uuid = parts[1];
-            let uuid_ok = uuid.len() > 4 && uuid[..4].eq_ignore_ascii_case("GPU-") && uuid[4..].chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+            let uuid_ok = uuid.len() > 4 && uuid.as_bytes()[..4].eq_ignore_ascii_case(b"GPU-") && uuid[4..].chars().all(|c| c.is_ascii_hexdigit() || c == '-');
             let memory = mixdog_js::string_to_number(parts[parts.len() - 2]) * MIB as f64;
             let free = mixdog_js::string_to_number(parts[parts.len() - 1]) * MIB as f64;
             // `Number.isSafeInteger`: a whole number within ±(2^53 - 1).

@@ -110,6 +110,21 @@ use crate::serialization::KeyedQueues;
 use crate::serialization::QueueKey;
 use crate::sharded::lock;
 
+struct Admitted {
+    request: JsonRpcRequest,
+    spec: &'static MethodSpec,
+    origin: Origin,
+    slot: crate::connection::Slot,
+    ticket: Option<Ticket>,
+    accepted: Option<(mixdog_rt::CancellationToken, mixdog_core_api::handle::RequestGuard)>,
+}
+
+struct DispatchMeta<'a> {
+    spec: &'static MethodSpec,
+    after: &'a AfterAnswer,
+    request_cancel: Option<mixdog_rt::CancellationToken>,
+}
+
 /// A request waiting in a call lane, or starting from it.
 struct Job {
     conn: Arc<Connection>,
@@ -118,6 +133,7 @@ struct Job {
     origin: Origin,
     /// The place of a visualize publication in its connection's arrival order, taken before the lanes saw it.
     ticket: Option<Ticket>,
+    accepted: Option<(mixdog_rt::CancellationToken, mixdog_core_api::handle::RequestGuard)>,
 }
 
 /// `callLane` (`call-lanes.mjs:35`) for the method a Node call became: an abort, an approval answer and an unsubscribe never
@@ -468,6 +484,7 @@ impl Shared {
             self.reject(conn, &id, &ErrorData::MethodNotFound { method: request.method });
             return Inbound::Continue;
         };
+        let _poll_label = mixdog_rt::poll_label(spec.method);
         if !spec.allows(origin) {
             let denied = CoreError::PermissionDenied { method: spec.method.into(), origin };
             self.reject_core(conn, &id, &denied);
@@ -487,7 +504,7 @@ impl Shared {
         // The handshake is a control-plane call (Node's `/client/register`): it never enters a lane.
         if request.method == INITIALIZE {
             let guard = self.request_guard(&request);
-            return self.admitted(conn, request, spec, origin, Slot::new(guard, || {}), None);
+            return self.admitted(conn, Admitted { request, spec, origin, slot: Slot::new(guard, || {}), ticket: None, accepted: None });
         }
         let (lane, owner) = (lane_of(spec), owner_of(conn, &request));
         // The place is taken here, on the reader's turn and before the lanes (they are fair across owners, and the owner is a raw
@@ -498,7 +515,9 @@ impl Shared {
             Some("browserDialogApprovalSessions") => Some(conn.browser_dialog_order.reserve()),
             _ => None,
         };
-        let dispatched = lock(&self.lanes).dispatch(&owner, lane, Job { conn: Arc::clone(conn), request, spec, origin, ticket });
+        let accepted =
+            self.core.domain_for(spec.method).and_then(|domain| domain.accept_request(Method(spec.method), request.params.as_ref(), conn.id, &conn.cancel));
+        let dispatched = lock(&self.lanes).dispatch(&owner, lane, Job { conn: Arc::clone(conn), request, spec, origin, ticket, accepted });
         if let Some((evicted, refusal)) = dispatched.displaced {
             self.refuse(&evicted.conn, &evicted.request.id, &refusal);
         }
@@ -523,9 +542,10 @@ impl Shared {
 
     /// A call a lane lets go: it holds its place in the lane until it ends, and the lane is told then.
     fn start(self: &Arc<Self>, lane: Lane, owner: String, job: Job) -> Inbound {
+        let _poll_label = mixdog_rt::poll_label(job.spec.method);
         let shared = Arc::clone(self);
         let slot = Slot::new(self.request_guard(&job.request), move || shared.ended(&owner, lane));
-        self.admitted(&job.conn, job.request, job.spec, job.origin, slot, job.ticket)
+        self.admitted(&job.conn, Admitted { request: job.request, spec: job.spec, origin: job.origin, slot, ticket: job.ticket, accepted: job.accepted })
     }
 
     fn ended(self: &Arc<Self>, owner: &str, lane: Lane) {
@@ -591,22 +611,15 @@ impl Shared {
     /// A request that holds its in-flight slot: its blob references are expanded (off the reader's turn, as a blob is read from
     /// disk), then it is checked, decoded and dispatched. A host publication with a `ticket` is handed on only
     /// when every earlier ticket of its connection has been given up, so a later one is never applied before an earlier one.
-    fn admitted(
-        self: &Arc<Self>,
-        conn: &Arc<Connection>,
-        mut request: JsonRpcRequest,
-        spec: &'static MethodSpec,
-        origin: Origin,
-        slot: crate::connection::Slot,
-        ticket: Option<Ticket>,
-    ) -> Inbound {
+    fn admitted(self: &Arc<Self>, conn: &Arc<Connection>, call: Admitted) -> Inbound {
+        let Admitted { mut request, spec, origin, slot, ticket, accepted } = call;
         if spec.method == INITIALIZE || !request.params.as_ref().is_some_and(has_blob_ref) {
             let Some(ticket) = ticket else {
-                return self.checked(conn, request, spec, origin, slot);
+                return self.checked(conn, request, spec, origin, slot, accepted);
             };
             let (shared, conn) = (Arc::clone(self), Arc::clone(conn));
             ticket.release(Box::new(move || {
-                let _ = shared.checked(&conn, request, spec, origin, slot);
+                let _ = shared.checked(&conn, request, spec, origin, slot, accepted);
             }));
             return Inbound::Continue;
         }
@@ -621,9 +634,10 @@ impl Shared {
             };
             let run: crate::arrival_order::Release = match expanded {
                 Ok(()) => Box::new(move || {
-                    let _ = shared.checked(&conn, request, spec, origin, slot);
+                    let _ = shared.checked(&conn, request, spec, origin, slot, accepted);
                 }),
                 Err(error) => Box::new(move || {
+                    drop(accepted);
                     drop(slot);
                     shared.reject_core(&conn, &request.id, &error);
                 }),
@@ -643,9 +657,12 @@ impl Shared {
         spec: &'static MethodSpec,
         origin: Origin,
         slot: crate::connection::Slot,
+        accepted: Option<(mixdog_rt::CancellationToken, mixdog_core_api::handle::RequestGuard)>,
     ) -> Inbound {
+        let _poll_label = mixdog_rt::poll_label(spec.method);
         let id = request.id.clone();
         if let Err(data) = frame_refusal(spec, &request) {
+            drop(accepted);
             drop(slot);
             self.reject(conn, &id, &data);
             return Inbound::Continue;
@@ -663,12 +680,14 @@ impl Shared {
         let typed = match ClientRequest::from_jsonrpc(request) {
             Ok(typed) => typed,
             Err(error) => {
+                drop(accepted);
                 drop(slot);
                 self.reject(conn, &id, &error.into_error_data());
                 return Inbound::Continue;
             }
         };
         if let ClientRequest::Initialize { params, .. } = typed {
+            drop(accepted);
             drop(slot);
             return self.initialize(conn, &id, origin, params);
         }
@@ -678,8 +697,13 @@ impl Shared {
         let after = AfterAnswer::default();
         // The one place a request's end is told to what it kept: with an answer in the outgoing queue, or without.
         let ended = |after: &AfterAnswer, queued: bool| if queued { after.answered() } else { after.release() };
-        match self.dispatch(conn, (&id, origin), typed, (params, lone_surrogates), spec, &after) {
+        let (request_cancel, accepted_guard) = match accepted {
+            Some((cancel, guard)) => (Some(cancel), Some(guard)),
+            None => (None, None),
+        };
+        match self.dispatch(conn, (&id, origin), typed, (params, lone_surrogates), DispatchMeta { spec, after: &after, request_cancel }) {
             Dispatch::Ready(outcome) => {
+                drop(accepted_guard);
                 drop(slot);
                 let queued = self.finish(conn, &id, cleaned(outcome));
                 ended(&after, queued);
@@ -687,8 +711,10 @@ impl Shared {
             Dispatch::Later(class, work) => {
                 let shared = Arc::clone(self);
                 let owner = Arc::clone(conn);
-                let run = async move {
+                let run = mixdog_rt::label_future(spec.method, async move {
+                    let _accepted = accepted_guard;
                     let outcome = cleaned(work.await);
+                    drop(_accepted);
                     drop(slot);
                     let queued = match outcome {
                         // Off the reader's turn an answer waits for the control reserve's room: several large ones asked for
@@ -697,7 +723,7 @@ impl Shared {
                         outcome => shared.finish(&owner, &id, outcome),
                     };
                     ended(&after, queued);
-                };
+                });
                 match scope {
                     Some(scope) => {
                         let (key, access) = QueueKey::resolve(scope, || conn.session().map(|session| session.client.name.clone()).unwrap_or_default());
@@ -760,6 +786,7 @@ impl Shared {
     // ---- initialize (P §4.4)
 
     fn initialize(&self, conn: &Arc<Connection>, id: &RequestId, origin: Origin, params: v1::InitializeParams) -> Inbound {
+        let _poll_label = mixdog_rt::poll_label(INITIALIZE);
         if conn.session().is_some() {
             self.reject(conn, id, &ErrorData::AlreadyInitialized);
             return Inbound::Continue;
@@ -860,8 +887,7 @@ impl Shared {
         (id, origin): (&RequestId, Origin),
         request: ClientRequest,
         (params, lone_surrogates): (Value, Vec<mixdog_app_protocol::rpc::LoneAt>),
-        spec: &'static MethodSpec,
-        after: &AfterAnswer,
+        meta: DispatchMeta<'_>,
     ) -> Dispatch {
         match request {
             ClientRequest::AppSubscribe { params: app, .. } => Dispatch::Ready(Ok(Reply::Subscribe(Subscribe {
@@ -934,6 +960,7 @@ impl Shared {
             ClientRequest::HostClaim { params, .. } => {
                 let shared = Arc::clone(self);
                 let conn = Arc::clone(conn);
+                let spec = meta.spec;
                 // A window is never the host: the method table refuses it already, and this is the second line.
                 let window = self.window(conn.id).is_some();
                 Dispatch::Later(
@@ -953,7 +980,7 @@ impl Shared {
             }
             _ => {
                 let op = request.op().map(|(_, op)| op.clone());
-                self.route(conn, origin, spec, (params, lone_surrogates), op, after)
+                self.route(conn, origin, (params, lone_surrogates), op, meta)
             }
         }
     }
@@ -962,12 +989,15 @@ impl Shared {
         &self,
         conn: &Connection,
         origin: Origin,
-        spec: &'static MethodSpec,
         (params, lone_surrogates): (Value, Vec<mixdog_app_protocol::rpc::LoneAt>),
         op: Option<OpId>,
-        after: &AfterAnswer,
+        meta: DispatchMeta<'_>,
     ) -> Dispatch {
+        let DispatchMeta { spec, after, request_cancel } = meta;
         let mut ctx = self.context(conn, origin);
+        if let Some(cancel) = request_cancel {
+            ctx.cancel = cancel;
+        }
         // Raw params may contain blob refs. Check the final target before it can reach an op gate.
         if let Some(window) = &ctx.window
             && let Err(denied) = window_gate(window, spec.method, Some(&params))
@@ -1214,10 +1244,7 @@ impl Shared {
         if spec.method == "initialized" {
             return Inbound::Continue;
         }
-        // A paired phone does not claim an agent terminal reveal: it is shown on a desktop window only.
-        if spec.method == "ui/terminalRun/claimed" && conn.session().is_some_and(|session| session.origin == Origin::Relay) {
-            return Inbound::Continue;
-        }
+        let _poll_label = mixdog_rt::poll_label(spec.method);
         // A notification holding a lone surrogate outside its free-text fields is dropped: it has no effect.
         if free_text::refused(free_text::Kind::Notification, spec.method, &notification.lone_surrogates).is_some() {
             return Inbound::Continue;

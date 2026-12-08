@@ -360,6 +360,7 @@ mod rotation_tests {
             probe_cwd: dir.path().to_path_buf(),
             definitions: dir.path().join("defs"),
             data_dir: dir.path().join("data"),
+            temp_dir: dir.path().join("tmp"),
             env: Arc::new(|_| None),
             mcp_bridge: None,
             registry: None,
