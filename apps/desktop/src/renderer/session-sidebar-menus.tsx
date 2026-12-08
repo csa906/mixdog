@@ -32,6 +32,13 @@ interface SessionMenuActions {
   sessionGroupKeys: ReadonlyMap<string, string>;
   projectGroups: readonly ProjectSessionGroup[];
   moveSession(sessionId: string, projectPath: string): void;
+  /** The multi-selection a row is part of (two or more sessions), else none. */
+  selectionOf(sessionId: string): readonly DesktopSessionSummary[];
+  clearSelection(): void;
+  /** Archive (or restore) and delete over several sessions at once; one such action runs at a time. */
+  archiveSessions(sessions: readonly DesktopSessionSummary[], archived: boolean): void;
+  deleteSessions(sessions: readonly DesktopSessionSummary[]): void;
+  bulkBusy: boolean;
 }
 
 interface ProjectMenuActions {
@@ -53,45 +60,45 @@ export const afterMenu = (action: () => void) => () => window.setTimeout(action,
  *  project": the session menu's move, also the session panel's Project row.
  *  Nothing when there is nowhere to move. */
 export function projectMoveItems({
-  sessionId,
   groups,
-  currentKey,
-  moveSession,
+  currentKeys,
+  move,
   onAddProject,
 }: {
-  sessionId: string;
   groups: readonly Pick<ProjectSessionGroup, 'key' | 'name' | 'path'>[];
-  /** The project the session is in ('' for none). */
-  currentKey: string;
-  moveSession(sessionId: string, projectPath: string): void;
+  /** The project each moved session is in ('' for none). */
+  currentKeys: ReadonlySet<string>;
+  /** Moves the session(s) into the project at `projectPath` ('' = out of every project). */
+  move(projectPath: string): void;
   onAddProject?(onAdded?: (projectPath: string) => void): void;
 }): ScmContextMenuItem[] {
   if (groups.length === 0 && !onAddProject) return [];
+  // The one project every moved session is already in is no destination.
   const destinations: ScmContextMenuItem[] = groups
-    .filter((group) => group.key !== currentKey)
+    .filter((group) => !(currentKeys.size === 1 && currentKeys.has(group.key)))
     .map((group, index) => ({
       id: `move-to-${group.key}`,
       label: group.name,
       icon: <MxIcon name="folder" size={14} />,
       separatorBefore: index === 0 && Boolean(onAddProject),
-      onSelect: () => moveSession(sessionId, group.path),
+      onSelect: () => move(group.path),
     }));
   if (onAddProject) {
     destinations.unshift({
       id: 'move-to-new-project',
       label: t('New project…'),
       icon: <Plus size={14} aria-hidden="true" />,
-      onSelect: () => onAddProject((path) => moveSession(sessionId, path)),
+      onSelect: () => onAddProject(move),
     });
   }
   const items: ScmContextMenuItem[] = [
     { id: 'move-to-project', label: t('Move to project'), separatorBefore: true, children: destinations },
   ];
-  if (currentKey) {
+  if ([...currentKeys].some(Boolean)) {
     items.push({
       id: 'remove-from-project',
       label: t('Remove from project'),
-      onSelect: () => moveSession(sessionId, ''),
+      onSelect: () => move(''),
     });
   }
   return items;
@@ -191,10 +198,9 @@ export function sessionMenuItems(
   if (actions.onMoveSessionToProject && !archived) {
     items.push(
       ...projectMoveItems({
-        sessionId: session.id,
         groups: projectGroups,
-        currentKey: actions.sessionGroupKeys.get(session.id) ?? '',
-        moveSession,
+        currentKeys: new Set([actions.sessionGroupKeys.get(session.id) ?? '']),
+        move: (projectPath) => moveSession(session.id, projectPath),
         onAddProject,
       })
     );
@@ -211,6 +217,85 @@ export function sessionMenuItems(
       actions.closeSessionEditor();
       actions.requestDelete(session.id);
     }),
+  });
+  return items;
+}
+
+/** The menu of a multi-selection. Each action takes the selected sessions it
+ *  applies to: archived ones restore; the others star, archive and move. */
+export function sessionSelectionMenuItems(
+  sessions: readonly DesktopSessionSummary[],
+  actions: SessionMenuActions
+): ScmContextMenuItem[] {
+  const { onFavoriteSession, onAddProject, projectGroups, sessionGroupKeys, moveSession, bulkBusy } = actions;
+  const live = sessions.filter((session) => session.archived !== true);
+  const archived = sessions.filter((session) => session.archived === true);
+  // An action ends the selection: its rows change group or go away.
+  const acting =
+    <Args extends unknown[]>(action: (...args: Args) => void) =>
+    (...args: Args) => {
+      actions.clearSelection();
+      action(...args);
+    };
+  const items: ScmContextMenuItem[] = [];
+  if (live.length > 0) {
+    const favorite = live.some((session) => !session.favorite);
+    items.push(
+      {
+        id: 'favorite',
+        label: favorite ? t('Add to favorites') : t('Remove from favorites'),
+        onSelect: acting(() => {
+          for (const session of live) void onFavoriteSession(session.id, favorite).catch(() => {});
+        }),
+      },
+      {
+        id: 'archive',
+        label: t('Archive'),
+        disabled: bulkBusy,
+        onSelect: acting(() => actions.archiveSessions(live, true)),
+      }
+    );
+  }
+  if (archived.length > 0) {
+    items.push({
+      id: 'restore',
+      label: t('Restore'),
+      disabled: bulkBusy,
+      onSelect: acting(() => actions.archiveSessions(archived, false)),
+    });
+  }
+  if (actions.onMoveSessionToProject && live.length > 0) {
+    const keyOf = (session: DesktopSessionSummary) => sessionGroupKeys.get(session.id) ?? '';
+    const pathOf = (session: DesktopSessionSummary) =>
+      projectGroups.find((group) => group.key === keyOf(session))?.path ?? '';
+    items.push(
+      ...projectMoveItems({
+        groups: projectGroups,
+        currentKeys: new Set(live.map(keyOf)),
+        // A session already there stays put.
+        move: acting((projectPath: string) => {
+          for (const session of live) if (pathOf(session) !== projectPath) moveSession(session.id, projectPath);
+        }),
+        onAddProject,
+      })
+    );
+  }
+  // Like "Delete all archived sessions": the submenu is the confirmation (busy
+  // sessions ask in a dialog on top of it).
+  items.push({
+    id: 'delete',
+    label: t('Delete'),
+    danger: true,
+    separatorBefore: true,
+    disabled: bulkBusy,
+    children: [
+      {
+        id: 'confirm-delete',
+        label: t('Confirm delete'),
+        danger: true,
+        onSelect: acting(() => actions.deleteSessions(sessions)),
+      },
+    ],
   });
   return items;
 }
@@ -277,6 +362,14 @@ export function useSidebarMenus(actions: SessionMenuActions & ProjectMenuActions
   const openSessionMenu = useStableEvent(
     (session: DesktopSessionSummary, point: MenuPoint, rowKey: string, shownTitle: string) => {
       setMenuOriginId(session.id);
+      const selected = actions.selectionOf(session.id);
+      if (selected.length > 1) {
+        const label = t('{{count}} selected', { count: selected.length });
+        setContextMenu({ label, heading: label, ...point, items: sessionSelectionMenuItems(selected, actions) });
+        return;
+      }
+      // A menu outside the selection is that row's own: the selection ends.
+      actions.clearSelection();
       setContextMenu({
         label: sessionLabel(session),
         ...point,

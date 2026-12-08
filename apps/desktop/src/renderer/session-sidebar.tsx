@@ -23,6 +23,7 @@ import {
   useSidebarHiddenSections,
 } from './session-sidebar-state';
 import { useSidebarMenus } from './session-sidebar-menus';
+import { useSessionMultiSelect } from './session-sidebar-selection';
 import {
   createRowReorderCache,
   renderSessionRow,
@@ -383,9 +384,9 @@ function useBulkArchiveActions(
   onDeleteSession: (sessionId: string) => Promise<void>,
   guardBusy: BusyGuard
 ) {
-  const [bulkAction, setBulkAction] = useState<'' | 'archive-recent' | 'restore' | 'delete'>('');
+  const [bulkAction, setBulkAction] = useState<'' | 'archive' | 'restore' | 'delete'>('');
   const updateSessionArchives = useCallback(
-    async (action: 'archive-recent' | 'restore', targets: readonly DesktopSessionSummary[], archived: boolean) => {
+    async (action: 'archive' | 'restore', targets: readonly DesktopSessionSummary[], archived: boolean) => {
       if (bulkAction || targets.length === 0) return;
       const run = async () => {
         setBulkAction(action);
@@ -413,29 +414,33 @@ function useBulkArchiveActions(
     },
     [bulkAction, guardBusy, onArchiveSession, restoreSession]
   );
-  const deleteAllArchived = useCallback(async () => {
-    if (bulkAction || archivedRows.length === 0) return;
-    const run = async () => {
-      setBulkAction('delete');
-      try {
-        for (const session of archivedRows) {
-          try {
-            await onDeleteSession(session.id);
-          } catch {
-            // Failed rows stay archived; continue deleting the remaining rows.
+  const deleteSessions = useCallback(
+    async (targets: readonly DesktopSessionSummary[]) => {
+      if (bulkAction || targets.length === 0) return;
+      const run = async () => {
+        setBulkAction('delete');
+        try {
+          for (const session of targets) {
+            try {
+              await onDeleteSession(session.id);
+            } catch {
+              // Failed rows stay listed; continue deleting the remaining rows.
+            }
           }
+        } finally {
+          setBulkAction('');
         }
-      } finally {
-        setBulkAction('');
-      }
-    };
-    guardBusy(
-      'delete',
-      archivedRows.map((session) => session.id),
-      () => void run()
-    );
-  }, [bulkAction, archivedRows, guardBusy, onDeleteSession]);
-  return { bulkAction, updateSessionArchives, deleteAllArchived };
+      };
+      guardBusy(
+        'delete',
+        targets.map((session) => session.id),
+        () => void run()
+      );
+    },
+    [bulkAction, guardBusy, onDeleteSession]
+  );
+  const deleteAllArchived = useCallback(() => deleteSessions(archivedRows), [deleteSessions, archivedRows]);
+  return { bulkAction, updateSessionArchives, deleteSessions, deleteAllArchived };
 }
 
 /** Registered projects as sidebar folders over the session rows: grouping and
@@ -973,6 +978,11 @@ export const SessionSidebar = React.memo(function SessionSidebar({
   );
   const [archivedRowLimit, setArchivedRowLimit] = useState(RECENT_SESSION_INITIAL_ROWS);
   const bulk = useBulkArchiveActions(archivedRows, onArchiveSession, archiveSession, onDeleteSession, guardBusy);
+  const multiSelect = useSessionMultiSelect();
+  const openRow = useStableEvent((sessionId: string) => {
+    multiSelect.restart(sessionId);
+    onResumeSession(sessionId);
+  });
   useEffect(() => {
     if (selection.kind !== 'session') return;
     const selectedIndex = recentRows.findIndex((session) => session.id === selection.id);
@@ -1055,6 +1065,12 @@ export const SessionSidebar = React.memo(function SessionSidebar({
     sessionGroupKeys,
     projectGroups,
     moveSession,
+    selectionOf: (sessionId) => statusRows(multiSelect.selectionOf(sessionId)),
+    clearSelection: multiSelect.clear,
+    archiveSessions: (targets, archived) =>
+      void bulk.updateSessionArchives(archived ? 'archive' : 'restore', targets, archived),
+    deleteSessions: (targets) => void bulk.deleteSessions(targets),
+    bulkBusy: Boolean(bulk.bulkAction),
     projectOpen: folders.projectOpen,
     onNewProjectTask,
     onNewTask,
@@ -1091,12 +1107,14 @@ export const SessionSidebar = React.memo(function SessionSidebar({
   const rowContext: SessionRowContext = {
     rowReorders,
     selection,
+    multiSelectedIds: multiSelect.selectedIds,
+    onSelectRow: multiSelect.select,
     workingSessionIds,
     attentionOf,
     editor,
     sessionReorder,
     requestPrefetch,
-    onResumeSession,
+    onResumeSession: openRow,
     onDeleteSession,
     requestDelete,
     onArchiveSession: archiveSession,
@@ -1122,7 +1140,10 @@ export const SessionSidebar = React.memo(function SessionSidebar({
       ),
     [selectedId, editor.editingSessionId, editor.confirmingSessionId, editor.deletingSessionId, menuOriginId]
   );
+  const rowOrder: string[] = [];
+  multiSelect.rowOrder.current = rowOrder;
   const sectionContext: SidebarSectionContext = {
+    rowOrder,
     agentContacts: agents.contacts,
     agentRooms: agents.rooms,
     onOpenRoom: agents.openRoom,
@@ -1205,6 +1226,13 @@ export const SessionSidebar = React.memo(function SessionSidebar({
           panelActive,
           scrollerRef: recentScrollerRef,
           onScroll: handleRecentScroll,
+          // Escape on the list ends a multi-selection.
+          onKeyDown: (event) => {
+            if (event.key !== 'Escape' || multiSelect.selectedIds.size === 0) return;
+            event.preventDefault();
+            event.stopPropagation();
+            multiSelect.clear();
+          },
           sectionIds: sectionOrder.orderedIds,
           hiddenSections,
           sectionContext,

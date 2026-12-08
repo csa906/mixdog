@@ -779,12 +779,20 @@
   --session-row-action-surface: transparent;
   background: var(--session-row-selected-fill);
 }
+/* A row picked with Ctrl/Shift+click carries the accent's tint, apart from the
+   open session's neutral fill. */
+:root .session-sidebar .session-sidebar-sessions .session-row.multi-selected,
+:root .session-sidebar .session-sidebar-sessions .session-row.multi-selected:hover {
+  --session-row-action-surface: transparent;
+  background: color-mix(in srgb, var(--mx-accent-bg) 26%, transparent);
+}
 .session-sidebar .session-row-copy b {
   color: color-mix(in srgb, var(--mx-text) 72%, transparent);
 }
 .session-sidebar
   .session-row:is(
     .selected,
+    .multi-selected,
     :hover,
     :has(:focus-visible),
     :has(.session-row-attention, .session-row-unread-dot, .session-row-spinner)

@@ -23,6 +23,7 @@ import { useSessionOpenIntent } from './session-open-intent';
 import { NotificationMuteMark } from './notification-controls';
 import { beginPaneDrag, finishPaneDrag, type PaneDragSession } from './pane-drag-session';
 import { elementMenuPoint, isContextMenuKey, pointerMenuPoint } from './ScmContextMenu';
+import { rowSelectMode, type RowSelectMode } from './session-sidebar-selection';
 import type { usePersistedListOrder } from './use-persisted-list-order';
 
 export function sessionLabel(session: DesktopSessionSummary) {
@@ -60,6 +61,8 @@ export const SessionSidebarRow = React.memo(function SessionSidebarRow({
   session,
   reorder,
   active,
+  multiSelected,
+  onSelectRow,
   working,
   attention,
   rowKey,
@@ -90,6 +93,9 @@ export const SessionSidebarRow = React.memo(function SessionSidebarRow({
   session: DesktopSessionSummary;
   reorder?: Partial<SessionRowReorder>;
   active: boolean;
+  /** Picked with Ctrl/Shift+click; `onSelectRow` takes those clicks instead of opening the session. */
+  multiSelected?: boolean;
+  onSelectRow?(sessionId: string, mode: RowSelectMode): void;
   working?: boolean;
   /** The strongest status (needs you > failed > running > unread). */
   attention: SessionAttention | '';
@@ -131,6 +137,8 @@ export const SessionSidebarRow = React.memo(function SessionSidebarRow({
       session={session}
       reorder={reorder}
       active={active}
+      multiSelected={multiSelected === true}
+      onSelectRow={onSelectRow}
       working={working}
       attention={attention}
       editing={editingRowKey === rowKey}
@@ -336,6 +344,8 @@ const SessionRow = React.memo(function SessionRow({
   session,
   reorder,
   active,
+  multiSelected,
+  onSelectRow,
   working,
   attention,
   editing,
@@ -363,6 +373,8 @@ const SessionRow = React.memo(function SessionRow({
   session: DesktopSessionSummary;
   reorder?: Partial<SessionRowReorder>;
   active: boolean;
+  multiSelected: boolean;
+  onSelectRow?(sessionId: string, mode: RowSelectMode): void;
   working?: boolean;
   attention: SessionAttention | '';
   forkKind?: 'root' | 'child';
@@ -411,19 +423,24 @@ const SessionRow = React.memo(function SessionRow({
   // commit. The sidebar dedupes per session and the read joins the open's.
   const openIntent = useSessionOpenIntent(session.id, onPrefetchSession);
   const { handlers: openHandlers, finalize: finalizeOpen } = openIntent;
-  const activateFromClick = useCallback(() => {
-    try {
-      if (suppressClick.current) {
-        suppressClick.current = false;
-        return;
+  const activateFromClick = useCallback(
+    (event: React.MouseEvent) => {
+      try {
+        if (suppressClick.current) {
+          suppressClick.current = false;
+          return;
+        }
+        if (editing || confirmingDelete || deleting) return;
+        const selectMode = rowSelectMode(event);
+        if (selectMode && onSelectRow) onSelectRow(session.id, selectMode);
+        else resume();
+      } finally {
+        // Opening confirmed the intent synchronously if it navigated.
+        finalizeOpen();
       }
-      if (editing || confirmingDelete || deleting) return;
-      resume();
-    } finally {
-      // Opening confirmed the intent synchronously if it navigated.
-      finalizeOpen();
-    }
-  }, [confirmingDelete, deleting, editing, resume, finalizeOpen]);
+    },
+    [confirmingDelete, deleting, editing, resume, finalizeOpen, onSelectRow, session.id]
+  );
   useComposerRenameShortcut(!editing && !confirmingDelete && !deleting, session, titleInput, onStartRename);
   const clearNativeDrag = useCallback(() => {
     const drag = nativeDrag.current;
@@ -450,7 +467,7 @@ const SessionRow = React.memo(function SessionRow({
     // biome-ignore lint/a11y/noStaticElementInteractions: draggable row container; its keyboard-operable controls are the nested buttons
     // biome-ignore lint/a11y/useKeyWithClickEvents: the row click is a pointer shortcut; the title button inside is the keyboard path
     <div
-      className={`session-row ${active ? 'selected' : ''} ${working ? 'working' : ''} ${editing ? 'editing' : ''} ${confirmingDelete ? 'confirming-delete' : ''}`}
+      className={`session-row ${active ? 'selected' : ''} ${multiSelected ? 'multi-selected' : ''} ${working ? 'working' : ''} ${editing ? 'editing' : ''} ${confirmingDelete ? 'confirming-delete' : ''}`}
       data-session-id={session.id}
       data-dragging={dragging ? 'true' : undefined}
       data-reordering={reorder?.['data-reordering']}

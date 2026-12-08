@@ -13,6 +13,7 @@ import { groupForkRows, type ForkRowRole } from './session-fork-groups';
 import { isOpen } from './sidebar-open-state';
 import { listOrderId, type SessionOrderPrefs } from './session-order';
 import { SessionSidebarRow, type SessionRowReorder } from './session-sidebar-rows';
+import type { RowSelectMode } from './session-sidebar-selection';
 import { RECENT_SESSION_INITIAL_ROWS } from './session-sidebar-scroll';
 import type { AgentContact } from './agent-contacts-model';
 import type { SidebarRoomRow } from './session-sidebar-agents';
@@ -52,6 +53,9 @@ interface SessionRowEditor {
 
 export interface SessionRowContext {
   selection: NavigationSelection;
+  /** The rows picked with Ctrl/Shift+click, and the click that picks one (session-sidebar-selection.ts). */
+  multiSelectedIds?: ReadonlySet<string>;
+  onSelectRow?(sessionId: string, mode: RowSelectMode): void;
   workingSessionIds?: ReadonlySet<string>;
   /** The strongest status of one session (needs you > failed > running > unread). */
   attentionOf(sessionId: string): SessionAttention | '';
@@ -183,6 +187,8 @@ export function renderSessionRow(
       session={session}
       reorder={stableRowReorder(ctx.rowReorders, rowKey, reorderFor())}
       active={selection.kind === 'session' && selection.id === session.id}
+      multiSelected={ctx.multiSelectedIds?.has(session.id) === true}
+      onSelectRow={ctx.onSelectRow}
       working={ctx.workingSessionIds?.has(session.id) === true}
       attention={ctx.attentionOf(session.id)}
       rowKey={rowKey}
@@ -270,6 +276,7 @@ function renderSessionItems(
   listKey?: string,
   unrevealed?: UnrevealedRows
 ) {
+  for (const item of items) ctx.rowOrder.push(item.sessionId);
   return (
     <VirtualSessionRows
       items={items}
@@ -347,6 +354,7 @@ export function sessionsSurface({
   panelActive,
   scrollerRef,
   onScroll,
+  onKeyDown,
   sectionIds,
   hiddenSections,
   sectionContext,
@@ -355,6 +363,7 @@ export function sessionsSurface({
   hiddenSections?: ReadonlySet<string>;
   scrollerRef: React.RefObject<HTMLDivElement | null>;
   onScroll(): void;
+  onKeyDown(event: React.KeyboardEvent<HTMLDivElement>): void;
   sectionIds: readonly string[];
   sectionContext: SidebarSectionContext;
 }) {
@@ -372,6 +381,7 @@ export function sessionsSurface({
         className="session-sidebar-scroll"
         ref={scrollerRef}
         onScroll={onScroll}
+        onKeyDown={onKeyDown}
         onDragOver={sectionContext.gapDrop.onDragOver}
         onDragLeave={sectionContext.gapDrop.onDragLeave}
         onDrop={sectionContext.gapDrop.onDrop}
@@ -483,7 +493,7 @@ export interface SidebarSectionContext {
   setArchivedRowLimit(limit: number): void;
   bulkAction: string;
   updateSessionArchives(
-    action: 'archive-recent' | 'restore',
+    action: 'archive' | 'restore',
     targets: readonly DesktopSessionSummary[],
     archived: boolean
   ): Promise<void>;
@@ -492,6 +502,8 @@ export interface SidebarSectionContext {
   scrollerRef: React.RefObject<HTMLDivElement | null>;
   /** Sessions whose rows stay mounted however far they scroll away. */
   pinnedSessionIds: ReadonlySet<string>;
+  /** Every listed session top to bottom: each list appends its rows as it renders. */
+  rowOrder: string[];
   openProjectMenu: ProjectsSectionProps['onFolderMenu'];
   projectRenameEditor: ProjectsSectionProps['rename'];
   renderOrderedRow(session: DesktopSessionSummary, listKey?: string, fork?: ForkRowRole): React.ReactNode;
@@ -603,7 +615,7 @@ function renderSidebarSection(section: string, ctx: SidebarSectionContext): Reac
         ),
         archiveAllDisabled: Boolean(bulkAction) || rows.length === 0,
         onArchiveAll: () => {
-          void ctx.updateSessionArchives('archive-recent', rows, true);
+          void ctx.updateSessionArchives('archive', rows, true);
         },
         headerProps,
         sessionDrop: ctx.recentDrop,
