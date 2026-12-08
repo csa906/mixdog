@@ -611,6 +611,18 @@ impl mixdog_acp::pool::AccountPool for AntigravityPool {
         signed_in
     }
 
+    async fn rule(&self, pool: &str) -> mixdog_acp::pool::PoolRule {
+        use mixdog_acp::pool::Switching;
+        use mixdog_ai::accounts::Policy;
+        let Ok(roster) = self.accounts.pool(pool).await else { return mixdog_acp::pool::PoolRule::default() };
+        let switching = match roster.policy() {
+            Policy::Manual => Switching::Manual,
+            Policy::Limit => Switching::Limit,
+            Policy::Headroom => Switching::Headroom,
+        };
+        mixdog_acp::pool::PoolRule { switching, selected: roster.selected_id }
+    }
+
     async fn token(&self, pool: &str, id: &str) -> Result<mixdog_acp::pool::PoolToken, String> {
         if pool != Self::POOL {
             return Err(format!("{pool} is not a pool of Antigravity sign-ins"));

@@ -102,6 +102,7 @@ const MAX_ROWS = 24;
 const MAX_ROW_KEYS = 32;
 const MAX_WINDOWS = 12;
 const MAX_WINDOW_KEYS = 16;
+const MAX_ROW_ACCOUNTS = 16;
 const MAX_RESET_CREDITS = 24;
 const MAX_CREDIT_KEYS = 12;
 const MAX_STRING_LENGTH = 512;
@@ -217,6 +218,15 @@ function sanitizeRow(value: unknown): UsageRecord | null {
   // stay as scalars, quota windows and reset credits keep their own scalars.
   if (Array.isArray(source.windows)) {
     row.windows = scalarRecordList(source.windows, MAX_WINDOWS, MAX_WINDOW_KEYS);
+  }
+  // An agent started from an account pool lists each account with its own windows.
+  if (Array.isArray(source.accounts)) {
+    row.accounts = source.accounts.slice(0, MAX_ROW_ACCOUNTS).flatMap((entry): UsageRecord[] => {
+      const account = scalarRecord(entry, MAX_WINDOW_KEYS);
+      if (!account) return [];
+      account.windows = scalarRecordList((entry as UsageRecord).windows, MAX_WINDOWS, MAX_WINDOW_KEYS);
+      return [account];
+    });
   }
   const resetCredits = sanitizeResetCredits(source.resetCredits);
   if (resetCredits) row.resetCredits = resetCredits;

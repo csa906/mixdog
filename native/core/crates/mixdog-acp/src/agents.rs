@@ -318,7 +318,7 @@ impl Agents {
         let stopped = async {
             let check = check?;
             let on = if check.model == DEFAULT_MODEL { check.current? } else { check.model };
-            let report = self.usage_for(preset, check.stop, thread).await?.ok()?;
+            let report = self.usage_for(preset, check.stop, thread, None).await?.ok()?;
             exhausted_until(&report, on, check.now_ms).map(|(reset_at, scope)| (check.model, reset_at, scope))
         }
         .await;
@@ -462,6 +462,8 @@ pub struct Agents {
     pub(crate) pooled_threads: Mutex<HashMap<ThreadId, String>>,
     /// The pool accounts that spent their quota, by (preset id, account id): passed over until then, epoch milliseconds.
     pub(crate) spent_accounts: Mutex<HashMap<(String, String), i64>>,
+    /// The percent of quota last read as left of each pool account, by (preset id, account id).
+    pub(crate) quota_left: Mutex<HashMap<(String, String), f64>>,
     cancel_close_grace_ms: AtomicU64,
 }
 
@@ -568,6 +570,7 @@ impl Agents {
             account_pool: OnceLock::new(),
             pooled_threads: Mutex::default(),
             spent_accounts: Mutex::default(),
+            quota_left: Mutex::default(),
             cancel_close_grace_ms: AtomicU64::new(CANCEL_CLOSE_GRACE.as_millis() as u64),
         })
     }

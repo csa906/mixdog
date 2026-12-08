@@ -13,6 +13,7 @@ use mixdog_acp::agents::AccountEvent;
 use mixdog_acp::agents::AccountTold;
 use mixdog_acp::agents::Agents;
 use mixdog_acp::agents::report_windows;
+use mixdog_acp::pool::PoolAccount;
 use mixdog_acp::preset::AgentPreset;
 use mixdog_acp::preset::UsageReport;
 use mixdog_ai::service::oauth_usage::QuotaHistory;
@@ -51,8 +52,15 @@ pub trait AgentQuotas: Send + Sync {
     fn reports(&self, preset: &AgentPreset) -> bool;
     /// An agent that reads this quota runs a session now: only then does the quota move by what Mixdog does.
     fn in_use(&self, preset: &AgentPreset) -> bool;
-    /// The CLI's report (its `command.data`); `None` while it cannot be asked.
-    async fn read(&self, preset: &AgentPreset) -> Option<Result<Value, String>>;
+    /// The accounts the agent's CLI is started under, in its pool's order; none for a CLI that holds one sign-in of
+    /// its own.
+    async fn accounts(&self, preset: &AgentPreset) -> Vec<PoolAccount>;
+    /// The CLI's report (its `command.data`) of pool account `account`, of the CLI's own sign-in for none; `None`
+    /// while it cannot be asked.
+    async fn read(&self, preset: &AgentPreset, account: Option<&str>) -> Option<Result<Value, String>>;
+    /// Pool account `account` was read with `left` percent of its fullest window left: what the agent's sessions
+    /// choose their account by where its pool's roster has them take the one with the most left.
+    fn note_left(&self, _preset: &AgentPreset, _account: &str, _left: f64) {}
     /// `told` is called with an agent's preset id when the account its CLI is signed in with may no longer be the
     /// one its quota was read of (a sign-in, a sign-out, the feature turned off), and when its CLI becomes askable.
     fn on_account_change(&self, told: Arc<AccountTold>);
@@ -72,8 +80,19 @@ impl AgentQuotas for Arc<Agents> {
         self.usage_in_use(preset)
     }
 
-    async fn read(&self, preset: &AgentPreset) -> Option<Result<Value, String>> {
-        self.usage(preset).await
+    async fn accounts(&self, preset: &AgentPreset) -> Vec<PoolAccount> {
+        self.pool_accounts(preset).await
+    }
+
+    async fn read(&self, preset: &AgentPreset, account: Option<&str>) -> Option<Result<Value, String>> {
+        match account {
+            Some(account) => self.usage_under(preset, account).await,
+            None => self.usage(preset).await,
+        }
+    }
+
+    fn note_left(&self, preset: &AgentPreset, account: &str, left: f64) {
+        self.note_quota_left(preset, account, left);
     }
 
     fn on_account_change(&self, told: Arc<AccountTold>) {
@@ -102,14 +121,59 @@ pub struct AgentUsage {
 /// What is known of one agent's quota.
 #[derive(Default)]
 struct Known {
+    /// What was read of each account the agent's CLI is started under, in the pool's order: the one `default`
+    /// account of a CLI that holds a sign-in of its own. An account nothing was learned of is not among them.
+    accounts: Vec<Reading>,
+    /// The accounts are a pool's: the entry lists each of them.
+    pooled: bool,
+    /// A read of the CLI's reports runs; no other is started meanwhile.
+    asking: bool,
+    /// Counts the account changes: a read begun under an earlier count is of an account that was left.
+    epoch: u64,
+}
+
+/// What is known of one account's quota.
+#[derive(Clone)]
+struct Reading {
+    /// The pool's id of the account.
+    account: String,
+    /// Its address; empty for a CLI's own sign-in.
+    label: String,
     /// The windows last read, with when they were read.
     reading: Option<(i64, Vec<Value>)>,
     /// Why the last read failed, until one succeeds.
     failure: Option<String>,
-    /// A read of the CLI's report runs; no other is started meanwhile.
-    asking: bool,
-    /// Counts the account changes: a read begun under an earlier count is of an account that was left.
-    epoch: u64,
+}
+
+impl Reading {
+    fn windows(&self) -> &[Value] {
+        self.reading.as_ref().map_or(&[], |(_, windows)| windows.as_slice())
+    }
+
+    /// The account as an entry lists it.
+    fn listed(&self) -> Value {
+        let mut listed = json!({
+            "id": self.account,
+            "label": self.label,
+            "updatedAt": self.reading.as_ref().map(|(at, _)| *at),
+            "windows": self.windows(),
+        });
+        if let (true, Some(why)) = (self.windows().is_empty(), &self.failure) {
+            listed["detail"] = why.as_str().into();
+        }
+        listed
+    }
+}
+
+/// The account an entry's own windows are of: the first with room left in every window, else the first with a
+/// reading, else the first.
+fn shown(accounts: &[Reading]) -> Option<&Reading> {
+    let spent = |window: &Value| window.get("usedPct").and_then(Value::as_f64).is_some_and(|used| used >= 100.0);
+    accounts
+        .iter()
+        .find(|account| !account.windows().is_empty() && !account.windows().iter().any(spent))
+        .or_else(|| accounts.iter().find(|account| !account.windows().is_empty()))
+        .or_else(|| accounts.first())
 }
 
 /// Whether a dashboard asks an agent's CLI for its report.
@@ -223,7 +287,7 @@ impl AgentUsage {
                 let known = known.entry(id.to_owned()).or_default();
                 known.epoch += 1;
                 known.asking = false;
-                known.reading.take().is_some() | known.failure.take().is_some()
+                !std::mem::take(&mut known.accounts).is_empty()
             };
             if withdrawn {
                 self.publish();
@@ -253,15 +317,14 @@ impl AgentUsage {
         self.ask(preset, epoch);
     }
 
-    /// A reading enters the quota history the usage window draws, as a provider account's does. The CLI holds one
-    /// sign-in, so its windows are the agent's `default` account's.
-    async fn record(&self, preset: &AgentPreset, (at, windows): &(i64, Vec<Value>)) {
+    /// A reading of `account` enters the quota history the usage window draws, as a provider account's does.
+    async fn record(&self, preset: &AgentPreset, account: &str, (at, windows): &(i64, Vec<Value>)) {
         let samples: Vec<QuotaSample> = windows
             .iter()
             .filter_map(|window| {
                 Some(QuotaSample {
                     provider: preset.provider.clone(),
-                    account: "default".to_owned(),
+                    account: account.to_owned(),
                     label: window.get("label")?.as_str()?.chars().take(40).collect(),
                     ts: *at,
                     used_pct: window.get("usedPct")?.as_f64()?,
@@ -327,7 +390,7 @@ impl AgentUsage {
         }
         let reports = self.quotas.reports(preset);
         let in_use = ask == Ask::InUse && self.quotas.in_use(preset);
-        let (start, epoch, read, failure) = {
+        let (start, epoch, accounts, pooled) = {
             let mut known = self.known();
             let known = known.entry(preset.id.clone()).or_default();
             // What is held belongs to the account until an event says it left (`account_changed`): a CLI that cannot
@@ -335,57 +398,94 @@ impl AgentUsage {
             let wanted = reports
                 && match ask {
                     Ask::Nobody => false,
-                    Ask::Once => known.reading.is_none() && known.failure.is_none(),
-                    Ask::InUse => in_use || (known.reading.is_none() && known.failure.is_none()),
+                    Ask::Once => known.accounts.is_empty(),
+                    Ask::InUse => in_use || known.accounts.is_empty(),
                     Ask::Again => true,
                 };
             let start = wanted && !known.asking;
             known.asking |= start;
-            (start, known.epoch, known.reading.clone(), known.failure.clone())
+            (start, known.epoch, known.accounts.clone(), known.pooled)
         };
         if start {
             self.ask(preset, epoch);
         }
-        if read.is_none() && failure.is_none() {
-            return None;
-        }
-        let (read_at, windows) = read.map_or((None, Vec::new()), |(at, windows)| (Some(at), windows));
+        let account = shown(&accounts)?;
+        let windows = account.windows().to_vec();
         let shown_by = preset.same_quota_as.as_deref().filter(|provider| {
             let theirs =
                 rows.iter().find(|row| row.get("id").and_then(Value::as_str) == Some(provider)).and_then(|row| row.get("windows")).and_then(Value::as_array);
             theirs.is_some_and(|theirs| same_account(&windows, theirs))
         });
-        let mut row = entry(preset, windows, read_at, failure.as_deref());
-        if let (Some(provider), Some(row)) = (shown_by, row.as_object_mut()) {
-            row.insert("sameQuotaAs".to_owned(), provider.into());
+        let mut row = entry(preset, windows, account.reading.as_ref().map(|(at, _)| *at), account.failure.as_deref());
+        if let Some(row) = row.as_object_mut() {
+            if let Some(provider) = shown_by {
+                row.insert("sameQuotaAs".to_owned(), provider.into());
+            }
+            if pooled {
+                row.insert("accounts".to_owned(), accounts.iter().map(Reading::listed).collect());
+                // The roster the accounts are of: its selection and switching are what the agent's sessions follow.
+                row.insert("accountPool".to_owned(), preset.quirks.account_pool.as_deref().into());
+            }
         }
         Some(row)
     }
 
-    /// Reads `preset`'s report on its own task; what it finds is published when it ends.
+    /// Reads `preset`'s reports on their own task; what each finds is published when it ends.
     fn ask(&self, preset: &AgentPreset, epoch: u64) {
         let (me, preset) = (self.me.clone(), preset.clone());
         drop(mixdog_rt::spawn("acp.usage", TaskClass::Work, async move {
             let Some(usage) = me.upgrade() else { return };
-            let answer = usage.quotas.read(&preset).await;
-            usage.answered(&preset, epoch, answer).await;
+            usage.read_accounts(&preset, epoch).await;
             #[cfg(test)]
             usage.reads_ended.send_modify(|ended| *ended += 1);
         }));
     }
 
-    /// The end of a read begun under `epoch`: kept only if the account has not changed since.
-    async fn answered(&self, preset: &AgentPreset, epoch: u64, answer: Option<Result<Value, String>>) {
+    /// Reads the report of each account `preset`'s CLI is started under, one after another: every account of its pool,
+    /// else the CLI's own sign-in as the agent's `default` account. What is held of an account the pool no longer
+    /// holds is withdrawn first.
+    async fn read_accounts(&self, preset: &AgentPreset, epoch: u64) {
+        let pool = self.quotas.accounts(preset).await;
+        let pooled = !pool.is_empty();
+        let asked: Vec<(String, String)> =
+            if pooled { pool.into_iter().map(|account| (account.id, account.email)).collect() } else { vec![("default".to_owned(), String::new())] };
+        let withdrawn = {
+            let mut known = self.known();
+            let known = known.entry(preset.id.clone()).or_default();
+            if known.epoch != epoch {
+                return;
+            }
+            known.pooled = pooled;
+            let held = known.accounts.len();
+            known.accounts.retain(|reading| asked.iter().any(|(id, _)| *id == reading.account));
+            known.accounts.len() != held
+        };
+        if withdrawn {
+            self.publish();
+        }
+        for at in 0..asked.len() {
+            let answer = self.quotas.read(preset, pooled.then_some(asked[at].0.as_str())).await;
+            if !self.answered(preset, epoch, &asked, at, answer).await {
+                return;
+            }
+        }
+    }
+
+    /// The end of the read of account `asked[at]`, the last of them ending the reads begun under `epoch`: kept only if
+    /// the agent's accounts have not changed since, which is what it answers.
+    async fn answered(&self, preset: &AgentPreset, epoch: u64, asked: &[(String, String)], at: usize, answer: Option<Result<Value, String>>) -> bool {
+        let (account, label) = &asked[at];
+        let whose = if label.is_empty() { preset.label.clone() } else { format!("{} ({label})", preset.label) };
         let found = match answer {
             Some(Ok(report)) => Some(Ok(((self.now_ms)(), windows_of(&report)))),
             Some(Err(why)) => {
-                tracing::warn!("[usage] {} did not report its quota: {why}", preset.label);
+                tracing::warn!("[usage] {whose} did not report its quota: {why}");
                 Some(Err(why))
             }
             // The CLI could not be asked (off, signed out, being checked): nothing was learned, and the read that
             // makes it askable follows the check that ends (`AccountEvent::Askable`).
             None => {
-                tracing::info!("[usage] {} could not be asked its quota now", preset.label);
+                tracing::info!("[usage] {whose} could not be asked its quota now");
                 None
             }
         };
@@ -393,28 +493,39 @@ impl AgentUsage {
             let mut known = self.known();
             let known = known.entry(preset.id.clone()).or_default();
             if known.epoch != epoch {
-                return;
+                return false;
             }
-            known.asking = false;
-            match &found {
-                Some(Ok(read)) => {
-                    (known.reading, known.failure) = (Some(read.clone()), None);
+            if at + 1 == asked.len() {
+                known.asking = false;
+            }
+            if found.is_some() && !known.accounts.iter().any(|reading| reading.account == *account) {
+                known.accounts.push(Reading { account: account.clone(), label: label.clone(), reading: None, failure: None });
+                known.accounts.sort_by_key(|reading| asked.iter().position(|(id, _)| *id == reading.account));
+            }
+            match (&found, known.accounts.iter_mut().find(|reading| reading.account == *account)) {
+                (Some(found), Some(held)) => {
+                    held.label.clone_from(label);
+                    match found {
+                        Ok(read) => (held.reading, held.failure) = (Some(read.clone()), None),
+                        Err(why) => held.failure = Some(why.clone()),
+                    }
                     true
                 }
-                Some(Err(why)) => {
-                    known.failure = Some(why.clone());
-                    true
-                }
-                None => false,
+                _ => false,
             }
         };
         if !kept {
-            return;
+            return true;
         }
         if let Some(Ok(read)) = &found {
-            self.record(preset, read).await;
+            let fullest = read.1.iter().filter_map(|window| window.get("usedPct").and_then(Value::as_f64)).reduce(f64::max);
+            if let Some(used) = fullest {
+                self.quotas.note_left(preset, account, 100.0 - used);
+            }
+            self.record(preset, account, read).await;
         }
         self.publish();
+        true
     }
 
     /// The last providers' dashboard with the agents' entries as known now, as the `usage` section's dashboard.
@@ -534,6 +645,9 @@ mod tests {
         /// A session of the agent runs.
         in_use: AtomicBool,
         report: Mutex<Result<Value, String>>,
+        /// The accounts of the pool the CLI is started from, each with what its report says; none: the CLI holds a
+        /// sign-in of its own.
+        pool: Mutex<Vec<(PoolAccount, Result<Value, String>)>>,
         /// Reads asked, each counted once it has taken the report it answers.
         asked: watch::Sender<usize>,
         answers: watch::Sender<bool>,
@@ -555,8 +669,15 @@ mod tests {
             self.in_use.load(Ordering::SeqCst)
         }
 
-        async fn read(&self, _: &AgentPreset) -> Option<Result<Value, String>> {
-            let report = self.report.lock().unwrap().clone();
+        async fn accounts(&self, _: &AgentPreset) -> Vec<PoolAccount> {
+            self.pool.lock().unwrap().iter().map(|(account, _)| account.clone()).collect()
+        }
+
+        async fn read(&self, _: &AgentPreset, account: Option<&str>) -> Option<Result<Value, String>> {
+            let report = match account {
+                Some(id) => self.pool.lock().unwrap().iter().find(|(account, _)| account.id == id).expect("an account of the pool").1.clone(),
+                None => self.report.lock().unwrap().clone(),
+            };
             self.asked.send_modify(|asked| *asked += 1);
             let _ = self.answers.subscribe().wait_for(|open| *open).await;
             Some(report)
@@ -632,6 +753,7 @@ mod tests {
             signed_in: AtomicBool::new(true),
             in_use: AtomicBool::new(false),
             report: Mutex::new(Ok(report())),
+            pool: Mutex::default(),
             asked: watch::channel(0).0,
             answers: watch::channel(true).0,
             told: Mutex::new(None),
@@ -869,6 +991,39 @@ mod tests {
 
     fn five_hour_used(row: &Value) -> Option<f64> {
         row["windows"].as_array()?.iter().find(|window| window["label"] == "5H")?["usedPct"].as_f64()
+    }
+
+    /// An agent whose CLI is started from an account pool is read once for each account of the pool: the entry lists
+    /// every account with its own windows, the entry's own windows are the first account's with quota left, each
+    /// account's readings enter the quota history under its id in the pool, and an account that left the pool is no
+    /// longer listed.
+    #[tokio::test]
+    async fn every_account_of_a_pooled_agent_is_read_listed_and_recorded_under_its_own_id() {
+        let rig = rig(Vec::new());
+        let spent: Value = serde_json::from_str(&report().to_string().replace("\"remaining_fraction\":0.5", "\"remaining_fraction\":0")).expect("JSON");
+        let account = |id: &str, email: &str| PoolAccount { id: id.into(), email: email.into() };
+        *rig.cli.pool.lock().unwrap() = vec![(account("default", "a@x.com"), Ok(spent)), (account("u2", "b@x.com"), Ok(other_accounts_report()))];
+
+        dashboard(&rig.usage, json!({})).await;
+        rig.ended_to_reach(1).await;
+        assert_eq!(rig.asked(), 2, "each account of the pool is asked once");
+        let rows = dashboard(&rig.usage, json!({ "preview": true })).await;
+        let row = agent_row(&rows).expect("the agent's entry");
+        let listed = |row: &Value| -> Vec<(String, String, Option<f64>)> {
+            let accounts = row["accounts"].as_array().expect("accounts");
+            accounts.iter().map(|listed| (listed["id"].as_str().unwrap().to_owned(), listed["label"].as_str().unwrap().to_owned(), five_hour_used(listed))).collect()
+        };
+        assert_eq!(listed(row), [("default".to_owned(), "a@x.com".to_owned(), Some(100.0)), ("u2".to_owned(), "b@x.com".to_owned(), Some(90.0))]);
+        assert_eq!(five_hour_used(row), Some(90.0), "the entry's own windows are of the first account with quota left");
+        let recorded: Vec<(String, f64)> =
+            rig.history.0.lock().unwrap().iter().filter(|sample| sample.label == "5H").map(|sample| (sample.account.clone(), sample.used_pct)).collect();
+        assert_eq!(recorded, [("default".to_owned(), 100.0), ("u2".to_owned(), 90.0)]);
+
+        let _left = rig.cli.pool.lock().unwrap().remove(0);
+        dashboard(&rig.usage, json!({ "refresh": true })).await;
+        rig.ended_to_reach(2).await;
+        let rows = dashboard(&rig.usage, json!({ "preview": true })).await;
+        assert_eq!(listed(agent_row(&rows).expect("the agent's entry")), [("u2".to_owned(), "b@x.com".to_owned(), Some(90.0))]);
     }
 
     /// A sign-in to another account ends the read of the one before: the reading is withdrawn and published at once,

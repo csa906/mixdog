@@ -66,6 +66,7 @@ use crate::session::launch;
 const DOMAIN: &str = "account";
 const BEGIN: &str = "account/beginOAuthProviderLogin";
 const FORGET: &str = "account/forgetProviderAuth";
+const QUOTA_HISTORY: &str = "account/getQuotaHistory";
 
 /// The helper subcommand Python's `webbrowser` invokes as `BROWSER` during ACP runs.
 pub const BROWSER_HELPER_SUBCOMMAND: &str = "acp-browser";
@@ -954,6 +955,13 @@ impl DomainService for AgentLogins {
     }
 
     async fn call(&self, req: CoreRequest) -> Result<Reply, CoreError> {
+        // The account service knows the providers' rosters only: a pooled agent's accounts are named here.
+        if req.method.as_str() == QUOTA_HISTORY {
+            return Ok(match self.inner.call(req).await? {
+                Reply::Value(history) => Reply::Value(self.agents.label_quota_history(history).await),
+                other => other,
+            });
+        }
         let provider = req.params.get("providerId").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
         // Forgetting an agent's sign-in is the agent's own sign-out: Mixdog holds no credential of it to remove.
         if req.method.as_str() == FORGET

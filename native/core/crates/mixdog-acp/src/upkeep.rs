@@ -1639,17 +1639,23 @@ impl Agents {
 
     /// [`Self::usage`], ended by `stop` (`None`) and by the time a provider's own usage request is given (`Some(Err)`).
     pub async fn usage_until(self: &Arc<Self>, preset: &AgentPreset, stop: &CancellationToken) -> Option<Result<Value, String>> {
-        self.usage_for(preset, stop, None).await
+        self.usage_for(preset, stop, None, None).await
     }
 
-    /// [`Self::usage_until`] of the account `thread` runs on, where the CLI is started from an account pool: the quota of
-    /// the pool's first account with quota left for none. A pooled CLI is asked itself, under that account, never a
-    /// server signed in with an account of its own.
+    /// [`Self::usage`] of account `account` of the pool `preset`'s CLI is started from ([`Self::pool_accounts`]).
+    pub async fn usage_under(self: &Arc<Self>, preset: &AgentPreset, account: &str) -> Option<Result<Value, String>> {
+        self.usage_for(preset, &CancellationToken::new(), None, Some(account)).await
+    }
+
+    /// [`Self::usage_until`] of the pool account `account`, else of the account `thread` runs on, where the CLI is
+    /// started from an account pool: the quota of the pool's first account with quota left for neither. A pooled CLI is
+    /// asked itself, under that account, never a server signed in with an account of its own.
     pub(crate) async fn usage_for(
         self: &Arc<Self>,
         preset: &AgentPreset,
         stop: &CancellationToken,
         thread: Option<&mixdog_core_api::ids::ThreadId>,
+        account: Option<&str>,
     ) -> Option<Result<Value, String>> {
         let (source, args, env_remove, no_child_processes) = self.usage_command(preset)?;
         if !self.enabled() {
@@ -1665,7 +1671,7 @@ impl Agents {
                 return None;
             }
             // The server that answers the quota itself, where it is ready: asked first, while it serves a session.
-            let server = source.usage_server.as_ref().filter(|_| !pooled).and_then(|server| {
+            let server = source.usage_server.as_ref().filter(|_| !pooled && account.is_none()).and_then(|server| {
                 let ready = matches!(slots.get(&server.preset_id).and_then(|slot| slot.readiness.as_ref()), Some(Readiness::Ready { .. }));
                 let preset = self.parts.presets.iter().find(|other| other.id == server.preset_id)?;
                 ready.then_some((preset, server.command.as_str()))
@@ -1699,7 +1705,11 @@ impl Agents {
             (program, restrict_children, server, starting)
         };
         let asked_preset = server.map(|(server, _)| server.id.as_str());
-        let account = if pooled { self.pooled(source, Program::default(), thread).await.map(|account| account.env) } else { Ok(Vec::new()) };
+        let account = match account {
+            Some(id) => self.pooled_under(source, Program::default(), id).await.map(|account| account.env),
+            None if pooled => self.pooled(source, Program::default(), thread).await.map(|account| account.env),
+            None => Ok(Vec::new()),
+        };
         let asked = async {
             if let Some((server, command)) = server
                 && let Some(report) = self.asked_report(server, command).await

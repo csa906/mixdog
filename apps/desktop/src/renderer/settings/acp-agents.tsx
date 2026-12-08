@@ -178,18 +178,53 @@ function agentAccountSource(
   plan: string,
   onAfterRefresh?: () => void
 ): ProviderAccountSource {
-  const read = async (): Promise<ProviderAccountPool> => {
-    const { dashboard, refreshedAt } = getUsageDashboardSnapshot();
+  const usageRow = () => {
     // Every row, not `usageRows`: the agent's own reading also when a provider's row lists it (`sameQuotaAs`).
-    const rows = record(dashboard).rows;
+    const rows = record(getUsageDashboardSnapshot().dashboard).rows;
     const list = Array.isArray(rows) ? rows.map(record) : [];
-    const row = usageProviders.map((id) => list.find((entry) => String(entry.id) === id)).find(Boolean);
-    const windows = (Array.isArray(row?.windows) ? row.windows.map(record) : []).map((window) => ({
-      label: String(window.label || ''),
-      group: String(window.group || ''),
-      usedPct: typeof window.usedPct === 'number' ? window.usedPct : null,
-      resetAt: typeof window.resetAt === 'number' ? window.resetAt : null,
-    }));
+    return usageProviders.map((id) => list.find((entry) => String(entry.id) === id)).find(Boolean);
+  };
+  /** The roster a pooled agent's accounts are of: the provider whose selection and switching its sessions follow. */
+  const rosterOf = (row: Record<string, unknown> | undefined) => String(row?.accountPool || '');
+  const roster = async (capability: 'getProviderAccounts' | 'updateProviderAccounts', args: unknown[]) =>
+    record((await window.mixdogDesktop?.invokeCapability?.({ capability, args }))?.value);
+  const read = async (): Promise<ProviderAccountPool> => {
+    const { refreshedAt } = getUsageDashboardSnapshot();
+    const row = usageRow();
+    const windowsOf = (source: Record<string, unknown> | undefined) =>
+      (Array.isArray(source?.windows) ? source.windows.map(record) : []).map((window) => ({
+        label: String(window.label || ''),
+        group: String(window.group || ''),
+        usedPct: typeof window.usedPct === 'number' ? window.usedPct : null,
+        resetAt: typeof window.resetAt === 'number' ? window.resetAt : null,
+      }));
+    // An agent started from an account pool lists every account of the pool, each with its own reading.
+    const pooled = (Array.isArray(row?.accounts) ? row.accounts.map(record) : []).filter((account) => account.id);
+    if (pooled.length > 0) {
+      const shown = pooled.find((account) => JSON.stringify(account.windows) === JSON.stringify(row?.windows)) ?? pooled[0];
+      const held = rosterOf(row) ? await roster('getProviderAccounts', [rosterOf(row)]) : {};
+      const selected = pooled.find((account) => String(account.id) === String(held.selectedId)) ?? shown;
+      const policy = ['manual', 'limit', 'headroom'].find((value) => value === held.policy) as
+        | ProviderAccountPool['policy']
+        | undefined;
+      return {
+        accounts: pooled.map((account) => ({
+          id: `${provider}:${String(account.id)}`,
+          label: String(account.label || account.id),
+          authenticated: true,
+          reauthRequired: false,
+          usage: {
+            windows: windowsOf(account),
+            checkedAt: typeof account.updatedAt === 'number' ? account.updatedAt : undefined,
+          },
+        })),
+        selectedId: `${provider}:${String(selected.id)}`,
+        auto: held.auto !== false,
+        // A roster that could not be read offers no switching to change.
+        policy: Array.isArray(held.accounts) ? policy : 'manual',
+      };
+    }
+    const windows = windowsOf(row);
     const checkedAt = typeof row?.updatedAt === 'number' ? row.updatedAt : undefined;
     return {
       accounts: [
@@ -216,6 +251,12 @@ function agentAccountSource(
         await refreshUsageDashboard(window.mixdogDesktop, { force: true, providers: usageProviders });
         onAfterRefresh?.();
       }
+      // Which account the agent's sessions run on is its roster's to say: the selection and the switching go there.
+      const pool = rosterOf(usageRow());
+      const sent: Record<string, unknown> = {};
+      if (typeof change.policy === 'string') sent.policy = change.policy;
+      if (typeof change.selectedId === 'string') sent.selectedId = change.selectedId.slice(provider.length + 1);
+      if (pool && Object.keys(sent).length > 0) await roster('updateProviderAccounts', [pool, sent]);
       return read();
     },
   };
