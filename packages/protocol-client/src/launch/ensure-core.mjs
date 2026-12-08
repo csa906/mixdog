@@ -244,6 +244,8 @@ export async function ensureCore({
   let quietSeen = null;
   /** The earlier version's daemon asked to step aside (by this call or another sharing `retirement`), and whether it agreed. */
   let retiring = null;
+  /** The discovery (`pid:controlPort`) whose control listener was last found listening: it is not asked again. */
+  let heard = null;
   const report = rebuildReporter(onProgress);
   try {
     for (;;) {
@@ -278,9 +280,16 @@ export async function ensureCore({
         last = null;
       }
       if (last && Number.isInteger(last.pid) && !runs(last.pid)) last = null;
-      // The system gives an ended process's pid to another: a serving core listens on its control port, so a file whose port
-      // refuses the connection names no core either. A busy or slow listener is a live core's.
-      if (last?.state === 'serving' && Number.isInteger(last.controlPort) && (await ping(last)).refused) last = null;
+      // The pid check cannot prove a core gone: the system gives an ended process's pid to another, and on Windows an ended
+      // process another program still holds a handle to reads as alive (EPERM). A core's control listener lives exactly as long
+      // as its process, so a file whose control port refuses the connection names no core. A busy or slow listener is a live core's.
+      if (last && last.state !== 'legacy' && Number.isInteger(last.controlPort)) {
+        const named = `${last.pid}:${last.controlPort}`;
+        if (last.state === 'serving' || named !== heard) {
+          if ((await ping(last)).refused) last = null;
+          else heard = named;
+        }
+      }
       // The earlier version's daemon is asked once to step aside, before anything is started against it: it answers to a newer
       // build by closing once its running work has ended (what it did for every newer 1.4 build), so the start resolves itself.
       // An attempt that finds the core blocked on it takes what it answered.

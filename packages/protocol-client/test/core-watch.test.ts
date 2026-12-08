@@ -295,6 +295,28 @@ test('a live owner that never publishes is named when no candidate was spawned',
   );
 });
 
+test('a file whose pid reads as alive but whose control port refuses names no core: a replacement is started', async () => {
+  // On Windows an ended core another program still holds a handle to reads as alive; its control listener ended with it.
+  let clock = 0;
+  let launches = 0;
+  const stale = { state: 'draining', rpcPort: null, pid: 4321, controlPort: 7, token: 't' };
+  const served = await ensureCore({
+    readDiscovery: async () => (launches ? { state: 'serving', rpcPort: 9, pid: 5000, controlPort: 8, token: 't' } : stale),
+    launch: async () => {
+      launches += 1;
+    },
+    sleep: async (ms) => {
+      clock += ms;
+    },
+    now: () => clock,
+    readyTimeoutMs: 1_000,
+    runs: () => true,
+    ping: async (discovery) => ({ answered: discovery.pid === 5000, stalledMs: 0, refused: discovery.pid === 4321 }),
+  });
+  assert.equal(launches, 1);
+  assert.equal(served.pid, 5000);
+});
+
 test('a core that says it is starting and answers its control listener is waited for past the ready time', async () => {
   let clock = 0;
   const booting = { state: 'booting', rpcPort: null, pid: 4321, controlPort: 7, token: 't' };

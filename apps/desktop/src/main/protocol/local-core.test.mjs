@@ -1880,7 +1880,8 @@ test('an owner the core could not prove, as the core writes it, is released thro
     bin: 'mixdogd',
     environmentReady: async () => {},
     reports,
-    ensure: (options) => ensureCore({ ...options, sleep: async () => {} }),
+    // The blocked core lives: its control listener answers.
+    ensure: (options) => ensureCore({ ...options, sleep: async () => {}, ping: async () => ({ answered: true, stalledMs: 0 }) }),
   })().catch((thrown) => thrown);
   assert.equal(error.coreBlocked?.releasable, true);
   assert.equal(reports.current().failure.blocked.releasable, true, 'the card offers to continue past it');
