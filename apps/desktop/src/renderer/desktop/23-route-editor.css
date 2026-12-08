@@ -671,7 +671,7 @@
   outline: 0;
 }
 .command-surface[data-surface="context"] {
-  width: min(920px, calc(100vw - 32px));
+  width: min(calc(920px * var(--mx-popup-scale, 1)), calc(100vw - 32px));
   /* Stable frame: the loading state keeps the dialog at its settled height
      so content arrival never resizes it. */
   min-height: min(
@@ -733,7 +733,7 @@
 /* Grows with the window but stops at 760, like Settings and the usage
    statistics; the panes scroll past it. */
 .command-surface[data-surface="context"] {
-  height: min(760px, var(--settings-panel-height));
+  height: min(calc(760px * var(--mx-popup-scale, 1)), var(--settings-panel-height));
 }
 .command-surface[data-surface="context"] .mixdog-settings__body {
   flex: 1 1 auto;

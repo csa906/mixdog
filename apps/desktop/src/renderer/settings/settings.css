@@ -350,9 +350,11 @@
 /* Two classes, so the frame outranks the desktop layer's `.mixdog-settings`
    whichever order this lazy sheet and desktop.css end up in. */
 .mixdog-settings.mixdog-settings-v2 {
-  width: min(980px, calc(100vw - 32px));
+  /* The per-device "Popup window size" (popup-size-preference.ts) scales the
+     card's own size; the window still caps it. */
+  width: min(calc(980px * var(--mx-popup-scale, 1)), calc(100vw - 32px));
   /* Grows with the window, but stops at 760. */
-  height: min(760px, var(--settings-panel-height));
+  height: min(calc(760px * var(--mx-popup-scale, 1)), var(--settings-panel-height));
   grid-template-columns: 240px minmax(0, 1fr);
 }
 .mixdog-settings__rail {

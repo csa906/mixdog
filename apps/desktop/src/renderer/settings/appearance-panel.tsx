@@ -40,6 +40,13 @@ import {
   subscribeChatWidth,
 } from '../chat-width-preference';
 import { t } from '../i18n';
+import {
+  DEFAULT_POPUP_SIZE,
+  POPUP_SIZE_RANGE,
+  getPopupSize,
+  setPopupSize,
+  subscribePopupSize,
+} from '../popup-size-preference';
 import { isNativeDesktopWindow } from '../remote-ui-projection';
 import { ActionButton, CompactSwitch, Group, SelectRow } from './capability-controls';
 import './skin-panel.css';
@@ -276,6 +283,32 @@ function ChatWidthRow() {
   );
 }
 
+/** Per-device size of the Settings, Usage and Context dialogs; the app window still caps them. Applies live. */
+function PopupSizeRow() {
+  const size = useSyncExternalStore(subscribePopupSize, getPopupSize, () => DEFAULT_POPUP_SIZE);
+  const percent = `${size}%`;
+  return (
+    <SkinRow
+      title={t('Popup window size')}
+      description={t('Changes the size of the Settings, Usage and Context windows on this device.')}
+    >
+      <div className="skin-slider">
+        <input
+          type="range"
+          min={POPUP_SIZE_RANGE.min}
+          max={POPUP_SIZE_RANGE.max}
+          step={POPUP_SIZE_RANGE.step}
+          value={size}
+          aria-label={t('Popup window size')}
+          aria-valuetext={percent}
+          onChange={(event) => setPopupSize(Number(event.currentTarget.value))}
+        />
+        <output className="skin-slider-value">{percent}</output>
+      </div>
+    </SkinRow>
+  );
+}
+
 function FontField({
   label,
   value,
@@ -390,6 +423,7 @@ export function FontsGroup() {
       </SkinRow>
       <ChatTextSizeRow />
       <ChatWidthRow />
+      <PopupSizeRow />
       <div className="appearance-sample">
         <p>{t('The quick brown fox jumps over the lazy dog.')}</p>
         <code>{CODE_SAMPLE}</code>

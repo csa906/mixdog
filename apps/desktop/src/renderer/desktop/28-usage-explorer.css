@@ -150,9 +150,11 @@
   place-items: center;
 }
 .command-surface[data-surface="stats"] {
-  width: min(1280px, calc(100vw - 32px));
+  /* Wide enough for the request log's 1280px table inside the body's padding
+     and scrollbar gutter. */
+  width: min(calc(1352px * var(--mx-popup-scale, 1)), calc(100vw - 32px));
   /* Stops at 760 on a tall window; the body scrolls. */
-  height: min(760px, var(--settings-panel-height));
+  height: min(calc(760px * var(--mx-popup-scale, 1)), var(--settings-panel-height));
   max-height: 100%;
   grid-template-rows: minmax(0, 1fr);
 }

@@ -25,6 +25,7 @@ import { installMotionVisibility } from './motion-visibility';
 import { installDecorativeMotionSync } from './decorative-motion-sync';
 import { installChatTextSize } from './chat-text-size-preference';
 import { installChatWidth } from './chat-width-preference';
+import { installPopupSize } from './popup-size-preference';
 import { applyFontSettings } from './appearance/font-settings';
 import { applyStoredUserTheme } from './appearance/user-theme';
 import { installScrollbarMetrics } from './scrollbar-metrics';
@@ -68,6 +69,8 @@ const removeChatTextSize = installChatTextSize();
 window.addEventListener('beforeunload', removeChatTextSize, { once: true });
 const removeChatWidth = installChatWidth();
 window.addEventListener('beforeunload', removeChatWidth, { once: true });
+const removePopupSize = installPopupSize();
+window.addEventListener('beforeunload', removePopupSize, { once: true });
 // Settings → Theme (fonts, user JSON theme) BEFORE the first paint, like
 // the chat text size: no flash of the default face, size or palette. The
 // theme repaints itself once the light/dark attribute lands.
