@@ -32,6 +32,13 @@ import {
   setChatTextSize,
   subscribeChatTextSize,
 } from '../chat-text-size-preference';
+import {
+  CHAT_WIDTH_RANGE,
+  DEFAULT_CHAT_WIDTH,
+  getChatWidth,
+  setChatWidth,
+  subscribeChatWidth,
+} from '../chat-width-preference';
 import { t } from '../i18n';
 import { isNativeDesktopWindow } from '../remote-ui-projection';
 import { ActionButton, CompactSwitch, Group, SelectRow } from './capability-controls';
@@ -243,6 +250,32 @@ function ChatTextSizeRow() {
   );
 }
 
+/** Per-device cap on how wide the conversation and the message box get; applies live. */
+function ChatWidthRow() {
+  const width = useSyncExternalStore(subscribeChatWidth, getChatWidth, () => DEFAULT_CHAT_WIDTH);
+  const widthPx = `${width}px`;
+  return (
+    <SkinRow
+      title={t('Chat width')}
+      description={t('Changes the width of chat messages and the message box on this device.')}
+    >
+      <div className="skin-slider">
+        <input
+          type="range"
+          min={CHAT_WIDTH_RANGE.min}
+          max={CHAT_WIDTH_RANGE.max}
+          step={CHAT_WIDTH_RANGE.step}
+          value={width}
+          aria-label={t('Chat width')}
+          aria-valuetext={widthPx}
+          onChange={(event) => setChatWidth(Number(event.currentTarget.value))}
+        />
+        <output className="skin-slider-value">{widthPx}</output>
+      </div>
+    </SkinRow>
+  );
+}
+
 function FontField({
   label,
   value,
@@ -356,6 +389,7 @@ export function FontsGroup() {
         />
       </SkinRow>
       <ChatTextSizeRow />
+      <ChatWidthRow />
       <div className="appearance-sample">
         <p>{t('The quick brown fox jumps over the lazy dog.')}</p>
         <code>{CODE_SAMPLE}</code>

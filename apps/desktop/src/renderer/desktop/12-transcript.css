@@ -48,8 +48,11 @@
     /* Keep the smooth pane-relative ramp, but cap the visible composer at
        800px after the two 24px insets. Transcript and composer retain one
        reading frame without stretching too far across a wide pane.
-       Container units resolve where the token is spent. */
-    --pane-column: clamp(800px, 80cqi, 848px);
+       Container units resolve where the token is spent. The per-device
+       "Chat width" (chat-width-preference.ts) replaces the ramp with its own
+       cap; every spender takes it as a max-width, so a cap wider than the
+       pane just fills the pane. */
+    --pane-column: var(--mx-chat-column, clamp(800px, 80cqi, 848px));
     /* var() substitution happens AFTER the cascade, so these two follow
        --pane-column wherever the ramp puts it. */
     --pane-scroll-column: calc(var(--pane-column) - var(--mx-scrollbar-gutter));

@@ -397,6 +397,7 @@ test('the page holds fonts, chat text size and theme files; no separate theme co
     'Code size',
     'Code ligatures',
     'Chat text size',
+    'Chat width',
     'Color theme',
   ]) {
     assert.ok(document.querySelector(`[aria-label="${label}"]`), label);
