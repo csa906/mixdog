@@ -89,7 +89,7 @@
 /* An empty table stays a table: its one body row takes the card's height
    under the header (the extra height goes to the body, not the header), and
    the line rides the card's visible width, so a table wider than the card
-   (the request log's 1208px) still shows it centred in view. */
+   (the request log's 1280px) still shows it centred in view. */
 .usage-table:has(> tbody > tr > .usage-empty) {
   height: 100%;
 }
@@ -941,7 +941,7 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
 }
 /* Session has no width: it takes whatever the fixed columns leave. */
 .request-log-table {
-  min-width: 1208px;
+  min-width: 1280px;
 }
 /* Room for an earlier day's date beside a clock with seconds. */
 .request-log-table .request-log-col-time {
@@ -966,7 +966,7 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
 .request-log-table th.request-log-num {
   padding-left: 0;
 }
-.request-log-table .request-log-col-tokens {
+.request-log-table :is(.request-log-col-tokens, .request-log-col-speed) {
   width: 72px;
 }
 .request-log-table .request-log-col-duration {

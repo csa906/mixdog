@@ -192,6 +192,7 @@ test('the request log tab lists requests with every column', async (context) => 
       'Tokens',
       'Cost',
       'Time taken',
+      'tok/s',
       'Status',
     ].map((label) => t(label))
   );
@@ -223,9 +224,9 @@ test('the request log tab lists requests with every column', async (context) => 
   assert.match(pair('b').join(' '), /astra → .*5\.6/i, 'a substituted row pairs the asked-for model with the answer');
   assert.equal(pair('small').length, 3, 'and each model sits over its provider');
   assert.equal(pair('small')[1], '→');
-  assert.equal(cells(2)[10].dataset.status, 'failed');
-  assert.equal(cells(2)[10].textContent, t('Failed'));
-  assert.equal(cells(3)[10].textContent, t('Substituted'));
+  assert.equal(cells(2)[11].dataset.status, 'failed');
+  assert.equal(cells(2)[11].textContent, t('Failed'));
+  assert.equal(cells(3)[11].textContent, t('Substituted'));
   assert.equal(cells(3)[2].title, 'gpt-6-astra → gpt-5.6', 'a substituted row names the requested model');
   assert.equal(cells(0)[2].title, 'gpt-5.6');
   const hop = [...cells(4)[2].querySelectorAll('small')].map((node) => node.textContent);
@@ -377,6 +378,27 @@ test('request token columns distinguish unmeasured Cursor usage from measured ze
   const hitRate = (row) => tokens[row][1].title;
   assert.equal(hitRate(1), `${t('Cache hit rate')}: —`);
   assert.equal(hitRate(2), `${t('Cache hit rate')}: 40%`, 'the cache read names its share of the prompt');
+});
+
+test('a request shows its output tokens per second of time taken, a dash when either was not measured', async (context) => {
+  const { render } = harness(context);
+  window.localStorage.setItem('mixdog.desktop.usage-surface-mode.v1', 'requests');
+  const ts = Date.now() - 60_000;
+  const request = (id, fields) => ({ id, ts, provider: 'openai', model: 'gpt-5.6', status: 'completed', ...fields });
+  const { api } = pagedLog([
+    request('timed', { output: 500, durationMs: 6000 }),
+    request('slow', { output: 14, durationMs: 4000 }),
+    request('untimed', { output: 500 }),
+    request('unmeasured', { output: null, durationMs: 6000 }),
+    request('silent', { output: 0, durationMs: 6000 }),
+  ]);
+  await render({ surface: 'stats', open: true, onClose() {}, api });
+  assert.deepEqual(
+    bodyRows().map((row) => row.children[10].textContent),
+    ['83', '3.5', '—', '—', '—'],
+    '500 tokens over 6 s, 14 over 4 s, then no time, no output reading and no output'
+  );
+  assert.equal(document.querySelectorAll('.request-log-table thead th')[10].title, t('Speed'));
 });
 
 test('a failed first page of a new filter clears the old rows and pages nothing on scroll', async (context) => {

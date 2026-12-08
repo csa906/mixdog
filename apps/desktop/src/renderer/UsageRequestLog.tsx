@@ -16,6 +16,7 @@ import {
   periodLabel,
   statsNumber,
   statsPlan,
+  statsSpeed,
   statsTokens,
   type Row,
   type StatsView,
@@ -61,6 +62,7 @@ const COLUMNS = [
   { key: 'tokens', label: 'Tokens', numeric: true },
   { key: 'cost', label: 'Cost', numeric: true },
   { key: 'duration', label: 'Time taken', numeric: true },
+  { key: 'speed', label: 'tok/s', title: 'Speed', numeric: true },
   { key: 'status', label: 'Status' },
 ] as const;
 
@@ -118,6 +120,14 @@ function requestDuration(ms: number): string {
   return t('{{seconds}}s', {
     seconds: seconds.toLocaleString(uiFormatLocale(), { maximumFractionDigits: seconds < 100 ? 1 : 0 }),
   });
+}
+
+// Output tokens per second of the time taken, counted as the usage totals
+// count speed: only a request that was timed and reported output has one.
+function requestSpeed(row: Row): string {
+  const output = usageNumber(row.output);
+  const ms = statsNumber(row.durationMs);
+  return statsSpeed(output !== null && output > 0 && ms > 0 ? (output * 1000) / ms : null);
 }
 
 function StatusTone({ status }: { status: string }) {
@@ -203,6 +213,7 @@ function RequestRow({ row, today, providerNames }: { row: Row; today: string; pr
         {requestCost(row)}
       </td>
       <td className="request-log-num">{requestDuration(statsNumber(row.durationMs))}</td>
+      <td className="request-log-num">{requestSpeed(row)}</td>
       <td className="request-log-status" data-status={status}>
         {statusLabel(status)}
       </td>
@@ -400,7 +411,12 @@ export function UsageRequestLog({ api }: { api: QuotaApi }) {
           <thead>
             <tr>
               {COLUMNS.map((column) => (
-                <th key={column.key} scope="col" className={'numeric' in column ? 'request-log-num' : undefined}>
+                <th
+                  key={column.key}
+                  scope="col"
+                  className={'numeric' in column ? 'request-log-num' : undefined}
+                  title={'title' in column ? t(column.title) : undefined}
+                >
                   {t(column.label)}
                 </th>
               ))}
