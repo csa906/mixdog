@@ -15,6 +15,8 @@ mod lanes;
 pub use hosted_sender::usage_object;
 mod hosted_usage;
 mod http;
+mod keyless;
+mod keyless_engines;
 mod pipeline;
 mod public_get;
 mod render;
@@ -26,6 +28,8 @@ mod tools;
 mod acp_search_tests;
 #[cfg(test)]
 mod hosted_native_tests;
+#[cfg(test)]
+mod keyless_tests;
 #[cfg(test)]
 mod render_tests;
 #[cfg(test)]
@@ -66,6 +70,8 @@ pub use hosted_usage::NativeSearchUsageSinks;
 pub use hosted_usage::Release;
 pub use hosted_usage::UsageSink;
 pub use hosted_usage::usage_delta;
+pub use keyless::KeylessSetting;
+pub use keyless::KeylessWebSearch;
 pub use lanes::WebLanes;
 pub use pipeline::PageRenderer;
 pub use pipeline::StagePage;

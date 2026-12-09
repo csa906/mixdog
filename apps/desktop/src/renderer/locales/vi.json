@@ -7661,5 +7661,17 @@
   "… +{{lines}} lines": "… +{{lines}} dòng",
   "… Show more": "… Xem thêm",
   "… {{omitted}} characters omitted …": "… đã lược bỏ {{omitted}} ký tự …",
-  "→ {{value0}}": "→ {{value0}}"
+  "→ {{value0}}": "→ {{value0}}",
+  "Fallback only": "Chỉ dự phòng",
+  "Faster, link list without a summarized answer.": "Nhanh hơn, trả về danh sách liên kết không kèm tóm tắt.",
+  "Keyless first": "Ưu tiên không cần khóa",
+  "Keyless web search": "Tìm kiếm web không cần khóa",
+  "Move {{name}} down": "Di chuyển {{name}} xuống",
+  "Move {{name}} up": "Di chuyển {{name}} lên",
+  "Move down": "Di chuyển xuống",
+  "Move up": "Di chuyển lên",
+  "Search queries are sent to the enabled search services.": "Truy vấn tìm kiếm được gửi tới các dịch vụ tìm kiếm đang bật.",
+  "Search the web with no-key engines as a fallback or before model search.": "Tìm kiếm web bằng công cụ không cần khóa khi tìm kiếm của mô hình thất bại hoặc chạy trước.",
+  "Tried in order from top to bottom.": "Được thử theo thứ tự từ trên xuống dưới.",
+  "Used when the model's search fails.": "Chỉ dùng khi tìm kiếm của mô hình thất bại."
 }

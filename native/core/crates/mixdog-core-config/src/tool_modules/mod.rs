@@ -37,6 +37,7 @@ use crate::config::Config;
 use crate::config::ConfigError;
 use mixdog_ai::effort::EFFORT_JUDGE_SETTING;
 use mixdog_ai::effort::LOCAL_EFFORT_JUDGE;
+use mixdog_ai::service::keyless_search::normalize_keyless_search_config;
 use mixdog_core_base::state::change_of;
 
 pub use value::AUTO_EFFORT_BASES;
@@ -253,6 +254,21 @@ impl ToolModules {
     pub async fn set_web_search_enabled(&self, enabled: bool) -> Result<Value, ToolModulesError> {
         self.write(move |doc| edit::set_module_enabled(doc, "webSearch", enabled)).await?;
         Ok(self.refresh().await)
+    }
+
+    /// `setKeylessSearch(next)`: stores `next` normalized under `keylessSearch` and answers the stored value.
+    pub async fn set_keyless_search(&self, next: &Value) -> Result<Value, ToolModulesError> {
+        if !next.is_object() {
+            return Err(ToolModulesError::InvalidArgument("Keyless search settings must be an object.".to_owned()));
+        }
+        let normalized = normalize_keyless_search_config(Some(next));
+        let stored = normalized.clone();
+        self.write(move |doc| {
+            doc.insert("keylessSearch".into(), stored);
+        })
+        .await?;
+        self.refresh().await;
+        Ok(normalized)
     }
 
     /// `setInstructionFiles`.

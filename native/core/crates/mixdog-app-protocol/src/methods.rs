@@ -1756,6 +1756,15 @@ crate::client_request_definitions! {
         mutation: op(Config),
         origins: [Local, Ssh, Relay],
     },
+    /// Today's session configure action `setKeylessSearch`: the keyless web-search engines, answered as stored.
+    ConfigSetKeylessSearch => "config/setKeylessSearch" {
+        params: ConfigSetKeylessSearchParams,
+        result: JsonValue,
+        scope: thread_or_global(thread_id, "config"),
+        class: C2,
+        mutation: op(Config),
+        origins: [Local, Ssh, Relay],
+    },
     /// Today's session configure action `setAutoEffortBase`.
     ConfigSetAutoEffortBase => "config/setAutoEffortBase" {
         params: ConfigSetAutoEffortBaseParams,

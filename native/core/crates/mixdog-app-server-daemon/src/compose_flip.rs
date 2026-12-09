@@ -3684,7 +3684,16 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     );
     let hosted_search: Arc<dyn mixdog_tools::web::NativeWebSearch> =
         mixdog_tools::web::HostedWebSearch::new(mixdog_tools::web::ConfiguredSearchRoutes::new(search_host), search_sender);
-    web_config.search = Some(hosted_search);
+    // The keyless engines around it, by `agent.keylessSearch` as each search finds it.
+    let keyless_config = config.clone();
+    let keyless_search: Arc<dyn mixdog_tools::web::NativeWebSearch> = mixdog_tools::web::KeylessWebSearch::new(
+        hosted_search,
+        Arc::new(move || keyless_config.agent().get("keylessSearch").cloned()),
+        &build_version,
+        web_lanes,
+    )
+    .map_err(|e| ComposeError::Config(format!("the keyless web search could not be built: {e}")))?;
+    web_config.search = Some(keyless_search);
     let web = mixdog_tools::web::WebService::new(web_config).map_err(|e| ComposeError::Config(format!("the web tools could not be built: {e}")))?;
     tool_pool.extend(web.tools());
     // After `tools(..)` (the pool holds `explore`, which holds the host) and after the last read-only tool is registered: `bind` keeps one snapshot, and Node's

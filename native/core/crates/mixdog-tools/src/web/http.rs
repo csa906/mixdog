@@ -202,7 +202,7 @@ async fn read_document_body(response: Response) -> Result<(DocumentBody, bool), 
     Ok((DocumentBody::Text(encoding.decode_with_bom_removal(&bytes).0.into_owned()), truncated))
 }
 
-async fn read_text(response: Response) -> Result<String, FetchError> {
+pub(super) async fn read_text(response: Response) -> Result<String, FetchError> {
     let content_type = header_text(response.headers(), CONTENT_TYPE).to_lowercase();
     if !content_type.is_empty() && !is_text_content_type(&content_type) {
         let mime = mixdog_js::js_trim(content_type.split(';').next().unwrap_or_default());

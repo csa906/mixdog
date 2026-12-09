@@ -2,6 +2,7 @@
 //! ported from `settings-builtin-tools-api.mjs`, `builtin-features.mjs` and
 //! `config-helpers.mjs`. Everything not derived from the config arrives in [`External`].
 
+use mixdog_ai::service::keyless_search::normalize_keyless_search_config;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
@@ -271,6 +272,7 @@ pub fn tool_module_settings(doc: &Doc, external: &External, env: Env<'_>) -> Val
         "instructionFiles": normalize_instruction_files(doc.get("instructionFiles")),
         "autoEffortBase": auto_effort_base(doc.get("autoEffortBase")),
         "webSearch": { "enabled": active("webSearch") },
+        "keylessSearch": normalize_keyless_search_config(doc.get("keylessSearch")),
         "memory": {
             "enabled": active("memory"),
             "installed": installed("memory"),

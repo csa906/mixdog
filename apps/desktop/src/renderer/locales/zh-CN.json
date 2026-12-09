@@ -7661,5 +7661,17 @@
   "… +{{lines}} lines": "… 还有 {{lines}} 行",
   "… Show more": "… 显示更多",
   "… {{omitted}} characters omitted …": "… 已省略 {{omitted}} 个字符 …",
-  "→ {{value0}}": "→ {{value0}}"
+  "→ {{value0}}": "→ {{value0}}",
+  "Fallback only": "仅作备用",
+  "Faster, link list without a summarized answer.": "更快，返回不含总结回答的链接列表。",
+  "Keyless first": "优先使用免密钥搜索",
+  "Keyless web search": "免密钥网页搜索",
+  "Move {{name}} down": "下移 {{name}}",
+  "Move {{name}} up": "上移 {{name}}",
+  "Move down": "下移",
+  "Move up": "上移",
+  "Search queries are sent to the enabled search services.": "搜索查询将发送至已启用的搜索服务。",
+  "Search the web with no-key engines as a fallback or before model search.": "在模型搜索失败时作为备用，或先于模型搜索使用免密钥引擎搜索网页。",
+  "Tried in order from top to bottom.": "按从上到下的顺序依次尝试。",
+  "Used when the model's search fails.": "仅在模型自带搜索失败时使用。"
 }

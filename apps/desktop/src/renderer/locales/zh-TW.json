@@ -7661,5 +7661,17 @@
   "… +{{lines}} lines": "… 還有 {{lines}} 行",
   "… Show more": "… 顯示更多",
   "… {{omitted}} characters omitted …": "… 已省略 {{omitted}} 個字元 …",
-  "→ {{value0}}": "→ {{value0}}"
+  "→ {{value0}}": "→ {{value0}}",
+  "Fallback only": "僅作備援",
+  "Faster, link list without a summarized answer.": "更快，回傳不含摘要回答的連結清單。",
+  "Keyless first": "優先使用免金鑰搜尋",
+  "Keyless web search": "免金鑰網頁搜尋",
+  "Move {{name}} down": "下移 {{name}}",
+  "Move {{name}} up": "上移 {{name}}",
+  "Move down": "下移",
+  "Move up": "上移",
+  "Search queries are sent to the enabled search services.": "搜尋查詢會傳送至已啟用的搜尋服務。",
+  "Search the web with no-key engines as a fallback or before model search.": "在模型搜尋失敗時作為備援，或先於模型搜尋使用免金鑰引擎搜尋網頁。",
+  "Tried in order from top to bottom.": "依由上到下的順序逐一嘗試。",
+  "Used when the model's search fails.": "僅在模型內建搜尋失敗時使用。"
 }

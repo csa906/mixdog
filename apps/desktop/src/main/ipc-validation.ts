@@ -482,6 +482,7 @@ export const CAPABILITY_ARITY = {
   setReactionsEnabled: [1, 1],
   getToolModuleSettings: [0, 0],
   setWebSearchEnabled: [1, 1],
+  setKeylessSearch: [1, 1],
   setInstructionFiles: [1, 1],
   setAutoEffortBase: [1, 1],
   setEffortJudge: [1, 2],
@@ -1558,6 +1559,9 @@ function validateSettingCapabilityArgs(capability: DesktopCapability, args: read
   }
   if (capability === 'setInstructionFiles' && !['all', 'agents', 'claude', 'off'].includes(args[0] as string)) {
     throw new TypeError('setInstructionFiles requires all, agents, claude, or off.');
+  }
+  if (capability === 'setKeylessSearch' && !optionalPlainRecord(args[0])) {
+    throw new TypeError('setKeylessSearch requires an object.');
   }
   if (capability === 'setAutoEffortBase' && !['low', 'medium', 'high'].includes(args[0] as string)) {
     throw new TypeError('setAutoEffortBase requires low, medium, or high.');

@@ -2678,6 +2678,29 @@
       ],
       "type": "object"
     },
+    "ConfigSetKeylessSearchParams": {
+      "additionalProperties": false,
+      "description": "Params of `config/setKeylessSearch`.",
+      "properties": {
+        "next": {
+          "description": "The whole setting, `{enabled, mode, engines: [{id, enabled}]}`; stored normalized."
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "next",
+        "opId"
+      ],
+      "type": "object"
+    },
     "ConfigSetMemoryToolsEnabledParams": {
       "additionalProperties": false,
       "description": "Params of `config/setMemoryToolsEnabled`.",
@@ -19624,6 +19647,29 @@
         },
         "params": {
           "$ref": "#/definitions/ConfigSetWebSearchRouteParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Today's session configure action `setKeylessSearch`: the keyless web-search engines, answered as stored.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "config/setKeylessSearch"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ConfigSetKeylessSearchParams"
         }
       },
       "required": [

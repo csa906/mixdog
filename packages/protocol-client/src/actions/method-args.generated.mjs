@@ -104,6 +104,7 @@ export const METHOD_ARGS = Object.freeze({
   'config/setExtensionScope': { thread: true, args: ["kind","name","projects"] },
   'config/setHeartbeatEnabled': { thread: true, args: ["enabled"] },
   'config/setHeartbeatInterval': { thread: true, args: ["minutes"] },
+  'config/setKeylessSearch': { thread: true, args: ["next"] },
   'config/setMemoryToolsEnabled': { thread: true, args: ["enabled"] },
   'config/setModelPreferences': { thread: true, args: ["providerId","changes"] },
   'config/setNetworkProxy': { thread: true, args: ["patch","options"] },

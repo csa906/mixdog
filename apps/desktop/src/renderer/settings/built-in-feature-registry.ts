@@ -9,6 +9,7 @@ export type BuiltInFeatureId =
   | 'localProvider'
   | 'autoEffort'
   | 'visualize'
+  | 'keylessSearch'
   | 'voice';
 
 export interface BuiltInFeatureDefinition {
@@ -68,6 +69,11 @@ export const BUILT_IN_FEATURES: ReadonlyArray<BuiltInFeatureDefinition> = [
     id: 'visualize',
     title: 'Visualize',
     description: 'Show mockups, documents, and other results beside the chat.',
+  },
+  {
+    id: 'keylessSearch',
+    title: 'Keyless web search',
+    description: 'Search the web with no-key engines as a fallback or before model search.',
   },
   {
     id: 'voice',

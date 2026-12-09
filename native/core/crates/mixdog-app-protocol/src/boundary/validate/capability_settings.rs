@@ -81,6 +81,10 @@ pub fn check(method: &str, params: Option<&Value>) -> Option<Result<(), ErrorDat
         }
         "config/setAutoEffortBase" => one_of(&p, "level", &["low", "medium", "high"], "setAutoEffortBase requires low, medium, or high."),
         "config/setEffortJudge" => effort_judge(&p),
+        "config/setKeylessSearch" => match p.get("next") {
+            Some(Value::Object(_)) => Ok(()),
+            _ => Err(invalid("/next", "setKeylessSearch requires an object.")),
+        },
         "config/setBuiltinToolEnabled" => builtin_tool(&p, method),
         "config/setDeveloperOption" => developer_option(&p, method),
         "config/setNetworkProxy" => network_proxy_set(&p),

@@ -457,6 +457,39 @@ test('Visualize is a toggle-only built-in: it toggles but never installs', () =>
   );
 });
 
+test('setKeylessSearch takes a single settings object and rejects non-objects or wrong arity', () => {
+  const payload = {
+    enabled: true,
+    mode: 'first',
+    engines: [
+      { id: 'parallel', enabled: true },
+      { id: 'keenable', enabled: false },
+    ],
+  };
+  assert.deepEqual(requiredDesktopCapabilityRequest({ capability: 'setKeylessSearch', args: [payload] }), {
+    capability: 'setKeylessSearch',
+    args: [payload],
+  });
+  assert.deepEqual(requiredDesktopCapabilityRequest({ capability: 'setKeylessSearch', args: [{}] }), {
+    capability: 'setKeylessSearch',
+    args: [{}],
+  });
+  assert.throws(
+    () => requiredDesktopCapabilityRequest({ capability: 'setKeylessSearch', args: [] }),
+    /invalid number of arguments/
+  );
+  assert.throws(
+    () => requiredDesktopCapabilityRequest({ capability: 'setKeylessSearch', args: [{}, {}] }),
+    /invalid number of arguments/
+  );
+  for (const bad of [null, [], 'first', true, 123]) {
+    assert.throws(
+      () => requiredDesktopCapabilityRequest({ capability: 'setKeylessSearch', args: [bad] }),
+      /setKeylessSearch requires an object/
+    );
+  }
+});
+
 test('visualize tab commands name a session, a tab, and activate or close', () => {
   assert.deepEqual(requiredVisualizeTabCommand({ sessionId: 'sess-1', tabId: 'v2', action: 'close' }), {
     sessionId: 'sess-1',

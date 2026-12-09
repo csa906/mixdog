@@ -7825,5 +7825,17 @@
   "… +{{lines}} lines": "… +{{lines}} righe",
   "… Show more": "… Mostra altro",
   "… {{omitted}} characters omitted …": "… {{omitted}} caratteri omessi …",
-  "→ {{value0}}": "→ {{value0}}"
+  "→ {{value0}}": "→ {{value0}}",
+  "Fallback only": "Solo fallback",
+  "Faster, link list without a summarized answer.": "Più veloce, elenco di link senza risposta riepilogativa.",
+  "Keyless first": "Prima senza chiave",
+  "Keyless web search": "Ricerca web senza chiave",
+  "Move {{name}} down": "Sposta {{name}} giù",
+  "Move {{name}} up": "Sposta {{name}} su",
+  "Move down": "Sposta giù",
+  "Move up": "Sposta su",
+  "Search queries are sent to the enabled search services.": "Le query di ricerca vengono inviate ai servizi di ricerca attivati.",
+  "Search the web with no-key engines as a fallback or before model search.": "Cerca sul web con motori senza chiave come fallback o prima della ricerca del modello.",
+  "Tried in order from top to bottom.": "Provati in ordine dall'alto verso il basso.",
+  "Used when the model's search fails.": "Usato quando la ricerca del modello non riesce."
 }

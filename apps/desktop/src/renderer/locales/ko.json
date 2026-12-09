@@ -7662,5 +7662,17 @@
   "… +{{lines}} lines": "… +{{lines}}줄 더 보기",
   "… Show more": "… 더 보기",
   "… {{omitted}} characters omitted …": "… {{omitted}}자 생략 …",
-  "→ {{value0}}": "→ {{value0}}"
+  "→ {{value0}}": "→ {{value0}}",
+  "Fallback only": "대체 검색만 사용",
+  "Faster, link list without a summarized answer.": "더 빠르며 요약 답변 없이 링크 목록을 반환합니다.",
+  "Keyless first": "키리스 검색 우선",
+  "Keyless web search": "키리스 웹 검색",
+  "Move {{name}} down": "{{name}} 아래로 이동",
+  "Move {{name}} up": "{{name}} 위로 이동",
+  "Move down": "아래로 이동",
+  "Move up": "위로 이동",
+  "Search queries are sent to the enabled search services.": "검색어는 활성화된 검색 서비스로 전송됩니다.",
+  "Search the web with no-key engines as a fallback or before model search.": "모델 검색이 실패할 때 또는 그보다 먼저 API 키 없이 웹을 검색합니다.",
+  "Tried in order from top to bottom.": "위에서 아래 순서대로 시도합니다.",
+  "Used when the model's search fails.": "모델 자체 검색이 실패할 때 사용합니다."
 }

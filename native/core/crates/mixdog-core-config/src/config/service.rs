@@ -37,7 +37,7 @@ use crate::tool_modules::ToolModulesError;
 use mixdog_core_base::support::failed;
 use mixdog_core_base::support::wrong_method;
 
-/// What [`ConfigService`] serves: `dispatch` handles the first thirteen, `settings_call` the rest.
+/// What [`ConfigService`] serves: `dispatch` handles the first fourteen, `settings_call` the rest.
 /// The compaction and network-proxy methods are their services' own.
 const METHODS: &[&str] = &[
     "config/read",
@@ -45,6 +45,7 @@ const METHODS: &[&str] = &[
     "config/batchWrite",
     "config/getToolModuleSettings",
     "config/setWebSearchEnabled",
+    "config/setKeylessSearch",
     "config/setAutoEffortBase",
     "config/setEffortJudge",
     "config/setRecapEnabled",
@@ -152,6 +153,10 @@ impl ConfigService {
             "config/setWebSearchEnabled" => {
                 let enabled = flag(params, "enabled")?;
                 tool(self.tool_modules.set_web_search_enabled(enabled).await)
+            }
+            "config/setKeylessSearch" => {
+                let next = params.get("next").cloned().unwrap_or(Value::Null);
+                tool(self.tool_modules.set_keyless_search(&next).await)
             }
             "config/setAutoEffortBase" => {
                 let level = text(params, "level")?;

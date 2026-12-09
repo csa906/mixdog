@@ -7910,5 +7910,17 @@
   "… +{{lines}} lines": "… ещё строк: {{lines}}",
   "… Show more": "… Показать больше",
   "… {{omitted}} characters omitted …": "… пропущено символов: {{omitted}} …",
-  "→ {{value0}}": "→ {{value0}}"
+  "→ {{value0}}": "→ {{value0}}",
+  "Fallback only": "Только резервный",
+  "Faster, link list without a summarized answer.": "Быстрее, список ссылок без краткого ответа.",
+  "Keyless first": "Сначала без ключа",
+  "Keyless web search": "Веб-поиск без ключа",
+  "Move {{name}} down": "Переместить {{name}} вниз",
+  "Move {{name}} up": "Переместить {{name}} вверх",
+  "Move down": "Переместить вниз",
+  "Move up": "Переместить вверх",
+  "Search queries are sent to the enabled search services.": "Поисковые запросы отправляются во включённые поисковые сервисы.",
+  "Search the web with no-key engines as a fallback or before model search.": "Поиск в интернете через движки без ключа в качестве резерва или до поиска модели.",
+  "Tried in order from top to bottom.": "Проверяются по порядку сверху вниз.",
+  "Used when the model's search fails.": "Используется, когда собственный поиск модели не удаётся."
 }

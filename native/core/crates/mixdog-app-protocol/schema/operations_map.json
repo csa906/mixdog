@@ -5736,6 +5736,14 @@
     },
     {
       "list": "actions",
+      "name": "setKeylessSearch",
+      "target": {
+        "kind": "method",
+        "target": "config/setKeylessSearch"
+      }
+    },
+    {
+      "list": "actions",
       "name": "setWebhookConfig",
       "target": {
         "kind": "method",

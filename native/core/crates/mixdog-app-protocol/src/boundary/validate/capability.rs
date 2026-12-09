@@ -117,6 +117,7 @@ const CAPABILITIES: &[(&str, &str, &[&str])] = &[
     ("config/setExtensionScope", "setExtensionScope", &["kind", "name"]),
     ("config/setHeartbeatEnabled", "setHeartbeatEnabled", &["enabled"]),
     ("config/setHeartbeatInterval", "setHeartbeatInterval", &["minutes"]),
+    ("config/setKeylessSearch", "setKeylessSearch", &["next"]),
     ("config/setMemoryToolsEnabled", "setMemoryToolsEnabled", &["enabled"]),
     ("config/setModelPreferences", "setModelPreferences", &["providerId", "changes"]),
     ("config/setNetworkProxy", "setNetworkProxy", &["patch"]),

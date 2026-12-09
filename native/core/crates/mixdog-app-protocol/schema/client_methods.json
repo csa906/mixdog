@@ -3165,6 +3165,29 @@
       ],
       "type": "object"
     },
+    "ConfigSetKeylessSearchParams": {
+      "additionalProperties": false,
+      "description": "Params of `config/setKeylessSearch`.",
+      "properties": {
+        "next": {
+          "description": "The whole setting, `{enabled, mode, engines: [{id, enabled}]}`; stored normalized."
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "next",
+        "opId"
+      ],
+      "type": "object"
+    },
     "ConfigSetMemoryToolsEnabledParams": {
       "additionalProperties": false,
       "description": "Params of `config/setMemoryToolsEnabled`.",
@@ -7470,6 +7493,52 @@
         }
       ],
       "description": "Opaque cursor, or an item anchor (today's `before`/`after` row reads)."
+    },
+    "KeylessSearchEngine": {
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "enabled",
+        "id"
+      ],
+      "type": "object"
+    },
+    "KeylessSearchMode": {
+      "description": "When the keyless engines search: after the model's own search fails, or before it.",
+      "enum": [
+        "fallback",
+        "first"
+      ],
+      "type": "string"
+    },
+    "KeylessSearchSettings": {
+      "description": "The keyless web-search setting, normalized: every known engine once, in the order they are tried.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "engines": {
+          "items": {
+            "$ref": "#/definitions/KeylessSearchEngine"
+          },
+          "type": "array"
+        },
+        "mode": {
+          "$ref": "#/definitions/KeylessSearchMode"
+        }
+      },
+      "required": [
+        "enabled",
+        "engines",
+        "mode"
+      ],
+      "type": "object"
     },
     "Limits": {
       "properties": {
@@ -22595,6 +22664,9 @@
         },
         "memory": {
           "$ref": "#/definitions/MemoryModule"
+        "keylessSearch": {
+          "$ref": "#/definitions/KeylessSearchSettings"
+        },
         },
         "office": {
           "$ref": "#/definitions/InstallableModule"
@@ -22622,6 +22694,7 @@
         "visualize",
         "webSearch"
       ],
+        "keylessSearch",
       "type": "object"
     },
     "ToolOutputDisplay": {
@@ -26649,6 +26722,12 @@
     },
     "config/setModelPreferences": {
       "params": {
+    "config/setKeylessSearch": {
+      "params": {
+        "$ref": "#/definitions/ConfigSetKeylessSearchParams"
+      },
+      "result": true
+    },
         "$ref": "#/definitions/ConfigSetModelPreferencesParams"
       },
       "result": true

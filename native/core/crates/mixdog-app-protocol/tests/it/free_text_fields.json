@@ -690,6 +690,15 @@
      ]
     }
    },
+   "config/setKeylessSearch": {
+    "/next": {
+     "source": "native/core/crates/mixdog-ai/src/service/keyless_search.rs normalize_keyless_search_config",
+     "fields": [
+      "/mode",
+      "/engines/*/id"
+     ]
+    }
+   },
    "config/installBuiltinFeature": {
     "/options": {
      "source": "native/core/crates/mixdog-core-config/src/config/service.rs installBuiltinFeature",
@@ -2994,6 +3003,7 @@
     "request config/setBotOrder /order/*",
     "request config/setCompactionSettings /input/summaryMode",
     "request config/setExtensionScope /kind",
+    "request config/setKeylessSearch /next/mode",
     "request config/setNetworkProxy /patch/exceptions",
     "request config/setNetworkProxy /patch/exceptions/*",
     "request config/setNetworkProxy /patch/mode",
@@ -3327,6 +3337,7 @@
     "request config/setAutoClear /input/provider",
     "request config/setAutoEffortBase /level",
     "request config/setEffortJudge /model",
+    "request config/setKeylessSearch /next/engines/*/id",
     "request config/setModelPreferences /changes/*/model",
     "request config/setWebSearchRoute /next/effort",
     "request config/setWebSearchRoute /next/fallbacks/*/effort",
@@ -4206,6 +4217,8 @@
     "request config/setHeartbeatEnabled /threadId",
     "request config/setHeartbeatInterval /opId",
     "request config/setHeartbeatInterval /threadId",
+    "request config/setKeylessSearch /opId",
+    "request config/setKeylessSearch /threadId",
     "request config/setMemoryToolsEnabled /opId",
     "request config/setMemoryToolsEnabled /threadId",
     "request config/setModelPreferences /opId",

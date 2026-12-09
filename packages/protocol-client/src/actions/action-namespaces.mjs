@@ -175,6 +175,7 @@ export const ACTION_NAMESPACES = Object.freeze({
     'setTheme',
     'setWebSearchEnabled',
     'setWebSearchRoute',
+    'setKeylessSearch',
     'setAutoEffortBase',
     'setEffortJudge',
     'setMemoryToolsEnabled',

@@ -2133,6 +2133,25 @@ impl mixdog_app_wire::common::HasOpId for ConfigSetWebSearchRouteParams {
     }
 }
 
+/// Params of `config/setKeylessSearch`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(feature = "codegen", ts(optional_fields))]
+pub struct ConfigSetKeylessSearchParams {
+    pub op_id: OpId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    /// The whole setting, `{enabled, mode, engines: [{id, enabled}]}`; stored normalized.
+    pub next: JsonValue,
+}
+
+impl mixdog_app_wire::common::HasOpId for ConfigSetKeylessSearchParams {
+    fn op_id(&self) -> &OpId {
+        &self.op_id
+    }
+}
+
 /// Params of `config/setAutoEffortBase`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]

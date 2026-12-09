@@ -311,6 +311,62 @@ async fn fresh_config_reports_auto_effort_inactive_with_high_base_and_explicit_e
     cancel.cancel();
 }
 
+#[tokio::test]
+async fn an_unset_keyless_search_reports_the_defaults_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (modules, _, _, config, cancel) = service(&dir, Some(&json!({ "autoEffortBase": "low" })), plain_external(), Arc::new(|_| None)).await;
+    let path = dir.path().join("mixdog-config.json");
+    let before = std::fs::read(&path).unwrap();
+    let engine = |id: &str| json!({ "id": id, "enabled": true });
+    assert_eq!(
+        modules.settings().await["keylessSearch"],
+        json!({ "enabled": true, "mode": "fallback", "engines": [engine("parallel"), engine("keenable"), engine("exa"), engine("duckduckgo"), engine("firecrawl")] })
+    );
+    modules.refresh().await;
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!config.agent().contains_key("keylessSearch"));
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn a_saved_keyless_search_keeps_its_order_switches_and_mode_after_a_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let (modules, _, _, _, cancel) = service(&dir, None, plain_external(), Arc::new(|_| None)).await;
+    let next = json!({
+        "enabled": false,
+        "mode": "first",
+        "engines": [{ "id": "duckduckgo", "enabled": false }, { "id": "exa", "enabled": true }, { "id": "parallel", "enabled": false }],
+    });
+    let expected = json!({
+        "enabled": false,
+        "mode": "first",
+        "engines": [
+            { "id": "duckduckgo", "enabled": false },
+            { "id": "exa", "enabled": true },
+            { "id": "parallel", "enabled": false },
+            { "id": "keenable", "enabled": true },
+            { "id": "firecrawl", "enabled": true },
+        ],
+    });
+    assert_eq!(modules.set_keyless_search(&next).await.unwrap(), expected);
+    cancel.cancel();
+
+    let (reloaded, _, _, _, cancel) = service(&dir, None, plain_external(), Arc::new(|_| None)).await;
+    assert_eq!(reloaded.settings().await["keylessSearch"], expected);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn a_keyless_search_that_is_not_an_object_is_refused_and_not_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let (modules, _, _, config, cancel) = service(&dir, None, plain_external(), Arc::new(|_| None)).await;
+    for next in [json!([]), json!(null), json!("first")] {
+        assert!(matches!(modules.set_keyless_search(&next).await, Err(ToolModulesError::InvalidArgument(_))), "{next}");
+    }
+    assert!(!config.agent().contains_key("keylessSearch"));
+    cancel.cancel();
+}
+
 fn acp_agents_active(config: &Config) -> bool {
     builtin_feature_active(&config.agent(), "acpAgents", &|_: &str| None, false)
 }

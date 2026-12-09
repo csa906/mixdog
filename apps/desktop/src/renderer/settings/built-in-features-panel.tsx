@@ -57,6 +57,12 @@ import {
 } from './media-generation-settings';
 import { computerReadinessBlocking } from './computer-readiness';
 import { ComputerReadinessSection, useComputerReadiness } from './computer-readiness-section';
+import {
+  KeylessSearchSettingsSection,
+  normalizeKeylessSearch,
+  type KeylessSearchSettings,
+  type KeylessSearchUpdater,
+} from './keyless-search-settings';
 import { isSshConnectionWindow } from '../desktop-connection';
 
 /** Browser Use and Computer Use drive this PC's browser and screen; a server
@@ -449,6 +455,8 @@ function FeatureDetailDialog({
   onAutoEffortBase,
   autoEffortStatus,
   onEffortJudge,
+  keylessSearch,
+  onKeylessSearch,
 }: {
   api: PanelContext['api'];
   media: MediaGenerationData;
@@ -456,6 +464,8 @@ function FeatureDetailDialog({
   onAutoEffortBase(level: string): void;
   autoEffortStatus: RecordValue;
   onEffortJudge(args: string[]): void;
+  keylessSearch: KeylessSearchSettings;
+  onKeylessSearch(update: KeylessSearchUpdater): void;
   state: FeatureState;
   computerReadiness: ReturnType<typeof useComputerReadiness>;
   gitStatus: DesktopGitCliStatus | null;
@@ -519,6 +529,13 @@ function FeatureDetailDialog({
           autoEffort={autoEffortStatus}
           disabled={state.busy || Boolean(state.statusError)}
           onSave={onEffortJudge}
+        />
+      ) : null}
+      {ready && feature.id === 'keylessSearch' ? (
+        <KeylessSearchSettingsSection
+          settings={keylessSearch}
+          disabled={state.busy || Boolean(state.statusError)}
+          onChange={onKeylessSearch}
         />
       ) : null}
       {ready && feature.id === 'git' && state.info.localGitAvailable === false
@@ -704,6 +721,16 @@ export function BuiltInFeaturesPanel({
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new voice read supersedes the last action's answer
   useEffect(() => setVoiceAnswer(undefined), [data.voice]);
   const voice = voiceAnswer ?? record(data.voice);
+  const publishedKeylessRecord = useMemo(() => record(toolModules.keylessSearch), [toolModules.keylessSearch]);
+  const publishedKeyless = useMemo(() => normalizeKeylessSearch(publishedKeylessRecord), [publishedKeylessRecord]);
+  const publishedKeylessKey = JSON.stringify(publishedKeyless);
+  // One save at a time. Its value (asked, then stored) shows until the published setting differs from the one it was
+  // made on, so a reply never covers a newer published setting.
+  const keylessSaving = useRef(false);
+  const [keylessSave, setKeylessSave] = useState<{ madeOn: string; value: KeylessSearchSettings } | null>(null);
+  const ownKeyless = keylessSave?.madeOn === publishedKeylessKey ? keylessSave.value : undefined;
+  const keylessReady = typeof publishedKeylessRecord.enabled === 'boolean';
+  const keylessSearch = ownKeyless ?? publishedKeyless;
   const progress = voiceProgress(snapshot);
   // Without progress pushes, observe active installs through the read API;
   // do not poll once a job finishes or the user leaves this panel.
@@ -735,6 +762,7 @@ export function BuiltInFeaturesPanel({
       autoEffort: autoEffort.installed === true,
       // Visualize ships with the app and has no install step: toggle only.
       visualize: true,
+      keylessSearch: true,
       voice: voice.installed === true,
     }),
     [settings, toolModules, localProvider, autoEffort, voice.installed]
@@ -751,9 +779,19 @@ export function BuiltInFeaturesPanel({
       localProvider: localProvider.enabled === true,
       autoEffort: autoEffort.enabled === true,
       visualize: record(toolModules.visualize).enabled !== false,
+      keylessSearch: keylessReady && keylessSearch.enabled,
       voice: voice.enabled === true && installed.voice,
     }),
-    [installed.voice, settings, toolModules, localProvider, autoEffort, voice.enabled]
+    [
+      installed.voice,
+      settings,
+      toolModules,
+      localProvider,
+      autoEffort,
+      keylessReady,
+      keylessSearch.enabled,
+      voice.enabled,
+    ]
   );
 
   const updateDesktopSetting = async (
@@ -785,7 +823,33 @@ export function BuiltInFeaturesPanel({
     window.dispatchEvent(new CustomEvent('mixdog:voice-runtime-changed', { detail: answer }));
   };
 
-  const setEnabled = async (id: BuiltInFeatureId, next: boolean): Promise<boolean> => {
+  const updateKeylessSearch = (updater: KeylessSearchUpdater) => {
+    if ((action && action.status !== 'failed') || pending || localJobActive) return;
+    if (keylessSaving.current || !keylessReady) return;
+    const next = updater(keylessSearch);
+    if (!next) return;
+    const before = keylessSave;
+    const madeOn = publishedKeylessKey;
+    keylessSaving.current = true;
+    setAction({ id: 'keylessSearch', status: 'toggling' });
+    setKeylessSave({ madeOn, value: next });
+    void run('setKeylessSearch', [next], 'built-in-keylessSearch', true, true, 'throw')
+      .then((response) => {
+        const stored = record(response);
+        if (typeof stored.enabled !== 'boolean') throw new Error(t('The setting could not be saved.'));
+        setKeylessSave({ madeOn, value: normalizeKeylessSearch(stored) });
+        setAction(null);
+      })
+      .catch((error: unknown) => {
+        setKeylessSave(before);
+        setAction({ id: 'keylessSearch', status: 'failed', message: reason(error) });
+      })
+      .finally(() => {
+        keylessSaving.current = false;
+      });
+  };
+
+  const setEnabled = async (id: Exclude<BuiltInFeatureId, 'keylessSearch'>, next: boolean): Promise<boolean> => {
     if (id === 'browser') return updateDesktopSetting('browserControl', next);
     if (id === 'computer') return updateDesktopSetting('computerControl', next);
     if (id === 'memory') {
@@ -824,6 +888,10 @@ export function BuiltInFeaturesPanel({
   };
 
   const toggle = (id: BuiltInFeatureId, next: boolean) => {
+    if (id === 'keylessSearch') {
+      updateKeylessSearch((current) => ({ ...current, enabled: next }));
+      return;
+    }
     if ((action && action.status !== 'failed') || pending) return;
     setAction({ id, status: 'toggling' });
     setOptimistic({ id, value: next });
@@ -846,7 +914,7 @@ export function BuiltInFeaturesPanel({
     if (dependency?.installed !== true) throw new Error(t('LibreOffice installation did not complete.'));
   };
   const install = (id: BuiltInFeatureId) => {
-    if (id === 'localProvider' || id === 'visualize' || id === 'media') return;
+    if (id === 'localProvider' || id === 'visualize' || id === 'media' || id === 'keylessSearch') return;
     if ((action && action.status !== 'failed') || pending) return;
     setAction({ id, status: 'installing' });
     runFailed.current = false;
@@ -963,6 +1031,12 @@ export function BuiltInFeaturesPanel({
       !api.installLibreOffice
     ) {
       statusError = t('LibreOffice installation is unavailable on this host.');
+    } else if (feature.id === 'keylessSearch') {
+      ready = keylessReady;
+      statusError = ready ? '' : sectionNotice(data, 'toolModules');
+      if (!ready && (requestedModules || (!api.invokeCapability && !api.readCapabilities))) {
+        statusError ||= t('This host did not provide feature status.');
+      }
     } else if (feature.id === 'voice') {
       ready = typeof voice.enabled === 'boolean' && typeof voice.installed === 'boolean';
       statusError = ready ? '' : sectionNotice(data, 'voice');
@@ -1041,6 +1115,8 @@ export function BuiltInFeaturesPanel({
       onAutoEffortBase={(level) => void run('setAutoEffortBase', [level])}
       autoEffortStatus={autoEffort}
       onEffortJudge={(args) => void run('setEffortJudge', args)}
+      keylessSearch={keylessSearch}
+      onKeylessSearch={updateKeylessSearch}
       onInstall={() => install(open.id)}
       onToggle={(next) => toggle(open.id, next)}
       onClose={onDetailClose ?? (() => setOpenId(null))}

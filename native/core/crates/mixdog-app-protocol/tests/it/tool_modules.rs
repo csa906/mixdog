@@ -4,6 +4,7 @@
 
 use mixdog_protocol::AutoEffortBase;
 use mixdog_protocol::InstructionFilesMode;
+use mixdog_protocol::KeylessSearchMode;
 use mixdog_protocol::LocalGitUnavailableCode;
 use mixdog_protocol::LocalInference;
 use mixdog_protocol::LocalInstallKind;
@@ -44,6 +45,7 @@ fn provider(installations: Value, models: Value) -> Value {
 fn settings(local_provider: Value) -> Value {
     json!({
         "instructionFiles": "off", "autoEffortBase": "medium", "webSearch": { "enabled": true },
+        "keylessSearch": { "enabled": true, "mode": "first", "engines": [{ "id": "exa", "enabled": false }, { "id": "parallel", "enabled": true }] },
         "memory": { "enabled": false, "installed": false, "semanticSearchSupported": true,
             "info": { "model": "e5", "dtype": null, "dimensions": 384, "device": "", "engine": "onnx", "supported": true } },
         "git": { "enabled": true, "installed": false, "localGitAvailable": true }, "office": { "enabled": false, "installed": false },
@@ -79,6 +81,9 @@ fn a_settings_value_round_trips_with_its_modules_and_enums() {
     assert_eq!(typed.git.local_git_unavailable_code, None);
     assert_eq!(typed.git.local_git_unavailable_reason, None);
     assert_eq!(typed.auto_effort.info.model_bytes, 153_062_716);
+    assert_eq!(typed.keyless_search.mode, KeylessSearchMode::First);
+    assert_eq!(typed.keyless_search.engines[0].id, "exa");
+    assert!(!typed.keyless_search.engines[0].enabled);
 }
 
 #[test]

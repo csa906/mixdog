@@ -44,6 +44,7 @@ export const DESKTOP_CAPABILITIES = [
   'setReactionsEnabled',
   'getToolModuleSettings',
   'setWebSearchEnabled',
+  'setKeylessSearch',
   'setInstructionFiles',
   'setAutoEffortBase',
   'setEffortJudge',

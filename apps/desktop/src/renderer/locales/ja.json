@@ -7661,5 +7661,17 @@
   "… +{{lines}} lines": "… +{{lines}}行",
   "… Show more": "… さらに表示",
   "… {{omitted}} characters omitted …": "… {{omitted}} 文字を省略 …",
-  "→ {{value0}}": "→ {{value0}}"
+  "→ {{value0}}": "→ {{value0}}",
+  "Fallback only": "フォールバックのみ",
+  "Faster, link list without a summarized answer.": "高速で、要約なしのリンク一覧を返します。",
+  "Keyless first": "キー不要エンジンを優先",
+  "Keyless web search": "キー不要のウェブ検索",
+  "Move {{name}} down": "{{name}}を下に移動",
+  "Move {{name}} up": "{{name}}を上に移動",
+  "Move down": "下に移動",
+  "Move up": "上に移動",
+  "Search queries are sent to the enabled search services.": "検索クエリは有効になっている検索サービスに送信されます。",
+  "Search the web with no-key engines as a fallback or before model search.": "モデル検索の失敗時や優先実行時に、APIキー不要のエンジンでウェブ検索します。",
+  "Tried in order from top to bottom.": "上から順に試行されます。",
+  "Used when the model's search fails.": "モデル自身の検索が失敗したときに使用されます。"
 }

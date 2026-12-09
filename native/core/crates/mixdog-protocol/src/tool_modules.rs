@@ -44,6 +44,31 @@ pub struct EnabledModule {
     pub enabled: bool,
 }
 
+/// When the keyless engines search: after the model's own search fails, or before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum KeylessSearchMode {
+    Fallback,
+    First,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+pub struct KeylessSearchEngine {
+    pub id: String,
+    pub enabled: bool,
+}
+
+/// The keyless web-search setting, normalized: every known engine once, in the order they are tried.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+pub struct KeylessSearchSettings {
+    pub enabled: bool,
+    pub mode: KeylessSearchMode,
+    pub engines: Vec<KeylessSearchEngine>,
+}
+
 /// A module with a separate install step (`office`, `tidy`, `visualize`, `media`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
@@ -543,6 +568,7 @@ pub struct ToolModuleSettings {
     pub instruction_files: InstructionFilesMode,
     pub auto_effort_base: AutoEffortBase,
     pub web_search: EnabledModule,
+    pub keyless_search: KeylessSearchSettings,
     pub memory: MemoryModule,
     pub git: GitModule,
     pub office: InstallableModule,
