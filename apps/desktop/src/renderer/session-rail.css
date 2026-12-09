@@ -459,6 +459,9 @@ button.session-rail-row:focus-visible {
 .session-rail-cache {
   font-variant-numeric: tabular-nums;
 }
+.session-rail-cache[data-expired] {
+  color: var(--mx-text-muted);
+}
 .session-rail-num[data-pending] {
   flex: 0 1 auto;
 }

@@ -4361,6 +4361,7 @@
   "PROMPT": "PROMPT",
   "Prompt": "Prompt",
   "Prompt cache": "Bộ nhớ đệm prompt",
+  "Prompt cache expired": "Bộ nhớ đệm prompt đã hết hạn",
   "Prompt cache time left": "Thời gian còn lại của bộ nhớ đệm prompt",
   "Prompt cache: {{remaining}} left": "Bộ nhớ đệm prompt: còn {{remaining}}",
   "Prompt history (empty draft)": "Lịch sử prompt (bản nháp trống)",

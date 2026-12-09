@@ -4387,6 +4387,7 @@
   "PROMPT": "PROMPT",
   "Prompt": "Prompt",
   "Prompt cache": "Prompt-Cache",
+  "Prompt cache expired": "Prompt-Cache abgelaufen",
   "Prompt cache time left": "Verbleibende Zeit im Prompt-Cache",
   "Prompt cache: {{remaining}} left": "Prompt-Cache: noch {{remaining}}",
   "Prompt history (empty draft)": "Prompt-Verlauf (leerer Entwurf)",

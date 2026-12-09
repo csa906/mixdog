@@ -4361,6 +4361,7 @@
   "PROMPT": "プロンプト",
   "Prompt": "プロンプト",
   "Prompt cache": "プロンプトキャッシュ",
+  "Prompt cache expired": "プロンプトキャッシュは期限切れです",
   "Prompt cache time left": "プロンプトキャッシュの残り時間",
   "Prompt cache: {{remaining}} left": "プロンプトキャッシュ：残り {{remaining}}",
   "Prompt history (empty draft)": "プロンプト履歴（空の下書き）",

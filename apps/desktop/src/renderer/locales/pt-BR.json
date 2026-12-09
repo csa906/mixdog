@@ -4413,6 +4413,7 @@
   "PROMPT": "PROMPT",
   "Prompt": "Prompt",
   "Prompt cache": "Cache de prompt",
+  "Prompt cache expired": "Cache de prompt expirado",
   "Prompt cache time left": "Tempo restante do cache de prompt",
   "Prompt cache: {{remaining}} left": "Cache de prompt: {{remaining}} restantes",
   "Prompt history (empty draft)": "Histórico de prompts (rascunho vazio)",

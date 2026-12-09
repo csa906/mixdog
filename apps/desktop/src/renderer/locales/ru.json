@@ -4439,6 +4439,7 @@
   "PROMPT": "ПРОМПТ",
   "Prompt": "Промпт",
   "Prompt cache": "Кэш промптов",
+  "Prompt cache expired": "Кэш промптов истёк",
   "Prompt cache time left": "Оставшееся время кэша промптов",
   "Prompt cache: {{remaining}} left": "Кэш промптов: осталось {{remaining}}",
   "Prompt history (empty draft)": "История промптов (пустой черновик)",

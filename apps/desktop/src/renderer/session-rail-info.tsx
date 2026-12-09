@@ -9,6 +9,7 @@ import {
   GitBranch,
   ListTree,
   Timer,
+  TimerOff,
   Users,
   Workflow,
   X,
@@ -363,7 +364,7 @@ export function InfoSection({
   /** The lane's header view: context and usage. */
   snapshot: Snapshot;
   sessionId: string;
-  /** Epoch milliseconds when the session's prompt cache expires; absent when there is none to count down. */
+  /** Epoch milliseconds when the session's prompt cache expires (past once it has); absent when the session has none. */
   cacheExpiresAt?: number;
   workspace: DesktopSessionWorkspace | null;
   projectPath: string;
@@ -446,11 +447,18 @@ export function InfoSection({
   );
 }
 
-/** Info's prompt-cache row: the countdown the session's sidebar row shows, gone once the cache has expired. Only this
- *  row re-renders each second. */
+/** Info's prompt-cache row: the countdown the session's sidebar row shows, and that the cache has expired once it has.
+ *  Only this row re-renders each second. */
 function RailCacheRow({ expiresAt }: { expiresAt: number }) {
   const remaining = useCacheRemaining(expiresAt);
-  if (!remaining) return null;
+  if (!remaining) {
+    return (
+      <div className="session-rail-row session-rail-cache" data-expired="true" title={t('Prompt cache expired')}>
+        <TimerOff size={14} className="session-rail-ic" aria-hidden="true" />
+        <span className="session-rail-cut">{t('Prompt cache expired')}</span>
+      </div>
+    );
+  }
   return (
     <div className="session-rail-row session-rail-cache" title={t('Prompt cache time left')}>
       <Timer size={14} className="session-rail-ic" aria-hidden="true" />
