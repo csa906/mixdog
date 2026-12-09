@@ -6,11 +6,12 @@ import puppeteer from 'puppeteer-core';
 
 // The sidebar row markup of session-sidebar-rows.tsx: a plain row, a working
 // row (spinner in the status slot) and an unread row (dot).
-const row = (id, kind = id) => `
+const row = (id, kind = id, cache = '') => `
   <div class="session-row${kind === 'working' ? ' working' : ''}" id="${id}">
     <button type="button" class="session-row-main">
       <span class="session-row-slot"><svg class="session-row-chat-icon" width="14" height="14"></svg></span>
       <span class="session-row-copy"><b>A session title long enough to need an ellipsis on hover</b></span>
+      ${cache ? `<time class="session-row-cache">${cache}</time>` : ''}
       <span class="session-row-status">${kind === 'working' ? '<svg class="session-row-spinner" width="12" height="12"></svg>' : ''}</span>
       ${kind === 'unread' ? '<span class="session-row-unread-dot"></span>' : ''}
     </button>
@@ -200,6 +201,82 @@ test("every row's mark and last hover action centre on the header +, worktree ro
         assert.equal(hovered.row, resting.row, `row edge holds on hover: ${label}`);
         assert.equal(hovered.height, resting.height, `row height holds on hover: ${label}`);
       }
+    }
+  }
+});
+
+test('a row with a prompt-cache countdown keeps hover actions, status mark and title aligned', async (t) => {
+  const page = await openPage(
+    t,
+    `<aside class="session-sidebar" style="width:280px"><div class="session-list">
+      ${row('plain', 'plain')}
+      ${row('working-base', 'working')}
+      ${row('unread-base', 'unread')}
+      ${row('plain-cache', 'plain', '4:32')}
+      ${row('working-cache', 'working', '4:32')}
+      ${row('unread-cache', 'unread', '1h 25m')}
+    </div></aside>`
+  );
+
+  const measure = (id) =>
+    page.evaluate((id) => {
+      const row = document.getElementById(id);
+      const rowBox = row.getBoundingClientRect();
+      const archive = row.querySelector('.session-row-archive').getBoundingClientRect();
+      const favorite = row.querySelector('.session-row-favorite').getBoundingClientRect();
+      const title = row.querySelector('.session-row-copy b').getBoundingClientRect();
+      const cache = row.querySelector('.session-row-cache');
+      const cacheBox = cache ? cache.getBoundingClientRect() : null;
+      const mark = row.querySelector('.session-row-unread-dot, .session-row-status:not(:empty)');
+      const markBox = mark ? mark.getBoundingClientRect() : null;
+      return {
+        rowRight: rowBox.right,
+        rowHeight: rowBox.height,
+        archiveRight: rowBox.right - archive.right,
+        favoriteLeft: favorite.left,
+        titleRight: title.right,
+        cacheLeft: cacheBox?.left ?? null,
+        cacheRight: cacheBox?.right ?? null,
+        cacheOpacity: cache ? getComputedStyle(cache).opacity : null,
+        markLeft: markBox?.left ?? null,
+        markCenter: markBox ? (markBox.left + markBox.right) / 2 : null,
+        markOpacity: mark ? getComputedStyle(mark).opacity : null,
+      };
+    }, id);
+
+  await page.mouse.move(1100, 500);
+  const workingBase = await measure('working-base');
+  const unreadBase = await measure('unread-base');
+
+  await page.hover('#plain .session-row-copy');
+  const plainHovered = await measure('plain');
+  await page.mouse.move(1100, 500);
+
+  for (const [id, base] of [
+    ['plain-cache', null],
+    ['working-cache', workingBase],
+    ['unread-cache', unreadBase],
+  ]) {
+    const rest = await measure(id);
+    assert.ok(rest.cacheLeft >= rest.titleRight, `title ends before countdown at rest: ${id}`);
+    if (base) {
+      assert.ok(rest.markLeft >= rest.cacheRight, `countdown clears status mark at rest: ${id}`);
+      assert.equal(rest.markCenter, base.markCenter, `status mark position unchanged: ${id}`);
+    }
+
+    await page.hover(`#${id} .session-row-copy`);
+    const hovered = await measure(id);
+    await page.mouse.move(1100, 500);
+
+    assert.equal(hovered.archiveRight, plainHovered.archiveRight, `archive position matches plain row: ${id}`);
+    assert.equal(hovered.favoriteLeft, plainHovered.favoriteLeft, `favorite position matches plain row: ${id}`);
+    assert.equal(hovered.cacheOpacity, '1', `countdown stays visible for tooltip on hover: ${id}`);
+    assert.ok(hovered.cacheLeft >= hovered.titleRight, `title ends before countdown on hover: ${id}`);
+    assert.ok(hovered.favoriteLeft >= hovered.cacheRight, `countdown clears hover actions: ${id}`);
+    assert.equal(hovered.rowRight, rest.rowRight, `row edge holds on hover: ${id}`);
+    assert.equal(hovered.rowHeight, rest.rowHeight, `row height holds on hover: ${id}`);
+    if (base) {
+      assert.equal(hovered.markOpacity, '0', `status mark hides under hover actions: ${id}`);
     }
   }
 });

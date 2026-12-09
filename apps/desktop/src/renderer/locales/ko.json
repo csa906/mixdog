@@ -4361,6 +4361,8 @@
   "PROMPT": "프롬프트",
   "Prompt": "프롬프트",
   "Prompt cache": "프롬프트 캐시",
+  "Prompt cache time left": "프롬프트 캐시 남은 시간",
+  "Prompt cache: {{remaining}} left": "프롬프트 캐시: {{remaining}} 남음",
   "Prompt history (empty draft)": "프롬프트 히스토리(빈 입력)",
   "Prompt loaded.": "프롬프트를 불러왔습니다.",
   "Prompt restored into the composer.": "프롬프트를 작성기에 복원했습니다.",

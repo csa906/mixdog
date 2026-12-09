@@ -4361,6 +4361,8 @@
   "PROMPT": "提示詞",
   "Prompt": "提示",
   "Prompt cache": "提示快取",
+  "Prompt cache time left": "提示快取剩餘時間",
+  "Prompt cache: {{remaining}} left": "提示快取：剩餘 {{remaining}}",
   "Prompt history (empty draft)": "提示歷史（空草稿）",
   "Prompt loaded.": "已載入提示詞。",
   "Prompt restored into the composer.": "已將提示詞還原至輸入框。",

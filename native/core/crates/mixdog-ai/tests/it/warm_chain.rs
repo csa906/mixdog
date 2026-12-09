@@ -200,6 +200,8 @@ struct World {
     log: Mutex<Vec<String>>,
     billed: Mutex<Vec<(f64, String)>>,
     sends: Mutex<Vec<(f64, String)>>,
+    /// The sessions told their warm use changed, in order.
+    warm_uses_told: Mutex<Vec<String>>,
 }
 
 impl World {
@@ -315,6 +317,9 @@ impl WarmDeps for Deps {
     fn log(&self, line: &str) {
         lock(&self.world.log).push(line.to_owned());
     }
+    fn warm_use_changed(&self, session_id: &str) {
+        lock(&self.world.warm_uses_told).push(session_id.to_owned());
+    }
 }
 
 struct Fixture {
@@ -344,6 +349,7 @@ async fn fixture_with(history: impl FnOnce(&GapStore)) -> Fixture {
         log: Mutex::default(),
         billed: Mutex::default(),
         sends: Mutex::default(),
+        warm_uses_told: Mutex::default(),
     });
     let dir = tempfile::tempdir().unwrap();
     let io = mixdog_rt::testing::tokens().durability_io;
@@ -544,6 +550,22 @@ async fn each_successful_warm_moves_the_touch_and_is_the_sessions_latest_cache_u
         (used.at, used.provider.as_str(), used.model.as_str(), used.account_id.as_str()),
         ((T0 + REFRESH) as u64, "anthropic-oauth", "claude-opus-4-7", "acct-1")
     );
+}
+
+/// What shows a session's prompt-cache expiry is told each time its warm use moves: a warm that read the cache records one,
+/// a forget drops it; a request with no warm use to supersede and a forget of none tell nothing.
+#[tokio::test]
+async fn each_recorded_or_dropped_warm_use_is_told() {
+    let f = fixture().await;
+    let told = || lock(&f.world.warm_uses_told).clone();
+    f.arm_default();
+    assert!(told().is_empty(), "no warm use to supersede");
+    f.advance(f.at(REFRESH)).await;
+    assert_eq!(told(), ["s1"], "the warm used the cache");
+    f.warmer.forget("s1");
+    assert_eq!(told(), ["s1", "s1"], "the warm use is dropped");
+    f.warmer.forget("s1");
+    assert_eq!(told(), ["s1", "s1"], "nothing left to drop");
 }
 
 #[tokio::test]

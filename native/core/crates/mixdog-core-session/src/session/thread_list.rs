@@ -60,6 +60,18 @@ pub struct RowOverlay {
     /// Context rows the running turn committed that the catalog row counts only once the turn settles
     /// (`ActiveRun::unsaved_messages`).
     pub unsaved_messages: u64,
+    /// What the running daemon knows of the session's prompt-cache use beyond its stored row, loaded or not.
+    pub cache_use: CacheUse,
+}
+
+/// What a row's `cacheExpiresAt` reads besides the stored row: the session's open or kept transcript-cache book (the book
+/// the core judges the tail with), and whether its cache warmer holds a warm use of it since its last send.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheUse {
+    pub book: mixdog_ai::cache_tail::book::TailUse,
+    /// A warm read the cache since the session's last real send, with no route change, rewrite or clear since
+    /// (`lastCacheWarmUseAt`): the book's later proofs are then the warm's, on the route the next send takes.
+    pub warmed: bool,
 }
 
 impl RowOverlay {
@@ -203,6 +215,9 @@ impl ListOverlay for LiveListOverlay {
             overlay.agent_working = Some(true);
         }
         overlay.handed_by = self.bot_work.by_session().into_iter().find(|(session, _)| session == thread.as_str()).map(|(_, bots)| bots);
+        let deps = self.directory.deps();
+        overlay.cache_use =
+            CacheUse { book: deps.cache_tail.tail_use(thread.as_str(), deps.clock.now_ms()), warmed: deps.compaction.cache_warm_use_at(thread) > 0.0 };
         overlay
     }
 }
@@ -352,8 +367,10 @@ impl ThreadListService {
 
     /// The roster row of a listed row (desktopSessionSummaries over the catalog's row), with the live overlay.
     fn row_of(&self, id: &ThreadId, listed: &LeadRow, workspace: &str) -> ThreadSummary {
-        let mut row = on_roster(summary_of_list_row(id, &serde_json::Value::Object(listed.row.clone()), listed.archived), &listed.row, workspace);
-        self.overlay.of(id).lay_over(&mut row);
+        let overlay = self.overlay.of(id);
+        let mut row =
+            on_roster(summary_of_list_row(id, &serde_json::Value::Object(listed.row.clone()), listed.archived, &overlay.cache_use), &listed.row, workspace);
+        overlay.lay_over(&mut row);
         row
     }
 
@@ -873,6 +890,11 @@ mod tests {
         rooms: Arc<dyn ListRooms>,
         workspace: Arc<dyn TaskWorkspace>,
     ) -> ThreadListService {
+        ThreadListService::new(indexed(data, golden).await, Arc::new(Busy), rooms, workspace)
+    }
+
+    /// The catalog index of `golden`'s sessions.
+    async fn indexed(data: &crate::session::testing::DataDir, golden: &Value) -> Arc<SqliteStore> {
         let tokens = mixdog_rt::testing::tokens();
         let root = data.path().to_path_buf();
         let index = mixdog_rt::LaneToken::submit(tokens.maintenance_io, &mixdog_rt::CancellationToken::new(), move |lane| {
@@ -889,7 +911,7 @@ mod tests {
             let id = header["id"].as_str().expect("id").to_owned();
             store.upsert(CatalogHead { session: id, log_id: "L".into(), base_session: None, header: header.into() }, DirtyMark::Clear).await.expect("upsert");
         }
-        ThreadListService::new(store, Arc::new(Busy), rooms, workspace)
+        store
     }
 
     /// The golden sessions with a saved room's log (`room01`, renamed since its log was indexed), a member session of it and
@@ -991,6 +1013,141 @@ mod tests {
         async fn room_threads(&self) -> Result<Vec<ThreadId>, String> {
             Ok(Vec::new())
         }
+    }
+
+    /// The overlay of a host whose live cache facts of each session are the ones it holds.
+    #[derive(Default)]
+    struct LiveCache(std::sync::Mutex<std::collections::HashMap<String, CacheUse>>);
+    impl LiveCache {
+        fn set(&self, id: &str, cache_use: CacheUse) {
+            self.0.lock().unwrap().insert(id.to_owned(), cache_use);
+        }
+    }
+    impl ListOverlay for LiveCache {
+        fn of(&self, thread: &ThreadId) -> RowOverlay {
+            RowOverlay { cache_use: self.0.lock().unwrap().get(thread.as_str()).copied().unwrap_or_default(), ..RowOverlay::default() }
+        }
+    }
+
+    fn cache_use(last_send: Option<i64>, touched_at: Option<i64>, warmed: bool) -> CacheUse {
+        CacheUse { book: mixdog_ai::cache_tail::book::TailUse { last_send, touched_at }, warmed }
+    }
+
+    /// Sessions last sent at 100 000 under each prompt-cache lifetime, and one never sent. `s_stored` and `s_switched` hold a
+    /// book whose receipt a warm proved at 250 000.
+    fn cache_golden() -> Value {
+        let five = json!({ "cacheStrategy": { "messages": "5m" } });
+        let hour = json!({ "cacheStrategy": { "messages": "1h" } });
+        let warmed_book = json!({ "v": 5, "lastSendAt": 100_000, "receipts": { "anthropic|x|m|a": { "3:00": { "ttlMs": 300_000, "touchedAt": 250_000 } } } });
+        let session = |id: &str, facts: Value| {
+            let mut record = json!({ "id": id, "title": id, "updatedAt": 3000, "createdAt": 500, "cwd": "C:/w" });
+            record.as_object_mut().expect("record").extend(facts.as_object().expect("facts").clone());
+            json!({ "record": record })
+        };
+        let sent_5m = |extra: Value| {
+            let mut facts = json!({ "provider": "anthropic", "lastProviderSendAt": 100_000, "providerCacheOpts": five.clone() });
+            facts.as_object_mut().expect("facts").extend(extra.as_object().expect("extra").clone());
+            facts
+        };
+        json!({ "sessions": [
+            session("s_5m", sent_5m(json!({}))),
+            session("s_1h", json!({ "provider": "anthropic-oauth", "lastProviderSendAt": 100_000, "providerCacheOpts": hour.clone() })),
+            session("s_book", json!({ "provider": "anthropic", "lastProviderSendAt": 100_000, "cacheTailBook": { "lastSendAt": 200_000 }, "providerCacheOpts": hour.clone() })),
+            session("s_warm", sent_5m(json!({}))),
+            session("s_prefix", sent_5m(json!({}))),
+            session("s_stored", sent_5m(json!({ "cacheTailBook": warmed_book.clone() }))),
+            session("s_switched", sent_5m(json!({ "cacheTailBook": warmed_book }))),
+            session("s_unknown", json!({ "provider": "google", "lastProviderSendAt": 100_000 })),
+            session("s_forever", json!({ "provider": "openai-oauth", "lastProviderSendAt": 100_000 })),
+            session("s_never", json!({ "provider": "anthropic", "providerCacheOpts": hour })),
+        ] })
+    }
+
+    const MINUTE: i64 = 60_000;
+
+    /// A listed row's `cacheExpiresAt` is the session's last use of its message-tail cache plus that cache's lifetime (five
+    /// minutes or an hour, as its cache strategy writes the tail): the last send (the cache book's when it is later) or, while
+    /// a warm is on record, a later use the book proved, live or stored. A warm the book did not count (a prefix-only hit)
+    /// and a proof with no warm on record (the route changed since) move nothing. A route with no known lifetime, one whose
+    /// cache never expires and a session that never sent carry none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_listed_row_carries_when_its_prompt_cache_expires() {
+        let golden = cache_golden();
+        let data = crate::session::testing::DataDir::default();
+        let live = Arc::new(LiveCache::default());
+        live.set("s_warm", cache_use(Some(100_000), Some(250_000), true));
+        live.set("s_prefix", cache_use(Some(100_000), Some(100_000), true));
+        live.set("s_stored", cache_use(None, None, true));
+        let service =
+            ThreadListService::new(indexed(&data, &golden).await, live, Arc::new(NoRooms), Arc::new(crate::session::testing::FixedTaskWorkspace("/tasks")));
+        let listed = value(&service, request(LIST, json!({ "limit": 100 }), None)).await.expect("thread/list");
+        let rows = listed["data"].as_array().expect("data");
+        let expiry = |id: &str| rows.iter().find(|row| row["id"] == id).unwrap_or_else(|| panic!("{id} is not listed")).get("cacheExpiresAt").cloned();
+        assert_eq!(expiry("s_5m"), Some(json!(100_000 + 5 * MINUTE)));
+        assert_eq!(expiry("s_1h"), Some(json!(100_000 + 60 * MINUTE)));
+        assert_eq!(expiry("s_book"), Some(json!(200_000 + 60 * MINUTE)), "the cache book's later send");
+        assert_eq!(expiry("s_warm"), Some(json!(250_000 + 5 * MINUTE)), "the open book's proof of the warm");
+        assert_eq!(expiry("s_prefix"), Some(json!(100_000 + 5 * MINUTE)), "a warm the book did not count");
+        assert_eq!(expiry("s_stored"), Some(json!(250_000 + 5 * MINUTE)), "the stored book's proof of the warm");
+        assert_eq!(expiry("s_switched"), Some(json!(100_000 + 5 * MINUTE)), "no warm on record since the last send");
+        assert_eq!(expiry("s_unknown"), None, "no known lifetime");
+        assert_eq!(expiry("s_forever"), None, "openai-oauth's cache never expires");
+        assert_eq!(expiry("s_never"), None, "nothing was sent");
+    }
+
+    /// A row's expiry reaches the app feed as its live cache facts move, with no stored field moving: a warm the book proved
+    /// moves it forward, and a send that settled in the book (its warm use dropped, its time not yet in the stored row) does
+    /// not move it back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_rows_cache_expiry_follows_warms_and_never_falls_back_on_a_send() {
+        use mixdog_core_api::FeedSource;
+        use mixdog_core_api::mock::MockConnection;
+        use mixdog_core_api::mock::MockFeed;
+        use mixdog_core_api::mock::MockLimits;
+
+        use super::super::thread_edges::LiveRows;
+        use super::super::thread_edges::ThreadDeletions;
+        use super::super::thread_edges::ThreadEdgePublisher;
+        use super::super::thread_edges::ThreadEdges;
+
+        const DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+        let golden = cache_golden();
+        let data = crate::session::testing::DataDir::default();
+        let live = Arc::new(LiveCache::default());
+        let workspace = Arc::new(crate::session::testing::FixedTaskWorkspace("/tasks"));
+        let list = Arc::new(ThreadListService::new(indexed(&data, &golden).await, live.clone(), Arc::new(NoRooms), workspace.clone()));
+        let limits = MockLimits::default();
+        let feed = Arc::new(MockFeed::new("app".into(), mixdog_core_api::mock::epoch(1), Arc::new(mixdog_core_api::mock::EchoView), limits));
+        let app = MockConnection::new(ConnectionId(1), limits);
+        let source: Arc<dyn FeedSource> = feed.clone();
+        let attached = mixdog_core_api::feed::subscribe(&source, "app".into(), mixdog_core_api::feed::Window::Fixed, None, &app).unwrap();
+        mixdog_core_api::sink::ConnectionSink::send_control_release(&app, bytes::Bytes::from_static(b"{}"), attached.release).unwrap();
+        let section = Arc::new(mixdog_core_base::state::SectionFeedState::new(feed));
+        let edges = ThreadEdges::start(ThreadEdgePublisher::new(list.clone(), section.clone(), ThreadDeletions::new(section.clone()), workspace));
+        let rows = LiveRows::new(list, section, edges);
+        let app = &app;
+        let published = move || async move {
+            let expiries = |frames: &[String]| -> Vec<Value> {
+                frames
+                    .iter()
+                    .filter_map(|text| text.find('{').map(|at| serde_json::from_str::<Value>(&text[at..]).expect("frame")))
+                    .filter(|frame| frame["params"]["thread"]["id"] == "s_warm")
+                    .map(|frame| frame["params"]["thread"]["cacheExpiresAt"].clone())
+                    .collect()
+            };
+            let frames = tokio::time::timeout(DEADLINE, app.drain_text_until(|frames| !expiries(frames).is_empty())).await.expect("no row was published");
+            expiries(&frames)
+        };
+        let thread = ThreadId::from("s_warm");
+        rows.changed(&thread);
+        assert_eq!(published().await, [json!(100_000 + 5 * MINUTE)], "from the last send");
+        live.set("s_warm", cache_use(Some(100_000), Some(250_000), true));
+        rows.changed(&thread);
+        assert_eq!(published().await, [json!(250_000 + 5 * MINUTE)], "from the warm its book proved");
+        // The send at 300 000 settled in the open book and dropped the warm use; the stored row still says 100 000.
+        live.set("s_warm", cache_use(Some(300_000), Some(250_000), false));
+        rows.changed(&thread);
+        assert_eq!(published().await, [json!(300_000 + 5 * MINUTE)], "from the send, never back to the stored send's");
     }
 
     /// The fence of a projection held at a gate: it opens once the write has been committed behind it.

@@ -7342,6 +7342,12 @@ agentRoom?: JsonValue, lastMessagePreview?: string,
  */
 lastMessageRoutine?: JsonValue, sourceType?: string, sourceName?: string, provider?: string, model?: string, createdAt?: number,
 /**
+ * When the session's provider prompt cache (its message-tail cache) expires, epoch ms: its last use (the last send, or a
+ * later cache warm) plus that cache's lifetime. Absent when the route names no lifetime (or never expires) or nothing
+ * was sent.
+ */
+cacheExpiresAt?: number,
+/**
  * Today's `DesktopSessionWorkspace`.
  */
 workspace?: JsonValue, };
@@ -8876,13 +8882,13 @@ export type ClientMethods = {
   "config/setSystemShell": { params: ConfigSetSystemShellParams; result: JsonValue };
   "config/setTheme": { params: ConfigSetThemeParams; result: JsonValue };
   "config/setWebSearchRoute": { params: ConfigSetWebSearchRouteParams; result: JsonValue };
+  "config/setKeylessSearch": { params: ConfigSetKeylessSearchParams; result: JsonValue };
   "config/setAutoEffortBase": { params: ConfigSetAutoEffortBaseParams; result: JsonValue };
   "config/setEffortJudge": { params: ConfigSetEffortJudgeParams; result: JsonValue };
   "config/setBuiltinToolEnabled": { params: ConfigSetBuiltinToolEnabledParams; result: JsonValue };
   "config/installBuiltinFeature": { params: ConfigInstallBuiltinFeatureParams; result: JsonValue };
   "config/setWorktreeSettings": { params: ConfigSetWorktreeSettingsParams; result: JsonValue };
   "config/setNetworkProxy": { params: ConfigSetNetworkProxyParams; result: JsonValue };
-  "config/setKeylessSearch": { params: ConfigSetKeylessSearchParams; result: JsonValue };
   "config/saveWorkflowPack": { params: ConfigSaveWorkflowPackParams; result: JsonValue };
   "config/createWorkflow": { params: ConfigCreateWorkflowParams; result: JsonValue };
   "config/deleteWorkflow": { params: ConfigDeleteWorkflowParams; result: JsonValue };
@@ -13772,12 +13778,6 @@ export const methodTable = {
     },
     {
       "class": "C2",
-      "method": "config/setAutoEffortBase",
-      "mutation": {
-        "domain": "config",
-        "kind": "op"
-    {
-      "class": "C2",
       "method": "config/setKeylessSearch",
       "mutation": {
         "domain": "config",
@@ -13801,6 +13801,12 @@ export const methodTable = {
         "kind": "threadOrGlobal"
       }
     },
+    {
+      "class": "C2",
+      "method": "config/setAutoEffortBase",
+      "mutation": {
+        "domain": "config",
+        "kind": "op"
       },
       "opScope": {
         "domain": "config",

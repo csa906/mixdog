@@ -21904,6 +21904,14 @@
             "null"
           ]
         },
+        "cacheExpiresAt": {
+          "description": "When the session's provider prompt cache (its message-tail cache) expires, epoch ms: its last use (the last send, or a later cache warm) plus that cache's lifetime. Absent when the route names no lifetime (or never expires) or nothing was sent.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "classification": {
           "description": "Today's `DesktopSessionClassification`."
         },
@@ -22656,6 +22664,9 @@
         "instructionFiles": {
           "$ref": "#/definitions/InstructionFilesMode"
         },
+        "keylessSearch": {
+          "$ref": "#/definitions/KeylessSearchSettings"
+        },
         "localProvider": {
           "$ref": "#/definitions/LocalProviderModule"
         },
@@ -22664,9 +22675,6 @@
         },
         "memory": {
           "$ref": "#/definitions/MemoryModule"
-        "keylessSearch": {
-          "$ref": "#/definitions/KeylessSearchSettings"
-        },
         },
         "office": {
           "$ref": "#/definitions/InstallableModule"
@@ -22686,6 +22694,7 @@
         "autoEffortBase",
         "git",
         "instructionFiles",
+        "keylessSearch",
         "localProvider",
         "media",
         "memory",
@@ -22694,7 +22703,6 @@
         "visualize",
         "webSearch"
       ],
-        "keylessSearch",
       "type": "object"
     },
     "ToolOutputDisplay": {
@@ -26714,6 +26722,12 @@
       },
       "result": true
     },
+    "config/setKeylessSearch": {
+      "params": {
+        "$ref": "#/definitions/ConfigSetKeylessSearchParams"
+      },
+      "result": true
+    },
     "config/setMemoryToolsEnabled": {
       "params": {
         "$ref": "#/definitions/ConfigSetMemoryToolsEnabledParams"
@@ -26722,12 +26736,6 @@
     },
     "config/setModelPreferences": {
       "params": {
-    "config/setKeylessSearch": {
-      "params": {
-        "$ref": "#/definitions/ConfigSetKeylessSearchParams"
-      },
-      "result": true
-    },
         "$ref": "#/definitions/ConfigSetModelPreferencesParams"
       },
       "result": true

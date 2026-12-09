@@ -401,6 +401,26 @@ fn a_matching_read_refreshes_and_a_late_or_retired_result_changes_nothing() {
     assert_eq!(book.receipts().iter().find(|r| r.digest == tail.digest).map(|r| r.touched_at), Some(T0 + 20));
 }
 
+/// The use [`Book::tail_use`] reports is the one [`Book::judge`] measures the tail's age from: the tail is live through that
+/// use plus its lifetime and expired a moment later. A warm that refreshed the tail moves it; a prefix-only hit does not.
+#[test]
+fn the_reported_tail_use_is_where_the_judgement_runs_from() {
+    let (mut book, manifest) = proven("5m");
+    let extent = book.receipts()[0].extent.unwrap();
+    let read = |read| Some(Counters { read: Some(read), created: Some(0), created_5m: Some(0), created_1h: Some(0) });
+    let warm = sent(admit(&mut book, &manifest, "a", Purpose::Warm, T0 + 240_000));
+    book.settle(&warm, read(extent), T0 + 241_000);
+    let short = sent(admit(&mut book, &manifest, "a", Purpose::Warm, T0 + 400_000));
+    book.settle(&short, read(extent - 1), T0 + 401_000);
+    let used = book.tail_use(T0 + 402_000);
+    let last_use = used.last_send.max(used.touched_at).expect("a use");
+    assert_eq!(last_use, T0 + 240_000, "the refreshing warm, not the prefix-only hit");
+    let next = anthropic(&body(2, "5m"));
+    let expires = last_use + TTL_5M_MS as i64;
+    assert!(live(book.judge(&route("a"), &next, expires)));
+    assert!(!live(book.judge(&route("a"), &next, expires + 1)));
+}
+
 #[test]
 fn an_hour_tail_is_proven_beside_an_hour_system_marker() {
     let manifest = anthropic(&body(0, "1h"));

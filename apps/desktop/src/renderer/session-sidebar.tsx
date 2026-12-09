@@ -73,6 +73,7 @@ import {
 import { ScmContextMenu } from './ScmContextMenu';
 import { SettingsConfirmDialog } from './settings/capability-controls';
 import { useStableEvent } from './use-stable-event';
+import { SurfaceActiveContext, useSurfaceActive } from './surface-activity';
 import { useSidebarAgents, type SidebarRoomRow } from './session-sidebar-agents';
 import type { AgentContact } from './agent-contacts-model';
 import { agentContactMenuItems, agentRoomMenuItems, restoreAgent } from './agent-profile-actions';
@@ -1184,6 +1185,7 @@ export const SessionSidebar = React.memo(function SessionSidebar({
     onNewTask,
   };
   const displayedSidebarWidth = resizeStart.current?.pendingWidth ?? sidebarWidth;
+  const sessionsSurfaceActive = useSurfaceActive() && open && !panelActive;
   return (
     <aside
       id="session-sidebar"
@@ -1221,22 +1223,25 @@ export const SessionSidebar = React.memo(function SessionSidebar({
         ),
         onNewTask,
       })}
-      {hasSessionSurface &&
-        sessionsSurface({
-          panelActive,
-          scrollerRef: recentScrollerRef,
-          onScroll: handleRecentScroll,
-          // Escape on the list ends a multi-selection.
-          onKeyDown: (event) => {
-            if (event.key !== 'Escape' || multiSelect.selectedIds.size === 0) return;
-            event.preventDefault();
-            event.stopPropagation();
-            multiSelect.clear();
-          },
-          sectionIds: sectionOrder.orderedIds,
-          hiddenSections,
-          sectionContext,
-        })}
+      {hasSessionSurface && (
+        <SurfaceActiveContext.Provider value={sessionsSurfaceActive}>
+          {sessionsSurface({
+            panelActive,
+            scrollerRef: recentScrollerRef,
+            onScroll: handleRecentScroll,
+            // Escape on the list ends a multi-selection.
+            onKeyDown: (event) => {
+              if (event.key !== 'Escape' || multiSelect.selectedIds.size === 0) return;
+              event.preventDefault();
+              event.stopPropagation();
+              multiSelect.clear();
+            },
+            sectionIds: sectionOrder.orderedIds,
+            hiddenSections,
+            sectionContext,
+          })}
+        </SurfaceActiveContext.Provider>
+      )}
       {/* Rail destinations render here as compact visible lists; their
           editors open as popup dialogs portaled above the workspace. */}
       <div

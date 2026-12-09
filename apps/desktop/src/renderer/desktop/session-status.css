@@ -69,6 +69,38 @@
   padding-right: 30px;
 }
 
+/* Prompt-cache countdown inside a sidebar row: unobtrusive tabular digits
+   between the title and the trailing status/action area. */
+.session-row-cache {
+  flex: none;
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-micro);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+}
+.session-row-main:has(.session-row-fork-toggle) .session-row-cache {
+  margin-inline-start: auto;
+}
+/* Move the trailing clearance from the title onto the row button while a
+   countdown is shown, so it sits beside the status icon, unread dot or hover
+   actions rather than underneath them. */
+.session-row:has(.session-row-cache) .session-row-main .session-row-copy {
+  padding-right: 0;
+}
+.session-row:is(.working, :has(.session-row-unread-dot, .session-row-attention))
+  .session-row-main:has(.session-row-cache) {
+  padding-right: 18px;
+}
+.session-row:has(.session-attention-count) .session-row-main:has(.session-row-cache) {
+  padding-right: 30px;
+}
+.session-row:hover:has(.session-row-action) .session-row-main:has(.session-row-cache),
+.session-row:has(:focus-visible):has(.session-row-action) .session-row-main:has(.session-row-cache),
+.session-row.confirming-delete:has(.session-row-action) .session-row-main:has(.session-row-cache) {
+  padding-right: 52px;
+}
+
 /* Agent rows (Agents pane, composer island): the same hues. */
 :is(.utility-dock, .composer-island-jobs) .agent-activity-elapsed[data-state="running"] {
   color: var(--mx-status-running);

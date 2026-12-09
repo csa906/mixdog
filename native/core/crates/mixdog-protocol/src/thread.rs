@@ -206,6 +206,12 @@ pub struct ThreadSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(type = "number"))]
     pub created_at: Option<i64>,
+    /// When the session's provider prompt cache (its message-tail cache) expires, epoch ms: its last use (the last send, or a
+    /// later cache warm) plus that cache's lifetime. Absent when the route names no lifetime (or never expires) or nothing
+    /// was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(type = "number"))]
+    pub cache_expires_at: Option<i64>,
     /// Today's `DesktopSessionWorkspace`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<JsonValue>,

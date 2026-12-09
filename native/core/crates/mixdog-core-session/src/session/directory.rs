@@ -3363,6 +3363,14 @@ impl SessionDirectory {
         self.inner.live_rows.set(rows).map_err(|_| "the live rows are already bound")
     }
 
+    /// A fact the roster lays over `thread`'s row moved outside the thread, which need not be loaded (a cache warm's use of its
+    /// prompt cache): its row is published again when it changed.
+    pub fn live_row_changed(&self, thread: &ThreadId) {
+        if let Some(rows) = self.inner.live_rows.get() {
+            rows.changed(thread);
+        }
+    }
+
     /// Reconciles a single-thread restore made outside the public `thread/unarchive` operation.
     pub async fn publish_restored_row(&self, thread: &ThreadId) {
         if let Some(rows) = self.inner.live_rows.get() {

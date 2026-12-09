@@ -4361,6 +4361,8 @@
   "PROMPT": "PROMPT",
   "Prompt": "Prompt",
   "Prompt cache": "Bộ nhớ đệm prompt",
+  "Prompt cache time left": "Thời gian còn lại của bộ nhớ đệm prompt",
+  "Prompt cache: {{remaining}} left": "Bộ nhớ đệm prompt: còn {{remaining}}",
   "Prompt history (empty draft)": "Lịch sử prompt (bản nháp trống)",
   "Prompt loaded.": "Đã tải câu lệnh.",
   "Prompt restored into the composer.": "Đã khôi phục prompt vào khung soạn thảo.",

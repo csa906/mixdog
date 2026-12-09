@@ -137,6 +137,12 @@ impl WarmSessions for SessionsWarm {
         let generation = self.registry.generation_of(&sent.provider);
         Ok(Some(self.warm(session_id, facts, generation, Source::Stored)))
     }
+
+    /// The roster row's cache expiry runs from the warm use, loaded session or not: the row is published again.
+    fn warm_use_changed(&self, session_id: &str) {
+        let Some(directory) = self.next.bound().and_then(|(directory, _)| directory.upgrade()) else { return };
+        directory.live_row_changed(&ThreadId::from(session_id));
+    }
 }
 
 impl SessionsWarm {

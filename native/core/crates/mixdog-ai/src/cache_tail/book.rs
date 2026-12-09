@@ -166,6 +166,14 @@ pub enum Judgment {
     Cold(Cold),
 }
 
+/// What a book holds of its tail's use at an instant: the session's last answered send, and the latest dispatch that proved
+/// an entry still inside its lifetime, on any route.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct TailUse {
+    pub last_send: Option<i64>,
+    pub touched_at: Option<i64>,
+}
+
 #[derive(Default, Debug)]
 pub struct Book {
     generation: u64,
@@ -248,6 +256,11 @@ impl Book {
 
     pub fn disposition(&self) -> Option<&Disposition> {
         self.disposition.as_ref()
+    }
+
+    /// The times [`Self::judge`] measures the tail's age from, as they stand at `now`.
+    pub fn tail_use(&self, now: i64) -> TailUse {
+        TailUse { last_send: self.last_send.filter(|at| now >= *at), touched_at: self.receipts.iter().filter(|r| r.alive(now)).map(|r| r.touched_at).max() }
     }
 
     fn prune(&mut self, now: i64) {

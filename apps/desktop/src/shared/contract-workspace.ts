@@ -218,6 +218,9 @@ export interface DesktopSessionSummary {
   /** The Lead's workspace: where it executes (`cwd`, possibly a managed
    *  worktree) under its registered Project. Absent while it never moved. */
   workspace?: DesktopSessionWorkspace;
+  /** Epoch milliseconds when this session's provider prompt cache expires.
+   *  Absent when unknown, no cache, or never expires. */
+  cacheExpiresAt?: number;
 }
 
 export interface DesktopProjectSummary {

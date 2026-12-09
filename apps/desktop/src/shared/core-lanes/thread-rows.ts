@@ -21,6 +21,7 @@ const withCoreFields = (summary: DesktopSessionSummary, core: ThreadRow): Deskto
   const activityAt = finite(core.activityAt);
   const readMessageCount = finite(core.readMessageCount);
   const readRevision = finite(core.readRevision);
+  const cacheExpiresAt = finite(core.cacheExpiresAt);
   const incomingTail = cleanIncomingTail(core.incomingTail);
   // The core's row says compactCount: 0 for a thread never compacted; the summary has no such field until the first compaction (>= 1).
   const {
@@ -48,6 +49,7 @@ const withCoreFields = (summary: DesktopSessionSummary, core: ThreadRow): Deskto
     ...(incomingTail ? { incomingTail } : {}),
     ...(readMessageCount === undefined ? {} : { readMessageCount }),
     ...(readRevision === undefined ? {} : { readRevision }),
+    ...(cacheExpiresAt !== undefined && cacheExpiresAt > 0 ? { cacheExpiresAt } : {}),
     ...(core.agentRoom && typeof core.agentRoom === 'object' ? { agentRoom: core.agentRoom } : {}),
   } as DesktopSessionSummary;
 };

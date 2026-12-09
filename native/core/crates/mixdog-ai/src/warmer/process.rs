@@ -37,6 +37,8 @@ pub trait WarmSessions: Send + Sync {
     fn turn_in_flight(&self, session_id: &str) -> bool;
     /// `lastSentMainRequest(sessionId)`.
     async fn last_sent_request(&self, session_id: &str) -> Result<Option<Arc<dyn WarmRequest>>, String>;
+    /// The session's last warm use of its prompt cache was recorded or dropped: what shows the session reads it again.
+    fn warm_use_changed(&self, _session_id: &str) {}
 }
 
 /// What the provider registry knows.
@@ -225,5 +227,9 @@ impl WarmDeps for ProcessWarmDeps {
 
     fn log(&self, line: &str) {
         (self.log)(&format!("[cache-warm] {line}\n"));
+    }
+
+    fn warm_use_changed(&self, session_id: &str) {
+        self.sessions.warm_use_changed(session_id);
     }
 }

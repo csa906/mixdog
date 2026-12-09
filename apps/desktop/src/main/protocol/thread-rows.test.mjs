@@ -85,3 +85,20 @@ test('a core row keeps its incoming tail, so an unread pill counts the messages 
   assert.deepEqual(kept.incomingTail, [3, 5, 7]);
   assert.equal('incomingTail' in none, false);
 });
+
+test('a core row keeps cacheExpiresAt only when it is a positive finite number', () => {
+  const [valid, absent, zero, negative, nan, inf, str, nil] = summariesOfThreadRows([
+    row('t_valid', { cacheExpiresAt: 1_800_000_000_000 }),
+    row('t_absent', {}),
+    row('t_zero', { cacheExpiresAt: 0 }),
+    row('t_neg', { cacheExpiresAt: -500 }),
+    row('t_nan', { cacheExpiresAt: Number.NaN }),
+    row('t_inf', { cacheExpiresAt: Number.POSITIVE_INFINITY }),
+    row('t_str', { cacheExpiresAt: '1800000000000' }),
+    row('t_null', { cacheExpiresAt: null }),
+  ]);
+  assert.equal(valid.cacheExpiresAt, 1_800_000_000_000);
+  for (const dropped of [absent, zero, negative, nan, inf, str, nil]) {
+    assert.equal('cacheExpiresAt' in dropped, false, `${dropped.id} drops invalid cacheExpiresAt`);
+  }
+});

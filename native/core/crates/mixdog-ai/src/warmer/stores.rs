@@ -269,14 +269,16 @@ impl TouchStore {
         self.changed(state);
     }
 
-    /// The session's own activity supersedes its warm use, or its cached conversation is gone.
-    pub fn forget_warm_use(&self, session_id: &str) {
+    /// The session's own activity supersedes its warm use, or its cached conversation is gone. Whether it held one.
+    pub fn forget_warm_use(&self, session_id: &str) -> bool {
         let mut state = lock(&self.state);
         let before = state.uses.len();
         state.uses.retain(|(id, _)| id != session_id);
-        if state.uses.len() != before {
+        let held = state.uses.len() != before;
+        if held {
             self.changed(state);
         }
+        held
     }
 
     /// Writes pending changes now.

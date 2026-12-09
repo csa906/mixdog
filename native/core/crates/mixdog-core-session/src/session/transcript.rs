@@ -650,12 +650,25 @@ impl Transcript for RecordTranscript {
     fn summary(&self, id: &ThreadId, header: &Header) -> ThreadSummary {
         let row = mixdog_store::summary::catalog_row_of(id.as_str(), "", None, header, &MessageStats::default(), 0.0);
         let list: Value = serde_json::from_str(&row.summary).unwrap_or(Value::Null);
-        summary_of_list_row(id, &list, row.archived)
+        summary_of_list_row(id, &list, row.archived, &super::thread_list::CacheUse::default())
     }
 }
+
+/// When the session's message-tail cache expires: its last use plus the cache's lifetime on its route
+/// (`tail_cache_lifetime_ms`), never later than its book judges (`Book::judge`). The last use is its last send, as its row or
+/// its live book records it, or, while a warm is on record (no route change since), a later use its book proved: a warm
+/// that did not refresh the tail moves nothing. `None` for a route that names no lifetime and for a session never sent.
+fn cache_expires_at(list: &Value, live: &super::thread_list::CacheUse) -> Option<i64> {
+    let at = |value: &Value| value.as_f64().filter(|at| *at > 0.0).map(|at| at as i64);
+    let sent = at(&list["lastProviderSendAt"]).max(live.book.last_send)?;
+    let lifetime = mixdog_ai::service::routes::tail_cache_lifetime_ms(list["provider"].as_str().unwrap_or_default(), list.get("cacheStrategy"))?;
+    let touched = live.warmed.then(|| at(&list["cacheTailTouchedAt"]).max(live.book.touched_at)).flatten();
+    Some(sent.max(touched.unwrap_or(sent)) + lifetime as i64)
+}
+
 /// The thread's list row as the catalog index keeps it and
-/// the archived flag beside it.
-pub(super) fn summary_of_list_row(id: &ThreadId, list: &Value, archived: bool) -> ThreadSummary {
+/// the archived flag beside it; `live`: what of its prompt-cache use the row does not hold.
+pub(super) fn summary_of_list_row(id: &ThreadId, list: &Value, archived: bool, live: &super::thread_list::CacheUse) -> ThreadSummary {
     let desktop = list.get("desktopSession").unwrap_or(&Value::Null);
     let some_text = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(|s| json!(s));
     let mut out = json!({
@@ -693,6 +706,9 @@ pub(super) fn summary_of_list_row(id: &ThreadId, list: &Value, archived: bool) -
     }
     if let Some(created) = list["createdAt"].as_f64().filter(|at| *at > 0.0) {
         out["createdAt"] = json!(created as i64);
+    }
+    if let Some(expires) = cache_expires_at(list, live) {
+        out["cacheExpiresAt"] = json!(expires);
     }
     if list["favoriteAt"].as_f64().is_some_and(|at| at > 0.0) {
         out["favorite"] = json!(true);

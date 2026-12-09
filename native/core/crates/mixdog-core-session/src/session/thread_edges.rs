@@ -248,9 +248,11 @@ impl ThreadEdgePublisher {
         match (was, now) {
             (None, Some(now)) => self.send(&id, &now, workspace, true).await,
             (Some(was), Some(now)) => {
+                // The live cache use is the same on both sides: the rows alone tell whether the shown row moved.
+                let live = super::thread_list::CacheUse::default();
                 let (was, shown) = (
-                    on_roster(summary_of_list_row(&id, &Value::Object(was.row.clone()), now.archived), &was.row, workspace),
-                    on_roster(summary_of_list_row(&id, &Value::Object(now.row.clone()), now.archived), &now.row, workspace),
+                    on_roster(summary_of_list_row(&id, &Value::Object(was.row.clone()), now.archived, &live), &was.row, workspace),
+                    on_roster(summary_of_list_row(&id, &Value::Object(now.row.clone()), now.archived, &live), &now.row, workspace),
                 );
                 if was != shown {
                     self.send(&id, &now, workspace, false).await;

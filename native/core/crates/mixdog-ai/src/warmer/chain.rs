@@ -171,6 +171,8 @@ pub trait WarmDeps: Send + Sync {
     /// The warm's usage-ledger row, `cache-warm` source.
     async fn record_usage(&self, request: &dyn WarmRequest, usage: &WarmUsage, started_at: f64, account_id: &str) -> Result<(), String>;
     fn log(&self, line: &str);
+    /// The session's last warm use of its prompt cache ([`TouchStore::warm_use`]) was recorded or dropped.
+    fn warm_use_changed(&self, _session_id: &str) {}
 }
 
 /// What a chain holds at a point, for diagnostics and tests.
@@ -310,10 +312,13 @@ impl Warmer {
 
     fn record_use(&self, session_id: &str, warm: WarmUse) {
         self.touches.record_warm_use(session_id, warm);
+        self.deps.warm_use_changed(session_id);
     }
 
     fn forget_use(&self, session_id: &str) {
-        self.touches.forget_warm_use(session_id);
+        if self.touches.forget_warm_use(session_id) {
+            self.deps.warm_use_changed(session_id);
+        }
     }
 
     /// The session left memory (an unload): its chain goes on with the same schedule and touch, its request swapped for the one

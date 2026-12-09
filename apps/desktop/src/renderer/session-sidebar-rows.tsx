@@ -17,6 +17,7 @@ import { sessionDisplayTitle } from './session-display-title';
 import { agentAvatar } from '../shared/core-src/runtime/shared/agent-avatar.mjs';
 import { RoomMemberFace } from './agent-room-parts';
 import { useArchivedBotIdentities } from './archived-bot-identity';
+import { SessionRowCacheTimer } from './session-cache-timer';
 import { SessionRowStatusIcon, SessionRowUnreadDot } from './session-status-mark';
 import { t } from './i18n';
 import { useSessionOpenIntent } from './session-open-intent';
@@ -612,6 +613,9 @@ const SessionRow = React.memo(function SessionRow({
           </span>
         )}
         <NotificationMuteMark target={{ kind: 'session', id: session.id }} />
+        {session.archived !== true && typeof session.cacheExpiresAt === 'number' && session.cacheExpiresAt > 0 && (
+          <SessionRowCacheTimer expiresAt={session.cacheExpiresAt} />
+        )}
         <span className="session-row-status" data-working={working || undefined}>
           <SessionRowStatusIcon status={attention} name={label} />
         </span>

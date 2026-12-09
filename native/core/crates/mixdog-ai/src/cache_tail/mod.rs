@@ -287,6 +287,15 @@ impl Books {
         snapshot
     }
 
+    /// What the open book of `session_id`, else its kept one, holds of its tail's use at `now`; nothing for a session with
+    /// neither, whose header holds its book.
+    pub fn tail_use(&self, session_id: &str, now: i64) -> book::TailUse {
+        if let Some(held) = self.held(session_id) {
+            return lock(&held.book).tail_use(now);
+        }
+        self.kept.as_ref().and_then(|kept| kept.kept(session_id)).map_or_else(book::TailUse::default, |kept| Book::from_json(&kept, now, None).tail_use(now))
+    }
+
     /// Whether a book of `session_id` is open.
     pub fn loaded(&self, session_id: &str) -> bool {
         lock(&self.held).contains_key(session_id)

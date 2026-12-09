@@ -173,6 +173,16 @@ fn import_key<H: HeaderFields + ?Sized>(h: &H) -> Value {
     }
 }
 
+/// The latest `touchedAt` of a transcript-cache book's receipts, held per route (or listed, by a version-4 book); 0 when none.
+fn book_touched_at(book: Option<&Value>) -> f64 {
+    let receipts: Vec<&Value> = match book.and_then(|book| book.get("receipts")) {
+        Some(Value::Object(routes)) => routes.values().filter_map(Value::as_object).flat_map(Map::values).collect(),
+        Some(Value::Array(listed)) => listed.iter().collect(),
+        _ => Vec::new(),
+    };
+    receipts.into_iter().map(|receipt| positive(receipt.get("touchedAt"), 0.0)).fold(0.0, f64::max)
+}
+
 fn compact_count<H: HeaderFields + ?Sized>(h: &H) -> Value {
     let c = get(h, "compaction").and_then(|c| c.get("compactCount")).and_then(Value::as_f64);
     match c {
@@ -261,6 +271,21 @@ pub fn catalog_row_of<H: HeaderFields + ?Sized>(session: &str, log_id: &str, bas
     }
     for k in ["provider", "model"] {
         s.insert(k.into(), or_null(get(h, k)));
+    }
+    // What the roster's prompt-cache expiry runs from: the session's last answered send, the later of its header's and its
+    // transcript-cache book's record, the latest use its book proved (a warm's included), and the cache strategy its
+    // requests carry.
+    let book = get(h, "cacheTailBook");
+    let last_send = positive(get(h, "lastProviderSendAt"), 0.0).max(positive(book.and_then(|book| book.get("lastSendAt")), 0.0));
+    if last_send > 0.0 {
+        s.insert("lastProviderSendAt".into(), num(last_send));
+    }
+    let touched = book_touched_at(book);
+    if touched > 0.0 {
+        s.insert("cacheTailTouchedAt".into(), num(touched));
+    }
+    if let Some(strategy) = get(h, "providerCacheOpts").and_then(|opts| opts.get("cacheStrategy")) {
+        s.insert("cacheStrategy".into(), strategy.clone());
     }
     s.insert("presetName".into(), if truthy(get(h, "presetName")) { or_null(get(h, "presetName")) } else { or_null(get(h, "profileId")) });
     s.insert("effort".into(), or_null(get(h, "effort")));

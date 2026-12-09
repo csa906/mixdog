@@ -4413,6 +4413,8 @@
   "PROMPT": "PROMPT",
   "Prompt": "Prompt",
   "Prompt cache": "Cache de prompt",
+  "Prompt cache time left": "Temps restant du cache de prompt",
+  "Prompt cache: {{remaining}} left": "Cache de prompt : {{remaining}} restant",
   "Prompt history (empty draft)": "Historique des prompts (brouillon vide)",
   "Prompt loaded.": "Prompt chargé.",
   "Prompt restored into the composer.": "Prompt restauré dans le compositeur.",
