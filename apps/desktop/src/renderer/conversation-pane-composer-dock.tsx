@@ -37,6 +37,7 @@ export type ConversationComposerDockProps = Pick<
   | 'showProjectSelector'
   | 'activeProjectPath'
   | 'activeProjectLabel'
+  | 'cacheExpiresAt'
   | 'onClearProject'
   | 'onSelectProject'
   | 'draftWorkflow'
@@ -365,6 +366,7 @@ export function ConversationComposerDock(props: ConversationComposerDockProps) {
                 workspace={routeSnapshot.workspace ?? null}
                 projectPath={activeProjectPath}
                 projectLabel={props.activeProjectLabel}
+                cacheExpiresAt={draftMode ? undefined : props.cacheExpiresAt}
                 routeProject={routeProject}
                 projects={props.projects}
                 agentMode={agentMode}

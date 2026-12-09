@@ -456,6 +456,9 @@ button.session-rail-row:focus-visible {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+.session-rail-cache {
+  font-variant-numeric: tabular-nums;
+}
 .session-rail-num[data-pending] {
   flex: 0 1 auto;
 }

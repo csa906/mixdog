@@ -1617,8 +1617,9 @@ test("Info's usage row opens usage; a bot's home thread or a room reads its rout
   const { InfoSection } = await import('./session-rail-info.tsx');
   const opened = [];
   const noop = () => {};
-  const element = (sessionId) =>
+  const element = (sessionId, extra = {}) =>
     React.createElement(InfoSection, {
+      ...extra,
       open: true,
       onToggle: noop,
       snapshot: {
@@ -1667,6 +1668,13 @@ test("Info's usage row opens usage; a bot's home thread or a room reads its rout
   await act(async () => usage.click());
   assert.deepEqual(opened, ['stats']);
   assert.ok(document.querySelector('[data-category="info"] .session-rail-model'));
+
+  const cache = () => document.querySelector('[data-category="info"] .session-rail-cache');
+  assert.equal(cache(), null, 'no row without a cache to count down');
+  await act(async () => root.render(element(LEAD, { cacheExpiresAt: Date.now() + 2 * 3_600_000 + 30_000 })));
+  assert.equal(cache().textContent, 'Prompt cache: 2h left');
+  await act(async () => root.render(element(LEAD, { cacheExpiresAt: Date.now() - 1_000 })));
+  assert.equal(cache(), null, 'an expired cache shows no row');
 
   await act(async () => root.render(element('sess_home_helper')));
   assert.notEqual(document.querySelector('[data-category="info"] .session-rail-usage').tagName, 'BUTTON');

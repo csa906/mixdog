@@ -41,6 +41,8 @@ export type ConversationProps = {
   showProjectSelector: boolean;
   activeProjectPath: string;
   activeProjectLabel: string;
+  /** Epoch milliseconds when the pane's session's prompt cache expires (its sidebar row's countdown). */
+  cacheExpiresAt?: number;
   onSelectProject: (path: string) => void;
   draftMode?: boolean;
   /** Distinct New Task pane identity: pressing New task mints a new one, so

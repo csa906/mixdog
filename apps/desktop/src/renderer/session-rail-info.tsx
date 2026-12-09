@@ -1,7 +1,18 @@
 // The session panel's Info category (project, branch, model, workflow,
 // delegation and usage, each row opening the composer's own picker as a popup
 // under it) and its Context category.
-import { Activity, CalendarClock, Folder, FoldVertical, GitBranch, ListTree, Users, Workflow, X } from 'lucide-react';
+import {
+  Activity,
+  CalendarClock,
+  Folder,
+  FoldVertical,
+  GitBranch,
+  ListTree,
+  Timer,
+  Users,
+  Workflow,
+  X,
+} from 'lucide-react';
 import { type ComponentProps, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   DesktopOrchestrationMode,
@@ -26,6 +37,7 @@ import { OpenSelect } from './OpenSelect';
 import { projectIdentity } from './project-catalog-cache';
 import { RendererLruCache } from './renderer-lru-cache';
 import type { RouteSessionChoice } from './route-editor-panes';
+import { useCacheRemaining } from './session-cache-timer';
 import { openOnArrow, RailPickMark, RailSection } from './session-rail-parts';
 import { groupProjectSessions } from './session-sidebar-sections';
 import { sessionProjectMove } from './session-project-move';
@@ -339,6 +351,7 @@ export function InfoSection({
   answersModelPickerRequests,
   model,
   sessionChoices,
+  cacheExpiresAt,
   onViewChanges,
   onFlash,
   onMoveSessionToProject,
@@ -350,6 +363,8 @@ export function InfoSection({
   /** The lane's header view: context and usage. */
   snapshot: Snapshot;
   sessionId: string;
+  /** Epoch milliseconds when the session's prompt cache expires; absent when there is none to count down. */
+  cacheExpiresAt?: number;
   workspace: DesktopSessionWorkspace | null;
   projectPath: string;
   projectLabel: string;
@@ -417,6 +432,7 @@ export function InfoSection({
       {sessionChoices.map((choice) => (
         <ChoiceRow key={choice.id} choice={choice} />
       ))}
+      {typeof cacheExpiresAt === 'number' && cacheExpiresAt > 0 && <RailCacheRow expiresAt={cacheExpiresAt} />}
       {routines ? (
         <div className="session-rail-row session-rail-usage" title={t('Routines')}>
           <CalendarClock size={14} className="session-rail-ic" aria-hidden="true" />
@@ -427,6 +443,19 @@ export function InfoSection({
         <RailUsageRow snapshot={snapshot} sessionId={sessionId} onOpen={() => onOpenCommandSurface('stats')} />
       )}
     </RailSection>
+  );
+}
+
+/** Info's prompt-cache row: the countdown the session's sidebar row shows, gone once the cache has expired. Only this
+ *  row re-renders each second. */
+function RailCacheRow({ expiresAt }: { expiresAt: number }) {
+  const remaining = useCacheRemaining(expiresAt);
+  if (!remaining) return null;
+  return (
+    <div className="session-rail-row session-rail-cache" title={t('Prompt cache time left')}>
+      <Timer size={14} className="session-rail-ic" aria-hidden="true" />
+      <span className="session-rail-cut">{t('Prompt cache: {{remaining}} left', { remaining })}</span>
+    </div>
   );
 }
 

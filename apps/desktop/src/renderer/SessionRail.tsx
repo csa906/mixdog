@@ -43,6 +43,8 @@ export type SessionRailProps = {
   /** The session's project ('' for a task session) and its name. */
   projectPath: string;
   projectLabel: string;
+  /** Epoch milliseconds when the session's prompt cache expires. */
+  cacheExpiresAt?: number;
   /** The folder the session works in (its Changes and branch reads). */
   routeProject: string;
   projects: DesktopProjectSummary[];
@@ -137,6 +139,7 @@ function SessionRailCategories(props: SessionRailProps) {
         answersModelPickerRequests={answersModelPicker}
         model={props.model}
         sessionChoices={props.sessionChoices}
+        cacheExpiresAt={props.cacheExpiresAt}
         onViewChanges={openChanges}
         onFlash={flashToast}
         onMoveSessionToProject={props.onMoveSessionToProject}

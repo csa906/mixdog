@@ -290,6 +290,7 @@ export function createPaneConversationRenderer(options: PaneConversationRenderer
             : undefined,
           activeProjectPath: paneProjectPath,
           activeProjectLabel: paneProjectLabel,
+          cacheExpiresAt: sessionRow?.archived === true ? undefined : sessionRow?.cacheExpiresAt,
           onSelectProject: (path) => options.conversationSelectProject(path, draftKey || undefined),
           onOpenCommandSurface: routes.openCommandSurface,
           onOpenFile: routes.openFile,

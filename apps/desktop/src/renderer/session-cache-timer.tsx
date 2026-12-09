@@ -21,10 +21,8 @@ export function formatCacheRemaining(remainingMs: number): string {
   return minutes > 0 ? `${uiTimeUnit(hours, 'hour')} ${uiTimeUnit(minutes, 'minute')}` : uiTimeUnit(hours, 'hour');
 }
 
-/** Leaf prompt-cache countdown for one sidebar row: owns its `useClock`
- *  subscription so only this element re-renders each second, and stops
- *  ticking once expired. */
-export function SessionRowCacheTimer({ expiresAt }: { expiresAt: number }) {
+/** The prompt cache's remaining lifetime as text, ticking each second; '' once expired, where it stops ticking. */
+export function useCacheRemaining(expiresAt: number): string {
   const [state, setState] = useState(() => {
     const now = Date.now();
     return { expiresAt, expired: !Number.isFinite(expiresAt) || expiresAt <= now, floor: now };
@@ -39,6 +37,14 @@ export function SessionRowCacheTimer({ expiresAt }: { expiresAt: number }) {
   useEffect(() => {
     if (!state.expired && !remaining) setState((prev) => (prev.expired ? prev : { ...prev, expired: true }));
   }, [state.expired, remaining]);
+  return remaining;
+}
+
+/** Leaf prompt-cache countdown for one sidebar row: owns its `useClock`
+ *  subscription so only this element re-renders each second, and stops
+ *  ticking once expired. */
+export function SessionRowCacheTimer({ expiresAt }: { expiresAt: number }) {
+  const remaining = useCacheRemaining(expiresAt);
   if (!remaining) return null;
   return (
     // biome-ignore lint/a11y/useAriaPropsSupportedByRole: aria-label on <time> gives the countdown its explicit accessible name
