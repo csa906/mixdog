@@ -190,6 +190,64 @@ test('expanded: only the runtime limit state turns an account red, and only with
   );
 });
 
+// An agent started from an account pool lists its accounts on its own dashboard
+// row; the roster the row names only says which one is selected.
+test('expanded: an agent started from an account pool lists each account with its own quota', async (t) => {
+  const api = {
+    async invokeCapability({ args }) {
+      return {
+        value:
+          args[0] === 'antigravity-oauth'
+            ? { selectedId: 'second', auto: true, accounts: [{ id: 'default' }, { id: 'second' }] }
+            : roster([]),
+      };
+    },
+  };
+  await mountPanel(t, { accountsExpanded: true, api });
+  await act(async () => {
+    publishUsageDashboard({
+      rows: [
+        {
+          id: 'acp-antigravity-cli',
+          group: 'acp',
+          authenticated: true,
+          accountPool: 'antigravity-oauth',
+          windows: [{ label: '5H', usedPct: 12 }],
+          accounts: [
+            { id: 'default', label: 'one@example.test', windows: [{ label: '5H', usedPct: 12 }] },
+            {
+              id: 'second',
+              label: 'two@example.test',
+              windows: [
+                { label: '5H', usedPct: 40 },
+                { label: '7D', usedPct: 70 },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+  });
+  const agentRow = () => document.querySelector('[data-usage-provider="antigravity-acp"]');
+  await waitFor(() => agentRow()?.querySelector('.sidebar-usage-account-inuse'));
+  const accounts = [...agentRow().querySelectorAll('.sidebar-usage-account')];
+  assert.deepEqual(
+    accounts.map((account) => text(account.querySelector('.sidebar-usage-account-name'))),
+    ['one@example.test', 'two@example.test']
+  );
+  assert.deepEqual(
+    accounts.map((account) =>
+      [...account.querySelectorAll('.sidebar-usage-meter')].map((meter) => text(meter.querySelector('b')))
+    ),
+    [['12%'], ['40%', '70%']]
+  );
+  assert.deepEqual(
+    accounts.map((account) => account.querySelector('.sidebar-usage-account-inuse') !== null),
+    [false, true]
+  );
+  assert.equal(text(agentRow().querySelector('.sidebar-usage-account-count')), '2 accounts');
+});
+
 // ── Shared account reads ────────────────────────────────────────────────
 
 function Probe({ api, providers, label }) {

@@ -1,10 +1,15 @@
 // The provider accounts behind "Expand all accounts": one `getProviderAccounts`
 // roster per provider — the same read Settings › Providers renders its account
 // usage from — shared by the sidebar usage panel and the pinned rail.
-import { useEffect, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import { record } from './record-utils';
 import { invokeOrHeld } from './section-capabilities';
-import { getUsageDashboardSnapshot, subscribeUsageDashboard, type UsageApi } from './usage-dashboard-store';
+import {
+  getUsageDashboardSnapshot,
+  subscribeUsageDashboard,
+  type UsageApi,
+  type UsageRecord,
+} from './usage-dashboard-store';
 
 export const PROVIDER_ACCOUNTS_CHANGED = 'mixdog:provider-accounts-changed';
 
@@ -175,21 +180,63 @@ function watchProviders(api: UsageApi, providers: readonly string[]): () => void
 /** Only OAuth subscriptions keep an account roster. */
 const supportsAccounts = (provider: string) => provider.endsWith('-oauth');
 
+/** The roster an agent started from an account pool names on its own dashboard row. */
+const rosterOf = (row: UsageRecord) => String(row.accountPool || '');
+
+/** The accounts a dashboard row lists itself, each with its own reading: an agent started from an account pool.
+ *  `roster`, the pool the row names, says which account is selected. */
+function listedPool(row: UsageRecord, roster: UsageAccountPool | undefined): UsageAccountPool {
+  const listed = Array.isArray(row.accounts) ? row.accounts.map(record) : [];
+  const accounts = listed.flatMap((account): UsageAccount[] => {
+    if (typeof account.id !== 'string' || !account.id) return [];
+    return [
+      {
+        id: account.id,
+        label: typeof account.label === 'string' ? account.label : '',
+        email: '',
+        blockedUntil: null,
+        limited: false,
+        windows: Array.isArray(account.windows) ? account.windows.map(record) : [],
+      },
+    ];
+  });
+  const selectedId = roster?.selectedId ?? null;
+  return { accounts, selectedId: accounts.some((account) => account.id === selectedId) ? selectedId : null };
+}
+
 /** The account rosters of `providers` while `enabled`; reread when the account
- *  list changes or a new quota result lands. */
+ *  list changes or a new quota result lands. A provider whose dashboard row
+ *  lists its own accounts is read from that row. */
 export function useUsageAccountPools(
   api: UsageApi | undefined,
   providers: readonly string[],
   enabled: boolean
 ): ReadonlyMap<string, UsageAccountPool> {
   const current = useSyncExternalStore(subscribe, () => pools);
-  const key = providers.filter(supportsAccounts).join('|');
+  const { dashboard } = useSyncExternalStore(subscribeUsageDashboard, getUsageDashboardSnapshot);
+  const asked = providers.join('|');
+  const listed = useMemo(() => {
+    const rows = (Array.isArray(dashboard.rows) ? dashboard.rows : []).map(record);
+    return (asked ? asked.split('|') : []).flatMap((provider) => {
+      const row = rows.find((candidate) => candidate.id === provider);
+      return row && Array.isArray(row.accounts) ? [{ provider, row }] : [];
+    });
+  }, [dashboard, asked]);
+  const key = [...new Set([...providers, ...listed.map(({ row }) => rosterOf(row))])]
+    .filter(supportsAccounts)
+    .join('|');
   useEffect(() => {
     const wanted = key ? key.split('|') : [];
     if (!enabled || !api?.invokeCapability || wanted.length === 0) return undefined;
     return watchProviders(api, wanted);
   }, [api, enabled, key]);
-  return enabled ? current : EMPTY;
+  return useMemo(() => {
+    if (!enabled) return EMPTY;
+    if (listed.length === 0) return current;
+    const merged = new Map(current);
+    for (const { provider, row } of listed) merged.set(provider, listedPool(row, current.get(rosterOf(row))));
+    return merged;
+  }, [enabled, current, listed]);
 }
 
 /** Providers listing every account: only a roster of two or more expands. */

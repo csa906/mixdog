@@ -287,10 +287,9 @@ export function SidebarUsage({
   const awaitingFirstUsage = !rowsPresent && (snapshot.status === 'idle' || snapshot.status === 'loading');
   const accountPools = useUsageAccountPools(
     api,
-    SUBSCRIPTIONS.filter(
-      (subscription) =>
-        subscription.provider.endsWith('-oauth') && subscriptionConnected(subscriptionRow(dashboard, subscription))
-    ).map((subscription) => subscription.provider),
+    SUBSCRIPTIONS.filter((subscription) => subscriptionConnected(subscriptionRow(dashboard, subscription))).map(
+      (subscription) => subscription.provider
+    ),
     sidebarOpen
   );
 

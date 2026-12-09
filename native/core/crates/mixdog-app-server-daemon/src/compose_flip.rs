@@ -2592,6 +2592,12 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
                 crate::mcp_surface::UrlOpener::is_wsl(&b.env),
             ),
         });
+    // The pool the ACP agents start a CLI from keeps its roster (which account, how they are switched) while they are on,
+    // whatever the Developer option of the pool's provider says.
+    provider_admin.bind_agent_pools({
+        let agents = acp_agents.clone();
+        Arc::new(move |pool: &str| agents.enabled() && agents.presets().iter().any(|preset| preset.quirks.account_pool.as_deref() == Some(pool)))
+    });
     // The one settings effects: `DomainSeams.settings_effects` and the MCP inputs hold this `Arc`.
     let settings_effects = crate::domain_seams::settings_effects::DaemonSettingsEffects::new(
         configured_shell.clone(),

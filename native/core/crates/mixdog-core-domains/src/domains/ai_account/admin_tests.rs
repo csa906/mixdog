@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mixdog_ai::oauth::CredentialIo;
+use mixdog_ai::registry::providers::ProviderBuilder;
 use mixdog_ai::registry::providers::ProviderRegistry;
 use mixdog_ai::service::oauth_usage::GrokClient;
 use mixdog_ai::service::oauth_usage::OAuthUsage;
@@ -23,6 +24,7 @@ use mixdog_core_api::domain::login::LoginSession;
 use mixdog_core_api::domain::login::LoginState;
 use mixdog_core_api::domain::login::LoginTarget;
 use mixdog_core_api::domain::mock::LiveLoginSession;
+use mixdog_core_api::domain::provider::ProviderAdapter;
 use serde_json::Value;
 use serde_json::json;
 
@@ -103,6 +105,7 @@ impl LoginFlow for FakeFlow {
 }
 
 struct FakeOAuth {
+    id: &'static str,
     has_flow: bool,
     started: Arc<Mutex<Vec<String>>>,
     signed_in: Arc<AtomicBool>,
@@ -119,7 +122,7 @@ impl FakeOAuth {
 #[async_trait]
 impl OAuthProvider for FakeOAuth {
     fn id(&self) -> &'static str {
-        "openai-oauth"
+        self.id
     }
     async fn describe(&self, _: &str) -> Value {
         json!({ "authenticated": self.signed_in.load(Ordering::SeqCst) })
@@ -147,6 +150,37 @@ async fn rig(has_flow: bool, adc: Result<Option<String>, String>) -> Rig {
 }
 
 async fn rig_over(has_flow: bool, adc: Result<Option<String>, String>, http: Arc<dyn UsageHttp>, source: Arc<dyn UsageSource>) -> Rig {
+    rig_of("openai-oauth", false, has_flow, adc, http, source).await
+}
+
+/// The world's builder with every provider's Developer option off.
+struct GatedOff(Arc<dyn ProviderBuilder>);
+
+#[async_trait]
+impl ProviderBuilder for GatedOff {
+    async fn build(&self, name: &str, config: &Value) -> Result<Arc<dyn ProviderAdapter>, String> {
+        self.0.build(name, config).await
+    }
+    async fn custom_key_ids(&self, name: &str) -> Result<Vec<String>, String> {
+        self.0.custom_key_ids(name).await
+    }
+    fn available(&self, _: &str) -> bool {
+        false
+    }
+    async fn oauth_credentials_usable(&self, name: &str) -> Result<bool, String> {
+        self.0.oauth_credentials_usable(name).await
+    }
+}
+
+/// The rig whose one OAuth provider is `provider`, its Developer option off where `gated`.
+async fn rig_of(
+    provider: &'static str,
+    gated: bool,
+    has_flow: bool,
+    adc: Result<Option<String>, String>,
+    http: Arc<dyn UsageHttp>,
+    source: Arc<dyn UsageSource>,
+) -> Rig {
     let world = world(Default::default()).await;
     let tokens = mixdog_rt::testing::tokens();
     let io = || CredentialIo { read: tokens.interactive_io, write: tokens.durability_io };
@@ -162,9 +196,10 @@ async fn rig_over(has_flow: bool, adc: Result<Option<String>, String>, http: Arc
     });
     let started = Arc::new(Mutex::new(Vec::new()));
     let signed_in = Arc::new(AtomicBool::new(false));
+    let builder: Arc<dyn ProviderBuilder> = if gated { Arc::new(GatedOff(world.builder.clone())) } else { world.builder.clone() };
     let admin = ProviderAdmin::new(
-        vec![Arc::new(FakeOAuth { has_flow, started: started.clone(), signed_in: signed_in.clone() })],
-        world.builder.clone(),
+        vec![Arc::new(FakeOAuth { id: provider, has_flow, started: started.clone(), signed_in: signed_in.clone() })],
+        builder,
         world.accounts.clone(),
         world.vault.clone(),
         world.config.clone(),
@@ -291,6 +326,38 @@ async fn a_reading_without_a_roster_of_another_sign_in_lists_no_windows() {
     rig.world.accounts.credential_file("openai-oauth", "default").unwrap().save(&other).await.unwrap();
     let roster = rig.admin.list_provider_accounts("openai-oauth").await.unwrap();
     assert_eq!(roster["accounts"][0]["usage"]["windows"], json!([]), "answered as a retired reading, not as none");
+}
+
+/// The Antigravity CLI is started from the `antigravity-oauth` pool while that provider's Developer option is off: the
+/// pool's roster is read and its selection and switching changed all the same, and only while an agent starts from it.
+#[tokio::test]
+async fn the_roster_of_a_gated_provider_is_read_and_changed_while_an_agent_starts_from_its_pool() {
+    const POOL: &str = "antigravity-oauth";
+    const SECOND: &str = "11111111-1111-4111-8111-111111111111";
+    let rig = rig_of(POOL, true, true, Ok(None), Arc::new(Offline), Arc::new(Offline)).await;
+    rig.world.accounts.register(POOL, "default", "Account 1", false).await.unwrap();
+    rig.world.accounts.register(POOL, SECOND, "Account 2", false).await.unwrap();
+    let refused = |answer: Result<Value, super::failure::Failure>| answer.unwrap_err().message().to_owned();
+    assert_eq!(refused(rig.admin.list_provider_accounts(POOL).await), "Unknown OAuth provider.", "no agent starts from it");
+    assert_eq!(refused(rig.admin.update_provider_accounts(POOL, &json!({ "policy": "manual" })).await), "Unknown OAuth provider.");
+
+    let started_from = Arc::new(AtomicBool::new(true));
+    rig.admin.bind_agent_pools({
+        let started_from = started_from.clone();
+        Arc::new(move |pool| pool == POOL && started_from.load(Ordering::SeqCst))
+    });
+    let roster = rig.admin.list_provider_accounts(POOL).await.unwrap();
+    let ids: Vec<&str> = roster["accounts"].as_array().unwrap().iter().filter_map(|row| row["id"].as_str()).collect();
+    assert_eq!(ids, ["default", SECOND]);
+    let changed = rig.admin.update_provider_accounts(POOL, &json!({ "policy": "headroom", "selectedId": SECOND })).await.unwrap();
+    assert_eq!((changed["policy"].clone(), changed["selectedId"].clone()), (json!("headroom"), json!(SECOND)));
+    let pool = rig.world.accounts.pool(POOL).await.unwrap();
+    assert_eq!((pool.policy(), pool.selected_id.as_deref()), (mixdog_ai::accounts::Policy::Headroom, Some(SECOND)), "what the agent's next start reads");
+    // The provider itself stays off: it takes no sign-in.
+    assert_eq!(begin(&rig, POOL, json!({})).await.unwrap_err(), format!("unknown OAuth provider \"{POOL}\""));
+
+    started_from.store(false, Ordering::SeqCst);
+    assert_eq!(refused(rig.admin.list_provider_accounts(POOL).await), "Unknown OAuth provider.", "the agents were turned off");
 }
 
 #[tokio::test]

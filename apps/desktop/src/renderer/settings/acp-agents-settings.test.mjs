@@ -652,6 +652,43 @@ test("a pooled agent's account switching is its roster's: shown from it and chan
   assert.deepEqual(changes, [{ policy: 'limit' }, { selectedId: 'default' }]);
 });
 
+test("a pooled agent whose roster the core does not serve still lists each account's quota", async (t) => {
+  const { publishUsageDashboard } = await import('../usage-dashboard-store.ts');
+  const account = (id, label, usedPct) => ({ id, label, updatedAt: Date.now(), windows: [{ label: '5H', usedPct }] });
+  const row = (extra) => ({
+    id: 'acp-antigravity-cli',
+    label: 'Antigravity ACP',
+    status: 'partial',
+    updatedAt: Date.now(),
+    windows: [],
+    ...extra,
+  });
+  publishUsageDashboard({
+    rows: [
+      row({
+        windows: [{ label: '5H', usedPct: 10 }],
+        accountPool: 'antigravity-oauth',
+        accounts: [account('default', 'a@x.com', 10), account('u2', 'b@x.com', 30)],
+      }),
+    ],
+  });
+  window.mixdogDesktop.invokeCapability = async () => {
+    throw new Error('Unknown OAuth provider.');
+  };
+  t.after(() => {
+    delete window.mixdogDesktop.invokeCapability;
+    publishUsageDashboard({ rows: [row()] });
+  });
+  await mount(t, acpAgents(true, official('ready', { version: '1.5.2' }), cli('ready', { version: '1.5.16' })));
+  const names = [...agentRow().querySelectorAll('.provider-account-name b')].map((node) => node.textContent);
+  assert.deepEqual(names, ['a@x.com', 'b@x.com']);
+  assert.deepEqual(card(agentRow()).usage, [
+    ['5H', '10%'],
+    ['5H', '30%'],
+  ]);
+  assert.equal(agentRow().textContent.includes('Unknown OAuth provider.'), false);
+});
+
 test('an official server that does not run on this computer leaves Antigravity usable and says what it offers instead', async (t) => {
   const note = () => dialog().querySelector('.extensions-note')?.textContent ?? '';
   const instead = 'Gemini models do not run on this computer. Antigravity offers its Claude and GPT models here.';

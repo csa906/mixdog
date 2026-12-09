@@ -166,6 +166,8 @@ pub struct ProviderAdmin {
     credential_io: CredentialIo,
     /// `accountUsageSweeps`: the providers whose roster a background usage sweep is measuring now.
     usage_sweeps: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// What says a provider's account pool is one an outside agent starts its CLI from now ([`Self::bind_agent_pools`]).
+    agent_pools: std::sync::OnceLock<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
 }
 
 /// Five minutes: the age other clients keep a per-account reading for (oh-my-pi `USAGE_REPORT_TTL_MS`).
@@ -423,7 +425,21 @@ impl ProviderAdmin {
             oauth_usage,
             credential_io,
             usage_sweeps: Arc::default(),
+            agent_pools: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Binds what says a provider's account pool is one an outside agent starts its CLI from now. Such a pool's accounts
+    /// are in use whatever the provider's Developer option says, so its roster is read and changed all the same; the
+    /// provider itself stays off (no sign-in, no request to it).
+    pub fn bind_agent_pools(&self, started_from: Arc<dyn Fn(&str) -> bool + Send + Sync>) {
+        let _ = self.agent_pools.set(started_from);
+    }
+
+    /// The provider whose roster `id` names: an available one, or one whose pool an outside agent starts from.
+    fn roster_provider(&self, id: &str) -> Option<&Arc<dyn OAuthProvider>> {
+        let started_from = || self.agent_pools.get().is_some_and(|started_from| started_from(id));
+        self.providers.iter().find(|p| p.id() == id && (self.builder.available(id) || started_from()))
     }
 
     fn sweep_account_usage(&self, provider: &str, rows: &[Account], selected: Option<&str>) {
@@ -688,7 +704,7 @@ impl ProviderAdmin {
         if Self::model_proxy_client_mode() {
             return Ok(json!({ "provider": provider, "auto": true, "useCredits": false, "selectedId": null, "accounts": [] }));
         }
-        let oauth = self.oauth(provider).ok_or_else(|| Failure::type_error("Unknown OAuth provider."))?;
+        let oauth = self.roster_provider(provider).ok_or_else(|| Failure::type_error("Unknown OAuth provider."))?;
         let pool = self.accounts.pool(provider).await.map_err(acct)?;
         let rows: Vec<Account> = if pool.accounts.is_empty() {
             if Self::authenticated(&oauth.describe("default").await) {
@@ -702,11 +718,14 @@ impl ProviderAdmin {
         } else {
             pool.accounts.clone()
         };
-        self.sweep_account_usage(
-            provider,
-            &pool.accounts,
-            pool.selected_id.as_deref().filter(|id| !id.is_empty()).or_else(|| pool.accounts.first().map(|row| row.id.as_str())),
-        );
+        // A provider its Developer option gates off is asked nothing: the agent started from its pool reports the quota.
+        if self.builder.available(provider) {
+            self.sweep_account_usage(
+                provider,
+                &pool.accounts,
+                pool.selected_id.as_deref().filter(|id| !id.is_empty()).or_else(|| pool.accounts.first().map(|row| row.id.as_str())),
+            );
+        }
         let now = chrono::Utc::now().timestamp_millis();
         let use_credits = pool.uses_credits();
         let mut accounts: Vec<Value> = Vec::with_capacity(rows.len());
@@ -777,8 +796,10 @@ impl ProviderAdmin {
         if selected.is_some() {
             self.refresh.release_admission_cooldowns();
             // The switch makes every later request use another credential: its quota is fetched
-            // right away, not when the surface next asks.
+            // right away, not when the surface next asks. Not of a provider its Developer option gates off, which may
+            // still be registered from before the option was turned off.
             if let Some(id) = result["selectedId"].as_str().filter(|s| !s.is_empty())
+                && self.builder.available(provider)
                 && self.registry.registered(provider).is_some()
             {
                 let oauth = self.oauth_usage.clone();

@@ -202,7 +202,10 @@ function agentAccountSource(
     const pooled = (Array.isArray(row?.accounts) ? row.accounts.map(record) : []).filter((account) => account.id);
     if (pooled.length > 0) {
       const shown = pooled.find((account) => JSON.stringify(account.windows) === JSON.stringify(row?.windows)) ?? pooled[0];
-      const held = rosterOf(row) ? await roster('getProviderAccounts', [rosterOf(row)]) : {};
+      // The core serves no roster of a provider its Developer option gates off: the accounts and their readings
+      // are the row's own either way.
+      const unread: Record<string, unknown> = {};
+      const held = rosterOf(row) ? await roster('getProviderAccounts', [rosterOf(row)]).catch(() => unread) : unread;
       const selected = pooled.find((account) => String(account.id) === String(held.selectedId)) ?? shown;
       const policy = ['manual', 'limit', 'headroom'].find((value) => value === held.policy) as
         | ProviderAccountPool['policy']
