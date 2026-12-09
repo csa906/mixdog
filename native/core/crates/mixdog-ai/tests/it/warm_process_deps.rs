@@ -51,6 +51,7 @@ struct Request {
     provider: &'static str,
     model: &'static str,
     owner: Option<&'static str>,
+    effort: Option<&'static str>,
 }
 
 #[async_trait]
@@ -76,8 +77,8 @@ impl WarmRequest for Request {
     fn thinking_budget_tokens(&self) -> f64 {
         0.0
     }
-    fn has_effort(&self) -> bool {
-        false
+    fn effort(&self) -> Option<&str> {
+        self.effort
     }
     fn effort_levels_empty(&self) -> bool {
         false
@@ -174,7 +175,7 @@ fn close(got: Option<f64>, want: f64) -> bool {
 
 const FIVE_MINUTES: f64 = 5.0 * 60_000.0;
 const ONE_HOUR: f64 = 60.0 * 60_000.0;
-const PRICED: Request = Request { provider: "anthropic-oauth", model: "priced-model", owner: None };
+const PRICED: Request = Request { provider: "anthropic-oauth", model: "priced-model", owner: None, effort: None };
 
 #[test]
 fn prompt_cache_warming_is_on_only_when_the_setting_is_exactly_true() {
@@ -207,7 +208,7 @@ async fn a_warm_of_a_fast_send_is_priced_at_the_fast_tier() {
 
 #[tokio::test]
 async fn a_model_without_a_price_has_no_rates_at_all() {
-    let unknown = Request { provider: "anthropic-oauth", model: "mystery", owner: None };
+    let unknown = Request { provider: "anthropic-oauth", model: "mystery", owner: None, effort: None };
     let prices = deps(json!({}), false, 0.0, None).prices(&unknown, FIVE_MINUTES, 1000.0).await.unwrap();
     assert_eq!((prices.read, prices.write, prices.output), (None, None, None));
 }
@@ -215,7 +216,7 @@ async fn a_model_without_a_price_has_no_rates_at_all() {
 #[tokio::test]
 async fn a_warm_writes_a_cache_warm_row_under_the_session_and_account_with_its_own_duration() {
     let ledger = Arc::new(Ledger::default());
-    let request = Request { provider: "anthropic-oauth", model: "priced-model", owner: Some("owner-session") };
+    let request = Request { provider: "anthropic-oauth", model: "priced-model", owner: Some("owner-session"), effort: None };
     let usage = WarmUsage { input: 10.0, output: 1.0, output_known: true, cached: 900.0, cache_write: 50.0, ..WarmUsage::default() };
     deps(json!({}), false, 1_700_000_005_000.0, Some(ledger.clone())).record_usage(&request, &usage, 1_700_000_001_000.0, "account-7").await.unwrap();
     let rows = ledger.0.lock().unwrap();
@@ -226,6 +227,18 @@ async fn a_warm_writes_a_cache_warm_row_under_the_session_and_account_with_its_o
     assert_eq!((row.session_id.as_str(), row.owner_session_id.as_deref()), ("session-1", Some("owner-session")));
     assert_eq!((row.output, row.cache_read, row.cache_write), (1.0, 900.0, 50.0));
     assert_eq!((row.ts, row.duration_ms), (1_700_000_005_000, 4000.0), "the row's time is now, its duration the warm's");
+}
+
+/// A warm's row records the effort its request carried, and none when that request carried none.
+#[tokio::test]
+async fn a_warms_row_records_the_effort_its_request_carried() {
+    let usage = WarmUsage { input: 10.0, output: 1.0, output_known: true, cached: 900.0, ..WarmUsage::default() };
+    for (effort, recorded) in [(Some("high"), "high"), (None, "")] {
+        let ledger = Arc::new(Ledger::default());
+        let request = Request { effort, ..PRICED };
+        deps(json!({}), false, 1_700_000_005_000.0, Some(ledger.clone())).record_usage(&request, &usage, 1_700_000_001_000.0, "").await.unwrap();
+        assert_eq!(ledger.0.lock().unwrap()[0].effort, recorded);
+    }
 }
 
 #[tokio::test]

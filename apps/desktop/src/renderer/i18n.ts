@@ -140,6 +140,7 @@ i18next.addResourceBundle('en', 'translation', {
   'Git remote: Fetch': 'Fetch',
   'Git remote: Fetch {{name}}': 'Fetch {{name}}',
   'Profile: Title': 'Title',
+  'Request log: Effort': 'Effort',
   'Always allowed: Ask again': 'Ask again',
   'Approval: Deny': 'Deny',
   'Imported: Starred': 'Starred',

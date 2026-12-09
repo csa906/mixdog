@@ -385,6 +385,7 @@ impl AccountedAdapter {
             source_type: scope.source_type,
             input_tokens_inclusive: !self.inner.input_excludes_cache().unwrap_or_else(|| input_excludes_cache(provider)),
             request_service_tier: String::new(),
+            effort: request.options.effort.clone().unwrap_or_default(),
             account: Ok(String::new()),
             request_id: (deps.new_id)(),
             started_at,

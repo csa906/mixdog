@@ -4788,6 +4788,7 @@
   "Request framing": "请求开销",
   "Request from {{host}}:": "来自 {{host}} 的请求：",
   "Request log": "请求记录",
+  "Request log: Effort": "推理",
   "Request reserve": "请求保留",
   "request too large": "请求过大",
   "Requested": "请求时间",

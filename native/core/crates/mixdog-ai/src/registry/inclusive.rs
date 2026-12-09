@@ -127,6 +127,7 @@ mod tests {
             source_type: "cli".into(),
             input_tokens_inclusive: true,
             request_service_tier: String::new(),
+            effort: String::new(),
             account: Ok(String::new()),
             request_id: "r".into(),
             started_at: 1,

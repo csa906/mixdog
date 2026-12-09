@@ -604,7 +604,7 @@ async fn a_search_asks_the_provider_for_its_hosted_tool_and_answers_with_citatio
         }],
         "rows": [{
             "account": "", "attempts": 1, "cacheRead": 40, "cacheWrite": 0, "costSource": "unpriced", "costUsd": null,
-            "day": "2023-11-15", "durationMs": 250, "elapsedMs": 0, "id": "<req>", "input": 80, "kind": "api",
+            "day": "2023-11-15", "durationMs": 250, "effort": "high", "elapsedMs": 0, "id": "<req>", "input": 80, "kind": "api",
             "model": "zz-gpt", "origin": "live", "output": 30, "provider": "openai",
             "rates": "{\"requestedModel\":\"zz-gpt\",\"pricingModel\":\"zz-gpt\",\"pricingProvider\":\"openai\",\"pricingSource\":null,\"unpricedReason\":\"model-not-found\"}",
             "requestedModel": "", "requestedProvider": "", "responseId": "", "sessionId": "lead-1:native-web-search:loyw3v28",

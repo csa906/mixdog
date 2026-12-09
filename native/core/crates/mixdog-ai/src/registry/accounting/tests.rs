@@ -88,6 +88,7 @@ fn identity(case: &Value, started_at: i64) -> SendIdentity {
         source_type: "lead".into(),
         input_tokens_inclusive: case.get("inputExcludesCache") != Some(&json!(true)),
         request_service_tier: String::new(),
+        effort: String::new(),
         account: Ok(String::new()),
         request_id: "<req>".into(),
         started_at,
@@ -207,6 +208,7 @@ fn record_args(provider: &str, status: &str, facts: Facts) -> RecordArgs {
         request_service_tier: None,
         response_id: "resp".into(),
         account: String::new(),
+        effort: String::new(),
         duration_ms: 0.0,
         origin: None,
         id: None,
@@ -413,6 +415,30 @@ mod through_the_registry {
                 ..RequestOptions::default()
             },
         })
+    }
+
+    /// The row carries the reasoning effort its request was sent with, and none when the request carried none.
+    #[tokio::test]
+    async fn a_registry_send_records_the_effort_its_request_carried() {
+        for effort in [Some("xhigh"), None] {
+            let (adapter, sink) = inline_adapter(vec![completed_script(100, 20)]).await;
+            let request = ModelRequest {
+                model: "claude-x".into(),
+                messages: Vec::new(),
+                tools: Vec::new(),
+                options: RequestOptions {
+                    session_id: Some("session-1".into()),
+                    request_kind: Some("lead".into()),
+                    effort: effort.map(str::to_owned),
+                    ..RequestOptions::default()
+                },
+            };
+            let mut stream = adapter.attempt(Arc::new(request)).await.unwrap();
+            while stream.next().await.is_some() {}
+            let rows = sink.0.lock().unwrap().clone();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].effort, effort.unwrap_or(""));
+        }
     }
 
     fn completed_script(input: u64, output: u64) -> Script {

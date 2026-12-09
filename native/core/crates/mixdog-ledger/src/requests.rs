@@ -26,7 +26,8 @@ const NOT_ABANDONED: &str = "NOT (substr(e.id,1,1)=X'01' AND instr(e.id, CAST(':
 const COLUMNS: &str = "e.id,e.ts,e.route,e.session,e.input,e.output,e.cache_read,e.cache_write,e.cost_usd,e.duration_ms,
     r.requested_model,r.status,r.attempts,r.elapsed_ms,
     (SELECT f.ttft_ms FROM usage_request_first_output f WHERE f.id=e.id) AS first_output_ms,
-    (SELECT p.provider FROM usage_request_requested_provider p WHERE p.id=e.id) AS requested_provider";
+    (SELECT p.provider FROM usage_request_requested_provider p WHERE p.id=e.id) AS requested_provider,
+    (SELECT x.effort FROM usage_request_effort x WHERE x.id=e.id) AS effort";
 const COMPLETED: &str = "(r.status IS NULL OR r.status='completed')";
 const LISTED: &str = "(r.status IS NULL OR r.status<>'cancelled')";
 
@@ -96,6 +97,7 @@ struct Row {
     elapsed_ms: Option<f64>,
     first_output_ms: Option<f64>,
     requested_provider: Option<String>,
+    effort: Option<String>,
 }
 
 pub fn page_sql(source: Source, cursor: bool, completed: bool, routes: usize) -> String {
@@ -149,6 +151,7 @@ fn run_page(conn: &Connection, sql: &str, params: Vec<Sql>) -> Result<Vec<Row>> 
             elapsed_ms: row.get(13)?,
             first_output_ms: row.get(14)?,
             requested_provider: row.get(15)?,
+            effort: row.get(16)?,
         })
     })?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -163,6 +166,7 @@ struct RouteInfo {
     cost_source: String,
     input_unknown: bool,
     output_unknown: bool,
+    account: String,
 }
 
 fn text(value: Option<String>) -> Value {
@@ -173,7 +177,8 @@ pub const MODEL_ROUTES_SQL: &str = "SELECT id FROM usage_routes WHERE json_extra
 pub const ROUTE_INFO_SQL: &str = "SELECT json_extract(signature,'$[0]'),json_extract(signature,'$[1]'),json_extract(signature,'$[2]'),
             json_extract(signature,'$[3]'),json_extract(signature,'$[4]'),
             COALESCE(json_extract(json_extract(signature,'$[5]'),'$.inputTokensKnown'),1)=0,
-            COALESCE(json_extract(json_extract(signature,'$[5]'),'$.outputTokensKnown'),1)=0
+            COALESCE(json_extract(json_extract(signature,'$[5]'),'$.outputTokensKnown'),1)=0,
+            json_extract(signature,'$[8]')
      FROM usage_routes WHERE id=?";
 pub const SESSION_SQL: &str = "SELECT value FROM usage_sessions WHERE id=?";
 pub const OWNER_SQL: &str = "SELECT s.value FROM usage_session_owners o JOIN usage_sessions s ON s.id=o.owner WHERE o.session=?";
@@ -436,6 +441,7 @@ fn request_value(conn: &Connection, row: &Row, route_cache: &mut BTreeMap<i64, R
                     cost_source: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
                     input_unknown: r.get(5)?,
                     output_unknown: r.get(6)?,
+                    account: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
                 })
             })
             .optional()?
@@ -474,5 +480,7 @@ fn request_value(conn: &Connection, row: &Row, route_cache: &mut BTreeMap<i64, R
     out.insert("ttftMs".into(), row.first_output_ms.map_or(Value::Null, js_number));
     out.insert("attempts".into(), Value::from(row.attempts.filter(|a| *a != 0).unwrap_or(1)));
     out.insert("status".into(), Value::from(non_empty(&row.status).unwrap_or_else(|| "completed".to_string())));
+    out.insert("effort".into(), text(row.effort.clone()));
+    out.insert("account".into(), Value::from(route.account.as_str()));
     Ok(Value::Object(out))
 }

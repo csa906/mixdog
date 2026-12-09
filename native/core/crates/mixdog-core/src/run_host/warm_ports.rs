@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use mixdog_agent::response::ModelResponse;
@@ -151,6 +151,7 @@ impl SessionsWarm {
             has_warm_mode: self.registry.has_warm_mode(&facts.provider_name),
             effort_levels_empty: self.caps.effort_levels_empty(&facts.model),
             session_id: session_id.to_owned(),
+            sent_effort: Mutex::new(facts.effort.clone()),
             facts,
             provider_generation,
             store: self.store.clone(),
@@ -248,7 +249,7 @@ struct Facts {
     prompt_cache_scope: Option<String>,
     strategy: Option<CacheStrategy>,
     thinking_budget: f64,
-    has_effort: bool,
+    effort: Option<String>,
     fast: bool,
     /// `session.ownerSessionId || session.parentSessionId`, for the warm's ledger row.
     owner_session_id: Option<String>,
@@ -266,7 +267,7 @@ impl Facts {
             prompt_cache_scope: request.options.prompt_cache_scope.clone(),
             strategy: parameter("cacheStrategy").and_then(CacheStrategy::from_value),
             thinking_budget: if budget > 0.0 { budget } else { 0.0 },
-            has_effort: request.options.effort.as_deref().is_some_and(|effort| !effort.is_empty()),
+            effort: request.options.effort.clone(),
             fast: request.options.fast,
             owner_session_id,
         }
@@ -294,6 +295,8 @@ struct SavedWarm {
     has_warm_mode: bool,
     effort_levels_empty: bool,
     source: Source,
+    /// The effort of the request last given to a warm: a stored one is read anew each time.
+    sent_effort: Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -330,8 +333,12 @@ impl WarmRequest for SavedWarm {
         self.facts.thinking_budget
     }
 
-    fn has_effort(&self) -> bool {
-        self.facts.has_effort
+    fn effort(&self) -> Option<&str> {
+        self.facts.effort.as_deref()
+    }
+
+    fn sent_effort(&self) -> Option<String> {
+        self.sent_effort.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     fn effort_levels_empty(&self) -> bool {
@@ -361,6 +368,7 @@ impl WarmRequest for SavedWarm {
                 if sent.provider_name != self.facts.provider_name || sent.request.model != self.facts.model {
                     return Err("the session's last request is no longer the one this warm repeats".to_owned());
                 }
+                *self.sent_effort.lock().unwrap_or_else(PoisonError::into_inner) = sent.request.options.effort.clone();
                 Ok(with_tail_reminder(&sent.request, sent.reminder.as_deref()))
             }
         }
@@ -378,6 +386,7 @@ impl WarmRequest for SavedWarm {
                 has_warm_mode: self.has_warm_mode,
                 effort_levels_empty: self.effort_levels_empty,
                 source: Source::Stored,
+                sent_effort: Mutex::new(self.facts.effort.clone()),
             })),
         }
     }
@@ -562,9 +571,11 @@ mod tests {
             tools: Vec::new(),
             options,
         });
+        let facts = Facts::of(&request, "anthropic-oauth".to_owned(), 5, Some("lead".to_owned()));
         SavedWarm {
             session_id: "s1".to_owned(),
-            facts: Facts::of(&request, "anthropic-oauth".to_owned(), 5, Some("lead".to_owned())),
+            sent_effort: Mutex::new(facts.effort.clone()),
+            facts,
             provider_generation: Some(1),
             store,
             has_warm_mode: true,
@@ -888,6 +899,7 @@ mod send_warmth_tests {
         fn warm(&self, facts: Facts, source: Source) -> Arc<dyn WarmRequest> {
             Arc::new(SavedWarm {
                 session_id: "t".to_owned(),
+                sent_effort: Mutex::new(facts.effort.clone()),
                 facts,
                 provider_generation: Some(1),
                 store: self.0.clone(),
@@ -1024,6 +1036,25 @@ mod send_warmth_tests {
             let mut now = lock(&self.world.now);
             *now = now.max(to);
         }
+    }
+
+    /// A stored warm reads its request anew at each warm, so its row takes the effort of the request it sent: the session's
+    /// effort may have changed since the chain was armed.
+    #[tokio::test]
+    async fn a_stored_warm_reports_the_effort_of_the_request_it_sent() {
+        let disk = Arc::new(Disk::default());
+        let with_effort = |effort: &str| {
+            let mut request = (*sent("hi")).clone();
+            request.options.effort = Some(effort.to_owned());
+            request
+        };
+        store_sent(&disk, &with_effort("high"));
+        let warm = Saves(disk.clone()).stored().await;
+        assert_eq!(warm.sent_effort().as_deref(), Some("high"));
+
+        store_sent(&disk, &with_effort("low"));
+        warm.warm_request().await.expect("warm");
+        assert_eq!(warm.sent_effort().as_deref(), Some("low"));
     }
 
     #[tokio::test]

@@ -73,6 +73,7 @@ pub async fn record_media_usage(sink: &dyn UsageSink, pricing: &dyn UsagePricing
         request_service_tier: None,
         response_id: String::new(),
         account: call.account.to_owned(),
+        effort: String::new(),
         duration_ms: 0.0,
         origin: None,
         id: None,

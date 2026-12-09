@@ -4842,6 +4842,7 @@
   "Request framing": "Overhead della richiesta",
   "Request from {{host}}:": "Richiesta da {{host}}:",
   "Request log": "Log richieste",
+  "Request log: Effort": "Sforzo",
   "Request reserve": "Richiedi riserva",
   "request too large": "richiesta troppo grande",
   "Requested": "Richiesto",

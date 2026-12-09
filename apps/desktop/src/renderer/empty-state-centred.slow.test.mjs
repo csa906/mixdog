@@ -119,7 +119,7 @@ test('Visualize with nothing opened centres its line under the header at every p
 });
 
 // An empty request log kept its line in a cell just under the headers, and in
-// a card narrower than the 1280px table it centred on the table, out of view.
+// a card narrower than the 1352px table it centred on the table, out of view.
 test('an empty usage table centres its line in the visible table body, the header untouched', async (t) => {
   const page = await openPage(
     t,
@@ -166,7 +166,7 @@ test('an empty usage table centres its line in the visible table body, the heade
   ]) {
     await resize(page, width, height);
     const { dx, dy, headHeight, ownHeadHeight, overflowY, tableWidth } = await measure();
-    if (width < 1280) assert.ok(tableWidth >= 1280, `the table keeps its width at ${width}px (${tableWidth})`);
+    if (width < 1352) assert.ok(tableWidth >= 1352, `the table keeps its width at ${width}px (${tableWidth})`);
     assert.ok(Math.abs(headHeight - ownHeadHeight) < 1, `the header keeps its own height (${headHeight})`);
     assert.ok(overflowY <= 1, `the body fills the card without scrolling (${overflowY})`);
     assert.ok(Math.abs(dx) < 1, `centred in the visible width at ${width}x${height} (off by ${dx})`);

@@ -16,7 +16,7 @@ R2, R26–R35, §4.11. Where this file differs from them, §11 lists the decisio
 <D>/blobs/legacy-imported                      every 1.4.5 blob has its name in the store (§4.1)
 <D>/index/store.sqlite                         derived catalog + projection (§8.2)
 <D>/state/core.sqlite                          non-derived small core state (§8.3)
-<D>/usage/ledger.sqlite                        usage ledger, user_version 3 (§9)
+<D>/usage/ledger.sqlite                        usage ledger, user_version 6 (§9)
 <D>/migration/{manifest.json, journal.000000, stage/, complete.json}   (§10)
 <D>/quarantine/<code>/<escaped key>/{reason.json, <moved files>}      (§10.8)
 ```
@@ -963,6 +963,28 @@ ledger runs `ledger_v2_base.sql` + `ledger_v3.sql`. Triggers remain the only inv
 mechanism; `rollup_days.fingerprint` is `"<global rev>:<day rev>"` from `day_revisions`.
 Verification compares each `Tag145` table's row count and ordered-row SHA-256 and the SQL
 text of every `Tag145` object before and after; the added objects equal these scripts.
+
+### 9.3 Versions 4 to 6
+
+The migration (§10) publishes v3. Each later version is one delta script over the version
+before it, run with its `user_version` in one `BEGIN IMMEDIATE` when the ledger crate opens
+the file (`mixdog-ledger` `schema::prepare`), which brings a ledger of any earlier recognized
+version (a `user_version` 2 shape, v3, v4, v5) through each in turn and recognizes every
+version, as v3, by its exact object set. A new ledger runs all of them.
+
+- v4 (`sql/ledger_v4.sql`): table `usage_event_cache_1h(id, tokens)` and trigger
+  `cache_1h_event_delete`. A record's 1-hour cache-write count leaves the route signature;
+  the routes that differed only by it are merged in the same transaction.
+- v5 (`sql/ledger_v5.sql`): column `quota_samples.rolling` and index
+  `usage_events_route_duration`.
+- v6 (`sql/ledger_v6.sql`): table `usage_request_effort(id BLOB PRIMARY KEY, effort TEXT
+  NOT NULL) WITHOUT ROWID`, the reasoning effort a request was sent with: one row per record
+  whose send carried one, keyed by the record id as `usage_request_first_output` is. It is
+  not part of the route signature, so routes and their day sums do not split by effort, and
+  not part of a record id. A record without a row (every record written before v6) has no
+  effort.
+
+A v6 ledger has 21 tables, 8 indexes, view `events` and 32 triggers.
 
 ## 10. One-time migration bookkeeping (`src/schema/migration.rs`)
 

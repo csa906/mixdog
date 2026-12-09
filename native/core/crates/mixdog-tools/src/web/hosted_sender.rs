@@ -132,7 +132,7 @@ fn plain(message: impl Into<String>) -> HostedSearchError {
     HostedSearchError { message: message.into(), capacity: false, unavailable: false }
 }
 
-fn search_identity(provider: &str, model: &str, session_id: &str, input_tokens_inclusive: bool, started_at: i64) -> SendIdentity {
+fn search_identity(provider: &str, model: &str, effort: Option<&str>, session_id: &str, input_tokens_inclusive: bool, started_at: i64) -> SendIdentity {
     SendIdentity {
         provider: provider.to_owned(),
         model: model.to_owned(),
@@ -144,6 +144,7 @@ fn search_identity(provider: &str, model: &str, session_id: &str, input_tokens_i
         source_type: SOURCE_TYPE.to_owned(),
         input_tokens_inclusive,
         request_service_tier: String::new(),
+        effort: effort.unwrap_or_default().to_owned(),
         // Read for every row by the roster below, never once here.
         account: Ok(String::new()),
         request_id: random_uuid(),
@@ -256,7 +257,7 @@ impl HostedSearchSender for ProviderSearchSender {
         let base = owner.as_deref().filter(|id| !id.is_empty()).unwrap_or("web_search");
         let session_id = format!("{base}:{SOURCE_TYPE}:{}", base36((self.deps.now)().max(0) as u64));
         let excludes_cache = input_excludes_cache(provider);
-        let identity = search_identity(provider, &candidate.model, &session_id, !excludes_cache, started_at);
+        let identity = search_identity(provider, &candidate.model, candidate.effort.as_deref(), &session_id, !excludes_cache, started_at);
         let accounting = SendAccounting::new(identity, Arc::clone(&self.deps.pricing), self.deps.ledger.clone())
             .with_sources(Arc::clone(&self.deps.now), Arc::new(random_uuid))
             .with_account(Arc::clone(&self.deps.account));
@@ -322,6 +323,7 @@ impl HostedSearchSender for ProviderSearchSender {
         let owner = self.host.session_id(&call.thread);
         let base = owner.as_deref().filter(|id| !id.is_empty()).unwrap_or("web_search");
         let session_id = format!("{base}:{SOURCE_TYPE}:{}", base36((self.deps.now)().max(0) as u64));
+        let effort = call.request.effort.clone();
         let sent = backend.search(call.request, cancel).await;
         let ended_at = (self.deps.now)();
         let sent = match sent {
@@ -340,7 +342,7 @@ impl HostedSearchSender for ProviderSearchSender {
             Ok(reply) => reply.input_excludes_cache,
             Err(error) => error.input_excludes_cache,
         };
-        let identity = search_identity(provider, &candidate.model, &session_id, !excludes_cache, started_at);
+        let identity = search_identity(provider, &candidate.model, effort.as_deref(), &session_id, !excludes_cache, started_at);
         let accounting = SendAccounting::new(identity, Arc::clone(&self.deps.pricing), self.deps.ledger.clone())
             .with_sources(Arc::clone(&self.deps.now), Arc::new(random_uuid))
             .with_account(Arc::clone(&self.deps.account));

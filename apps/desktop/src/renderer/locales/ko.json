@@ -4788,6 +4788,7 @@
   "Request framing": "요청 오버헤드",
   "Request from {{host}}:": "{{host}}에서 보낸 요청:",
   "Request log": "요청 기록",
+  "Request log: Effort": "추론",
   "Request reserve": "요청 여유분",
   "request too large": "요청 크기 초과",
   "Requested": "시각",

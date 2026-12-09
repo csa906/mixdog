@@ -245,6 +245,7 @@ pub(super) fn import_row(row: &Value, pricer: &dyn Pricer) -> Result<Option<Usag
         attempts: 1,
         ttft_ms: None,
         elapsed_ms: 0.0,
+        effort: String::new(),
     };
     record.id = record_id(&record, &response_id);
     Ok(Some(record))

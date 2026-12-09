@@ -4788,6 +4788,7 @@
   "Request framing": "リクエストのオーバーヘッド",
   "Request from {{host}}:": "{{host}} からの要求:",
   "Request log": "リクエスト履歴",
+  "Request log: Effort": "推論",
   "Request reserve": "予約のリクエスト",
   "request too large": "リクエストが大きすぎます",
   "Requested": "リクエスト時刻",

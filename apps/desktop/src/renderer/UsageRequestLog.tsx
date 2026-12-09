@@ -7,7 +7,7 @@ import { ErrorNotice } from './ErrorNotice';
 import { t, uiFormatLocale } from './i18n';
 import { customProviderDisplayNames, resolveProviderDisplayName } from './model-catalog';
 import { OpenSelect } from './OpenSelect';
-import { modelDisplayName } from './provider-display';
+import { modelDisplayName, modelRouteDisplayParts } from './provider-display';
 import { record, rows } from './record-utils';
 import { type SidebarReferenceKey, useSidebarReferences } from './sidebar-reference-cache';
 import { usageMoney, usageNumber, usageProviderLabel } from './usage-format';
@@ -55,6 +55,7 @@ const COLUMNS = [
   { key: 'time', label: 'Time' },
   { key: 'session', label: 'Session' },
   { key: 'model', label: 'Model' },
+  { key: 'effort', label: 'Request log: Effort', title: 'Reasoning effort' },
   { key: 'input', label: 'Input', numeric: true },
   { key: 'cache-read', label: 'Cache read', numeric: true },
   { key: 'cache-write', label: 'Cache write', numeric: true },
@@ -112,6 +113,16 @@ function RequestTokens({ row }: { row: Row }) {
       <td className="request-log-num">{statsTokens(row.tokens)}</td>
     </>
   );
+}
+
+function requestEffort(row: Row): string {
+  const effort = typeof row.effort === 'string' ? row.effort : '';
+  return modelRouteDisplayParts('', effort).effort || '—';
+}
+
+function accountTitle(label: string, id: string): string {
+  if (label && id && label !== id) return `${label} (${id})`;
+  return id || label;
 }
 
 function requestDuration(ms: number): string {
@@ -172,6 +183,11 @@ function RequestRow({ row, today, providerNames }: { row: Row; today: string; pr
   const background = row.backgroundKind ? internalKindLabel(String(row.backgroundKind)) : '';
   const suffix = [role, background].filter(Boolean).join(' · ');
   const time = requestTime(statsNumber(row.ts), today);
+  const accountId = typeof row.account === 'string' ? row.account.trim() : '';
+  const accountLabel = typeof row.accountLabel === 'string' ? row.accountLabel.trim() : '';
+  const accountText = accountLabel || accountId;
+  const answeringProvider = accountText ? `${providerLabel} · ${accountText}` : providerLabel;
+  const answeringProviderTitle = accountTitle(accountLabel, accountId) || undefined;
   return (
     <tr>
       <td className="request-log-time" title={time}>
@@ -192,15 +208,16 @@ function RequestRow({ row, today, providerNames }: { row: Row; today: string; pr
             <b>{modelDisplayName(model, provider)}</b>
             <small className="request-log-requested">{requestedProviderLabel}</small>
             <small aria-hidden="true">→</small>
-            <small>{providerLabel}</small>
+            <small title={answeringProviderTitle}>{answeringProvider}</small>
           </span>
         ) : (
           <>
             <b>{modelDisplayName(model, provider)}</b>
-            <small>{providerLabel}</small>
+            <small title={answeringProviderTitle}>{answeringProvider}</small>
           </>
         )}
       </td>
+      <td className="request-log-effort">{requestEffort(row)}</td>
       <RequestTokens row={row} />
       <td
         className="request-log-num"
@@ -414,7 +431,13 @@ export function UsageRequestLog({ api }: { api: QuotaApi }) {
                 <th
                   key={column.key}
                   scope="col"
-                  className={'numeric' in column ? 'request-log-num' : undefined}
+                  className={
+                    'numeric' in column
+                      ? 'request-log-num'
+                      : column.key === 'effort'
+                        ? 'request-log-effort'
+                        : undefined
+                  }
                   title={'title' in column ? t(column.title) : undefined}
                 >
                   {t(column.label)}

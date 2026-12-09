@@ -64,6 +64,9 @@ pub struct UsageRecord {
     pub ttft_ms: Option<f64>,
     #[serde(default)]
     pub elapsed_ms: f64,
+    /// The reasoning effort the send carried; empty when it carried none.
+    #[serde(default)]
+    pub effort: String,
 }
 
 fn completed() -> String {
@@ -208,6 +211,9 @@ fn insert_event(tx: &Transaction, row: &UsageRecord) -> Result<bool> {
     }
     if !row.requested_provider.is_empty() {
         tx.prepare_cached("INSERT INTO usage_request_requested_provider VALUES (?1, ?2)")?.execute(params![id, row.requested_provider])?;
+    }
+    if !row.effort.is_empty() {
+        tx.prepare_cached("INSERT INTO usage_request_effort VALUES (?1, ?2)")?.execute(params![id, row.effort])?;
     }
     Ok(true)
 }

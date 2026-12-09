@@ -8,9 +8,12 @@ mod feature_tests;
 pub mod session_usage;
 pub mod sources;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use mixdog_ai::accounts::ACCOUNT_PROVIDERS;
+use mixdog_ai::accounts::Account;
 use mixdog_ai::accounts::AccountStore;
 use mixdog_core_api::CoreError;
 use mixdog_core_api::CoreRequest;
@@ -131,14 +134,17 @@ impl UsageService {
         Ok(page)
     }
 
-    /// `describeRequestSessions`: the title/role/kind each request is named by.
+    /// `describeRequestSessions`: the title/role/kind each request is named by, and the label its account has in its
+    /// provider's account pool.
     async fn describe(&self, requests: Vec<Value>) -> Vec<Value> {
         let mut labels: Vec<(String, Value)> = Vec::new();
         let mut cache: Vec<(String, Option<Value>)> = Vec::new();
+        let mut rosters: BTreeMap<String, Vec<Account>> = BTreeMap::new();
         let mut out = Vec::new();
         for mut request in requests {
             let s = |k: &str| request.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
             let (sid, owner, source) = (s("sessionId"), s("ownerSessionId"), s("sourceType"));
+            let account_label = self.account_label(&mut rosters, &s("provider"), &s("account")).await;
             let key = format!("{sid}\u{0}{owner}\u{0}{source}");
             if !labels.iter().any(|(k, _)| *k == key) {
                 let label = self.label(&mut cache, &sid, &owner, &source).await;
@@ -153,10 +159,24 @@ impl UsageService {
                 map.insert("agent".into(), label["agent"].clone());
                 map.insert("internalKind".into(), label.get("internalKind").cloned().unwrap_or(json!("")));
                 map.insert("backgroundKind".into(), label.get("backgroundKind").cloned().unwrap_or(json!("")));
+                map.insert("accountLabel".into(), json!(account_label));
             }
             out.push(request);
         }
         out
+    }
+
+    /// The label `account` has in `provider`'s account pool roster, as `labelQuotaHistory` reads it: empty when it has
+    /// none or is not in the roster. Each provider's roster is read once per page.
+    async fn account_label(&self, rosters: &mut BTreeMap<String, Vec<Account>>, provider: &str, account: &str) -> String {
+        if !ACCOUNT_PROVIDERS.contains(&provider) {
+            return String::new();
+        }
+        if !rosters.contains_key(provider) {
+            let pool = self.accounts.pool(provider).await.map(|p| p.accounts).unwrap_or_default();
+            rosters.insert(provider.to_owned(), pool);
+        }
+        rosters[provider].iter().find(|r| r.id == account).and_then(|r| r.label.clone()).unwrap_or_default()
     }
 
     /// The sessions of the period a request log can be asked for, each named as its requests are:

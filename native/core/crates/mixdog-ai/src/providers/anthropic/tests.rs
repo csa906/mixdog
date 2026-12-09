@@ -942,6 +942,7 @@ async fn an_anthropic_sends_ledger_row_keeps_the_cache_out_of_its_input() {
         // What the send's accounting is given: the provider's own input convention.
         input_tokens_inclusive: !crate::registry::accounted::input_excludes_cache(provider),
         request_service_tier: String::new(),
+        effort: String::new(),
         account: Ok(String::new()),
         request_id: "r".into(),
         started_at: 1,

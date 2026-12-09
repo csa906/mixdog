@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -42,6 +43,7 @@ test('the popup window size scales Settings, Usage and Context up to what the wi
           const now = Date.now();
           const request = {
             id: "r1", ts: now, provider: "openai", model: "gpt-5.6", sessionTitle: "Dev session",
+            effort: "high", account: "acct-work", accountLabel: "Work",
             input: 1000, cacheRead: 0, cacheWrite: 0, output: 500, tokens: 1500,
             costUsd: 0.04, durationMs: 6000, status: "completed",
           };
@@ -154,5 +156,52 @@ test('the popup window size scales Settings, Usage and Context up to what the wi
     { settings: base.settings, context: base.context, usage: base.usage },
     'back at 100% every dialog has its own size again'
   );
+
+  // At a 1440px viewport at 100%, the request log must still fit its container
+  // without sideways scroll, and the narrow effort header must fit its column
+  // in English and all 11 locale catalogs.
+  await page.setViewport({ width: 1440, height: 900 });
+  const laptop = await measure();
+  assert.ok(
+    laptop.requestLogOverflow <= 0,
+    `at a 1440px viewport the request log fits its container without a sideways scroll (${laptop.requestLogOverflow}px over)`
+  );
+  const localesDir = new URL('./locales/', import.meta.url);
+  const effortLabels = [
+    ['en', 'Effort'],
+    ...readdirSync(localesDir)
+      .filter((name) => name.endsWith('.json'))
+      .sort()
+      .map((name) => {
+        const catalog = JSON.parse(readFileSync(new URL(name, localesDir), 'utf8'));
+        return [name.slice(0, -5), catalog['Request log: Effort']];
+      }),
+  ];
+  const headerOverflows = await page.evaluate((labels) => {
+    const th = document.querySelector('.request-log-table thead th.request-log-effort');
+    const original = th.textContent;
+    const results = [];
+    for (const [locale, label] of labels) {
+      th.textContent = label;
+      const range = document.createRange();
+      range.selectNodeContents(th);
+      const textRight = range.getBoundingClientRect().right;
+      const cellRight = th.getBoundingClientRect().right;
+      results.push({
+        locale,
+        label,
+        scrollOverflow: th.scrollWidth - th.clientWidth,
+        textOverflow: Math.ceil(textRight - cellRight),
+      });
+    }
+    th.textContent = original;
+    return results;
+  }, effortLabels);
+  for (const entry of headerOverflows) {
+    assert.ok(
+      entry.scrollOverflow <= 0 && entry.textOverflow <= 0,
+      `effort header ${entry.locale} ("${entry.label}") overflows its column (scroll=${entry.scrollOverflow}px, text=${entry.textOverflow}px)`
+    );
+  }
   assert.deepEqual(errors, [], 'no renderer errors');
 });

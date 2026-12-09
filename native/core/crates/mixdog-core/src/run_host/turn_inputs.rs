@@ -367,6 +367,7 @@ mod tests {
             request_service_tier: None,
             response_id: String::new(),
             account: String::new(),
+            effort: "high".into(),
             duration_ms: 900.0,
             origin: None,
             id: Some("row-1".into()),
@@ -379,5 +380,8 @@ mod tests {
         writer.settle_writes().await.unwrap();
         let usage = reader.session_usage(vec!["s1".into()], vec![]).await.unwrap().to_string();
         assert!(usage.contains("\"turns\":1"), "{usage}");
+        let query = mixdog_ledger::requests::RequestQuery { to_ms: 1_800_000_001_000, ..Default::default() };
+        let page = reader.requests_page(query).await.unwrap();
+        assert_eq!(page["requests"][0]["effort"], "high", "{page}");
     }
 }

@@ -249,6 +249,38 @@ async fn the_sessions_of_a_request_log_are_those_the_user_can_name_never_an_inte
     );
 }
 
+/// A request names its account by the label the account has in its provider's pool; an account that left the roster, or
+/// a provider without accounts, names none.
+#[tokio::test]
+async fn a_request_is_labelled_with_its_accounts_name_in_the_providers_pool() {
+    use std::sync::Arc;
+    const WORK: &str = "00000000-0000-4000-8000-000000000001";
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = mixdog_rt::testing::tokens();
+    let accounts = mixdog_ai::accounts::AccountStore::new(
+        dir.path().to_path_buf(),
+        mixdog_ai::oauth::CredentialIo { read: tokens.interactive_io, write: tokens.durability_io },
+    );
+    accounts.register("openai-oauth", WORK, "Work", false).await.unwrap();
+    let service = super::UsageService::new(
+        Arc::new(NoLedger),
+        Arc::new(Stored(Vec::new())),
+        Arc::new(Quotas),
+        accounts,
+        super::super::dashboards::Dashboards::new(Arc::new(NoSetup)),
+    );
+    let described = service
+        .describe(vec![
+            json!({ "provider": "openai-oauth", "account": WORK, "sessionId": "s" }),
+            json!({ "provider": "openai-oauth", "account": "00000000-0000-4000-8000-000000000002", "sessionId": "s" }),
+            json!({ "provider": "openai", "account": "", "sessionId": "s" }),
+        ])
+        .await;
+    let labels: Vec<&Value> = described.iter().map(|row| &row["accountLabel"]).collect();
+    assert_eq!(labels, [&json!("Work"), &json!(""), &json!("")]);
+    assert_eq!(described[0]["account"], WORK, "the stored id stays as it is");
+}
+
 #[tokio::test]
 async fn stepfun_plan_windows_and_exhausted_quota_reach_the_dashboard() {
     use super::dashboard::{DashboardOptions, create_usage_dashboard};

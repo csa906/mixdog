@@ -185,6 +185,7 @@ test('the request log tab lists requests with every column', async (context) => 
       'Time',
       'Session',
       'Model',
+      'Request log: Effort',
       'Input',
       'Cache read',
       'Cache write',
@@ -196,6 +197,7 @@ test('the request log tab lists requests with every column', async (context) => 
       'Status',
     ].map((label) => t(label))
   );
+  assert.equal(document.querySelectorAll('.request-log-table thead th')[3].title, t('Reasoning effort'));
   assert.equal(
     document.querySelector('.stats-ranges [aria-pressed="true"]').textContent,
     t('Last 24 hours'),
@@ -209,24 +211,24 @@ test('the request log tab lists requests with every column', async (context) => 
   assert.equal(cells(1)[1].textContent, 'Dev session');
   assert.deepEqual(
     cells(0)
-      .slice(3, 8)
+      .slice(4, 9)
       .map((cell) => cell.textContent),
     ['1K', '0', '0', '500', '1.5K'],
     'input, cache read, cache write and output each in a column, then their total'
   );
-  assert.equal(cells(0)[8].textContent, '$0.04');
+  assert.equal(cells(0)[9].textContent, '$0.04');
   // An OAuth route shows its list-price (API) value like any API row; this
   // fixture model has no catalog price, so its value is unknown, not "Subscription".
-  assert.equal(cells(1)[8].textContent, '—', 'an OAuth route shows its list-price (API) value');
-  assert.match(cells(1)[8].title, new RegExp(`^${t('Est. value')}`), 'and says it is a value, not a bill');
+  assert.equal(cells(1)[9].textContent, '—', 'an OAuth route shows its list-price (API) value');
+  assert.match(cells(1)[9].title, new RegExp(`^${t('Est. value')}`), 'and says it is a value, not a bill');
   assert.match(cells(0)[0].textContent, /\d{2}:\d{2}:\d{2}/, 'the time reads to the second');
   const pair = (selector) => [...cells(3)[2].querySelectorAll(selector)].map((node) => node.textContent);
   assert.match(pair('b').join(' '), /astra → .*5\.6/i, 'a substituted row pairs the asked-for model with the answer');
   assert.equal(pair('small').length, 3, 'and each model sits over its provider');
   assert.equal(pair('small')[1], '→');
-  assert.equal(cells(2)[11].dataset.status, 'failed');
-  assert.equal(cells(2)[11].textContent, t('Failed'));
-  assert.equal(cells(3)[11].textContent, t('Substituted'));
+  assert.equal(cells(2)[12].dataset.status, 'failed');
+  assert.equal(cells(2)[12].textContent, t('Failed'));
+  assert.equal(cells(3)[12].textContent, t('Substituted'));
   assert.equal(cells(3)[2].title, 'gpt-6-astra → gpt-5.6', 'a substituted row names the requested model');
   assert.equal(cells(0)[2].title, 'gpt-5.6');
   const hop = [...cells(4)[2].querySelectorAll('small')].map((node) => node.textContent);
@@ -366,7 +368,7 @@ test('request token columns distinguish unmeasured Cursor usage from measured ze
   await render({ surface: 'stats', open: true, onClose() {}, api });
   await act(async () => tab('Request log').click());
   // Input, cache read, cache write, output, total.
-  const tokens = bodyRows().map((row) => [...row.cells].slice(3, 8));
+  const tokens = bodyRows().map((row) => [...row.cells].slice(4, 9));
   assert.deepEqual(
     tokens.map((cells) => cells.map((cell) => cell.textContent)),
     [
@@ -394,11 +396,60 @@ test('a request shows its output tokens per second of time taken, a dash when ei
   ]);
   await render({ surface: 'stats', open: true, onClose() {}, api });
   assert.deepEqual(
-    bodyRows().map((row) => row.children[10].textContent),
+    bodyRows().map((row) => row.children[11].textContent),
     ['83', '3.5', '—', '—', '—'],
     '500 tokens over 6 s, 14 over 4 s, then no time, no output reading and no output'
   );
-  assert.equal(document.querySelectorAll('.request-log-table thead th')[10].title, t('Speed'));
+  assert.equal(document.querySelectorAll('.request-log-table thead th')[11].title, t('Speed'));
+});
+
+test('a request shows its reasoning effort and puts its account on the answering provider line', async (context) => {
+  const { render } = harness(context);
+  window.localStorage.setItem('mixdog.desktop.usage-surface-mode.v1', 'requests');
+  const ts = Date.now() - 60_000;
+  const request = (id, fields) => ({ id, ts, provider: 'openai-oauth', model: 'gpt-5.6', status: 'completed', ...fields });
+  const { api } = pagedLog([
+    request('labeled', { effort: 'xhigh', account: 'acct-work-42', accountLabel: 'Work' }),
+    request('id-only', { effort: 'medium', account: 'acct-raw-99', accountLabel: '' }),
+    request('substituted', {
+      status: 'substituted',
+      requestedProvider: 'anthropic',
+      requestedModel: 'gpt-6-astra',
+      effort: 'high',
+      account: 'acct-work-42',
+      accountLabel: 'Work',
+    }),
+    request('empty', { effort: '', account: '', accountLabel: '' }),
+    request('legacy', {}),
+  ]);
+  await render({ surface: 'stats', open: true, onClose() {}, api });
+  const cells = (row) => [...bodyRows()[row].children];
+  assert.deepEqual(
+    bodyRows().map((_, index) => cells(index)[3].textContent),
+    ['XHigh', 'Medium', 'High', '—', '—']
+  );
+
+  const labeledProvider = cells(0)[2].querySelector('small');
+  assert.equal(labeledProvider.textContent, 'OpenAI · Work');
+  assert.equal(labeledProvider.title, 'Work (acct-work-42)', 'a labeled account reveals both full label and id on hover');
+
+  const idOnlyProvider = cells(1)[2].querySelector('small');
+  assert.equal(idOnlyProvider.textContent, 'OpenAI · acct-raw-99');
+  assert.equal(idOnlyProvider.title, 'acct-raw-99', 'an id-only account reveals the id alone on hover');
+
+  const subProviders = [...cells(2)[2].querySelectorAll('small')];
+  assert.equal(subProviders.length, 3);
+  assert.doesNotMatch(subProviders[0].textContent, /Work|acct-work-42/, 'the asked-for provider carries no account');
+  assert.equal(subProviders[0].title, '');
+  assert.equal(subProviders[2].textContent, 'OpenAI · Work', 'the answering provider carries the account');
+  assert.equal(subProviders[2].title, 'Work (acct-work-42)');
+
+  for (const rowIndex of [3, 4]) {
+    const plainProvider = cells(rowIndex)[2].querySelector('small');
+    assert.equal(plainProvider.textContent, 'OpenAI', 'no account keeps the provider line unchanged');
+    assert.equal(plainProvider.title, '');
+  }
+  assertRowsSpanTheHeader();
 });
 
 test('a failed first page of a new filter clears the old rows and pages nothing on scroll', async (context) => {

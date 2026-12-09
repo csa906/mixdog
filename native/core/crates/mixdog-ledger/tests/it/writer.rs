@@ -289,6 +289,28 @@ async fn session_usage_and_requests_wait_for_queued_records() {
     assert_eq!(page["requests"].as_array().unwrap().len(), 2, "{page}");
 }
 
+/// Each request lists the reasoning effort it was sent with and the account it ran on; requests that differ only by
+/// effort stay one route.
+#[tokio::test]
+async fn the_request_log_lists_each_records_effort_and_account() {
+    let rig = rig();
+    let sent = |id: &str, ts: i64, effort: &str, account: &str| {
+        let mut row = record(id, ts, "catalog", Some(0.1));
+        row.effort = effort.into();
+        row.account = account.into();
+        rig.writer.record_queued(row)
+    };
+    sent("e1", TS, "high", "acct-1").await.unwrap();
+    sent("e2", TS + 1, "low", "acct-1").await.unwrap();
+    sent("e3", TS + 2, "", "").await.unwrap();
+    let options: UsageRequestsOptions = serde_json::from_str("{}").unwrap();
+    let page = rig.ledger.get_usage_requests(options, TS + 1_000).await.unwrap();
+    let listed: Vec<(&str, &str)> =
+        page["requests"].as_array().unwrap().iter().map(|r| (r["effort"].as_str().unwrap(), r["account"].as_str().unwrap())).collect();
+    assert_eq!(listed, [("", ""), ("low", "acct-1"), ("high", "acct-1")], "{page}");
+    assert_eq!(query::<i64>(&rig.path, "SELECT COUNT(*) FROM usage_routes"), 2);
+}
+
 #[tokio::test]
 async fn statistics_wait_for_queued_records() {
     let rig = rig();

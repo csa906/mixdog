@@ -217,6 +217,7 @@ impl WarmDeps for ProcessWarmDeps {
             request_service_tier: None,
             response_id: String::new(),
             account: account_id.to_owned(),
+            effort: request.sent_effort().unwrap_or_default(),
             duration_ms: now - started_at,
             origin: None,
             id: None,

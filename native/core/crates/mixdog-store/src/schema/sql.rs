@@ -63,6 +63,9 @@ pub const LEDGER_V4_USER_VERSION: i32 = 4;
 /// route's longest record run on an index.
 pub const LEDGER_V5_DELTA: &str = include_str!("sql/ledger_v5.sql");
 pub const LEDGER_V5_USER_VERSION: i32 = 5;
+/// The v6 delta over a v5 ledger: the reasoning effort each request was sent with, out of the route signature.
+pub const LEDGER_V6_DELTA: &str = include_str!("sql/ledger_v6.sql");
+pub const LEDGER_V6_USER_VERSION: i32 = 6;
 /// The ledger keeps 1.4.5's `application_id` (0).
 pub const LEDGER_APPLICATION_ID: i32 = 0;
 

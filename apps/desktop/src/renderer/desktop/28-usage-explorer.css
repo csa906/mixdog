@@ -89,7 +89,7 @@
 /* An empty table stays a table: its one body row takes the card's height
    under the header (the extra height goes to the body, not the header), and
    the line rides the card's visible width, so a table wider than the card
-   (the request log's 1280px) still shows it centred in view. */
+   (the request log's 1352px) still shows it centred in view. */
 .usage-table:has(> tbody > tr > .usage-empty) {
   height: 100%;
 }
@@ -140,7 +140,7 @@
 
 /* Usage dialog (/usage, ℹ️ in the usage flyout): what was SPENT and what is
    LEFT. Its tables need more room than the quota table (eight numeric
-   columns of token usage, eleven columns of the request log), and the
+   columns of token usage, thirteen columns of the request log), and the
    provider rows expand in place into their models. */
 .mixdog-settings-layer:has(> .command-surface[data-surface="stats"]) {
   /* The layer's insets on every window size: the caption bar above stays
@@ -150,9 +150,9 @@
   place-items: center;
 }
 .command-surface[data-surface="stats"] {
-  /* Wide enough for the request log's 1280px table inside the body's padding
-     and scrollbar gutter. */
-  width: min(calc(1352px * var(--mx-popup-scale, 1)), calc(100vw - 32px));
+  /* Wide enough for the request log's 1352px table inside the body's padding
+     and scrollbar gutter, while fitting a 1440px viewport without sideways scroll. */
+  width: min(calc(1424px * var(--mx-popup-scale, 1)), calc(100vw - 32px));
   /* Stops at 760 on a tall window; the body scrolls. */
   height: min(calc(760px * var(--mx-popup-scale, 1)), var(--settings-panel-height));
   max-height: 100%;
@@ -943,7 +943,7 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
 }
 /* Session has no width: it takes whatever the fixed columns leave. */
 .request-log-table {
-  min-width: 1280px;
+  min-width: 1352px;
 }
 /* Room for an earlier day's date beside a clock with seconds. */
 .request-log-table .request-log-col-time {
@@ -968,7 +968,10 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
 .request-log-table th.request-log-num {
   padding-left: 0;
 }
-.request-log-table :is(.request-log-col-tokens, .request-log-col-speed) {
+.request-log-table th.request-log-effort {
+  padding-right: 0;
+}
+.request-log-table :is(.request-log-col-effort, .request-log-col-tokens, .request-log-col-speed) {
   width: 72px;
 }
 .request-log-table .request-log-col-duration {

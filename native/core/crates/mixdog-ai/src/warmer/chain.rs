@@ -45,8 +45,19 @@ pub trait WarmRequest: Send + Sync {
     fn cache_strategy(&self) -> Option<CacheStrategy>;
     /// `Number(opts.thinkingBudgetTokens)`, 0 when none.
     fn thinking_budget_tokens(&self) -> f64;
+    /// `opts.effort` of the request the chain was armed with.
+    fn effort(&self) -> Option<&str> {
+        None
+    }
+    /// The effort of the request [`Self::warm_request`] last gave, which the warm's ledger row records: a request read
+    /// anew at each warm may carry another than the one the chain was armed with.
+    fn sent_effort(&self) -> Option<String> {
+        self.effort().map(str::to_owned)
+    }
     /// `opts.effort` is set.
-    fn has_effort(&self) -> bool;
+    fn has_effort(&self) -> bool {
+        self.effort().is_some_and(|effort| !effort.is_empty())
+    }
     /// `anthropicEffortLevelsFor(model).length === 0`.
     fn effort_levels_empty(&self) -> bool;
     /// The provider exposes a cache-warm mode (`sendCacheWarm`).

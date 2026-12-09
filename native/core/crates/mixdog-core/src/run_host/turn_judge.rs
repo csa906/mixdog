@@ -69,6 +69,7 @@ fn usage_row(call: &RemoteCall, session_id: &str, owner_session_id: &str, now_ms
         request_service_tier: None,
         response_id: call.request_id.clone(),
         account: String::new(),
+        effort: String::new(),
         duration_ms,
         origin: None,
         id: None,

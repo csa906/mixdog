@@ -366,6 +366,7 @@ pub fn rebuild_indexes(tx: &Transaction) -> Result<()> {
             attempts: 1,
             ttft_ms: None,
             elapsed_ms: 0.0,
+            effort: String::new(),
         };
         index_event(tx, &record, rank)?;
     }

@@ -4815,6 +4815,7 @@
   "Request framing": "Anfrage-Overhead",
   "Request from {{host}}:": "Anfrage von {{host}}:",
   "Request log": "Anfrageprotokoll",
+  "Request log: Effort": "Stufe",
   "Request reserve": "Anfrage-Reserve",
   "request too large": "Anfrage zu groß",
   "Requested": "Angefragt",

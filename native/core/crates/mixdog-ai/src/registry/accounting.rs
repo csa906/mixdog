@@ -109,6 +109,9 @@ pub struct UsageRow {
     pub ttft_ms: Option<f64>,
     #[serde(serialize_with = "int_or_float")]
     pub elapsed_ms: f64,
+    /// The reasoning effort the send carried; empty when it carried none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub effort: String,
     pub id: String,
 }
 
@@ -197,6 +200,8 @@ pub struct SendIdentity {
     pub input_tokens_inclusive: bool,
     /// The tier the last wire attempt sent.
     pub request_service_tier: String,
+    /// The reasoning effort the send carried (`RequestOptions::effort`); empty when none.
+    pub effort: String,
     /// The account when the send has no roster attached ([`SendAccounting::with_account`]), which
     /// reads it for every row written instead; the error text is what Node's read throws inside the
     /// row's write, failing every row of the send.
@@ -341,6 +346,8 @@ pub struct RecordArgs {
     pub request_service_tier: Option<String>,
     pub response_id: String,
     pub account: String,
+    /// The reasoning effort the send carried; empty when none.
+    pub effort: String,
     pub duration_ms: f64,
     /// `None` is a live record.
     pub origin: Option<String>,
@@ -446,6 +453,7 @@ pub fn make_usage_record_with(args: &RecordArgs, speed_tier: &str, pricing: &dyn
         attempts: (pos(args.attempts).floor() as u32).max(1),
         ttft_ms: args.ttft_ms.filter(|ms| ms.is_finite()).map(|ms| ms.max(0.0)),
         elapsed_ms: pos(args.elapsed_ms),
+        effort: text(&args.effort),
         id: String::new(),
     };
     row.id = match &args.id {
@@ -695,6 +703,7 @@ impl SendAccounting {
                 .or_else(|| (!identity.request_service_tier.is_empty()).then(|| identity.request_service_tier.clone())),
             response_id: completed.and_then(|c| c.response_id.clone()).unwrap_or_default(),
             account,
+            effort: identity.effort.clone(),
             duration_ms,
             origin: None,
             id: completed.and_then(|c| c.response_id.as_ref()).filter(|id| !id.is_empty()).map(|_| None).unwrap_or(Some(row.id.clone())),

@@ -181,6 +181,7 @@ impl LedgerRoute {
             request_service_tier: None,
             response_id: String::new(),
             account: String::new(),
+            effort: String::new(),
             // The turn's whole run: the quota table spreads the record's meter rises over [ts - duration, ts].
             duration_ms: usage.run_ms as f64,
             origin: None,

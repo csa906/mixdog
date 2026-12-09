@@ -205,6 +205,7 @@ mod tests {
             attempts: 1,
             ttft_ms: None,
             elapsed_ms: 0.0,
+            effort: String::new(),
             id: "row-1".into(),
         }
     }

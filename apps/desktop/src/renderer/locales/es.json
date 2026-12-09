@@ -4842,6 +4842,7 @@
   "Request framing": "Sobrecarga de la solicitud",
   "Request from {{host}}:": "Solicitud de {{host}}:",
   "Request log": "Registro de solicitudes",
+  "Request log: Effort": "Nivel",
   "Request reserve": "Solicitar reserva",
   "request too large": "solicitud demasiado grande",
   "Requested": "Solicitado",

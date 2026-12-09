@@ -7,6 +7,7 @@ use mixdog_ledger::append::UsageRecord;
 use mixdog_ledger::append::append_batch;
 use mixdog_ledger::db::Connection;
 use mixdog_ledger::reader::UsageReader;
+use mixdog_ledger::requests::RequestQuery;
 use mixdog_ledger::rollup::RollupQuery;
 use mixdog_ledger::schema::LedgerShape;
 use mixdog_ledger::schema::LedgerState;
@@ -52,7 +53,7 @@ fn upgrade_and_build(path: &Path, expect: Prepared) -> Connection {
     let mut conn = Connection::open(path).unwrap();
     let events: i64 = conn.query_row("SELECT COUNT(*) FROM usage_events", [], |r| r.get(0)).unwrap();
     assert_eq!(prepare(&mut conn).unwrap(), expect);
-    assert_eq!(counts(&conn), (20, 8, 1, 32));
+    assert_eq!(counts(&conn), (21, 8, 1, 32));
     assert_eq!(classify(&conn).unwrap(), LedgerState::Current);
     assert_eq!(sums_complete(&conn).unwrap(), events == 0);
     // Small budget forces many resumable steps.
@@ -110,7 +111,7 @@ fn v3_routes_split_by_the_1h_count_merge_into_one() {
     let mut conn = Connection::open(&path).unwrap();
     assert_eq!(prepare(&mut conn).unwrap(), Prepared::UpgradedV3);
     assert_eq!(classify(&conn).unwrap(), LedgerState::Current);
-    assert_eq!(counts(&conn), (20, 8, 1, 32));
+    assert_eq!(counts(&conn), (21, 8, 1, 32));
     let routes: Vec<String> =
         conn.prepare("SELECT signature FROM usage_routes").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
     assert_eq!(routes, vec![v3_route(None)]);
@@ -160,9 +161,48 @@ fn a_v4_ledger_keeps_its_quota_readings_as_fixed_windows_in_v5() {
     assert_eq!(prepare(&mut conn).unwrap(), Prepared::UpgradedV4);
 
     assert_eq!(classify(&conn).unwrap(), LedgerState::Current);
-    assert_eq!(counts(&conn), (20, 8, 1, 32));
+    assert_eq!(counts(&conn), (21, 8, 1, 32));
     let rolling: i64 = conn.query_row("SELECT rolling FROM quota_samples", [], |r| r.get(0)).unwrap();
     assert_eq!(rolling, 0);
+}
+
+/// A v5 ledger becomes v6 in place: its records list with no effort, keep the account they were written under, and a
+/// record appended after the upgrade lists the effort it was sent with.
+#[tokio::test]
+async fn a_v5_ledger_upgrades_and_its_records_list_no_effort() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let record = |id: &str, ts: i64| -> UsageRecord {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "ts": ts, "day": "2026-01-01", "provider": "openai-oauth", "model": "m", "kind": "oauth",
+            "sessionId": "a", "sourceType": "lead", "input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0,
+            "costUsd": null, "costSource": "unpriced", "origin": "live", "durationMs": 5, "account": "acct-1"
+        }))
+        .unwrap()
+    };
+    {
+        let mut conn = Connection::open(&path).unwrap();
+        for script in mixdog_store::schema::sql::LEDGER_NEW_SCRIPTS {
+            conn.execute_batch(script).unwrap();
+        }
+        conn.execute_batch(mixdog_store::schema::sql::LEDGER_V4_DELTA).unwrap();
+        conn.execute_batch(mixdog_store::schema::sql::LEDGER_V5_DELTA).unwrap();
+        assert_eq!(classify(&conn).unwrap(), LedgerState::V5);
+        append_batch(&mut conn, &[record("old", 1_000)]).unwrap();
+
+        assert_eq!(prepare(&mut conn).unwrap(), Prepared::UpgradedV5);
+        assert_eq!(classify(&conn).unwrap(), LedgerState::Current);
+        assert_eq!(counts(&conn), (21, 8, 1, 32));
+        let mut sent = record("new", 2_000);
+        sent.effort = "xhigh".into();
+        append_batch(&mut conn, &[sent]).unwrap();
+    }
+    let tokens = mixdog_rt::testing::tokens();
+    let reader = UsageReader::new(&path, tokens.interactive_io, tokens.maintenance_io);
+    let page = reader.requests_page(RequestQuery { to_ms: 5_000, ..RequestQuery::default() }).await.unwrap();
+    let listed: Vec<(&str, &str)> =
+        page["requests"].as_array().unwrap().iter().map(|r| (r["effort"].as_str().unwrap(), r["account"].as_str().unwrap())).collect();
+    assert_eq!(listed, [("xhigh", "acct-1"), ("", "acct-1")]);
 }
 
 #[test]
