@@ -7,6 +7,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -31,6 +32,9 @@ const DEFAULT_MAX_ACTIVE_JOBS: usize = 4;
 const JOBS_FILE: &str = "jobs.json";
 const PENDING_DIR: &str = "pending";
 pub(super) const MAX_REFERENCE_BYTES: usize = 12 * 1024 * 1024;
+/// Per-phase timeout for `MediaJobs::price`'s `resolve` step (cold catalog load), matching
+/// `dreamina::PRICE_BUDGET` (25s) so `resolve` + `Dreamina::price` totals at most 50s.
+pub(super) const PRICE_RESOLVE_TIMEOUT: Duration = dreamina::PRICE_BUDGET;
 pub use super::upstream::MAX_GENERATED_MEDIA_BYTES;
 
 #[derive(Debug, Clone)]
@@ -351,6 +355,11 @@ pub trait MediaGenerator: Send + Sync {
     }
     /// The lane catalog (providers, models, controls) as the provider layer describes it.
     async fn lanes(&self) -> Value;
+    /// [`lanes`](Self::lanes) bounded by an optional per-lane catalog wait budget.
+    async fn lanes_with_budget(&self, budget: Option<Duration>) -> Value {
+        let _ = budget;
+        self.lanes().await
+    }
 }
 
 /// Whom a generation is for: the pinned account and the conversation it belongs to.
@@ -669,9 +678,15 @@ impl MediaJobs {
 
     /// What one generation of a start request would cost, its references checked as a start checks them:
     /// `{ credits }`, null when the lane names no price before it runs.
+    ///
+    /// Bounded in two sequential phases: `PRICE_RESOLVE_TIMEOUT` (25s, cold catalog) followed by
+    /// `dreamina::PRICE_BUDGET` (25s, provider quote), for a 50s core maximum.
     pub async fn price(&self, input: &Value) -> Result<Value, MediaFailure> {
         let text = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
-        let resolved = self.generator.resolve(text("lane"), text("kind"), text("model")).await?;
+        let resolved = match mixdog_rt::time::timeout(PRICE_RESOLVE_TIMEOUT, self.generator.resolve(text("lane"), text("kind"), text("model"))).await {
+            Ok(resolved) => resolved?,
+            Err(_) => return Err(MediaFailure::new("The provider took too long to check the price.", dreamina::MEDIA_PRICE_TIMEOUT)),
+        };
         let mut references = references_of(input.get("references"), resolved.max_references)?;
         validate_references(&mut references).await?;
         let mut options = input.get("options").filter(|o| o.is_object()).cloned().unwrap_or_else(|| json!({}));
@@ -679,11 +694,13 @@ impl MediaJobs {
         let clips = clips_of(&self.store, input.get("mediaReferences")).await?;
         check_clips(&clips, &resolved, &options)?;
         let prompt = mixdog_js::js_trim(text("prompt")).to_owned();
-        let credits = match self.generator.price(PriceRequest { resolved, prompt, options, references, clips }).await {
-            Ok(credits) => credits,
-            Err(failure) if failure.code.as_deref() == Some(dreamina::MEDIA_PRICE_DEFERRED) => None,
-            Err(failure) => return Err(failure),
-        };
+        let credits =
+            match mixdog_rt::time::timeout(dreamina::PRICE_BUDGET, self.generator.price(PriceRequest { resolved, prompt, options, references, clips })).await {
+                Ok(Ok(credits)) => credits,
+                Ok(Err(failure)) if failure.code.as_deref() == Some(dreamina::MEDIA_PRICE_DEFERRED) => None,
+                Ok(Err(failure)) => return Err(failure),
+                Err(_) => return Err(MediaFailure::new("The provider took too long to check the price.", dreamina::MEDIA_PRICE_TIMEOUT)),
+            };
         Ok(json!({ "credits": credits }))
     }
 
@@ -1411,7 +1428,11 @@ impl MediaJobs {
     }
 
     pub async fn lanes(&self) -> Value {
-        self.generator.lanes().await
+        self.lanes_with_budget(None).await
+    }
+
+    pub async fn lanes_with_budget(&self, budget: Option<Duration>) -> Value {
+        self.generator.lanes_with_budget(budget).await
     }
 
     pub fn get(&self, id: &str) -> Option<Value> {
@@ -2348,5 +2369,53 @@ mod tests {
         fake.gate.add_permits(1);
         assert_eq!(settled(&jobs, with_session["id"].as_str().unwrap()).await["status"], "done");
         assert!(store.get_default(Some(&json!("video"))).is_null(), "an agent session run must not seed defaults.json");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn price_resolve_and_quote_budgets_are_explicitly_bounded() {
+        struct TimedPriceGen {
+            resolve_delay: Mutex<Duration>,
+            price_delay: Mutex<Duration>,
+        }
+        #[async_trait]
+        impl MediaGenerator for TimedPriceGen {
+            async fn resolve(&self, lane: &str, kind: &str, model: &str) -> Result<ResolvedMedia, MediaFailure> {
+                let delay = *self.resolve_delay.lock().unwrap();
+                tokio::time::sleep(delay).await;
+                Ok(ResolvedMedia { kind: kind.into(), lane: lane.into(), model: model.into(), max_references: 0, request_model: None, controls: json!({}) })
+            }
+            async fn generate(&self, _: GenerationRequest) -> Result<GeneratedMedia, MediaFailure> {
+                unreachable!("price test never generates")
+            }
+            async fn price(&self, _: PriceRequest) -> Result<Option<i64>, MediaFailure> {
+                let delay = *self.price_delay.lock().unwrap();
+                tokio::time::sleep(delay).await;
+                Ok(Some(15))
+            }
+            async fn lanes(&self) -> Value {
+                json!([])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MediaStore::new(dir.path(), mixdog_rt::testing::tokens().durability_io));
+        let generator = Arc::new(TimedPriceGen { resolve_delay: Mutex::new(Duration::from_secs(20)), price_delay: Mutex::new(Duration::from_secs(20)) });
+        let jobs = MediaJobs::new(store, generator.clone(), Some(1));
+        let req = json!({ "lane": "dreamina", "kind": "image", "model": "seedream_4.5", "prompt": "cat", "options": {} });
+
+        // 20s resolve + 20s quote = 40s total (each within its 25s phase budget) succeeds.
+        assert_eq!(jobs.price(&req).await.unwrap(), json!({ "credits": 15 }));
+
+        // A stalled generator.price() is bounded by dreamina::PRICE_BUDGET (25s) with MEDIA_PRICE_TIMEOUT.
+        *generator.resolve_delay.lock().unwrap() = Duration::ZERO;
+        *generator.price_delay.lock().unwrap() = dreamina::PRICE_BUDGET + Duration::from_secs(5);
+        let err = jobs.price(&req).await.unwrap_err();
+        assert_eq!(err.code.as_deref(), Some(dreamina::MEDIA_PRICE_TIMEOUT));
+
+        // A stalled resolve() is bounded by PRICE_RESOLVE_TIMEOUT (25s) with MEDIA_PRICE_TIMEOUT.
+        *generator.resolve_delay.lock().unwrap() = PRICE_RESOLVE_TIMEOUT + Duration::from_secs(5);
+        *generator.price_delay.lock().unwrap() = Duration::ZERO;
+        let err = jobs.price(&req).await.unwrap_err();
+        assert_eq!(err.code.as_deref(), Some(dreamina::MEDIA_PRICE_TIMEOUT));
     }
 }

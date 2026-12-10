@@ -1,7 +1,8 @@
 import type { MarkdownAstRoot } from './markdown-ast';
 import { registerIdleReclaim } from './idle-reclaim';
 import { containsMarkdownMath } from './markdown-math-detect';
-import { MarkdownWorkerHost } from './markdown-worker-host';
+import { DEFAULT_IDLE_TIMEOUT_MS, type MarkdownParsePriority, MarkdownWorkerHost } from './markdown-worker-host';
+export type { MarkdownParsePriority };
 import { RendererLruCache } from './renderer-lru-cache';
 import {
   markdownAstCacheChars,
@@ -34,52 +35,30 @@ function rememberStreamingMarkdownAst(text: string, root: MarkdownAstRoot): void
   astCache.set(text, root);
 }
 
-export const HIDDEN_WORKER_RECLAIM_MS = 5 * 60_000;
-let hiddenReclaimTimer: ReturnType<typeof setTimeout> | null = null;
+export const HIDDEN_WORKER_RECLAIM_MS = 15_000;
 const observedDocuments = new WeakSet<Document>();
 
-function clearHiddenWorkerReclaim(): void {
-  if (hiddenReclaimTimer !== null) {
-    clearTimeout(hiddenReclaimTimer);
-    hiddenReclaimTimer = null;
-  }
+function idleTimeoutMsForVisibility(): number {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden'
+    ? HIDDEN_WORKER_RECLAIM_MS
+    : DEFAULT_IDLE_TIMEOUT_MS;
 }
 
-function scheduleHiddenWorkerReclaim(): void {
-  clearHiddenWorkerReclaim();
-  if (
-    inFlight.size > 0 ||
-    !workerHost.active ||
-    typeof document === 'undefined' ||
-    document.visibilityState !== 'hidden'
-  ) {
-    return;
-  }
-  hiddenReclaimTimer = setTimeout(() => {
-    hiddenReclaimTimer = null;
-    if (inFlight.size === 0 && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      workerHost.terminateIdle();
-    }
-  }, HIDDEN_WORKER_RECLAIM_MS);
-  if (typeof hiddenReclaimTimer === 'object' && hiddenReclaimTimer !== null && 'unref' in hiddenReclaimTimer) {
-    (hiddenReclaimTimer as { unref(): void }).unref();
-  }
+function syncWorkerIdlePolicy(): void {
+  workerHost.setIdleTimeoutMs(idleTimeoutMsForVisibility());
 }
 
 function ensureVisibilityListener(): void {
   if (typeof document === 'undefined' || observedDocuments.has(document)) return;
   observedDocuments.add(document);
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') scheduleHiddenWorkerReclaim();
-    else clearHiddenWorkerReclaim();
-  });
+  document.addEventListener('visibilitychange', syncWorkerIdlePolicy);
 }
 ensureVisibilityListener();
+syncWorkerIdlePolicy();
 
 // Parsed markdown is pure derived state: an explicit idle/memory-pressure
 // reclaim drops cached ASTs and terminates the idle worker.
 registerIdleReclaim(() => {
-  clearHiddenWorkerReclaim();
   prefetchQueue = [];
   astCache.clear();
   workerHost.terminateIdle();
@@ -90,9 +69,7 @@ export function isMarkdownWorkerActive(): boolean {
 }
 
 export function terminateIdleMarkdownWorker(): boolean {
-  const terminated = workerHost.terminateIdle();
-  if (terminated) clearHiddenWorkerReclaim();
-  return terminated;
+  return workerHost.terminateIdle();
 }
 
 let rendererParser: ((text: string) => MarkdownAstRoot) | null = null;
@@ -237,12 +214,17 @@ export function _failMarkdownParsersForTest(fail: boolean): void {
 
 /** `remember: false` is for a live tail: each snapshot is a transient prefix
  *  that would otherwise evict settled history ASTs from the cache. */
-export function parseStreamingMarkdownAst(text: string, remember = true): Promise<MarkdownAstRoot> {
+export function parseStreamingMarkdownAst(
+  text: string,
+  remember = true,
+  priority: MarkdownParsePriority = 'high'
+): Promise<MarkdownAstRoot> {
   const value = String(text ?? '');
   const cached = readCachedStreamingMarkdownAst(value);
   if (cached) return Promise.resolve(cached);
   const pending = inFlight.get(value);
   if (pending) {
+    workerHost.promote(value, priority);
     if (!remember) return pending;
     return pending.then((root) => {
       rememberStreamingMarkdownAst(value, root);
@@ -253,8 +235,8 @@ export function parseStreamingMarkdownAst(text: string, remember = true): Promis
     if (parsersFail) return Promise.reject<MarkdownAstRoot>(new Error('no parser'));
     if (workerHost.available) {
       ensureVisibilityListener();
-      clearHiddenWorkerReclaim();
-      return workerHost.parse(value).catch(() => parseMarkdownOnRenderer(value));
+      syncWorkerIdlePolicy();
+      return workerHost.parse(value, priority).catch(() => parseMarkdownOnRenderer(value));
     }
     return parseMarkdownOnRenderer(value);
   };
@@ -268,7 +250,6 @@ export function parseStreamingMarkdownAst(text: string, remember = true): Promis
     .catch(() => plainMarkdownAst(value))
     .finally(() => {
       inFlight.delete(value);
-      if (inFlight.size === 0) scheduleHiddenWorkerReclaim();
     });
   inFlight.set(value, request);
   return request;
@@ -305,7 +286,7 @@ function pumpMarkdownPrefetch(): void {
       const text = prefetchQueue.shift() as string;
       if (astCache.peek(text) || inFlight.has(text)) continue;
       prefetchRunning += 1;
-      void parseStreamingMarkdownAst(text)
+      void parseStreamingMarkdownAst(text, true, 'low')
         .catch(() => undefined)
         .finally(() => {
           prefetchRunning = Math.max(0, prefetchRunning - 1);

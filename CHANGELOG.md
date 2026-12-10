@@ -5,6 +5,58 @@ the Unreleased section is empty, and stamps it with the released version.
 
 ## Unreleased
 
+## v1.5.5 - 2026-12-09
+
+This release adds Goal revision in chat, steadies transcript scrolling, and fixes waiting question cards and shared worktree removal.
+
+### New features
+
+- **Goal revision in chat** — Added `revise` to the `goal` tool so an agent can change the active Goal when you ask (#495, thanks @moooohung).
+
+### Changes
+
+- Changed how the transcript is displayed so your reading position holds more steadily while scrolling, resizing the window, or expanding tool rows.
+- Changed ACP agents to continue answering automatically after reaching the output limit, and to retry a refusal once.
+- Changed compaction to trim older `read` and `grep` results first only for conversations that fit no model's context.
+- Changed Settings › Model management to show a loading or failed status instead of zero while model lists load.
+- Adjusted search, the explorer, streaming, and workspace watching to use less CPU and memory.
+- Changed touch screens to show Copy and Undo under your message as separate icons instead of a ⋯ menu.
+- Adjusted the space under your message so its Copy and Undo icons no longer touch the reply below.
+- Changed the agent to answer a message you send mid-task before it goes back to waiting on background work.
+- Changed compaction to keep an index of the files and searches the agent recently explored, so it keeps its bearings after compacting.
+- Changed automatic compaction to stop for the rest of a turn with a notice, telling the agent to wrap up and reply with what it has, when it repeats three times with no edit and no reply in between.
+- Changed replies in languages other than English to keep the loanwords their speakers commonly use instead of replacing them with native words.
+
+### Bug fixes
+
+- Fixed a question card still waiting for an answer collapsing as closed when its turn ended (#523).
+- Fixed a worktree shared by sessions in an earlier run not being removable after every session left it (#526).
+- Fixed an ACP session being replaced by a new one, with the conversation summarized, without any notice (#527).
+- Fixed providers sharing one limit not counting usage together, and Antigravity's 7D limit including Argon models.
+- Fixed a coding session with folded tool runs jumping to its end when opened, and sub-agent panels flashing before they were ready.
+- Fixed retrying a failed schedule or webhook run turning it into a regular typed message.
+- Fixed stdio MCP servers that failed to start or exited showing only `transport closed` with no reason.
+- Fixed changes inside Git submodules and `.git/info/attributes` not reaching the workspace.
+- Fixed next-message suggestions offering Markdown formatting or assistant notices.
+- Fixed the send button on phones not reaching the right end of the composer while a turn runs.
+- Fixed the read check mark under a sent message sitting far from the copy button on phones.
+- Fixed a bot's round-trip limit with another agent not starting over when you sent the bot a message yourself (#529).
+- Fixed the Context panel's breakdown flickering each time the context reading updated.
+- Fixed single-tab mode staying on Studio when you returned through the Sessions button, and Back skipping the session you had just been viewing.
+- Fixed a search stopped by its time limit sometimes not naming the file it stopped in.
+- Fixed shutdown sometimes leaving an agent CLI check process running.
+- Fixed sessions jumping or bouncing when moving between categories in the Sessions sidebar, so rows now glide smoothly without shifting the list while you scroll.
+- Fixed the transcript jumping or shifting layout while a session finishes loading.
+- Fixed Dreamina model lists stalling or clearing loaded models while loading, and Studio credit price checks sometimes loading endlessly instead of timing out.
+- Fixed ACP sessions miscounting context usage across tool steps and compacting earlier than the configured limit.
+- Fixed editing a schedule with a custom cron expression replacing it with daily at 09:00 on save (#530).
+- Fixed an ACP session being replaced and its conversation summarized after a settings or skill change that followed a manual compaction (#527).
+- Fixed Reconnect for Dreamina not signing in again when the saved sign-in had expired.
+- Fixed the composer, side dock and session panel shifting while a pane switches to another session.
+- Fixed automatic updates of the local model runtime getting stuck at 99% instead of switching to the new runtime if they finished while a local model request was ending, blocking manual updates, installs, and reverts.
+- Fixed MCP servers, terminals, and other programs on macOS sometimes hanging at start when several started at the same moment.
+- Fixed memory failing to start on Windows when the system had reserved the ports it tries first.
+
 ## v1.5.4 - 2026-12-07
 
 This release adds Undo to roll a conversation and its file changes back to a message, adds the StepFun provider, and fixes a daemon crash on Korean text and a jumping transcript.

@@ -4,6 +4,58 @@ Principais mudanças, das mais recentes para as mais antigas. O pipeline de Depl
 
 ## Unreleased
 
+## v1.5.5 - 2026-12-09
+
+Esta versão adiciona a revisão de Goal no chat, estabiliza a rolagem da transcrição e corrige cartões de pergunta em espera e a remoção de worktrees compartilhados.
+
+### Novos recursos
+
+- **Revisão de Goal no chat** — Adicionado `revise` à ferramenta `goal` para que um agente possa alterar o Goal ativo quando você pedir (#495, thanks @moooohung).
+
+### Alterações
+
+- Alterada a forma como a transcrição é exibida para que sua posição de leitura permaneça mais estável ao rolar, redimensionar a janela ou expandir linhas de ferramentas.
+- Alterados os agentes ACP para continuar respondendo automaticamente após atingir o limite de saída e tentar novamente uma vez em caso de recusa.
+- Alterada a compactação para cortar primeiro os resultados mais antigos de `read` e `grep` apenas em conversas que não cabem no contexto de nenhum modelo.
+- Alterada a seção Configurações › Gerenciamento de modelos para mostrar um status de carregamento ou falha em vez de zero enquanto as listas de modelos carregam.
+- Ajustados a pesquisa, o explorador, o streaming e o monitoramento do espaço de trabalho para usar menos CPU e memória.
+- Alteradas as telas sensíveis ao toque para mostrar Copiar e Desfazer abaixo da sua mensagem como ícones separados em vez de um menu ⋯.
+- Ajustado o espaço abaixo da sua mensagem para que os ícones Copiar e Desfazer não encostem mais na resposta abaixo.
+- Alterado o agente para responder a uma mensagem enviada no meio de uma tarefa antes de voltar a aguardar o trabalho em segundo plano.
+- Alterada a compactação para manter um índice dos arquivos e pesquisas que o agente explorou recentemente, para que ele mantenha a referência após compactar.
+- Alterada a compactação automática para parar pelo restante do turno com um aviso e pedir ao agente que conclua e responda com o que já tem quando se repete três vezes sem nenhuma edição nem resposta no intervalo.
+- Alteradas as respostas em idiomas diferentes do inglês para manter os estrangeirismos comumente usados por seus falantes em vez de substituí-los por palavras nativas.
+
+### Correções de bugs
+
+- Corrigido o problema em que um cartão de pergunta ainda aguardando resposta recolhia como fechado quando seu turno terminava (#523).
+- Corrigido o problema em que um worktree compartilhado por sessões em uma execução anterior não podia ser removido depois que todas as sessões saíam dele (#526).
+- Corrigido o problema em que uma sessão ACP era substituída por uma nova, com a conversa resumida, sem nenhum aviso (#527).
+- Corrigido o problema em que provedores que compartilham um mesmo limite não contabilizavam o uso em conjunto e o limite 7D do Antigravity incluía modelos Argon.
+- Corrigido o problema em que uma sessão de programação com execuções de ferramentas recolhidas saltava para o fim ao ser aberta e os painéis de subagentes piscavam antes de ficarem prontos.
+- Corrigido o problema em que tentar novamente uma execução com falha de agendamento ou webhook a transformava em uma mensagem digitada comum.
+- Corrigido o problema em que servidores MCP stdio que falhavam ao iniciar ou encerravam exibiam apenas `transport closed` sem informar o motivo.
+- Corrigido o problema em que alterações dentro de submódulos Git e em `.git/info/attributes` não chegavam ao espaço de trabalho.
+- Corrigido o problema em que sugestões de próxima mensagem ofereciam formatação Markdown ou avisos do assistente.
+- Corrigido o problema em que o botão de enviar em celulares não alcançava a extremidade direita do campo de mensagem enquanto um turno estava em execução.
+- Corrigido o problema em que a marca de verificação de leitura abaixo de uma mensagem enviada ficava longe do botão de copiar em celulares.
+- Corrigido o problema em que o limite de idas e vindas de um bot com outro agente não recomeçava quando você mesmo enviava uma mensagem ao bot (#529).
+- Corrigido o problema em que o detalhamento do painel de Contexto piscava toda vez que a leitura do contexto era atualizada.
+- Corrigido o problema em que o modo de aba única permanecia no Studio ao retornar pelo botão Sessões e Voltar pulava a sessão que você acabara de visualizar.
+- Corrigido o problema em que uma pesquisa interrompida pelo limite de tempo às vezes não informava o arquivo em que parou.
+- Corrigido o problema em que o encerramento às vezes deixava um processo de verificação de CLI de agente em execução.
+- Corrigido o problema em que sessões saltavam ou quicavam ao mudar de categoria na barra lateral de Sessões, fazendo com que as linhas agora deslizem suavemente sem deslocar a lista enquanto você rola.
+- Corrigido o problema em que a transcrição saltava ou mudava de layout enquanto uma sessão terminava de carregar.
+- Corrigido o problema em que listas de modelos do Dreamina travavam ou limpavam modelos já carregados durante o carregamento e verificações de preço em créditos no Studio às vezes carregavam indefinidamente em vez de expirar.
+- Corrigido o problema em que sessões ACP contavam incorretamente o uso de contexto entre etapas de ferramentas e compactavam antes do limite configurado.
+- Corrigido o problema em que editar um agendamento com uma expressão cron personalizada o substituía por diário às 09:00 ao salvar (#530).
+- Corrigido o problema em que uma sessão ACP era substituída e sua conversa resumida após uma alteração de configurações ou habilidades depois de uma compactação manual (#527).
+- Corrigido o problema em que Reconectar para o Dreamina não fazia login novamente quando o login salvo havia expirado.
+- Corrigido o problema em que o campo de mensagem, o dock lateral e o painel de sessões se deslocavam enquanto um painel alternava para outra sessão.
+- Corrigido o problema em que atualizações automáticas do runtime de modelos locais ficavam travadas em 99% em vez de alternar para o novo runtime se terminassem enquanto uma solicitação de modelo local estava sendo encerrada, bloqueando atualizações manuais, instalações e reversões.
+- Corrigido o problema em que servidores MCP, terminais e outros programas no macOS às vezes travavam ao iniciar quando vários eram iniciados ao mesmo tempo.
+- Corrigido o problema em que a memória falhava ao iniciar no Windows quando o sistema havia reservado as portas que ela tenta primeiro.
+
 ## v1.5.4 - 2026-12-07
 
 Esta versão adiciona o recurso Desfazer para reverter uma conversa e suas alterações de arquivos até uma mensagem, adiciona o provedor StepFun e corrige uma falha do daemon com texto em coreano e a transcrição saltando.

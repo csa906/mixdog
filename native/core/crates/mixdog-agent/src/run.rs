@@ -108,8 +108,8 @@ pub struct RunConfig {
     /// Where the run reloads the session's history when a rewrite it did not make retired its transcript. Without one such a
     /// request ends the turn.
     pub history: Option<std::sync::Arc<dyn crate::env::StoredHistory>>,
-    /// The session's image choices ("continue without", "replace", "new branch without prior context"), read afresh for every
-    /// request so a choice made after a refusal applies to the very next send. They are a projection of the history that
+    /// The session's image choices ("continue without", "replace", "new branch without prior context"), read once as the
+    /// turn is assembled: a choice made while the turn runs applies from the next turn. They are a projection of the history that
     /// goes on the wire: the transcript itself is never rewritten by them.
     pub image_overlay: Option<ImageOverlayLoad>,
 }
@@ -526,6 +526,12 @@ pub struct Run {
     pub(crate) cache_break_intent: Option<String>,
     /// `prefixGuardCandidate`: the fingerprint of the request in flight, the session's once it completes.
     pub(crate) guard_candidate: Option<crate::prefix_guard::Snapshot>,
+    /// Cached per-message prefix-guard digests reused across attempts and turns.
+    pub(crate) prefix_guard_cache: crate::prefix_guard::SnapshotCache,
+    /// Fingerprint of `(compactor, messages)` last prepared via `Compactor::prepare`.
+    pub(crate) prepared_transcript: Option<crate::boundary::PreparedTranscriptKey>,
+    /// Memoized "cannot reduce" check for the current transcript and compaction inputs.
+    pub(crate) irreducible_compact: Option<crate::boundary::IrreducibleCompactKey>,
     /// `cacheBreakTraceKeys`: the breaks this turn already traced.
     pub(crate) cache_break_keys: std::collections::HashSet<String>,
     /// The provider's last measured context footprint (`session.lastContextTokens`).
@@ -535,6 +541,8 @@ pub struct Run {
     /// Shared repeat guards used by concurrent [`crate::handed::HandedCalls`] lanes so skip/record mutate under one lock.
     pub(crate) shared_repeat: Option<Arc<std::sync::Mutex<crate::tools::RepeatGuards>>>,
     pub(crate) quiet_compact_retry_used: bool,
+    pub(crate) compaction_guard: crate::limits::CompactionGuard,
+    pub(crate) model_notice_injected_this_iteration: bool,
     pub(crate) eager: std::collections::HashMap<String, tokio::task::JoinHandle<crate::tools::Executed>>,
     /// What each streamed call and the batch tell each other about the call's group retry and its place at the file lock.
     pub(crate) eager_settles: std::collections::HashMap<String, crate::batch::SettleSlot>,
@@ -708,11 +716,16 @@ impl Run {
             side_ticket: None,
             cache_break_intent,
             guard_candidate: None,
+            prefix_guard_cache: crate::prefix_guard::SnapshotCache::default(),
+            prepared_transcript: None,
+            irreducible_compact: None,
             cache_break_keys: std::collections::HashSet::new(),
             no_tool: NoToolState::default(),
             carry,
             shared_repeat: None,
             quiet_compact_retry_used: false,
+            compaction_guard: crate::limits::CompactionGuard::default(),
+            model_notice_injected_this_iteration: false,
             eager: std::collections::HashMap::new(),
             eager_settles: std::collections::HashMap::new(),
             settle_gate: tokio::sync::watch::Sender::new(true),
@@ -742,6 +755,16 @@ impl Run {
     /// Sets the effort judge after construction (tests; hosts set RunEnv).
     pub fn set_step_judge(&mut self, judge: Arc<dyn crate::step_effort::StepEffortJudge>) {
         self.env.step_judge = Some(judge);
+    }
+
+    pub fn with_compaction_limit(mut self, limit: u32) -> Self {
+        self.compaction_guard = crate::limits::CompactionGuard::new(limit);
+        self
+    }
+
+    pub fn with_compaction_guard(mut self, guard: crate::limits::CompactionGuard) -> Self {
+        self.compaction_guard = guard;
+        self
     }
 
     pub(crate) fn with_shared_repeat(mut self, repeat: Arc<std::sync::Mutex<crate::tools::RepeatGuards>>) -> Self {
@@ -949,6 +972,7 @@ impl Run {
         self.prepare_request_boundary().await?;
         self.apply_step_effort().await?;
         self.options_for_next_request();
+        self.model_notice_injected_this_iteration |= self.inject_compaction_limit_model_notice().await?;
         Ok(())
     }
 
@@ -963,6 +987,7 @@ impl Run {
     /// Folds a completed send into the state: usage, baselines, budgets.
     fn settle_send(&mut self, response: &ModelResponse) -> Result<(), AgentError> {
         self.context_overflow_retry_used = false;
+        self.model_notice_injected_this_iteration = false;
         self.iterations += 1;
         if let Some(log) = &self.env.failures {
             let sent_at = self.send_started_ms;

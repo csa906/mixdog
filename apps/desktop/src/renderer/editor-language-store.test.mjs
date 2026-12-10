@@ -13,6 +13,7 @@ const {
   lspMarkerOwner,
   releaseEditorDocument,
   setActiveEditorDocument,
+  setActiveEditorPosition,
   setEditorOutline,
   setNativeEditorProblems,
   subscribeEditorLanguageStore,
@@ -519,6 +520,86 @@ test('split panes sharing one model URI across parent and nested projects releas
   assert.equal(afterParent.statuses.filter((s) => s.projectPath === parent || s.projectPath === nested).length, 0);
 });
 
+test('a cursor move publishes the position without rebuilding problems or recomputing bound markers', () => {
+  let diagnostics;
+  globalThis.window.mixdogDesktop = {
+    subscribeLspDiagnostics: (listener) => {
+      diagnostics = listener;
+      return () => {};
+    },
+    subscribeLspStatus: () => () => {},
+  };
+  getEditorLanguageSnapshot();
+  const project = '/cursor-move';
+  const relPath = 'src/a.ts';
+  const uri = 'file:///cursor-move/src/a.ts';
+  let signatureChecks = 0;
+  let markerWrites = 0;
+  let signature = '';
+  const binding = bindEditorModelLanguageStore({
+    projectPath: project,
+    relPath,
+    uri,
+    getLanguageId: () => 'typescript',
+    isDisposed: () => false,
+    acceptLspState: () => {},
+    lspMarkerSignature: {
+      get current() {
+        signatureChecks += 1;
+        return signature;
+      },
+      set current(next) {
+        signature = next;
+      },
+    },
+    setMarkers: () => {
+      markerWrites += 1;
+    },
+  });
+  let notified = 0;
+  const unsubscribe = subscribeEditorLanguageStore(() => {
+    notified += 1;
+  });
+  try {
+    diagnostics({
+      projectPath: project,
+      relPath,
+      uri,
+      server: 'ts',
+      diagnostics: [{ message: 'e', range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } } }],
+    });
+    setActiveEditorDocument({ projectPath: project, relPath, uri, languageId: 'typescript' });
+    const before = getEditorLanguageSnapshot();
+    const writesBefore = markerWrites;
+    const checksBefore = signatureChecks;
+    const notifiedBefore = notified;
+
+    setActiveEditorPosition(uri, 7, 3);
+    setActiveEditorPosition(uri, 8, 1);
+    const after = getEditorLanguageSnapshot();
+    assert.equal(notified, notifiedBefore + 2, 'position readers are told at once');
+    assert.equal(after.activeLine, 8);
+    assert.equal(after.activeColumn, 1);
+    assert.equal(after.problems, before.problems);
+    assert.equal(after.statuses, before.statuses);
+    assert.equal(signatureChecks, checksBefore, 'bound editors recompute no marker signature');
+    assert.equal(markerWrites, writesBefore);
+
+    diagnostics({
+      projectPath: project,
+      relPath,
+      uri,
+      server: 'ts',
+      diagnostics: [{ message: 'e2', range: { start: { line: 1, character: 0 }, end: { line: 1, character: 1 } } }],
+    });
+    assert.notEqual(getEditorLanguageSnapshot().problems, after.problems);
+    assert.equal(markerWrites, writesBefore + 1, 'a diagnostics change still reaches the markers');
+  } finally {
+    unsubscribe();
+    binding.dispose();
+  }
+});
+
 test('split-pane model binding teardown preserves parent markers and does not recreate closed document status', () => {
   let diagnostics;
   let status;
@@ -646,4 +727,145 @@ test('split-pane model binding teardown preserves parent markers and does not re
     false
   );
   assert.equal(getEditorLanguageSnapshot().problems.filter((p) => p.uri === sharedUri).length, 0);
+});
+
+test('project-level statuses clean up on last project release or stopped server, and stale in-flight replies cannot repopulate closed docs', () => {
+  let status;
+  globalThis.window.mixdogDesktop = {
+    subscribeLspDiagnostics: () => () => {},
+    subscribeLspStatus: (listener) => {
+      status = listener;
+      return () => {};
+    },
+  };
+  getEditorLanguageSnapshot();
+
+  const projectA = '/proj-status-a';
+  const projectB = '/proj-status-b';
+  const uriA1 = 'file:///proj-status-a/src/a1.ts';
+  const uriA2 = 'file:///proj-status-a/src/a2.ts';
+  const uriB1 = 'file:///proj-status-b/src/b1.ts';
+
+  status({
+    projectPath: projectA,
+    languageId: 'typescript',
+    available: true,
+    status: 'ready',
+    server: 'ts',
+    capabilities: { definition: true, references: true, formatting: false },
+  });
+  status({
+    projectPath: projectB,
+    languageId: 'typescript',
+    available: true,
+    status: 'ready',
+    server: 'ts',
+    capabilities: { definition: true },
+  });
+
+  acquireEditorDocument(projectA, 'src/a1.ts', uriA1);
+  acquireEditorDocument(projectA, 'src/a2.ts', uriA2);
+  acquireEditorDocument(projectB, 'src/b1.ts', uriB1);
+
+  // Project-level fallback enables command capabilities for a1.ts before any per-file override.
+  setActiveEditorDocument({ projectPath: projectA, relPath: 'src/a1.ts', uri: uriA1, languageId: 'typescript' });
+  assert.equal(getEditorCommandCapabilities().definition, true);
+  assert.equal(getEditorCommandCapabilities().references, true);
+
+  // Per-file override takes precedence over project-level fallback for a1.ts.
+  acceptEditorLspState(projectA, 'src/a1.ts', 'typescript', {
+    available: true,
+    status: 'ready',
+    server: 'ts',
+    capabilities: { definition: false, formatting: true },
+  });
+  assert.equal(getEditorCommandCapabilities().definition, false);
+  assert.equal(getEditorCommandCapabilities().formatting, true);
+
+  // Switching to a2.ts uses project-level fallback.
+  setActiveEditorDocument({ projectPath: projectA, relPath: 'src/a2.ts', uri: uriA2, languageId: 'typescript' });
+  assert.equal(getEditorCommandCapabilities().definition, true);
+  assert.equal(getEditorCommandCapabilities().formatting, false);
+
+  // Closing a1.ts removes only a1.ts status while a2.ts keeps projectA's project-level status alive.
+  releaseEditorDocument(uriA1, projectA);
+  assert.equal(
+    getEditorLanguageSnapshot().statuses.some((s) => s.projectPath === projectA && s.relPath === 'src/a1.ts'),
+    false
+  );
+  assert.equal(
+    getEditorLanguageSnapshot().statuses.some((s) => s.projectPath === projectA && !s.relPath),
+    true
+  );
+
+  // A stale in-flight status reply for already-released a1.ts must NOT repopulate statuses.
+  acceptEditorLspState(projectA, 'src/a1.ts', 'typescript', {
+    available: true,
+    status: 'ready',
+    server: 'ts',
+    capabilities: { definition: true },
+  });
+  status({
+    projectPath: projectA,
+    relPath: 'src/a1.ts',
+    languageId: 'typescript',
+    available: true,
+    status: 'ready',
+    server: 'ts',
+    capabilities: { definition: true },
+  });
+  assert.equal(
+    getEditorLanguageSnapshot().statuses.some((s) => s.projectPath === projectA && s.relPath === 'src/a1.ts'),
+    false,
+    'stale in-flight replies cannot repopulate a released document'
+  );
+
+  // Closing the last document of projectA cleans up projectA's project-level status without affecting projectB.
+  releaseEditorDocument(uriA2, projectA);
+  assert.equal(
+    getEditorLanguageSnapshot().statuses.filter((s) => s.projectPath === projectA).length,
+    0,
+    'releasing the last document of a project removes remaining project-level statuses'
+  );
+  assert.equal(
+    getEditorLanguageSnapshot().statuses.some((s) => s.projectPath === projectB && !s.relPath),
+    true,
+    'other open projects keep their project-level status'
+  );
+
+  // Stale in-flight reply for a2.ts after projectA is fully closed cannot repopulate statuses either.
+  acceptEditorLspState(projectA, 'src/a2.ts', 'typescript', {
+    available: true,
+    status: 'ready',
+    server: 'ts',
+    capabilities: { definition: true },
+  });
+  assert.equal(getEditorLanguageSnapshot().statuses.filter((s) => s.projectPath === projectA).length, 0);
+
+  // A stopped server broadcast for a project with no open documents removes project status without storing a zombie entry.
+  const projectC = '/proj-status-c';
+  status({
+    projectPath: projectC,
+    languageId: 'rust',
+    available: true,
+    status: 'ready',
+    server: 'rust-analyzer',
+    capabilities: { definition: true },
+  });
+  assert.equal(getEditorLanguageSnapshot().statuses.filter((s) => s.projectPath === projectC).length, 1);
+  status({
+    projectPath: projectC,
+    languageId: 'rust',
+    available: false,
+    status: 'stopped',
+    server: 'rust-analyzer',
+  });
+  assert.equal(
+    getEditorLanguageSnapshot().statuses.filter((s) => s.projectPath === projectC).length,
+    0,
+    'stopped broadcast on an idle project cleans up project status without leaving a stopped zombie entry'
+  );
+
+  releaseEditorDocument(uriB1, projectB);
+  assert.equal(getEditorLanguageSnapshot().statuses.filter((s) => s.projectPath === projectB).length, 0);
 });

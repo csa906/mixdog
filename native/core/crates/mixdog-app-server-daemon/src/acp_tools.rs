@@ -426,6 +426,12 @@ impl Attachments for Stored {
     }
 }
 
+/// Whether this core deletes stored data on its own: an agent's session files (at a session's delete, at the start and
+/// in the idle sweep) and unreferenced JSON slot blobs. Off in a shipped core until what decides ownership is closed
+/// against a catalog still converting, a damaged header read, an agent session two threads name, and an upload whose
+/// bytes have a slot's shape; the tests keep the paths exercised.
+pub(crate) const DELETES_STORED_DATA: bool = cfg!(test);
+
 /// The sessions' side of the ACP agents: a session's own agent process, and the agents its sub-agents run on.
 pub struct SessionAgents {
     pub agents: Arc<Agents>,
@@ -443,6 +449,13 @@ impl mixdog_core_session::session::purge::SessionAgentProcesses for SessionAgent
 
     fn unloaded(&self, session_id: &str) {
         self.agents.unloaded(&ThreadId::from(session_id));
+    }
+
+    fn purge_session_storage<'a>(&'a self, session_id: &'a str, header: &'a Header) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        if !DELETES_STORED_DATA {
+            return Box::pin(async {});
+        }
+        <Agents as mixdog_core_session::session::purge::SessionAgentProcesses>::purge_session_storage(&self.agents, session_id, header)
     }
 
     /// The agent roles whose route is an ACP agent's have that agent's shared server started now: the first sub-agent
@@ -465,6 +478,12 @@ impl mixdog_core_session::session::purge::SessionAgentProcesses for SessionAgent
 impl OutsideAgents for AgentTurns {
     fn serves(&self, header: &Header) -> bool {
         self.preset_of(header).is_some()
+    }
+
+    fn supports_images(&self, thread: &ThreadId, header: &Header) -> Option<bool> {
+        let preset = self.preset_of(header)?;
+        let session = self.agents.running(thread)?;
+        (session.preset.id == preset.id).then_some(session.images)
     }
 
     fn reserve_standby(&self, thread: &ThreadId, header: &Header) -> Option<Box<dyn Send + Sync>> {
@@ -519,7 +538,22 @@ impl OutsideAgents for AgentTurns {
     }
 
     async fn run(&self, turn: OutsideTurn) -> RunOutcome {
-        let OutsideTurn { thread, turn, header, input, port, cancel, progress, transcript, calls, history, on_tool_result, prompt_permit, report } = turn;
+        let OutsideTurn {
+            thread,
+            turn,
+            header,
+            input,
+            port,
+            cancel,
+            progress,
+            transcript,
+            calls,
+            history,
+            on_tool_result,
+            prompt_permit,
+            compaction_guard,
+            report,
+        } = turn;
         let Some(preset) = self.preset_of(&header).cloned() else {
             return RunOutcome::Failed(TurnError { message: "The session's route names no agent.".to_owned(), data: Value::Null, provider_error: None });
         };
@@ -557,6 +591,7 @@ impl OutsideAgents for AgentTurns {
             send_now,
             output_produced: Some(output_produced),
             defer_final,
+            compaction_guard,
         };
         mixdog_acp::runs::drive(&self.agents, &preset, self.now_ms.clone(), begun).await
     }
@@ -734,6 +769,168 @@ impl mixdog_acp::agents::Refusals for KeptRefusals {
 /// they told of themselves.
 pub fn acp_data_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
     data_dir.join("acp-agents")
+}
+
+/// Maximum sessions read per maintenance-lane chunk and committed per writer transaction during one-time
+/// `acp_sessions` sidecar backfill, so neither the store writer nor the maintenance lane is held for long stretches.
+const ACP_BACKFILL_BATCH: usize = 16;
+
+/// One-time resumable backfill of the `acp_sessions` sidecar table for pre-upgrade sessions that lack a row.
+/// Returns the number of session logs scanned (always `0` once backfill is complete). Never holds the store writer
+/// while reading logs; commits each small chunk so an interrupted boot resumes where it left off.
+pub async fn backfill_acp_sessions(
+    catalog_index: &mixdog_store::sqlite::SqliteStore,
+    blobs: &mixdog_store::blobs::BlobStore,
+    data_dir: &std::path::Path,
+    lane: mixdog_rt::MaintenanceIo,
+    cancel: &CancellationToken,
+) -> Result<usize, String> {
+    let sessions_dir = data_dir.join("sessions");
+    let mut scanned = 0usize;
+    let mut prev_ids: Vec<String> = Vec::new();
+    loop {
+        if cancel.is_cancelled() {
+            return Err("acp_sessions backfill cancelled".to_owned());
+        }
+        let ids = catalog_index.missing_acp_sessions(ACP_BACKFILL_BATCH).await.map_err(|error| format!("catalog index read failed: {error}"))?;
+        if ids.is_empty() {
+            return Ok(scanned);
+        }
+        if ids == prev_ids {
+            return Err("acp_sessions backfill made no progress".to_owned());
+        }
+        prev_ids = ids.clone();
+        let batch_len = ids.len();
+        let sessions_dir = sessions_dir.clone();
+        let blobs = blobs.clone();
+        let index = catalog_index.clone();
+        let batch_cancel = cancel.clone();
+        let entries = on_lane_wait(lane, cancel, move |lane| {
+            let mut entries: Vec<(String, Option<(String, String)>)> = Vec::with_capacity(ids.len());
+            for id in ids {
+                if batch_cancel.is_cancelled() {
+                    return Err("acp_sessions backfill cancelled".to_owned());
+                }
+                let opened = mixdog_store::log::open_log(lane, &sessions_dir.join(&id), &blobs, &index)
+                    .map_err(|error| format!("failed to read session {id} header: {error}"))?;
+                if opened.lost.is_some() {
+                    return Err(format!("session {id} has lost header/log data"));
+                }
+                let acp = if opened.fold.header.get(mixdog_store::summary::DELETED) == Some(&Value::Bool(true))
+                    || opened.fold.header.get(mixdog_store::archived_agent::WORKER_ROW_ONLY_KEY) == Some(&Value::Bool(true))
+                {
+                    None
+                } else {
+                    mixdog_acp::runs::parse_stored_session(&opened.fold.header).map(|(agent, stored)| (agent, stored.session_id))
+                };
+                entries.push((id, acp));
+            }
+            Ok(entries)
+        })
+        .await
+        .map_err(|error| format!("acp_sessions backfill job failed: {error}"))??;
+        catalog_index.backfill_acp_sessions(entries).await.map_err(|error| format!("acp_sessions backfill commit failed: {error}"))?;
+        scanned += batch_len;
+    }
+}
+
+/// Reads the complete owned `acpSession` `{agent, sessionId}` map from the `acp_sessions` sidecar table in one
+/// SQLite read transaction (zero log opens). Fails closed when the catalog index is unreadable, partial, damaged,
+/// dirty, pending migration, or missing any non-deleted session's `acp_sessions` row.
+pub async fn read_owned_agent_sessions(
+    catalog_index: &mixdog_store::sqlite::SqliteStore,
+) -> Result<std::collections::HashMap<String, std::collections::HashSet<String>>, String> {
+    match catalog_index.owned_acp_sessions().await.map_err(|error| format!("catalog index read failed: {error}"))? {
+        mixdog_store::sqlite::acp_sessions::OwnedAcpSessions::Complete(owned) => Ok(owned),
+        mixdog_store::sqlite::acp_sessions::OwnedAcpSessions::Incomplete(why) => Err(format!("catalog is incomplete: {why}")),
+    }
+}
+
+/// Runs startup reconciliation of preset-managed ACP session storage against the host daemon's session catalog.
+/// Never fails boot: runs behind serving, backfills any missing `acp_sessions` rows in small resumable chunks
+/// without holding the storage lock, then reconciles against `acp_sessions` with one SQLite query (zero log opens
+/// once backfill is complete). Errors (including partial/damaged catalogs) are logged once and remove nothing.
+/// Answers whether a later pass is still owed: a preset was busy (a session opening, another process holding its
+/// storage), or the catalog could not be read whole (a loaded session's row is incomplete until it unloads).
+pub async fn reconcile_session_storage(
+    agents: &Arc<Agents>,
+    catalog_index: &mixdog_store::sqlite::SqliteStore,
+    blobs: &mixdog_store::blobs::BlobStore,
+    data_dir: &std::path::Path,
+    lane: mixdog_rt::MaintenanceIo,
+    cancel: &CancellationToken,
+) -> bool {
+    if let Err(error) = backfill_acp_sessions(catalog_index, blobs, data_dir, lane, cancel).await {
+        tracing::warn!("[acp.storage] skipped session storage reconcile: {error}");
+        return true;
+    }
+    match agents.reconcile_session_storage(|| read_owned_agent_sessions(catalog_index)).await {
+        Ok(report) => {
+            // The daemon's log keeps only what is written to it directly: these are the trace of what was deleted.
+            if report.removed_files > 0 || report.removed_dirs > 0 {
+                mixdog_rt::node_stderr!(
+                    "[acp.storage] reconciled session storage: removed {} file(s) and {} folder(s)",
+                    report.removed_files,
+                    report.removed_dirs
+                );
+            }
+            if !report.busy_presets.is_empty() {
+                mixdog_rt::node_stderr!("[acp.storage] session storage of {} is in use: left for the next idle sweep", report.busy_presets.join(", "));
+            }
+            !report.busy_presets.is_empty()
+        }
+        Err(error) => {
+            tracing::warn!("[acp.storage] skipped session storage reconcile: {error}");
+            true
+        }
+    }
+}
+
+/// The reconcile of the agents' session storage as the start and the idle sweep share it: it runs until one pass
+/// read the catalog whole and found no preset busy, then not again in this process (a deleted session removes its
+/// own files).
+pub struct AgentStorageReaper {
+    agents: Arc<Agents>,
+    catalog_index: mixdog_store::sqlite::SqliteStore,
+    blobs: mixdog_store::blobs::BlobStore,
+    data_dir: std::path::PathBuf,
+    lane: mixdog_rt::MaintenanceIo,
+    /// Whether a pass is still owed.
+    owed: std::sync::atomic::AtomicBool,
+    /// Set for the length of a pass, so two never overlap.
+    passing: std::sync::atomic::AtomicBool,
+}
+
+/// Ends a pass when dropped: one cut short (its caller stopped) leaves the reconcile owed and free to run again.
+struct Passing<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for Passing<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl AgentStorageReaper {
+    pub fn new(
+        agents: Arc<Agents>,
+        catalog_index: mixdog_store::sqlite::SqliteStore,
+        blobs: mixdog_store::blobs::BlobStore,
+        data_dir: &std::path::Path,
+        lane: mixdog_rt::MaintenanceIo,
+    ) -> Self {
+        use std::sync::atomic::AtomicBool;
+        Self { agents, catalog_index, blobs, data_dir: data_dir.to_path_buf(), lane, owed: AtomicBool::new(true), passing: AtomicBool::new(false) }
+    }
+
+    pub async fn reap(&self, cancel: &CancellationToken) {
+        use std::sync::atomic::Ordering;
+        if !self.owed.load(Ordering::Acquire) || self.passing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _passing = Passing(&self.passing);
+        let owed = reconcile_session_storage(&self.agents, &self.catalog_index, &self.blobs, &self.data_dir, self.lane, cancel).await;
+        self.owed.store(owed, Ordering::Release);
+    }
 }
 
 /// The largest archive of an agent's build that is downloaded.

@@ -18,6 +18,7 @@ use super::estimate::MediaMeter;
 use super::estimate::MessageMeter;
 use super::execution_tail::MessageRows;
 use super::execution_tail::TailContext;
+use super::file_restore::FileRestorer;
 use super::fresh::AttachmentSeam;
 use super::fresh::FreshContext;
 use super::fresh::FreshError;
@@ -32,7 +33,7 @@ use super::summary_run::SummarizeContext;
 use super::summary_run::SummaryMode;
 use super::summary_run::elapsed_ms;
 use super::summary_run::plan;
-use super::summary_run::summarize_on_plan;
+use super::summary_run::summarize_on_plan_with_trim_plan;
 use super::triggers::ToolMediaMeter;
 use super::triggers::should_compact_for_request_media;
 use crate::boundary::CompactPolicy;
@@ -121,6 +122,7 @@ pub struct FreshParts {
     /// The attachment store the transcript reads user text from.
     pub blobs: Arc<dyn BlobReads>,
     pub skills: Option<Arc<dyn CurrentSkills>>,
+    pub file_restore: Option<Arc<dyn FileRestorer>>,
 }
 
 impl FreshParts {
@@ -205,7 +207,15 @@ impl FreshCompactor {
             force: true,
             preview,
             preview_summary,
+            require_reduction: request.require_reduction,
             latest_user_prefix: request.latest_user_prefix.to_owned(),
+        }
+    }
+    async fn prepare_checked(&self, messages: &[AgentMessage]) -> bool {
+        if messages.iter().any(|m| matches!(m.message.content, mixdog_core_api::domain::provider::Content::Parts(_))) {
+            self.parts.media.prepare(messages).await.is_ok()
+        } else {
+            true
         }
     }
 }
@@ -233,14 +243,22 @@ impl Compactor for FreshCompactor {
     }
 
     async fn prepare(&self, messages: &[AgentMessage]) {
-        let _ = self.parts.media.prepare(messages).await;
+        let _ = self.prepare_checked(messages).await;
+    }
+
+    fn can_memoize_irreducible(&self) -> bool {
+        true
     }
 
     /// Compares like-for-like local estimates using the actual rules; no
     /// model call and no archive write. A summary reserves its output ceiling
     /// instead of assuming a compression ratio.
     async fn reduces(&self, request: &CompactRequest<'_>) -> bool {
-        self.prepare(request.messages).await;
+        self.reduces_checked(request).await.unwrap_or(false)
+    }
+
+    async fn reduces_checked(&self, request: &CompactRequest<'_>) -> Result<bool, ()> {
+        let prepared = self.prepare_checked(request.messages).await;
         let meter = self.parts.meter();
         let summary_triggered = match self.summary.as_ref() {
             Some(summary) => summary.triggered(request.messages).await,
@@ -248,12 +266,25 @@ impl Compactor for FreshCompactor {
         };
         let ctx = self.parts.context(&meter, true);
         let options = self.options(request, String::new(), true, summary_triggered);
-        match fresh_context_compact_messages_with_skills(&ctx, request.messages, request.budget_tokens, &options, self.parts.skills.as_deref()).await {
+        match fresh_context_compact_messages_with_skills(
+            &ctx,
+            request.messages,
+            request.budget_tokens,
+            &options,
+            self.parts.skills.as_deref(),
+            self.parts.file_restore.as_deref(),
+        )
+        .await
+        {
             Ok(result) => {
                 let after = meter.compact_messages(&result.messages) + if summary_triggered { SUMMARY_OUTPUT_TOKENS } else { 0 };
-                after < meter.compact_messages(request.messages)
+                let reduces = after < meter.compact_messages(request.messages);
+                if !reduces && !prepared {
+                    return Err(());
+                }
+                Ok(reduces)
             }
-            Err(_) => false,
+            Err(_) => Err(()),
         }
     }
 
@@ -288,9 +319,16 @@ impl Compactor for FreshCompactor {
         let meter = self.parts.meter();
         let ctx = self.parts.context(&meter, false);
         let options = self.options(&request, handoff_text, false, false);
-        let result = fresh_context_compact_messages_with_skills(&ctx, request.messages, request.budget_tokens, &options, self.parts.skills.as_deref())
-            .await
-            .map_err(failure)?;
+        let result = fresh_context_compact_messages_with_skills(
+            &ctx,
+            request.messages,
+            request.budget_tokens,
+            &options,
+            self.parts.skills.as_deref(),
+            self.parts.file_restore.as_deref(),
+        )
+        .await
+        .map_err(failure)?;
         // A generated summary can differ from its prediction: an automatic
         // result is never equal-sized or larger than the original.
         let reduces = !request.require_reduction || meter.compact_messages(&result.messages) < meter.compact_messages(request.messages);
@@ -463,6 +501,6 @@ impl PlannedHandoff {
             active_request: input.active_request.as_deref(),
             timeout_ms: self.config.timeout_ms,
         };
-        summarize_on_plan(&cx, &plan(mode, warm)).await
+        summarize_on_plan_with_trim_plan(&cx, &plan(mode, warm), input.trim_plan.as_ref()).await
     }
 }

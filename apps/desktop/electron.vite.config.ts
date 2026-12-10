@@ -322,7 +322,10 @@ export default defineConfig({
       externalizeDepsPlugin({ exclude: ['qrcode'] }),
       recordBuildInputsPlugin('main'),
     ].filter(Boolean) as Plugin[],
+    esbuild: { keepNames: true },
     build: {
+      reportCompressedSize: false,
+      minify: process.env.MIXDOG_DEV_UNMINIFIED === '1' ? false : 'esbuild',
       rollupOptions: {
         input: {
           index: resolve(__dirname, 'src/main/index.ts'),
@@ -333,7 +336,10 @@ export default defineConfig({
   } : undefined,
   preload: buildTargetEnabled('preload') ? {
     plugins: [externalizeDepsPlugin(), recordBuildInputsPlugin('preload')].filter(Boolean) as Plugin[],
+    esbuild: { keepNames: true },
     build: {
+      reportCompressedSize: false,
+      minify: process.env.MIXDOG_DEV_UNMINIFIED === '1' ? false : 'esbuild',
       rollupOptions: {
         input: {
           index: resolve(__dirname, 'src/preload/index.ts'),
@@ -363,6 +369,7 @@ export default defineConfig({
     // manifest, icon and network-only service worker at stable root paths.
     publicDir: rendererPublicDir,
     ...(devViteCacheDir ? { cacheDir: resolve(devViteCacheDir) } : {}),
+    json: { namedExports: false, stringify: true },
     resolve: {
       alias: [
         {
@@ -423,6 +430,7 @@ export default defineConfig({
       // Electron 40 ships Chromium 144, so the controlled desktop runtime can
       // use native module preloads without Vite's compatibility polyfill.
       target: 'chrome144',
+      reportCompressedSize: false,
       // electron-vite defaults the renderer to minify:false (~35% more brotli bytes); build.cssMinify follows this value.
       minify: process.env.MIXDOG_DEV_UNMINIFIED === '1' ? false : 'esbuild',
       modulePreload: { polyfill: false },
@@ -485,6 +493,17 @@ export default defineConfig({
       // A font of a package that really lives on another drive (a linked node_modules): scripts/dev-linked-assets.ts.
       otherDriveAssets(isFileLoadingAllowed),
       recordBuildInputsPlugin('renderer', { publicDir: rendererPublicDir }),
+      {
+        name: 'mixdog-renderer-build-mode-marker',
+        closeBundle() {
+          const outDir = resolve(__dirname, 'out');
+          mkdirSync(outDir, { recursive: true });
+          writeFileSync(
+            join(outDir, '.renderer-build-mode.json'),
+            `${JSON.stringify({ minified: process.env.MIXDOG_DEV_UNMINIFIED !== '1' })}\n`
+          );
+        },
+      },
     ].filter(Boolean) as Plugin[],
     server: {
       host: '127.0.0.1',

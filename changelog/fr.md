@@ -5,6 +5,58 @@ la section Unreleased est vide, et l'estampille avec la version publiée.
 
 ## Unreleased
 
+## v1.5.5 - 2026-12-09
+
+Cette version ajoute la révision de Goal dans la discussion, stabilise le défilement de la transcription, et corrige les cartes de question en attente ainsi que la suppression des worktrees partagés.
+
+### Nouvelles fonctionnalités
+
+- **Révision de Goal dans la discussion** — Ajout de `revise` à l'outil `goal` afin qu'un agent puisse modifier le Goal actif à votre demande (#495, thanks @moooohung).
+
+### Modifications
+
+- Modification de l'affichage de la transcription afin que votre position de lecture reste plus stable lors du défilement, du redimensionnement de la fenêtre ou du déploiement de lignes d'outils.
+- Modification des agents ACP pour qu'ils continuent de répondre automatiquement après avoir atteint la limite de sortie et réessaient une fois après un refus.
+- Modification du compactage pour ne tronquer en premier les anciens résultats de `read` et `grep` que pour les conversations qui ne tiennent dans le contexte d'aucun modèle.
+- Modification de Réglages › Gestion des modèles pour afficher un état de chargement ou d'échec au lieu de zéro pendant le chargement des listes de modèles.
+- Ajustement de la recherche, de l'explorateur, du streaming et de la surveillance de l'espace de travail afin de consommer moins de CPU et de mémoire.
+- Modification des écrans tactiles pour afficher Copier et Annuler sous votre message sous forme d'icônes distinctes au lieu d'un menu ⋯.
+- Ajustement de l'espace sous votre message afin que ses icônes Copier et Annuler ne touchent plus la réponse en dessous.
+- Modification de l'agent afin qu'il réponde à un message envoyé en cours de tâche avant de retourner attendre les tâches en arrière-plan.
+- Modification du compactage pour conserver un index des fichiers et recherches récemment explorés par l'agent, afin qu'il garde ses repères après le compactage.
+- Modification du compactage automatique pour s'arrêter pour le reste du tour avec un avis et demander à l'agent de conclure et de répondre avec ce dont il dispose lorsqu'il se répète trois fois sans modification ni réponse entre-temps.
+- Modification des réponses dans les langues autres que l'anglais afin de conserver les emprunts couramment utilisés par leurs locuteurs au lieu de les remplacer par des mots natifs.
+
+### Corrections de bugs
+
+- Correction d'une carte de question encore en attente de réponse qui se repliait comme fermée à la fin de son tour (#523).
+- Correction d'un worktree partagé par plusieurs sessions lors d'une exécution précédente qui ne pouvait plus être supprimé après que toutes les sessions l'avaient quitté (#526).
+- Correction d'une session ACP remplacée par une nouvelle, avec résumé de la conversation, sans aucun avis (#527).
+- Correction des fournisseurs partageant une même limite qui ne cumulaient pas leur utilisation, et de la limite 7D d'Antigravity qui incluait les modèles Argon.
+- Correction d'une session de code contenant des exécutions d'outils repliées qui sautait à la fin à l'ouverture, et des panneaux de sous-agents qui clignotaient avant d'être prêts.
+- Correction de la relance d'une exécution échouée de tâche planifiée ou de webhook qui la transformait en message saisi ordinaire.
+- Correction des serveurs MCP stdio qui échouaient au démarrage ou se terminaient en n'affichant que `transport closed` sans raison.
+- Correction des modifications dans les sous-modules Git et `.git/info/attributes` qui n'atteignaient pas l'espace de travail.
+- Correction des suggestions de message suivant qui proposaient du formatage Markdown ou des avis de l'assistant.
+- Correction du bouton d'envoi sur téléphone qui n'atteignait pas l'extrémité droite de la zone de saisie pendant l'exécution d'un tour.
+- Correction de la coche de lecture sous un message envoyé qui se trouvait loin du bouton de copie sur téléphone.
+- Correction de la limite d'allers-retours d'un bot avec un autre agent qui ne repartait pas à zéro lorsque vous envoyiez vous-même un message au bot (#529).
+- Correction de la répartition du panneau Contexte qui clignotait à chaque mise à jour de la mesure du contexte.
+- Correction du mode onglet unique qui restait sur Studio lorsque vous reveniez via le bouton Sessions, et de Retour qui sautait la session que vous veniez de consulter.
+- Correction d'une recherche arrêtée par sa limite de temps qui n'indiquait parfois pas le fichier où elle s'était arrêtée.
+- Correction de la fermeture qui laissait parfois tourner un processus de vérification CLI d'agent.
+- Correction des sessions qui sautaient ou rebondissaient en changeant de catégorie dans la barre latérale Sessions, les lignes glissant désormais en douceur sans décaler la liste pendant le défilement.
+- Correction de la transcription qui sautait ou se décalait pendant la fin du chargement d'une session.
+- Correction des listes de modèles Dreamina qui se bloquaient ou effaçaient les modèles déjà chargés pendant le chargement, et des vérifications de prix en crédits dans Studio qui chargeaient parfois indéfiniment au lieu d'expirer.
+- Correction des sessions ACP qui comptaient mal l'utilisation du contexte au fil des étapes d'outils et compactaient avant la limite configurée.
+- Correction de la modification d'une tâche planifiée dotée d'une expression cron personnalisée qui la remplaçait par un déclenchement quotidien à 09:00 lors de l'enregistrement (#530).
+- Correction d'une session ACP remplacée avec résumé de la conversation après un changement de réglage ou de compétence suivant un compactage manuel (#527).
+- Correction de Reconnecter pour Dreamina qui ne relançait pas la connexion lorsque la connexion enregistrée avait expiré.
+- Correction de la zone de saisie, du dock latéral et du panneau des sessions qui se décalaient lorsqu'un volet basculait vers une autre session.
+- Correction des mises à jour automatiques de l'environnement d'exécution des modèles locaux qui restaient bloquées à 99 % au lieu de basculer vers le nouvel environnement lorsqu'elles se terminaient pendant la fin d'une requête de modèle local, bloquant les mises à jour manuelles, les installations et les retours en arrière.
+- Correction des serveurs MCP, terminaux et autres programmes sous macOS qui se bloquaient parfois au démarrage lorsque plusieurs démarraient au même moment.
+- Correction de la mémoire qui ne parvenait pas à démarrer sous Windows lorsque le système avait réservé les ports qu'elle essaie en premier.
+
 ## v1.5.4 - 2026-12-07
 
 Cette version ajoute Annuler pour ramener une conversation et ses modifications de fichiers à un message donné, ajoute le fournisseur StepFun, et corrige un plantage du démon sur du texte coréen ainsi que les sauts de la transcription.

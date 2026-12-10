@@ -4,6 +4,58 @@ Modifiche rilevanti, dalla più recente. La pipeline di deploy rifiuta di rilasc
 
 ## Unreleased
 
+## v1.5.5 - 2026-12-09
+
+Questa versione aggiunge la revisione di Goal in chat, rende più stabile lo scorrimento della trascrizione e risolve i problemi con le schede domanda in attesa e la rimozione dei worktree condivisi.
+
+### Nuove funzionalità
+
+- **Revisione di Goal in chat** — Aggiunto `revise` allo strumento `goal` affinché un agente possa modificare il Goal attivo quando glielo chiedi (#495, thanks @moooohung).
+
+### Modifiche
+
+- Modificato il modo in cui viene mostrata la trascrizione affinché la posizione di lettura resti più stabile durante lo scorrimento, il ridimensionamento della finestra o l'espansione delle righe di strumento.
+- Modificati gli agenti ACP affinché continuino a rispondere automaticamente dopo aver raggiunto il limite di output e riprovino una volta in caso di rifiuto.
+- Modificata la compattazione affinché tagli prima i risultati meno recenti di `read` e `grep` solo per le conversazioni che non rientrano nel contesto di alcun modello.
+- Modificata la sezione Impostazioni › Gestione modelli affinché mostri uno stato di caricamento o di errore invece di zero mentre vengono caricati gli elenchi dei modelli.
+- Regolati ricerca, esploratore, streaming e monitoraggio dello spazio di lavoro affinché utilizzino meno CPU e memoria.
+- Modificati gli schermi touch affinché mostrino Copia e Annulla sotto il tuo messaggio come icone separate invece di un menu ⋯.
+- Regolato lo spazio sotto il tuo messaggio affinché le icone Copia e Annulla non tocchino più la risposta sottostante.
+- Modificato l'agente affinché risponda a un messaggio inviato a metà di un'attività prima di tornare ad attendere il lavoro in background.
+- Modificata la compattazione affinché mantenga un indice dei file e delle ricerche esplorati di recente dall'agente, così da mantenere l'orientamento dopo la compattazione.
+- Modificata la compattazione automatica affinché si fermi per il resto del turno con un avviso e chieda all'agente di concludere e rispondere con ciò che ha già quando si ripete tre volte senza alcuna modifica né risposta nel frattempo.
+- Modificate le risposte nelle lingue diverse dall'inglese affinché mantengano i prestiti linguistici usati comunemente dai loro parlanti invece di sostituirli con parole native.
+
+### Correzioni di bug
+
+- Risolto il problema per cui una scheda domanda ancora in attesa di risposta si richiudeva come chiusa al termine del proprio turno (#523).
+- Risolto il problema per cui un worktree condiviso da più sessioni in un'esecuzione precedente non poteva essere rimosso dopo che tutte le sessioni lo avevano lasciato (#526).
+- Risolto il problema per cui una sessione ACP veniva sostituita da una nuova, con la conversazione riassunta, senza alcun avviso (#527).
+- Risolto il problema per cui i provider che condividono un unico limite non conteggiavano l'utilizzo insieme e il limite 7D di Antigravity includeva i modelli Argon.
+- Risolto il problema per cui una sessione di programmazione con esecuzioni di strumenti compresse saltava alla fine all'apertura e i pannelli dei sotto-agenti lampeggiavano prima di essere pronti.
+- Risolto il problema per cui il nuovo tentativo di un'esecuzione pianificata o webhook non riuscita la trasformava in un normale messaggio digitato.
+- Risolto il problema per cui i server MCP stdio che non riuscivano ad avviarsi o terminavano mostravano solo `transport closed` senza alcun motivo.
+- Risolto il problema per cui le modifiche nei sottomoduli Git e in `.git/info/attributes` non raggiungevano lo spazio di lavoro.
+- Risolto il problema per cui i suggerimenti per il messaggio successivo proponevano formattazione Markdown o avvisi dell'assistente.
+- Risolto il problema per cui il pulsante di invio sui telefoni non raggiungeva il bordo destro del campo di input mentre un turno era in corso.
+- Risolto il problema per cui sui telefoni il segno di spunta di lettura sotto un messaggio inviato si trovava lontano dal pulsante di copia.
+- Risolto il problema per cui il limite di scambi di un bot con un altro agente non ripartiva da capo quando inviavi tu stesso un messaggio al bot (#529).
+- Risolto il problema per cui la ripartizione del pannello Contesto sfarfallava ogni volta che il valore del contesto si aggiornava.
+- Risolto il problema per cui la modalità scheda singola restava su Studio quando tornavi tramite il pulsante Sessioni e Indietro saltava la sessione appena visualizzata.
+- Risolto il problema per cui una ricerca interrotta dal limite di tempo a volte non indicava il file in cui si era fermata.
+- Risolto il problema per cui la chiusura a volte lasciava in esecuzione un processo di verifica CLI dell'agente.
+- Risolto il problema per cui le sessioni saltavano o rimbalzavano passando da una categoria all'altra nella barra laterale Sessioni, così le righe ora scorrono in modo fluido senza spostare l'elenco mentre scorri.
+- Risolto il problema per cui la trascrizione saltava o spostava il layout mentre una sessione terminava il caricamento.
+- Risolto il problema per cui gli elenchi di modelli Dreamina si bloccavano o azzeravano i modelli già caricati durante il caricamento e i controlli del prezzo in crediti in Studio a volte caricavano all'infinito invece di andare in timeout.
+- Risolto il problema per cui le sessioni ACP conteggiavano in modo errato l'utilizzo del contesto tra i passaggi degli strumenti e compattavano prima del limite configurato.
+- Risolto il problema per cui la modifica di una pianificazione con un'espressione cron personalizzata la sostituiva con un'esecuzione giornaliera alle 09:00 al salvataggio (#530).
+- Risolto il problema per cui una sessione ACP veniva sostituita e la sua conversazione riassunta dopo una modifica alle impostazioni o alle skill successiva a una compattazione manuale (#527).
+- Risolto il problema per cui Riconnetti per Dreamina non eseguiva nuovamente l'accesso quando l'accesso salvato era scaduto.
+- Risolto il problema per cui il campo di input, il dock laterale e il pannello Sessioni si spostavano mentre un riquadro passava a un'altra sessione.
+- Risolto il problema per cui gli aggiornamenti automatici del runtime dei modelli locali restavano bloccati al 99% invece di passare al nuovo runtime se terminavano mentre si concludeva una richiesta di un modello locale, impedendo aggiornamenti manuali, installazioni e ripristini.
+- Risolto il problema per cui i server MCP, i terminali e altri programmi su macOS a volte si bloccavano all'avvio quando ne venivano avviati diversi nello stesso momento.
+- Risolto il problema per cui la memoria non riusciva ad avviarsi su Windows quando il sistema aveva riservato le porte che prova per prime.
+
 ## v1.5.4 - 2026-12-07
 
 Questa versione aggiunge Annulla per riportare una conversazione e le relative modifiche ai file a un messaggio precedente, aggiunge il provider StepFun e risolve un arresto anomalo del demone su testo coreano e i salti della trascrizione.

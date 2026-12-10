@@ -227,12 +227,35 @@ impl SessionActor {
                 match Self::amend_transcript(&input, "appliedSkills", json!(names)) {
                     Some((record, amended)) => {
                         if let Some(run) = self.run.as_mut() {
+                            if let Some(typed) = run.typed_input.as_ref().filter(|typed| typed.iid == amended.iid)
+                                && let Some((_, typed)) = Self::amend_transcript(typed, "appliedSkills", json!(names))
+                            {
+                                run.typed_input = Some(typed);
+                            }
                             run.last_model = Some(amended);
                         }
                         self.accept_record(record, Class::Normal, Display::None, Vec::new(), vec![Effect::ItemAck(ack)]);
                     }
                     None => drop(ack.send(Err(RunError::NotApplied))),
                 }
+            }
+            ProducerMsg::AmendInput { turn, item, body, ack } => {
+                if !self.active(&turn) {
+                    let _ = ack.send(Err(RunError::NotApplied));
+                    return;
+                }
+                let mut refs = Vec::new().try_into().expect("empty list fits");
+                if let Some(run) = self.run.as_mut()
+                    && let Some(last) = run.last_model.as_mut().filter(|last| last.iid.as_str() == item.as_str())
+                {
+                    refs = last.refs.clone();
+                    if run.typed_input.is_none() {
+                        run.typed_input = Some(last.clone());
+                    }
+                    last.body = Slot::Inline(body.clone());
+                }
+                let record = Record::Amend(AmendRecord { iid: id(item.as_str()), op: None, refs, body: Slot::Inline(body) });
+                self.accept_record(record, Class::Normal, Display::None, Vec::new(), vec![Effect::ItemAck(ack)]);
             }
             ProducerMsg::ProviderState { turn, state, ack } => {
                 if !self.active(&turn) {
@@ -323,12 +346,24 @@ impl SessionActor {
                 self.transcript_rewritten = true;
                 self.deps.side.forget(&self.id, crate::session::turn_ops::SideEnd::Transcript);
                 let notes: Vec<Note> = note.into_iter().collect();
+                let mut trailing: Vec<Record> = Vec::new();
                 // The provider continuation described the rows that left.
-                match self.provider_state_change(None) {
-                    None => self.accept_record(record, Class::Normal, Display::None, notes, vec![Effect::ItemAck(ack)]),
-                    Some(reset) => {
-                        self.accept_record(record, Class::Normal, Display::None, notes, Vec::new());
-                        self.accept_record(reset, Class::Normal, Display::None, Vec::new(), vec![Effect::ItemAck(ack)]);
+                if let Some(reset) = self.provider_state_change(None) {
+                    trailing.push(reset);
+                }
+                // An external agent's session may already hold the rewound prompt.
+                if let Some(reset) = self.agent_session_reset() {
+                    trailing.push(reset);
+                }
+                if trailing.is_empty() {
+                    self.accept_record(record, Class::Normal, Display::None, notes, vec![Effect::ItemAck(ack)]);
+                } else {
+                    self.accept_record(record, Class::Normal, Display::None, notes, Vec::new());
+                    let last = trailing.len() - 1;
+                    let mut ack = Some(ack);
+                    for (idx, reset) in trailing.into_iter().enumerate() {
+                        let effects = if idx == last { ack.take().map(Effect::ItemAck).into_iter().collect() } else { Vec::new() };
+                        self.accept_record(reset, Class::Normal, Display::None, Vec::new(), effects);
                     }
                 }
             }

@@ -19,6 +19,10 @@ use crate::env::StopVerdict;
 use crate::env::TextRetraction;
 use crate::env::Tone;
 use crate::env::or_cancelled;
+use crate::limits::MAX_OUTPUT_RECOVERY_LIMIT;
+use crate::limits::MAX_OUTPUT_RESUME_PROMPT;
+use crate::limits::REFUSAL_RECOVERY_PROMPT;
+use crate::limits::STOP_CONTINUATION_LIMIT;
 use crate::message::AgentMessage;
 use crate::message::Source;
 use crate::message::ToolKind;
@@ -32,15 +36,9 @@ use crate::run::AgentError;
 use crate::run::Run;
 use crate::todo::TODO_TOOL;
 
-const MAX_OUTPUT_RECOVERY_LIMIT: u32 = 3;
 const EMPTY_NUDGE_MAX: u32 = 3;
-/// Stop-hook continuations one turn may make (the references leave the bound to the hook; a hook
-/// that ignores `stop_hook_active` would otherwise loop for ever).
-const STOP_CONTINUATION_LIMIT: u32 = 8;
 const MAX_OUTPUT_EXHAUSTED_NOTICE: &str = "[mixdog-runtime] The model hit its output limit and the response stayed truncated after 3 recovery attempts.";
-const MAX_OUTPUT_RESUME_PROMPT: &str = "[mixdog-runtime] Output token limit hit. Resume directly — no apology, no recap. Pick up exactly where you left off, and break the remaining work into smaller pieces.";
 const STREAM_CUT_RESUME_PROMPT: &str = "[mixdog-runtime] The previous response was cut off by a network interruption mid-stream. Resume directly — no apology, no recap. Pick up exactly where the previous text stopped.";
-const REFUSAL_RECOVERY_PROMPT: &str = "[mixdog-runtime] The previous completion was refused by the provider safety classifier (stopReason=refusal). Do not repeat it. Complete your assigned output within policy by omitting or reframing disallowed content; if no compliant output is possible, briefly state the refusal.";
 
 /// What the loop does after a no-tool turn.
 pub(crate) enum Outcome {
@@ -232,10 +230,14 @@ impl Run {
         }
         self.record_segment(&response.content, true);
         self.no_tool.ended_parts_end = self.no_tool.parts.len();
+        self.compaction_guard.record_progress();
         Ok(true)
     }
 
     fn finish_turn(&mut self, response: ModelResponse) -> Outcome {
+        if response.has_content() {
+            self.compaction_guard.record_progress();
+        }
         if self.no_tool.parts.is_empty() {
             return Outcome::Break(Box::new(self.no_tool.finalize(response)));
         }
@@ -354,8 +356,8 @@ impl Run {
             // The partial assistant turn must be visible to the model so it
             // can resume at the exact cutoff; an empty cut has no output to
             // keep.
-            if has_content {
-                self.commit_intermediate(&response).await?;
+            if has_content && self.commit_intermediate(&response).await? {
+                self.compaction_guard.record_progress();
             }
             self.no_tool.max_output_recovery_count += 1;
             let attempt = self.no_tool.max_output_recovery_count;
@@ -366,6 +368,9 @@ impl Run {
             };
             self.push(prompt.with_attempt(attempt)).await?;
             return Ok(Outcome::Continue);
+        }
+        if has_content {
+            self.compaction_guard.record_progress();
         }
         let terminal = if has_content { format!("{}\n\n{MAX_OUTPUT_EXHAUSTED_NOTICE}", response.content) } else { MAX_OUTPUT_EXHAUSTED_NOTICE.to_owned() };
         let parts = &self.no_tool.parts;
@@ -426,6 +431,7 @@ impl Run {
         }
         if has_content {
             self.record_segment(&response.content, true);
+            self.compaction_guard.record_progress();
         }
         self.no_tool.provider_continuation_count += 1;
         self.no_tool.continuations_since_tool_batch += 1;
@@ -494,6 +500,17 @@ impl Run {
         // The UI sealed its streaming row at a tool boundary; earlier
         // committed parts must not re-prepend at terminal.
         self.no_tool.parts.clear();
+        let (execution, _, _) = self.execution_view(calls);
+        let edited = execution.iter().any(|call| {
+            self.messages[results_from..].iter().any(|m| {
+                m.tool_call_id() == Some(call.id.as_str())
+                    && m.tool_kind == Some(ToolKind::Normal)
+                    && crate::limits::is_committed_file_edit(&call.name, &call.arguments, m.ui_diff.as_deref(), Some(&m.text()))
+            })
+        });
+        if edited {
+            self.compaction_guard.record_progress();
+        }
         self.note_batch_reactions(calls, results_from);
         Ok(())
     }

@@ -139,7 +139,7 @@ pub fn is_git_mutation(name: &str, args: &JsonValue) -> bool {
 
 fn is_agent_work(name: &str, args: &JsonValue) -> bool {
     strip_mcp(name).eq_ignore_ascii_case("agent")
-        && args.get("type").and_then(JsonValue::as_str).is_some_and(|t| t.eq_ignore_ascii_case("spawn") || t.eq_ignore_ascii_case("send"))
+        && mixdog_tools::orch::agent::resolve_agent_action(args).is_some_and(|a| a.eq_ignore_ascii_case("spawn") || a.eq_ignore_ascii_case("send"))
 }
 
 /// `_isMutationTool(name, args) || _isShellTool(name)`: the work a todo list tracks — file
@@ -178,6 +178,9 @@ mod tests {
             Ok(GoalSnapshot { goal: self.0.map(|s| json!({ "id": "g", "status": s })), remaining_ms: None })
         }
         async fn create(&self, _: &ThreadId, _: String, _: Option<u64>) -> Result<GoalSnapshot, PortError> {
+            unreachable!()
+        }
+        async fn revise(&self, _: &ThreadId, _: String) -> Result<GoalSnapshot, PortError> {
             unreachable!()
         }
         async fn settle(&self, _: &ThreadId, _: GoalSettlement) -> Result<GoalSnapshot, PortError> {
@@ -285,11 +288,14 @@ mod tests {
 
     #[test]
     fn agent_spawn_and_send_count_as_mutating_work() {
+        assert!(is_mutating_call("agent", &json!({ "action": "spawn", "agent": "worker", "prompt": "do it" })));
+        assert!(is_mutating_call("agent", &json!({ "action": "send", "tag": "w1", "message": "more" })));
         assert!(is_mutating_call("agent", &json!({ "type": "spawn", "agent": "worker", "prompt": "do it" })));
-        assert!(is_mutating_call("agent", &json!({ "type": "send", "tag": "w1", "message": "more" })));
-        assert!(is_mutating_call("mcp__plugin_mixdog_mixdog__agent", &json!({ "type": "spawn" })));
+        assert!(is_mutating_call("agent", &json!({ "agent": "worker", "prompt": "do it" })));
+        assert!(is_mutating_call("mcp__plugin_mixdog_mixdog__agent", &json!({ "action": "spawn" })));
         for non_mutating in ["status", "list", "read", "close", "cancel", "cleanup"] {
-            assert!(!is_mutating_call("agent", &json!({ "type": non_mutating })), "{non_mutating} should not count as mutating");
+            assert!(!is_mutating_call("agent", &json!({ "action": non_mutating })), "{non_mutating} should not count as mutating");
+            assert!(!is_mutating_call("agent", &json!({ "type": non_mutating })), "legacy {non_mutating} should not count as mutating");
         }
     }
 

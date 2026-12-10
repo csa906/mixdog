@@ -9,11 +9,12 @@ import type { TranscriptRowModel } from './transcript-rows';
 import { useTranscriptRows } from './use-conversation-rows';
 import type { ConversationTranscriptSource } from './use-conversation-transcript-source';
 import type { ConversationViewport } from './use-conversation-viewport';
-import { TRANSCRIPT_HISTORY_TOP_PX, useTranscriptHistoryFill } from './use-transcript-history';
+import { TRANSCRIPT_HISTORY_TOP_PX, transcriptHistoryOf, useTranscriptHistoryFill } from './use-transcript-history';
 import { transcriptScrollExtent, transcriptScrollPosition } from './use-transcript-follow';
 import { NOTIFICATION_JUMP_LATEST_EVENT } from './use-push-notification-navigation';
 import { useTranscriptReveal } from './use-transcript-reveal';
 import { usePaneKey } from './pane-key-context';
+import { isRemoteHostRenderer } from './remote-ui-projection';
 import { usePanePresentation } from './pane-presentation';
 import {
   pendingReaderPlace,
@@ -146,6 +147,7 @@ export function useConversationTimeline({
   if (!showTimeline) listMounted.current = '';
   else if (placedRows) listMounted.current = identity;
   const transcriptListShown = showTimeline && !listHeld && listMounted.current === identity;
+  const authoritative = snapshot.transcriptPreview !== true;
   const populated = transcriptListShown && transcriptRows.length > 0;
   const phone = useMobileRemoteSurface();
   const readerPlaced = useCallback(() => pendingReaderPlace(pane, sessionKey) === null, [pane, sessionKey]);
@@ -154,7 +156,7 @@ export function useConversationTimeline({
   const rowsRef = useRef(transcriptRows);
   rowsRef.current = transcriptRows;
   const fillRequestEarlier = useCallback(() => {
-    if (!agentMode || !readerAt) {
+    if (!readerAt) {
       requestEarlierTranscript();
       return;
     }
@@ -162,38 +164,46 @@ export function useConversationTimeline({
     const at = root ? readerItems(root, rowsRef.current) : null;
     if (at) readerAt(at.first, at.last, true);
     else requestEarlierTranscript();
-  }, [agentMode, readerAt, requestEarlierTranscript, viewport]);
+  }, [readerAt, requestEarlierTranscript, viewport]);
   // A short first window (down to 8 huge rows) may not fill the pane, and
-  // with nothing to scroll the top threshold is never crossed. In bot rooms
-  // hidden tool/thinking rows take zero height, so positioned windows also fill
-  // by visible viewport extent rather than raw row count.
-  const fillAsking = useTranscriptHistoryFill(
-    viewport,
-    fillRequestEarlier,
-    revision,
-    populated && (!readerAt || agentMode),
-    Boolean(readerAt && agentMode)
-  );
+  // with nothing to scroll the top threshold is never crossed. A positioned
+  // window counts records, and its rows fold many of them (a run of tool calls;
+  // in bot rooms hidden tool/thinking rows take zero height), so it fills by
+  // the viewport's extent: the view of a pane that does not fill is told
+  // before the pane is revealed, and the page it asks for lands before then.
+  const fillAsking = useTranscriptHistoryFill(viewport, fillRequestEarlier, revision, populated, Boolean(readerAt));
   const transcriptRevealed = useTranscriptReveal({
     identity,
     visit: presentation.visit,
     enabled: populated,
+    // Keep preview rows parsing/measuring while hidden, but let only the authoritative transcript complete the visit.
+    provisional: !authoritative,
     draft: draftMode || sessionKey === 'new-task',
     viewport,
     content,
     scope: conversation,
     hasScrollGesture,
     eager: phone,
+    relayed: isRemoteHostRenderer(),
     pinned: following,
     placed: readerPlaced,
     // A pane that does not fill is grown at once (useTranscriptHistoryFill, the positioned window's backfill).
     growing: source.transcriptOlderReading,
     asking: fillAsking,
   });
-  // A disabled reveal reads as revealed; only populated rows count as an entry.
+  // A lane with no row whose older history is stated is not entered as it lands (first-submit-stability.ts): its window
+  // reads the page above it (use-transcript-history.ts), and it is entered once that read is answered, whatever the
+  // answer. Rows it brings are revealed as any.
+  const rowlessAnswered =
+    transcriptListShown &&
+    transcriptRows.length === 0 &&
+    liveSettledItems.length === 0 &&
+    transcriptHistoryOf(snapshot) === 'older' &&
+    !source.transcriptOlderReading;
+  // A disabled reveal reads as revealed: rows count as an entry once revealed, and only an authoritative lane's.
   useLayoutEffect(() => {
-    if (transcriptRevealed && populated) onEntryRevealed?.(sessionKey);
-  }, [onEntryRevealed, populated, transcriptRevealed, sessionKey]);
+    if (authoritative && (populated ? transcriptRevealed : rowlessAnswered)) onEntryRevealed?.(sessionKey);
+  }, [authoritative, onEntryRevealed, populated, rowlessAnswered, transcriptRevealed, sessionKey]);
   useLayoutEffect(() => {
     onTranscriptHiddenChange?.(!transcriptRevealed);
     return () => onTranscriptHiddenChange?.(false);

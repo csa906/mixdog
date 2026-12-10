@@ -1,10 +1,11 @@
-import { memo, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
+import { memo, useContext, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
 
 import type { MarkdownAstRoot } from './markdown-ast';
 import { createBlockParking, MarkdownBlockParkingContext } from './markdown-block-parking';
 import { finishDocument, LiveMarkdownDocument, type MarkdownPage } from './markdown-document';
 import type { StreamFadeTimeline } from './markdown-stream-fade';
 import { containsMarkdownMath } from './markdown-math-detect';
+import { MarkdownParseOffscreenContext, type MarkdownParseOffscreenMode } from './markdown-parse-offscreen';
 import {
   canSyncParseMarkdown,
   parseSettledMarkdownAstNow,
@@ -21,13 +22,18 @@ import { noteStreamCommit } from './transcript-stream-metrics';
 
 const EMPTY_AST: MarkdownAstRoot = { type: 'root', children: [] };
 
+export { MarkdownParseOffscreenContext, type MarkdownParseOffscreenMode };
+
 /** The parse of a finished reply's whole `text`, if it can be had now. One
  *  that `ended` here parses synchronously up to SYNC_MARKDOWN_PARSE_MAX_UTF16_UNITS
  *  so short replies finish in the same commit; longer replies keep their
  *  streamed render while resolving off-thread. */
-function wholeParse(text: string, ended: boolean): MarkdownAstRoot | null {
+function wholeParse(text: string, ended: boolean, offscreen: MarkdownParseOffscreenMode): MarkdownAstRoot | null {
   if (!text) return EMPTY_AST;
-  if (!ended) return parseSettledMarkdownAstNow(text, SYNC_MARKDOWN_PARSE_MAX_UTF16_UNITS);
+  if (!ended) {
+    if (offscreen) return readCachedStreamingMarkdownAst(text);
+    return parseSettledMarkdownAstNow(text, SYNC_MARKDOWN_PARSE_MAX_UTF16_UNITS);
+  }
   const cached = readCachedStreamingMarkdownAst(text);
   if (cached) return cached;
   if (text.length > SYNC_MARKDOWN_PARSE_MAX_UTF16_UNITS) return null;
@@ -57,6 +63,7 @@ export const MarkdownResponse = memo(function MarkdownResponse({
   preparsedRoot?: MarkdownAstRoot | null;
 }) {
   const [, landed] = useReducer((count: number) => count + 1, 0);
+  const offscreen = useContext(MarkdownParseOffscreenContext);
   const reply = useRef<ReplyDocument>({ live: null, finished: null, text: '' });
   const workerPipeline = useRef(streaming);
   const markdownRef = useRef<HTMLDivElement>(null);
@@ -106,7 +113,7 @@ export const MarkdownResponse = memo(function MarkdownResponse({
   } else {
     const root =
       preparsedRoot ??
-      wholeParse(text, Boolean(state.live)) ??
+      wholeParse(text, Boolean(state.live), offscreen) ??
       (ended.current?.text === text ? ended.current.root : null);
     if (root) {
       // Built from what shows, so what the parse keeps keeps its elements;
@@ -129,16 +136,25 @@ export const MarkdownResponse = memo(function MarkdownResponse({
   useEffect(() => {
     if (!awaitingWhole) return;
     let current = true;
-    // Every parse ends, settled or failed: either way the reply stops waiting and shows what the parse gave.
-    void parseStreamingMarkdownAst(text).then((root) => {
+    const priority = offscreen === true ? 'normal' : 'high';
+    const startParse = () => {
       if (!current) return;
-      ended.current = { text, root };
-      landed();
-    });
+      // Every parse ends, settled or failed: either way the reply stops waiting and shows what the parse gave.
+      void parseStreamingMarkdownAst(text, true, priority).then((root) => {
+        if (!current) return;
+        ended.current = { text, root };
+        landed();
+      });
+    };
+    if (offscreen === 'blocking') {
+      queueMicrotask(startParse);
+    } else {
+      startParse();
+    }
     return () => {
       current = false;
     };
-  }, [awaitingWhole, text]);
+  }, [awaitingWhole, offscreen, text]);
 
   // `streamed`: this mount watched the reply arrive (22-markdown.css keeps its
   // line breaks greedy, also once it settles).

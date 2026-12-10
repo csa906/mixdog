@@ -15,7 +15,8 @@ import {
   pendingReaderPlace,
   readerPlace,
   readerPlaceCount,
-  useReaderPlace,
+  readerRows,
+  useFlowReaderPlace,
   voidReaderPlace,
 } from './transcript-list-reader-place.ts';
 
@@ -83,36 +84,36 @@ for (const [dpr, height] of [
     const node = viewport.current.querySelector('.transcript-virtual-row');
     node.getBoundingClientRect = () => ({ top: 10, bottom: 10 + height, height, width: 400 });
     // The slot an earlier pass held for the row at a whole pixel.
-    const measurementsCache = [
-      { index: 0, key: 'r0', start: 0, size: 300, end: 300 },
-      { index: 1, key: 'r1', start: 300, size: Math.round(height), end: 300 + Math.round(height) },
-    ];
-    const instance = {
-      options: { anchorTo: 'start' },
-      measurementsCache,
-      scrollOffset: 0,
-      scrollAdjustments: 0,
-      getSize: () => 600,
-      getTotalSize: () => measurementsCache.at(-1).end,
-      resizeItem(index, size) {
-        measurementsCache[index] = { ...measurementsCache[index], size };
+    const sizes = [300, Math.round(height)];
+    const starts = [0, 300];
+    const host = {
+      isFollowing: () => false,
+      getViewportHeight: () => 600,
+      getScrollInset: () => 0,
+      getTotalExtent: () => starts[1] + sizes[1],
+      getRowStart: (index) => starts[index] ?? 0,
+      getRowSize: (index) => sizes[index] ?? 0,
+      findRowEndingAfter: (y) => (y < sizes[0] ? 0 : 1),
+      landReaderPlace: (index, _key, top) => {
+        const box = Math.ceil(node.getBoundingClientRect().height * dpr) / dpr;
+        sizes[index] = box;
+        return typeof top === 'number' ? top : 0;
       },
     };
     const items = rows(2);
     const rowsRef = { current: items.map((item, at) => ({ _tag: 'AssistantPart', key: `r${at}`, item })) };
-    const noop = () => {};
     function Harness() {
-      useReaderPlace({
+      const { pendingPlace, landPendingPlace } = useFlowReaderPlace({
         sessionKey: 's',
         viewport,
         rowsRef,
-        virtualizerRef: { current: instance },
-        scrollInset: { current: 0 },
+        hostRef: { current: host },
         deviation: { amount: () => 0 },
-        anchorHold: { current: null },
-        restoreReadingAnchor: noop,
-        flushDeferredResizes: noop,
-        syncDockInset: noop,
+        syncDockInset: () => false,
+      });
+      // The list lands a pending place in its commit, once its rows are laid out.
+      React.useLayoutEffect(() => {
+        if (pendingPlace) landPendingPlace();
       });
       return null;
     }
@@ -122,12 +123,49 @@ for (const [dpr, height] of [
     act(() => root.render(tree()));
     // The pane comes back to the session: the list kept mounted is handed the place its reader left.
     act(() => openReaderPlace('one', 's', { position: 'p:r1', top: 10 }));
-    const held = measurementsCache[1].size;
+    const held = sizes[1];
     assert.equal(pendingReaderPlace('one', 's'), null, 'the reader is put on its row');
     assert.equal(held, Math.ceil(height * dpr) / dpr, 'the slot the row reads back at under the list rounding');
     assert.notEqual(held, Math.round(height));
   });
 }
+
+test('a list that follows its end is read at the end of its rows while the offset still stands where it was before older rows landed above them', (t) => {
+  const { root, document } = installTestDom(t, {
+    html: '<!doctype html><div id="root"></div><div id="viewport"></div>',
+    rootId: 'root',
+  });
+  const viewport = { current: document.getElementById('viewport') };
+  // 47 rows were pinned to their end at 1750; an older page of 153 rows has landed above them, not yet pinned.
+  Object.defineProperty(viewport.current, 'scrollTop', { configurable: true, get: () => 1750 });
+  const host = {
+    isFollowing: () => true,
+    getViewportHeight: () => 600,
+    getScrollInset: () => 0,
+    getTotalExtent: () => 200 * 50 + 24,
+    getRowStart: (index) => index * 50,
+    getRowSize: () => 50,
+    findRowEndingAfter: (y) => Math.max(0, Math.min(199, Math.floor(y / 50))),
+    landReaderPlace: () => null,
+  };
+  const items = rows(200);
+  const rowsRef = { current: items.map((item, at) => ({ _tag: 'AssistantPart', key: `r${at}`, item })) };
+  function Harness() {
+    useFlowReaderPlace({
+      sessionKey: 's',
+      viewport,
+      rowsRef,
+      hostRef: { current: host },
+      deviation: { amount: () => 0 },
+      syncDockInset: () => false,
+    });
+    return null;
+  }
+  act(() => root.render(React.createElement(PaneKeyContext.Provider, { value: 'one' }, React.createElement(Harness))));
+  const view = readerRows(viewport.current);
+  assert.equal(view?.to, 199, 'the last row is in view');
+  assert.ok(view.from > 150, `the view is the end's, not the rows at the old offset (from ${view.from})`);
+});
 
 test('a surface outside the panes keeps no place', () => {
   openReaderPlace('', 's', { position: 'p:r10', top: 0 });

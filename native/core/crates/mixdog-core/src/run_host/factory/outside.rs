@@ -14,6 +14,8 @@ use mixdog_agent::env::StopVerdict;
 use mixdog_agent::env::Tone;
 use mixdog_agent::handed::HandedCalls;
 use mixdog_agent::handed::HandedParts;
+use mixdog_agent::limits::CompactionGuard;
+use mixdog_agent::limits::STOP_CONTINUATION_LIMIT;
 use mixdog_agent::limits::TurnLimits;
 use mixdog_agent::message::Source;
 use mixdog_core_run::run_host::progress::RunProgress;
@@ -32,9 +34,6 @@ use super::super::reactions::ReactionScope;
 use super::super::reactions::ReactionTargets;
 use super::*;
 
-/// Maximum Stop-hook continuations within a single turn, matching `mixdog-agent/src/no_tool.rs`.
-const STOP_CONTINUATION_LIMIT: u32 = 8;
-
 fn final_reply_save_failed(err: &RunError) -> RunOutcome {
     let (cause, message) = match err {
         RunError::Closed => ("closed", "The turn's final reply could not be saved because the session closed."),
@@ -46,9 +45,6 @@ fn final_reply_save_failed(err: &RunError) -> RunOutcome {
     mixdog_core_session::session::failure_record::attach_failure_notice(&mut data, &payload);
     failed(message, data)
 }
-/// Matches `HEARTBEAT_MAX_TOOL_CALLS` and `HEARTBEAT_WRAP_UP_MS` in `run_host/settings.rs`.
-const HEARTBEAT_MAX_TOOL_CALLS: u64 = 8;
-const HEARTBEAT_WRAP_UP_MS: i64 = 60_000;
 
 /// Available skill names extracted from the session header's `<available_skills>` prompt block and optional
 /// `availableSkills` list, allowing `ExplicitSkillSelector` to resolve `$name` / `Skill: "name"` without extra seams.
@@ -112,22 +108,30 @@ impl ModelVision for OutsideVision {
     }
 }
 
-fn limits_from_header(header: &Header, now_ms: i64) -> Option<TurnLimits> {
-    let obj = header.get("turnLimits").and_then(Value::as_object);
-    let max_tool_calls = obj.and_then(|o| o.get("maxToolCalls")).or_else(|| header.get("maxToolCalls")).and_then(Value::as_u64).filter(|n| *n > 0);
-    let max_tool_rounds = obj.and_then(|o| o.get("maxToolRounds")).or_else(|| header.get("maxToolRounds")).and_then(Value::as_u64).filter(|n| *n > 0);
-    let wrap_up_at_ms = obj.and_then(|o| o.get("wrapUpAtMs")).or_else(|| header.get("wrapUpAtMs")).and_then(Value::as_i64);
-    if max_tool_calls.is_some() || max_tool_rounds.is_some() || wrap_up_at_ms.is_some() {
-        return Some(TurnLimits { max_tool_calls, wrap_up_at_ms, max_tool_rounds });
+/// Vision capability for an outside-agent turn: prefers the ACP agent's actual `promptCapabilities.image`
+/// capability (live from [`OutsideAgents::supports_images`] or persisted in `header["acpSession"]["images"]`)
+/// so `read` PDF image-vs-OCR selection matches ACP image delivery, falling back to `fallback` when no
+/// ACP capability is reported.
+pub(super) struct OutsideSessionVision {
+    pub(super) agents: Arc<dyn OutsideAgents>,
+    pub(super) parts: Arc<dyn RunParts>,
+    pub(super) thread: ThreadId,
+    pub(super) header: Header,
+    pub(super) fallback: Arc<dyn ModelVision>,
+}
+
+impl ModelVision for OutsideSessionVision {
+    fn sees_images(&self, provider: &str, model: &str) -> bool {
+        let live = self.parts.live_header(&self.thread);
+        let header = live.as_ref().unwrap_or(&self.header);
+        if let Some(supports) = self.agents.supports_images(&self.thread, header) {
+            return supports;
+        }
+        if let Some(supports) = header.get(mixdog_core_session::session::turn_ops::AGENT_SESSION).and_then(|s| s.get("images")).and_then(Value::as_bool) {
+            return supports;
+        }
+        self.fallback.sees_images(provider, model)
     }
-    let is_heartbeat = header.get("heartbeat") == Some(&Value::Bool(true))
-        || header.get("isHeartbeat") == Some(&Value::Bool(true))
-        || header.get("routineKind").and_then(Value::as_str) == Some("heartbeat");
-    is_heartbeat.then_some(TurnLimits {
-        max_tool_calls: Some(HEARTBEAT_MAX_TOOL_CALLS),
-        wrap_up_at_ms: Some(now_ms + HEARTBEAT_WRAP_UP_MS),
-        max_tool_rounds: None,
-    })
 }
 
 fn append_text_to_input(input: &Value, extra: &str) -> Value {
@@ -310,6 +314,11 @@ pub trait OutsideAgents: Send + Sync + 'static {
     fn signed_out(&self, _header: &Header) -> bool {
         false
     }
+    /// Whether the outside agent's active session accepts image inputs (for ACP, `promptCapabilities.image`).
+    /// `None` when no live capability has been established.
+    fn supports_images(&self, _thread: &ThreadId, _header: &Header) -> Option<bool> {
+        None
+    }
     /// The input row `input` is something to tell the agent. One that is not (the turn of a reply the agent began on
     /// its own) is sent to nobody, so it carries no reminders.
     fn prompts(&self, input: &Value) -> bool;
@@ -420,6 +429,8 @@ pub struct OutsideTurn {
     pub on_tool_result: Option<Arc<ToldResult>>,
     /// Reserved terminal-steer permit handed directly to the outside agent's prompt writer.
     pub prompt_permit: Option<OutsidePromptPermit>,
+    /// Shared logical-turn compaction guard across outer continuation rounds and route handoffs.
+    pub compaction_guard: CompactionGuard,
     /// What the agent tells of its turn for the turn's end.
     pub report: Arc<OutsideReport>,
 }
@@ -996,6 +1007,8 @@ pub(super) struct Outside {
     pub(super) committed_after_input: Vec<(ItemId, Value)>,
     /// Reminders and prompt carry already ran for this turn on an earlier route phase.
     pub(super) already_carried: bool,
+    /// Logical-turn compaction guard shared across native <-> outside route handoffs.
+    pub(super) compaction_guard: CompactionGuard,
 }
 
 pub(super) struct OutsideHandover {
@@ -1126,6 +1139,7 @@ struct PreparedOutside {
     preloaded_ids: std::collections::HashSet<ItemId>,
     turn_input: (ItemId, Value),
     compaction_failed: Arc<std::sync::atomic::AtomicBool>,
+    compaction_guard: CompactionGuard,
     initial_history: Option<History>,
     round_header: Header,
     current_input: Value,
@@ -1134,6 +1148,7 @@ struct PreparedOutside {
     total_tool_calls: u64,
     total_iterations: u32,
     completed_rounds: u32,
+    took_model_notice_this_round: bool,
 }
 
 enum OutsideRoundStep {
@@ -1277,6 +1292,7 @@ async fn prepare_outside(outside: Outside) -> Result<Box<PreparedOutside>, Outsi
         skill_selection,
         committed_after_input,
         already_carried,
+        compaction_guard,
     } = outside;
     let surface_now = surface.borrow().clone();
     let assembled = parts
@@ -1474,8 +1490,8 @@ async fn prepare_outside(outside: Outside) -> Result<Box<PreparedOutside>, Outsi
             initial_outgoing_input = append_text_to_input(&initial_outgoing_input, &extra);
         }
     }
-    let limits = limits.or_else(|| limits_from_header(&header, clock.now_ms()));
-    let vision: Arc<dyn ModelVision> = match vision {
+    let limits = super::super::settings::resolve_turn_limits(limits, &header, false, clock.now_ms());
+    let fallback_vision: Arc<dyn ModelVision> = match vision {
         Some(inner) => Arc::new(BoundVision {
             inner,
             provider: header.get("provider").and_then(Value::as_str).unwrap_or_default().to_owned(),
@@ -1483,6 +1499,13 @@ async fn prepare_outside(outside: Outside) -> Result<Box<PreparedOutside>, Outsi
         }),
         None => Arc::new(OutsideVision::from_header(&header)),
     };
+    let vision: Arc<dyn ModelVision> = Arc::new(OutsideSessionVision {
+        agents: agents.clone(),
+        parts: parts.clone(),
+        thread: thread.clone(),
+        header: header.clone(),
+        fallback: fallback_vision,
+    });
     let thread_mcp: Arc<dyn mixdog_agent::env::McpCatalog> = Arc::new(ThreadMcp { parts: parts.clone(), thread: thread.clone(), surface });
     let header_model = header.get("model").and_then(Value::as_str).unwrap_or_default();
     let calls = Arc::new(
@@ -1611,6 +1634,7 @@ async fn prepare_outside(outside: Outside) -> Result<Box<PreparedOutside>, Outsi
         preloaded_ids,
         turn_input,
         compaction_failed,
+        compaction_guard,
         initial_history,
         round_header: header,
         current_input: initial_outgoing_input,
@@ -1619,6 +1643,7 @@ async fn prepare_outside(outside: Outside) -> Result<Box<PreparedOutside>, Outsi
         total_tool_calls: 0,
         total_iterations: 0,
         completed_rounds: 0,
+        took_model_notice_this_round: false,
     }))
 }
 
@@ -1712,10 +1737,28 @@ async fn next_outside_turn(state: &mut PreparedOutside) -> Result<(OutsideTurn, 
         });
         OutsidePromptPermit { permit: pending.permit, on_flushed }
     });
-    let prompt_input = match state.tail_reminder.text(&state.model).filter(|_| state.prompts_turn) {
-        Some(tail) => append_text_to_input(&state.current_input, &tail),
+    let mut prompt_input = match state.tail_reminder.text(&state.model).filter(|_| state.prompts_turn) {
+        Some(tail) => {
+            let mut with_tail = append_text_to_input(&state.current_input, &tail);
+            if let Some(obj) = with_tail.as_object_mut() {
+                let meta = obj.entry("meta").or_insert_with(|| json!({}));
+                if let Some(meta_obj) = meta.as_object_mut() {
+                    meta_obj.insert("tailReminder".into(), json!(tail));
+                }
+            }
+            with_tail
+        }
         None => state.current_input.clone(),
     };
+    state.took_model_notice_this_round = false;
+    if state.prompts_turn
+        && !state.cancel.is_cancelled()
+        && !state.signal.is_aborted()
+        && let Some(model_notice) = state.compaction_guard.take_model_notice()
+    {
+        prompt_input = append_text_to_input(&prompt_input, model_notice);
+        state.took_model_notice_this_round = true;
+    }
     let pre_progress = state.progress.borrow().snapshot(state.clock.now_ms());
     let begun = OutsideTurn {
         thread: state.thread.clone(),
@@ -1730,9 +1773,14 @@ async fn next_outside_turn(state: &mut PreparedOutside) -> Result<(OutsideTurn, 
         history,
         on_tool_result: state.on_tool_result.clone(),
         prompt_permit,
+        compaction_guard: state.compaction_guard.clone(),
         report: state.report.clone(),
     };
     if state.cancel.is_cancelled() || state.signal.is_aborted() {
+        if state.took_model_notice_this_round {
+            state.compaction_guard.restore_model_notice();
+            state.took_model_notice_this_round = false;
+        }
         drop(begun);
         let _ = flush_pending_final(&state.end_port, &state.end_port, &state.report, false).await;
         return Err(RunOutcome::Interrupted);
@@ -1749,6 +1797,9 @@ async fn settle_outside_round(mut state: Box<PreparedOutside>, pre_progress: Opt
             state.completed_rounds += 1;
             state.total_tool_calls += result.tool_calls_total;
             state.total_iterations += result.iterations.max(1);
+            if !result.content.trim().is_empty() && result.tool_calls_total == 0 && result.stop_reason.as_deref() != Some("refusal") {
+                state.compaction_guard.record_progress();
+            }
             if state.cancel.is_cancelled() {
                 let _ = flush_pending_final(&state.end_port, &state.end_port, &state.report, false).await;
                 result.tool_calls_total = state.total_tool_calls;
@@ -1989,6 +2040,9 @@ async fn settle_outside_round(mut state: Box<PreparedOutside>, pre_progress: Opt
                     }
                     match decision {
                         mixdog_agent::env::RouteDecision::Switch(switch) => {
+                            if state.took_model_notice_this_round {
+                                state.compaction_guard.restore_model_notice();
+                            }
                             drop(state.watchdog.take());
                             state.hints.finish().await;
                             state.progress.send_modify(|p| p.evict_terminal());
@@ -2019,6 +2073,9 @@ async fn settle_outside_round(mut state: Box<PreparedOutside>, pre_progress: Opt
                             });
                         }
                         mixdog_agent::env::RouteDecision::Outside(moved) => {
+                            if state.took_model_notice_this_round {
+                                state.compaction_guard.restore_model_notice();
+                            }
                             drop(state.watchdog.take());
                             state.hints.finish().await;
                             state.progress.send_modify(|p| p.evict_terminal());

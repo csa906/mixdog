@@ -623,6 +623,10 @@ struct RunSlot {
     /// The turn's last model row (`session.messages` ends with it): the input row until the run
     /// commits another. A failed turn's completion is written onto it.
     last_model: Option<ItemRecord>,
+    /// The input row as the turn committed it, once the run amended that row with what it carries (turn context,
+    /// reminders, effort): a turn that fails while `last_model` is still the input row is recorded on this one, so
+    /// a retry reads the prompt as it was typed.
+    typed_input: Option<ItemRecord>,
     /// When the run began (`askStartedAt`) and the input row's `meta.transcript` (`transcriptMeta`): what a
     /// failure record that no end item states is built from.
     started_at: i64,
@@ -1218,6 +1222,8 @@ pub(crate) enum Inbox {
     /// [`Inbox::IdleDue`] for a caller that waits for the decision: answered once the thread stays loaded or has left the
     /// directory (an archive of a tree lets go of what it opened before the next tree starts).
     IdleRelease(oneshot::Sender<()>),
+    /// Cold-record release: unloads an idle thread only if no `for_use` open promoted it.
+    ColdRelease(oneshot::Sender<()>),
 }
 
 /// A route move waiting for its new route's context status: applied, with those figures, when the read returns.
@@ -1470,9 +1476,11 @@ pub(in crate::session) enum JobDone {
         tx: Waiter,
         result: Result<Value, CoreError>,
     },
-    /// A side question's answer (`thread/askSide`); `background`: one the client asked on its own.
+    /// A side question's answer (`thread/askSide`); `background`: one the client asked on its own,
+    /// bound to the `generation` that started it.
     SideAnswered {
         background: bool,
+        generation: u64,
         op: Option<OpId>,
         tx: Waiter,
         result: Result<Value, CoreError>,
@@ -1783,13 +1791,16 @@ pub(crate) struct SessionActor {
     /// Provisional tool-call identities (`call_id -> ProvisionalToolIdentity`) preserved across assistant
     /// commits and later stored-record rereads (`UnitJob::Record` on tool results, `Tail`, `Held`, `Demand`).
     provisional_tool_identities: std::collections::HashMap<String, ProvisionalToolIdentity>,
-    /// Tool call IDs whose assistant record has been durably stored (mapping to stored record ordinal), so late
-    /// duplicate `ItemStarted` notifications cannot recreate a provisional live card and partial rewinds retain
-    /// pre-rewind entries. In-flight records still encoding/flushing are checked via `self.outbox.records()` so an
-    /// encode failure never leaves stale entries behind.
-    committed_tool_calls: std::collections::HashMap<String, u64>,
-    /// Assistant record `iid` for each committed tool call, so amending a tool-result row can re-read its call card.
-    committed_call_records: std::collections::HashMap<String, String>,
+    /// Tool call IDs whose assistant record has been durably stored, mapping to `(ordinal, assistant_iid)`,
+    /// so late duplicate `ItemStarted` notifications cannot recreate a provisional live card, partial rewinds
+    /// retain pre-rewind entries, and amending a tool-result row can re-read its call card. In-flight records
+    /// still encoding/flushing are checked via `self.outbox.records()` so an encode failure never leaves stale
+    /// entries behind. Inactive entries past the recent tail window are pruned above `COMMITTED_TOOL_CALL_CAP`
+    /// while active (`calls`), `detached`, and tail-window calls remain pinned.
+    committed_tool_calls: std::collections::HashMap<String, (u64, String)>,
+    /// Next `committed_tool_calls.len()` above which `record_committed_tool_call` rescans for evictable entries,
+    /// avoiding O(N) scans on every insert when more than `COMMITTED_TOOL_CALL_CAP` entries are pinned.
+    committed_tool_calls_prune_at: usize,
     /// Late-sealed `TurnEndChanges` arriving while the turn is still closing (before `store_end`).
     late_turn_changes: std::collections::HashMap<String, Option<mixdog_protocol::TurnEndChanges>>,
     /// Amends of stored turn ends waiting their turn: one runs at a time ([`Self::next_turn_end_amend`]).
@@ -2008,6 +2019,8 @@ pub(crate) struct SessionActor {
     /// The releases waiting for the idle decision they asked for ([`Inbox::IdleRelease`]): answered once the thread stays, or has
     /// left the directory; dropped with the actor.
     idle_acks: Vec<oneshot::Sender<()>>,
+    /// Cold-record releases waiting for the idle decision ([`Inbox::ColdRelease`]): cancelled if a `for_use` open promotes the thread.
+    cold_acks: Vec<oneshot::Sender<()>>,
     /// Lets the directory start close work only after the previous actor has disposed of its runtime.
     unload_stopped: Option<oneshot::Sender<()>>,
     /// What an archive preparation of this thread must not cross, as the last step left it ([`super::archive_trees::RetentionMark`]).
@@ -2427,7 +2440,7 @@ impl SessionActor {
             calls: Arc::default(),
             provisional_tool_identities: Default::default(),
             committed_tool_calls: Default::default(),
-            committed_call_records: Default::default(),
+            committed_tool_calls_prune_at: 0,
             late_turn_changes: Default::default(),
             turn_end_amends: Default::default(),
             turn_end_amending: false,
@@ -2522,6 +2535,7 @@ impl SessionActor {
             receipts_shed_at: None,
             receipts_unlistable: false,
             idle_acks: Vec::new(),
+            cold_acks: Vec::new(),
             unload_stopped: None,
             retention_seen: None,
             goal_deferred: false,
@@ -2674,7 +2688,7 @@ impl SessionActor {
                 self.unload_due = false;
                 if self.tombstoned {
                     self.try_unload();
-                } else if self.idle_evict_at.is_none() || !self.idle_acks.is_empty() {
+                } else if self.idle_evict_at.is_none() || !self.idle_acks.is_empty() || !self.cold_acks.is_empty() {
                     self.on_idle_evict();
                 }
             }
@@ -2820,6 +2834,9 @@ impl SessionActor {
     }
 
     fn accept_record_with_final(&mut self, record: Record, class: Class, display: Display, notes: Vec<Note>, effects: Vec<Effect>, turn_final: bool) -> u64 {
+        if matches!(&record, Record::Queue(queue) if matches!(queue.action, QueueAction::Enqueue | QueueAction::Prioritize)) {
+            self.restored_queue = false;
+        }
         let record = Arc::new(record);
         // Rows leave the model context with a compaction or a rewind; a call enters it with the assistant row that makes it.
         let rows_leave = matches!(&*record, Record::Compacted(_) | Record::Rewind(_));
@@ -3432,7 +3449,7 @@ impl SessionActor {
             JobDone::StopDurable { sid, result } => self.stop_durable(&sid, result),
             JobDone::RetryProvenance(wait) => self.retry_provenance_read(wait),
             JobDone::Replied { op, tx, result } => self.replied(op, tx, result),
-            JobDone::SideAnswered { background, op, tx, result } => self.side_answered(background, op, tx, result),
+            JobDone::SideAnswered { background, generation, op, tx, result } => self.side_answered(background, generation, op, tx, result),
             JobDone::Compacted { id, op, tx, result, recover, requested } => self.compacted(id, op, tx, result, recover, requested),
             JobDone::CompactionEnded(id) => {
                 self.compactions = self.compactions.saturating_sub(1);
@@ -4497,12 +4514,8 @@ impl SessionActor {
             self.storage(),
             None,
         );
-        view.tail = super::view::StoredTail {
-            units: self.tail.iter().map(|unit| self.settled_unit(unit)).collect(),
-            older: self.tail_older,
-            next: self.tail_next,
-            budget: self.feed.frame_budget(),
-        };
+        let units = if self.calls.is_empty() { Arc::from(self.tail.as_slice()) } else { self.tail.iter().map(|unit| self.settled_unit(unit)).collect() };
+        view.tail = super::view::StoredTail { units, older: self.tail_older, next: self.tail_next, budget: self.feed.frame_budget() };
         if self.runtime_held.load(SeqCst)
             && let Some(runtime) = view.state.runtime.as_mut()
         {
@@ -4560,12 +4573,20 @@ impl SessionActor {
                 }
                 TurnChangesPatch::ClearAll => Some(TurnChangesPatch::ClearAll),
             };
-            let rows = if patch.is_some() {
+            let rows = if let Some(patch) = &patch {
                 store.unheld(&id).await;
                 let token = CancellationToken::new();
                 let thread = id.clone();
-                match mixdog_core_base::support::on_lane_wait(lanes.io, &token, move |lane| store.history_rows(lane, &thread)).await {
-                    Ok(Ok((_, read))) => Ok(read),
+                let checkpoint_id = match patch {
+                    TurnChangesPatch::Checkpoint { checkpoint_id, .. } => Some(checkpoint_id.clone()),
+                    TurnChangesPatch::ClearAll => None,
+                };
+                match mixdog_core_base::support::on_lane_wait(lanes.io, &token, move |lane| {
+                    store.turn_end_rows_for_amend(lane, &thread, checkpoint_id.as_deref())
+                })
+                .await
+                {
+                    Ok(Ok(read)) => Ok(read),
                     Ok(Err(err)) => Err(err),
                     Err(err) => Err(err),
                 }
@@ -5366,6 +5387,11 @@ impl SessionActor {
     fn released(&mut self, call_id: &str) {
         self.detached.remove(call_id);
         self.detached_failures.remove(call_id);
+        if !self.calls.is_empty()
+            && let Some(record) = Arc::make_mut(&mut self.calls).released(call_id)
+        {
+            self.unit_job(units::UnitJob::Record(record));
+        }
         let at = self.deps.clock.now_ms();
         for (aid, rid) in self.book.take_where(|_, ask| ask.call_id.as_ref().is_some_and(|call| call.as_str() == call_id)) {
             self.resolve(aid, &rid, ApprovalResolution::Cancelled { at });
@@ -5380,6 +5406,9 @@ impl SessionActor {
         }
         let Ok(iid) = text(result_iid, "iid") else { return };
         let Some(update) = super::transcript::tool_result_update(&body) else { return };
+        if !self.calls.is_empty() {
+            Arc::make_mut(&mut self.calls).settle_detached(call_id, &update);
+        }
         // A turn still running fails on the final result, not on the provisional row it cached.
         if let Some(last) = self.run.as_mut().and_then(|run| run.last_model.as_mut()).filter(|last| last.iid == iid) {
             last.body = Slot::Inline(body.clone());
@@ -6270,6 +6299,14 @@ impl SessionActor {
                 self.idle_acks.push(ack);
                 self.on_idle_evict();
             }
+            Inbox::ColdRelease(ack) => {
+                if self.cell.opened_for_use.load(SeqCst) {
+                    let _ = ack.send(());
+                } else {
+                    self.cold_acks.push(ack);
+                    self.on_idle_evict();
+                }
+            }
             Inbox::StoredPatch { req, tx, attempt } => self.stored_patch(req, tx, attempt),
             Inbox::Request { req, tx } => {
                 let tx = match &req.op {
@@ -6540,13 +6577,23 @@ impl SessionActor {
         self.compactions as usize > self.given_up.len()
     }
 
-    /// Whether a completion may wake this idle thread: the session did not turn
-    /// `autoWakeCompletions` off (`infrastructure.mjs:154`, default on at
-    /// `runtime-core.mjs:31`), its owner is not closing (`notification-bus.mjs:27-31`), and its
-    /// last turn did not stop on provider quota: a wake would fail the same way, so the
-    /// completion waits for that turn's retry or the user's next message.
+    /// A closed session or a worker whose tombstone blocks work (`blocks_work`) cannot auto-wake
+    /// on a completion notification; a revived worker carrying an older tombstone can still wake.
+    fn header_terminal_for_wake(header: &Header) -> bool {
+        header.get("closed") == Some(&Value::Bool(true))
+            || header.get("status").and_then(Value::as_str).is_some_and(|status| status.eq_ignore_ascii_case("closed"))
+            || header.get("worker").and_then(Value::as_object).is_some_and(|worker| {
+                worker.get("tombstone").and_then(Value::as_object).is_some_and(|tombstone| super::agent_registry::rows::blocks_work(worker, Some(tombstone)))
+            })
+    }
+
+    /// Whether a completion may wake this idle thread: the session is not closing or terminal,
+    /// `autoWakeCompletions` is not off (`infrastructure.mjs:154`, default on at
+    /// `runtime-core.mjs:31`), and its last turn did not stop on provider quota: a wake would fail
+    /// the same way, so the completion waits for that turn's retry or the user's next message.
     fn completion_wake(&self) -> bool {
         !self.cell.closed.load(SeqCst)
+            && !Self::header_terminal_for_wake(&self.acked.header)
             && self.acked.header.get(super::session_options::AUTO_WAKE_COMPLETIONS) != Some(&Value::Bool(false))
             && !self.quota_stopped()
     }
@@ -6557,6 +6604,9 @@ impl SessionActor {
         let DeferredStart { input, mut body, op_ref, reply, prompt, wake, retried: _, work } = start;
         // A turn ran: the thread keeps `idleEvictMs` from here on (`arm_idle_evict`).
         self.only_read = false;
+        if !work.qids.is_empty() {
+            self.restored_queue = false;
+        }
         // Work a user Stop froze never runs, whichever stage resumes it (a deferred start released, a provenance read back): it
         // finishes its disposition instead.
         if let Some(sid) = self.stop_or_latched(&work) {
@@ -6573,8 +6623,12 @@ impl SessionActor {
             return;
         }
         // A guess of the next message is of the conversation this turn moves on from.
-        if self.side_asks.turn_starts() {
+        let (cancel_side, stale_waiters) = self.side_asks.turn_starts();
+        if cancel_side {
             self.deps.side.cancel(&self.id);
+        }
+        for (op, tx) in stale_waiters {
+            self.effect_done(Effect::Reply { op, tx: Some(tx), value: json!({ "text": "" }) });
         }
         if self.admitted_pick.as_ref().is_none_or(|(id, _)| id != &work.id) {
             self.admitted_pick = Some((work.id.clone(), self.acked.header.get("pendingRoute").cloned()));
@@ -6654,7 +6708,7 @@ impl SessionActor {
     }
 
     fn read_retry_provenance(&mut self, start: DeferredStart, retry_turn_id: Option<String>) {
-        let DeferredStart { input, body, op_ref, reply, prompt, wake, retried: _, work } = start;
+        let DeferredStart { input, mut body, op_ref, reply, prompt, wake, retried: _, work } = start;
         let context = ModelContext {
             store: self.deps.store.clone(),
             sensitive: self.deps.sensitive.clone(),
@@ -6673,6 +6727,11 @@ impl SessionActor {
             let prior = super::quota_lane::retained_retry_input(&messages)
                 .filter(|retained| Some(retained.message_id.as_str()) == retry_turn_id.as_deref())
                 .map(|retained| retained.prior());
+            if retry_turn_id.is_none()
+                && let Some(trigger) = super::failed_prompt::repeated_routine_trigger(&messages, &body["content"])
+            {
+                body["meta"]["transcript"]["routineTrigger"] = trigger;
+            }
             let _ = jobs.send(JobDone::RetryProvenance(Box::new(RetryWait { input, body, op_ref, reply, prompt, wake, provenance, prior, work })));
         });
     }
@@ -7059,6 +7118,7 @@ impl SessionActor {
             joined: Vec::new(),
             _marks: marks,
             last_model,
+            typed_input: None,
             started_at: self.deps.clock.now_ms(),
             transcript: input_body.pointer("/meta/transcript").cloned().unwrap_or(Value::Null),
             review: review.clone(),
@@ -7675,9 +7735,53 @@ mod provisional_tool_call_tests {
         let ThreadItem::ToolCall { run, .. } = &open_cards[0] else { panic!("tool call") };
         assert!(run.result.is_none(), "backgroundPending provisional row must not close ask_user card: {:?}", run.result);
 
-        let before_units = conn.drain_text_until(|frames| collect_unit_tool_calls(frames).iter().any(|item| item["name"] == "ask_user")).await;
+        // Flush the unit-job line so any turn-end re-read queued by `turn_ended` has delivered before we inspect `conn`,
+        // and verify a fresh post-turn-end positioned snapshot also keeps the detached ask_user open.
+        let Reply::Subscribe(after_turn) = handle
+            .request(request(
+                "thread/resume",
+                json!({ "threadId": handle.id.as_str(), "window": { "lastItems": 32 }, "positionedWindow": true }),
+                "op-bg-after-turn",
+            ))
+            .await
+            .expect("thread/resume after turn end")
+        else {
+            panic!("thread/resume subscribes");
+        };
+        let before_units = conn.drain_text();
         let pending_unit = collect_unit_tool_calls(&before_units).into_iter().rev().find(|item| item["name"] == "ask_user").expect("ask_user unit");
         assert!(pending_unit["run"]["result"].is_null(), "positioned unit stays open while backgroundPending: {pending_unit}");
+        assert_ne!(pending_unit["meta"]["status"], "interrupted", "turn-end re-read must not mark detached ask_user interrupted: {pending_unit}");
+        assert_eq!(pending_unit["run"]["completedCount"], 0, "turn-end re-read must keep detached ask_user completedCount at 0: {pending_unit}");
+
+        let conn_after = mixdog_core_api::mock::MockConnection::new(ConnectionId(90), mixdog_core_api::mock::MockLimits::default());
+        let sub_after = mixdog_core_api::ids::SubscriptionId::from("sub-bg-after");
+        let attached_after = mixdog_core_api::feed::subscribe(&after_turn.feed, sub_after.clone(), after_turn.window, after_turn.resume_from, &conn_after)
+            .expect("attach after");
+        mixdog_core_api::sink::ConnectionSink::send_control_release(&conn_after, bytes::Bytes::from_static(b"{}"), attached_after.release)
+            .expect("release after");
+        let after_snap_frames = conn_after.drain_text_until(|frames| frames.iter().any(|f| f.contains("thread/snapshot"))).await;
+        let after_snap = after_snap_frames
+            .iter()
+            .filter(|f| !f.starts_with("control:"))
+            .filter_map(|f| f.split_once(':'))
+            .filter_map(|(_, json)| serde_json::from_str::<Value>(json).ok())
+            .find(|f| f["method"] == "thread/snapshot")
+            .expect("post-turn-end positioned snapshot");
+        let snap_ask = after_snap["params"]["window"]["added"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|added| added["units"].as_array())
+            .flatten()
+            .filter_map(|unit| unit["items"].as_array())
+            .flatten()
+            .find(|item| item["type"] == "toolCall" && item["name"] == "ask_user")
+            .expect("ask_user in post-turn-end snapshot");
+        assert!(snap_ask["run"]["result"].is_null(), "post-turn-end snapshot keeps ask_user open: {snap_ask}");
+        assert_ne!(snap_ask["meta"]["status"], "interrupted", "post-turn-end snapshot must not mark detached ask_user interrupted: {snap_ask}");
+        assert_eq!(snap_ask["run"]["completedCount"], 0, "post-turn-end snapshot must keep detached ask_user completedCount at 0: {snap_ask}");
+        after_turn.feed.detach(sub_after);
 
         // Now settle the detached call after the turn has ended.
         ctl.send(crate::session::control::Ctl::SettleDetachedResult {
@@ -7719,7 +7823,12 @@ mod provisional_tool_call_tests {
                     .any(|item| item["name"] == "ask_user" && item["run"]["result"].as_str().is_some_and(|text| text.contains("Yes")))
             })
             .await;
-        let settled_unit = collect_unit_tool_calls(&settled_frames).into_iter().rev().find(|item| item["name"] == "ask_user").expect("settled ask_user unit");
+        let settled_calls = collect_unit_tool_calls(&settled_frames);
+        assert!(
+            !settled_calls.iter().any(|item| item["name"] == "ask_user" && item["meta"]["status"] == "interrupted"),
+            "settling then releasing must not emit an interrupted flicker frame: {settled_calls:?}"
+        );
+        let settled_unit = settled_calls.into_iter().rev().find(|item| item["name"] == "ask_user").expect("settled ask_user unit");
         assert!(
             settled_unit["run"]["result"].as_str().is_some_and(|text| text.contains("Yes") && !text.contains("background task")),
             "positioned unit updated with amended final answer: {settled_unit}"
@@ -7765,6 +7874,130 @@ mod provisional_tool_call_tests {
         assert!(reloaded_text.contains("Yes") && !reloaded_text.contains("background task"), "reloaded snapshot keeps amended result: {reloaded_text}");
         reply2.feed.detach(sub2);
         drop(directory2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_pending_ask_user_reads_as_ended_when_released_without_settling() {
+        let data = tempfile::tempdir().expect("data dir");
+        let store = crate::session::tests::real_store(data.path()).await;
+        let rig = Rig::new();
+        rig.clock.0.store(30_000, SeqCst);
+
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let ctl_slot = Arc::new(std::sync::Mutex::new(Some(ctl_tx)));
+        let pending_iid = "itm_00000000000000000000000000000042";
+
+        rig.set_script(Arc::new(move |run| {
+            let ctl_slot = ctl_slot.clone();
+            Box::pin(async move {
+                run.port.input_durable().await.expect("input durable");
+                let Some(ctl_tx) = ctl_slot.lock().unwrap().take() else {
+                    return RunOutcome::Completed(Default::default());
+                };
+                run.port
+                    .commit_item(ItemCommit {
+                        iid: ItemId::from("itm_00000000000000000000000000000041"),
+                        role: Some("assistant".into()),
+                        model: true,
+                        visible: true,
+                        body: json!({
+                            "role": "assistant",
+                            "content": "",
+                            "toolCalls": [{ "id": "ask-1", "name": "ask_user", "arguments": { "questions": [{ "question": "Push?", "header": "Push", "options": [{"label": "Yes", "description": "Push"}, {"label": "No", "description": "Hold"}] }] } }],
+                        }),
+                        prompt: None,
+                    })
+                    .await
+                    .expect("commit assistant ask_user");
+                run.port.ctl.send(crate::session::control::Ctl::Detach { call_id: "ask-1".into() }).await.expect("detach ask-1");
+                run.port
+                    .commit_item(ItemCommit {
+                        iid: ItemId::from(pending_iid),
+                        role: Some("tool".into()),
+                        model: true,
+                        visible: true,
+                        body: json!({
+                            "role": "tool",
+                            "toolCallId": "ask-1",
+                            "content": "background task\ntask_id: task-1",
+                            "meta": { "backgroundPending": true },
+                        }),
+                        prompt: None,
+                    })
+                    .await
+                    .expect("commit pending tool row");
+                let _ = ctl_tx.send(run.port.ctl.clone());
+                RunOutcome::Completed(Default::default())
+            })
+        }));
+
+        let mut deps = rig.deps_parts(store);
+        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
+        deps.feeds = Arc::new(CoreThreadFeeds::new(&mixdog_app_protocol::limits::Limits::default(), mixdog_rt::testing::tokens().cpu_interactive));
+        let directory = SessionDirectory::new(Arc::new(deps));
+        let handle = start_thread(&directory).await;
+
+        let conn = mixdog_core_api::mock::MockConnection::new(ConnectionId(91), mixdog_core_api::mock::MockLimits::default());
+        let Reply::Subscribe(reply) = handle
+            .request(request(
+                "thread/resume",
+                json!({ "threadId": handle.id.as_str(), "window": { "lastItems": 32 }, "positionedWindow": true }),
+                "op-bg-unsettled-sub",
+            ))
+            .await
+            .expect("thread/resume positioned")
+        else {
+            panic!("thread/resume subscribes");
+        };
+        let sub = mixdog_core_api::ids::SubscriptionId::from("sub-bg-unsettled");
+        let attached = mixdog_core_api::feed::subscribe(&reply.feed, sub.clone(), reply.window, reply.resume_from, &conn).expect("attach positioned");
+        mixdog_core_api::sink::ConnectionSink::send_control_release(&conn, bytes::Bytes::from_static(b"{}"), attached.release).expect("release");
+        let _ = conn.drain_text_until(|frames| frames.iter().any(|f| f.contains("thread/snapshot"))).await;
+
+        let collect_unit_tool_calls = |raw: &[String]| -> Vec<Value> {
+            raw.iter()
+                .filter(|frame| !frame.starts_with("control:"))
+                .filter_map(|frame| frame.split_once(':'))
+                .filter_map(|(_, json)| serde_json::from_str::<Value>(json).ok())
+                .filter(|frame| frame["method"] == "thread/transcript/changed")
+                .filter_map(|frame| frame["params"]["change"]["unit"]["items"].as_array().cloned())
+                .flatten()
+                .filter(|item| item["type"] == "toolCall")
+                .collect()
+        };
+
+        turn(&handle, "ask before push", "op-bg-unsettled-turn").await;
+        let ctl = ctl_rx.recv().await.expect("actor control sender");
+        crate::eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && handle.cell.unacked.load(SeqCst) == 0).then_some(())).await;
+
+        let _ = handle
+            .request(request(
+                "thread/resume",
+                json!({ "threadId": handle.id.as_str(), "window": { "lastItems": 32 }, "positionedWindow": true }),
+                "op-bg-unsettled-flush",
+            ))
+            .await
+            .expect("flush unit line after turn end");
+        let before_units = conn.drain_text();
+        let pending_unit = collect_unit_tool_calls(&before_units).into_iter().rev().find(|item| item["name"] == "ask_user").expect("ask_user unit");
+        assert!(pending_unit["run"]["result"].is_null(), "detached ask_user stays open after turn end: {pending_unit}");
+        assert_ne!(pending_unit["meta"]["status"], "interrupted", "detached ask_user must not be interrupted before release: {pending_unit}");
+        assert_eq!(pending_unit["run"]["completedCount"], 0, "detached ask_user completedCount stays 0 before release: {pending_unit}");
+
+        // Release the detached call without settling: its record must be re-read and shown as ended.
+        ctl.send(crate::session::control::Ctl::Released { call_id: "ask-1".into() }).await.expect("release ask-1");
+
+        let ended_frames = conn
+            .drain_text_until(|frames| collect_unit_tool_calls(frames).iter().any(|item| item["name"] == "ask_user" && item["meta"]["status"] == "interrupted"))
+            .await;
+        let ended_unit = collect_unit_tool_calls(&ended_frames).into_iter().rev().find(|item| item["name"] == "ask_user").expect("ended ask_user unit");
+        assert!(ended_unit["run"]["result"].is_null(), "unsettled release keeps null result: {ended_unit}");
+        assert_eq!(ended_unit["meta"]["status"], "interrupted", "unsettled release reads as interrupted: {ended_unit}");
+        assert_eq!(ended_unit["run"]["completedCount"], 1, "unsettled release completes the call count: {ended_unit}");
+
+        reply.feed.detach(sub);
+        drop(handle);
+        drop(directory);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

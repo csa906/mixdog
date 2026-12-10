@@ -305,7 +305,6 @@ test('a held touch correction growing between scroll events is not read as a ret
 });
 
 async function mountFollowRig({ sessionKey, startedAt }) {
-  const { createTranscriptEndPin } = await import('./transcript-end-pin.ts');
   const VIEWPORT = 400;
   const clock = { now: startedAt };
   const state = { content: 2400, native: 2000 };
@@ -317,7 +316,23 @@ async function mountFollowRig({ sessionKey, startedAt }) {
     },
     getTotalSize: () => state.content,
   };
-  const setAnchorBottomRef = { current: (bottom) => (instance.options.anchorTo = bottom ? 'end' : 'start') };
+  let endPinQueued = false;
+  let endPinRaf = 0;
+  let lastPinTarget = null;
+  const cancelEndPin = () => {
+    endPinQueued = false;
+    lastPinTarget = null;
+    if (endPinRaf) {
+      window.cancelAnimationFrame(endPinRaf);
+      endPinRaf = 0;
+    }
+  };
+  const setAnchorBottomRef = {
+    current: (bottom) => {
+      instance.options.anchorTo = bottom ? 'end' : 'start';
+      if (!bottom) cancelEndPin();
+    },
+  };
   let pin = null;
   const scrollToEndRef = { current: () => pin.request() };
   const mount = await mountFollowHook({ sessionKey, clock, hookOptions: { setAnchorBottomRef, scrollToEndRef } });
@@ -325,6 +340,7 @@ async function mountFollowRig({ sessionKey, startedAt }) {
   const flush = () => React.act(async () => {});
   let release = () => {};
   const cleanup = async () => {
+    cancelEndPin();
     release();
     await mount.dispose();
   };
@@ -343,14 +359,38 @@ async function mountFollowRig({ sessionKey, startedAt }) {
       scrollTop: () => state.native,
       deviation: () => 0,
     });
-    pin = createTranscriptEndPin({
-      getVirtualizer: () => instance,
-      getViewport: () => viewport,
-      getSpacer: () => null,
-      getMaxScrollTop: () => state.content - VIEWPORT,
-      hasReaderGesture: () => mount.follow.hasScrollGesture(),
-      markProgrammaticScroll: (top, intended) => mount.follow.markProgrammaticScroll(top, intended),
-    });
+    const pinNow = () => {
+      endPinQueued = false;
+      if (instance.options.anchorTo !== 'end') {
+        lastPinTarget = null;
+        return;
+      }
+      const maxTop = Math.max(0, state.content - VIEWPORT);
+      const refBottom = lastPinTarget === null ? maxTop : Math.min(lastPinTarget, maxTop);
+      if (mount.follow.hasScrollGesture() && viewport.scrollTop < refBottom - 2) {
+        if (!endPinRaf) {
+          endPinRaf = window.requestAnimationFrame(() => {
+            endPinRaf = 0;
+            pinNow();
+          });
+        }
+        return;
+      }
+      lastPinTarget = maxTop;
+      const before = viewport.scrollTop;
+      if (Math.abs(before - maxTop) >= 0.5) viewport.scrollTop = maxTop;
+      const landed = viewport.scrollTop;
+      if (landed !== before) mount.follow.markProgrammaticScroll(landed, maxTop);
+    };
+    pin = {
+      request: () => {
+        if (endPinQueued) return;
+        endPinQueued = true;
+        queueMicrotask(() => {
+          if (endPinQueued) pinNow();
+        });
+      },
+    };
   } catch (error) {
     await cleanup();
     throw error;
@@ -1092,6 +1132,14 @@ async function tailHarness(sessionKey) {
       state.native = top;
       return React.act(async () => state.hook.handleScroll());
     },
+    /** Follow is let go of and the view moved up to `top` in one task: an animation frame between the two would find a
+     *  view at the end with follow off and nothing of the reader's in flight, and take follow back. */
+    pauseAt: (top) =>
+      React.act(async () => {
+        state.hook.pause();
+        state.native = top;
+        state.hook.handleScroll();
+      }),
     /** The page changes under the reader: a node lands in the transcript. */
     mutate: () =>
       React.act(async () => {
@@ -2134,8 +2182,7 @@ test('a thumb dragged down to the bottom takes follow back when let go, not whil
   const harness = await tailHarness('thumb-into-band');
   const { state } = harness;
   try {
-    await harness.act(async () => state.hook.pause());
-    await harness.scroll(1400);
+    await harness.pauseAt(1400);
     state.now += 1_000;
     await harness.pressBar();
     state.now += 50;
@@ -2162,8 +2209,7 @@ test('a selection autoscroll released over the composer ends its press there: sc
   const composer = document.createElement('div');
   document.body.appendChild(composer);
   try {
-    await harness.act(async () => state.hook.pause());
-    await harness.scroll(1400);
+    await harness.pauseAt(1400);
     state.now += 1_000;
     await harness.pointerDown(row);
     await harness.act(async () => state.hook.handleSelectionAutoScroll(8));
@@ -2212,8 +2258,7 @@ test('holding thumb at the bottom while streaming appends height before pointer 
   const harness = await tailHarness('thumb-held-during-stream');
   const { state } = harness;
   try {
-    await harness.act(async () => state.hook.pause());
-    await harness.scroll(1400);
+    await harness.pauseAt(1400);
     state.now += 1_000;
     await harness.pressBar();
     state.now += 50;
@@ -2235,8 +2280,7 @@ test('reversing a held drag after streaming growth does not snap back to bottom 
   const harness = await tailHarness('thumb-reverse-after-growth');
   const { state } = harness;
   try {
-    await harness.act(async () => state.hook.pause());
-    await harness.scroll(1400);
+    await harness.pauseAt(1400);
     await harness.frame();
     state.now += 1_000;
     await harness.pressBar();

@@ -126,7 +126,8 @@ test('on Android a page landing above a touch fling is written at once and the f
       #root { position: fixed; inset: 0; }
       .transcript { height: 100%; overflow-y: auto; touch-action: pan-y; }
       .transcript-virtual-space { position: relative; width: 100%; }
-      .transcript-virtual-row { position: absolute; top: 0; left: 0; width: 100%; }
+      .transcript-virtual-row { position: relative; width: 100%; box-sizing: border-box; }
+      .transcript-virtual-row[data-pinned-outside="true"] { position: absolute; top: 0; left: 0; width: 100%; pointer-events: none; }
     `,
   });
   await page.addScriptTag({ content: bundle.outputFiles[0].text });
@@ -155,8 +156,10 @@ test('on Android a page landing above a touch fling is written at once and the f
   }
   const frames = await page.evaluate(() => window.landing.frames);
   assert.deepEqual(errors, []);
+  // The page's rows are not laid out yet: the write is by their estimated
+  // heights (learned from the rows drawn so far), not their exact sum.
   assert.ok(
-    landed.after - landed.before > landed.page - 1_000,
+    landed.after - landed.before > landed.page / 2,
     `the landing is one native write by the page (${landed.before} -> ${landed.after}, page ${landed.page})`
   );
   assert.deepEqual(

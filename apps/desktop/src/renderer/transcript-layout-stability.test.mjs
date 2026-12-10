@@ -1166,3 +1166,102 @@ test('a failed or stopped turn end settles the Thinking band on the same frame e
     assert.equal(rows.length, endedBusyCount, `${label}: busy clearing drops no row`);
   }
 });
+
+test('TranscriptFlowModel.takeSnapshot serializes only actually measured rows so estimates are never promoted to measurements', async () => {
+  const { TranscriptFlowModel } = await import('./transcript-flow-virtualizer.ts');
+  const rows = [
+    { _tag: 'UserMessage', key: 'r0', turnKey: 't0', item: { kind: 'user', text: 'a' } },
+    { _tag: 'AssistantPart', key: 'r1', turnKey: 't0', live: false, item: { kind: 'assistant', text: 'b' } },
+    { _tag: 'UserMessage', key: 'r2', turnKey: 't1', item: { kind: 'user', text: 'c' } },
+  ];
+  const model = new TranscriptFlowModel();
+  model.setRows(rows, () => 60);
+  assert.deepEqual(model.takeSnapshot(), [], 'unmeasured estimates are never serialized into the virtual cache');
+  model.setMeasuredSize('r1', 142);
+  const snapshot = model.takeSnapshot();
+  assert.deepEqual(
+    snapshot.map(({ key, size }) => ({ key, size })),
+    [{ key: 'r1', size: 142 }],
+    'only explicitly measured rows are kept in the snapshot'
+  );
+  const restored = new TranscriptFlowModel();
+  restored.setRows(rows, () => 88);
+  restored.seedMeasurements(snapshot);
+  assert.equal(restored.hasMeasured('r0'), false, 'unmeasured row stays provisional on restore');
+  assert.equal(restored.sizeAt(0), 88, 'provisional row uses updated estimate');
+  assert.equal(restored.hasMeasured('r1'), true, 'measured row restores as measured');
+  assert.equal(restored.sizeAt(1), 142, 'measured row keeps its cached height');
+  assert.equal(
+    restored.bottomSpacerHeight(-1, 80),
+    restored.totalExtent(80),
+    'parking the surface (-1) preserves full scroll extent so reader scrollTop is never clamped'
+  );
+});
+
+test('width-0 virtual cache entries never replay when a concrete viewport width is requested', async () => {
+  const { forgetTranscriptVirtualSnapshot, readTranscriptVirtualSnapshot, rememberTranscriptVirtualMeasurements } =
+    await import('./transcript-virtual-cache.ts');
+  const key = 'width-zero-guard-test';
+  try {
+    rememberTranscriptVirtualMeasurements(key, [{ index: 0, key: 'r0', start: 0, end: 180, size: 180 }], 0);
+    assert.equal(
+      readTranscriptVirtualSnapshot(key, 420),
+      undefined,
+      'concrete width request ignores width-0 cache bucket'
+    );
+    rememberTranscriptVirtualMeasurements(key, [{ index: 0, key: 'r0', start: 0, end: 140, size: 140 }], 420);
+    assert.equal(readTranscriptVirtualSnapshot(key, 420)?.width, 420, 'matching positive width bucket replays');
+    assert.equal(readTranscriptVirtualSnapshot(key, 800), undefined, 'mismatched positive width bucket is ignored');
+  } finally {
+    forgetTranscriptVirtualSnapshot(key);
+  }
+});
+
+test('entry overscan over short or collapsed rows stays stable across post-reveal hysteresis without scrolling', async () => {
+  const { TranscriptFlowModel } = await import('./transcript-flow-virtualizer.ts');
+  for (const [label, shortHeight] of [
+    ['8px rows', 8],
+    ['collapsed 0px rows', 0],
+  ]) {
+    const rows = Array.from({ length: 40 }, (_, i) => ({
+      _tag: 'UserMessage',
+      key: `r${i}`,
+      turnKey: `t${i}`,
+      estimate: i < 35 ? shortHeight : 160,
+      item: { kind: 'user', text: `m${i}` },
+    }));
+    const model = new TranscriptFlowModel();
+    model.setRows(rows, (row) => row.estimate);
+    for (const row of rows) model.setMeasuredSize(row.key, row.estimate);
+
+    const vh = 600;
+    const scrollTop = Math.max(0, model.totalExtent(0) - vh);
+    const entryWindow = model.computeWindow({
+      scrollTop,
+      scrollInset: 0,
+      viewportHeight: vh,
+      bottomInset: 0,
+      following: true,
+      selectionPinned: [],
+      activeIndexes: [],
+      overscanPx: Math.min(vh * 0.35, 300),
+      overscanRows: 4,
+    });
+    const postRevealWindow = model.computeWindow({
+      scrollTop,
+      scrollInset: 0,
+      viewportHeight: vh,
+      bottomInset: 0,
+      following: true,
+      selectionPinned: [],
+      activeIndexes: [],
+      previous: entryWindow,
+      useHysteresis: true,
+    });
+    assert.deepEqual(
+      { start: postRevealWindow.start, end: postRevealWindow.end },
+      { start: entryWindow.start, end: entryWindow.end },
+      `${label}: settled entry window must not immediately expand on post-reveal recomputation without a scroll`
+    );
+  }
+});

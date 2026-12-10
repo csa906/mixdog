@@ -175,6 +175,7 @@ impl SessionActor {
         self.deps.snapshots.turn_settled(&self.id);
         // `upsertLeadSession`: the workspace released, the lead's pool row goes idle; a worker's row takes the turn's end.
         self.deps.turn_starts.turn_settled(&self.id);
+        self.side_asks.turn_ended(matches!(outcome, RunOutcome::Completed(_)));
         // `completeTurn`'s `setSession(mgr.getSession(...))` (`turn-settle.mjs:38`) re-installs the session through
         // `adoptSession`, whose `syncSessionCompaction` drops the resolved buffer the pre-send checks wrote and
         // follows the saved settings: a completed turn only.
@@ -244,15 +245,18 @@ impl SessionActor {
         {
             slot.transcript["checkpointId"] = json!(checkpoint);
         }
-        let changes = changes.or_else(|| {
-            slot.transcript
-                .get("checkpointId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|cp| !cp.is_empty())
-                .and_then(|cp| self.late_turn_changes.remove(cp))
-                .flatten()
-        });
+        let late = slot
+            .transcript
+            .get("checkpointId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|cp| !cp.is_empty())
+            .and_then(|cp| self.late_turn_changes.remove(cp))
+            .flatten();
+        if self.run.is_none() {
+            self.late_turn_changes.clear();
+        }
+        let changes = changes.or(late);
         match error {
             Some(error) => {
                 // `transcriptMeta` carries the turn's `completionVerb` (`beginTurn`), which the failure's end and completion name.
@@ -263,7 +267,11 @@ impl SessionActor {
                     error,
                     start_provider: &slot.provider,
                     route_meta: &slot.route_meta,
-                    last: slot.last_model.as_ref(),
+                    last: slot
+                        .typed_input
+                        .as_ref()
+                        .filter(|typed| slot.last_model.as_ref().is_some_and(|last| last.iid == typed.iid))
+                        .or(slot.last_model.as_ref()),
                     started_at: slot.started_at,
                     transcript: &transcript,
                     live: &mut slot.live,

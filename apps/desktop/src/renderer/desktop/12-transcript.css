@@ -220,7 +220,7 @@
    the keyboard changing height never resize it; its shell still ends at the
    dock's top edge and clips what runs on under the dock. The covered height is
    the timeline's bottom inset (transcript-list-dock-inset.ts), which the
-   scroller carries for its scrollbar track and scroll padding. */
+   scroller carries for its bottom spacer, scrollbar track and scroll padding. */
 .conversation > .transcript-shell {
   overflow: clip;
 }
@@ -297,44 +297,51 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) :is(.transcript-shell
   padding: 44px 0 0;
   gap: 0;
 }
-/* Review chrome rides the SCROLLED thread (turn diffs), so a
-   late worker result grows scroll content the bottom anchor already owns
-   instead of resizing the viewport under the composer. */
+/* Normal-flow spacer virtualization: mounted rows flow naturally so streaming,
+   markdown parse, card toggles, and width rewraps lay out in one browser pass
+   without overlapping or clipping; off-window ranges live in top/bottom spacers. */
 .transcript-virtual-space {
   position: relative;
   width: 100%;
   flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
   /* The scrolling viewport already owns compositing. Promoting each pane's
      inner sizer creates independent layers that can present different scroll
      phases when a fast wheel ramp collides with the bottom boundary. */
   contain: layout style;
-  /* clip, not hidden: a hidden box is a scroll container, and a sticky code
-     header (22-markdown.css) would stick to this never-scrolled box instead
-     of the transcript. */
-  overflow: clip;
+}
+.transcript-virtual-spacer-top,
+.transcript-virtual-spacer-bottom {
+  flex: 0 0 auto;
+  width: 100%;
+  pointer-events: none;
 }
 .transcript-live-part {
   min-width: 0;
 }
 /* A live part whose first word has not been revealed yet holds its first
    line: its row takes no step above the band, so an empty part would be a
-   0px row (the virtualizer keeps its estimate for those) and the band would
-   jump when the first line lands. */
+   0px row and the band would jump when the first line lands. */
 .transcript-live-part[data-streaming-tail="true"] {
   min-height: 24px;
 }
 .transcript-virtual-row {
+  position: relative;
+  width: 100%;
+  box-sizing: border-box;
+  /* Isolate each row's layout and style work without size/paint containment so
+     natural height measurement and sticky code headers stay intact. */
+  contain: layout style;
+}
+/* Active rows kept mounted outside the contiguous flow window stay out of
+   normal flow so they do not double-count height already held in spacers. */
+.transcript-virtual-row[data-pinned-outside="true"] {
   position: absolute;
   top: 0;
   left: 0;
   width: 100%;
-  box-sizing: border-box;
-  /* The row box is exactly the geometry the virtualizer believes in: content
-     that has not settled yet is clipped instead of pushing its neighbours. */
-  overflow: clip;
-  /* Isolate each row's layout and style work without size/paint containment so
-     virtualizer height measurement and sticky code headers stay intact. */
-  contain: layout style;
+  pointer-events: none;
 }
 .transcript-virtual-row:has([data-transcript-pending]) {
   min-height: var(--transcript-measured-height, 0px);
@@ -359,15 +366,16 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) :is(.transcript-shell
   padding-right: calc(var(--pane-inset) + var(--transcript-text-inset) - var(--mx-scrollbar-gutter));
   padding-bottom: 8px;
 }
-/* Questions get a full line of breathing room before the answer; parts
+/* Questions get a line and a half of breathing room before the answer; parts
    within the same answer use the smaller 8px step above. */
 .transcript-virtual-row-content[data-tag="UserMessage"] {
-  padding-bottom: 24px;
+  padding-bottom: 36px;
 }
-/* A prompt's foot line (.message-user-foot: its steer line and actions) is that room: the row keeps the same
-   24px under the bubble whatever the line holds, so a steer line going or actions showing moves nothing. */
+/* A prompt's foot line (.message-user-foot: its steer line and actions) takes 24px of that room and leaves 12px
+   under it: the row keeps the same 36px under the bubble whatever the line holds, so a steer line going or
+   actions showing moves nothing, and shown actions never touch the row below. */
 .transcript-virtual-row-content[data-tag="UserMessage"]:has(.message-user-foot) {
-  padding-bottom: 0;
+  padding-bottom: 12px;
 }
 /* A reply part, tool card or error never pads its own bottom: the row after
    it takes the 8px step (data-step-before), so appending that row leaves the
@@ -389,7 +397,7 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) :is(.transcript-shell
 /* The live band under a reply part or tool card is the 40px status slot (see
    .response-footer:has(.turn-status)): the row above it takes no step, the
    band leads in 16px over its 24px row. Under a prompt it keeps the prompt's
-   own 24px breathing room instead. A turn end or error that takes the band's place leads in the same 16px. */
+   own 36px breathing room instead. A turn end or error that takes the band's place leads in the same 16px. */
 .transcript-virtual-row-content[data-band-lead="true"] {
   padding-top: 16px;
 }
@@ -817,21 +825,6 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
     pointer-events: auto;
   }
 }
-/* Touch with more than copy: one ⋯ holds the row's actions, a 44px target
-   whose extra size hangs off negative margins so the line keeps its height. */
-.message.user .message-user-actions[data-touch] {
-  align-items: center;
-  gap: 4px;
-}
-.message.user .message-user-actions[data-touch] .row-overflow-trigger {
-  width: 44px;
-  height: 44px;
-  margin: -10px -10px -10px 0;
-}
-.message-user-actions-feedback {
-  color: var(--mx-text-muted);
-  font-size: var(--mx-font-micro);
-}
 /* The line under a message sent while a turn runs (transcript-steer-status.tsx):
    one small text action until the model reads it, a muted ✓ once it has. The
    ✕ keeps its place, transparent, so showing it on hover moves nothing; it
@@ -861,6 +854,10 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
 .message-steer[data-touch] .message-steer-slot {
   width: 44px;
   height: 44px;
+}
+/* The ✓ is no tap target: its box stays narrow, so it sits beside the row's actions. */
+.message-steer[data-touch][data-steer="read"] .message-steer-slot {
+  width: 20px;
 }
 .message-steer[data-steer="failed"] .message-steer-note {
   color: var(--mx-danger);
@@ -909,7 +906,7 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
    whose clip would cut them off the tap targets: the row's clip reaches past
    them, and the row stands over the next one's top (above the live band's
    raised reasoning row too), so the whole target takes the tap. */
-.transcript-virtual-row:has(:is(.message-steer, .message-user-actions)[data-touch]),
+.transcript-virtual-row:has(.message-steer[data-touch]),
 html[data-mixdog-mobile-tabs] .transcript-virtual-row:has(.message-user-foot .message-actions) {
   overflow-clip-margin: 10px;
   z-index: 3;

@@ -3256,7 +3256,7 @@ async fn a_compaction_inside_a_turn_leaves_the_reading_pending_until_the_next_ca
             let stage =
                 mixdog_agent::env::PassStage::Done { changed: true, handoff_source: "session-local", after_tokens: 9_000, duration_ms: 1, after: Vec::new() };
             let pass = mixdog_agent::env::CompactPass {
-                request: Vec::new(),
+                request: std::sync::Arc::from(Vec::new()),
                 tools: Vec::new(),
                 reactive: false,
                 trigger: mixdog_agent::env::CompactTrigger::Auto,
@@ -4042,6 +4042,52 @@ async fn prompt_history_follows_todays_derivation_and_updates_incrementally() {
         frames.iter().rev().find(|(_, method, _)| method == "thread/promptHistory/updated").map(|(_, _, p)| p["value"].clone()),
         Some(json!({ "kind": "replaced", "prompts": ["two", "older"] }))
     );
+}
+
+/// A bot's round trips with a target start over on a person's own message in its home (#529): the session tells of the message a
+/// client's composer sent, started or queued, and of no kickoff and no message a sender inside the core submits.
+#[tokio::test(start_paused = true)]
+async fn a_persons_own_message_is_told_and_a_kickoff_or_an_internal_submission_is_not() {
+    #[derive(Default)]
+    struct Typed(Mutex<Vec<String>>);
+    impl super::TurnStarts for Typed {
+        fn turn_started(&self, _: &ThreadId, _: &mixdog_core_api::ids::TurnId) {}
+        fn person_typed(&self, thread: &ThreadId) {
+            self.0.lock().unwrap().push(thread.as_str().to_owned());
+        }
+    }
+
+    let rig = Rig::new();
+    let typed = Arc::new(Typed::default());
+    assert!(rig.turn_starts.bind(typed.clone()).is_ok());
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    let start = |prompt: &str, op: &'static str, options: Value| {
+        request("turn/start", json!({ "threadId": handle.id, "opId": op, "input": { "prompt": prompt, "options": options } }), op)
+    };
+    handle.request(start("greet the user", "op-1", json!({ "clientSubmissionId": "sub-k", "kickoff": true }))).await.expect("started");
+    eventually_on!(&[&handle.cell.stepped], || idle(&handle).then_some(())).await;
+    let mut internal = start("from a routine", "op-2", json!({}));
+    internal.ctx = CallContext::internal("test");
+    handle.request(internal).await.expect("started");
+    eventually_on!(&[&handle.cell.stepped], || idle(&handle).then_some(())).await;
+    assert!(typed.0.lock().unwrap().is_empty(), "nobody typed these");
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = gate.clone();
+    rig.set_script(Arc::new(move |_| {
+        let held = held.clone();
+        Box::pin(async move {
+            held.acquire().await.expect("the gate stays open").forget();
+            RunOutcome::Completed(Default::default())
+        })
+    }));
+    turn(&handle, "typed", "op-3").await;
+    assert_eq!(*typed.0.lock().unwrap(), [handle.id.as_str().to_owned()]);
+    assert_eq!(turn(&handle, "typed while it runs", "op-4").await["kind"], "queued");
+    assert_eq!(typed.0.lock().unwrap().len(), 2, "a message queued behind the running turn is told too");
+    gate.add_permits(2);
+    eventually_on!(&[&handle.cell.stepped], || idle(&handle).then_some(())).await;
 }
 
 /// A kickoff pushes no user row in Node (drain.mjs `renderBatchItems` skips `suppressDisplay`), so it never reaches the prompt
@@ -5861,7 +5907,7 @@ async fn a_typed_message_taken_with_a_completion_is_stored_as_the_persons_words(
     let codec = AnthropicCodec::new(Flavor::ApiKey, AnthropicConfig::new(Arc::new(|_: &str| None)));
     let wire: Value = serde_json::from_slice(&codec.encode(&request).expect("the request encodes").body).expect("a JSON body");
     assert_eq!(wire["messages"][2]["content"], json!([{ "type": "tool_result", "tool_use_id": "call_1", "content": RESULT }]), "{wire}");
-    assert_eq!(wire["messages"][3], json!({ "role": "user", "content": TEXT }), "{wire}");
+    assert_eq!((&wire["messages"][3]["role"], &wire["messages"][3]["content"][0]["text"]), (&json!("user"), &json!(TEXT)), "{wire}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8834,11 +8880,50 @@ fn a_call_whose_result_is_stored_stays_as_it_read_past_its_turn_until_its_record
     calls.opened("c1", "t1", "a1");
     calls.opened("c2", "t1", "a2");
     assert_eq!(calls.ended("c1", "t1", &read.unit.items[0], true).as_deref(), Some("a1"), "its record is read again");
-    assert_eq!(calls.turn_ended("t1"), ["a2"], "the record of the call with no stored result reads differently");
+    assert_eq!(calls.turn_ended("t1", &std::collections::HashSet::new()), ["a2"], "the record of the call with no stored result reads differently");
     let shown = calls.settled(&unread).expect("the call is held until its record is read");
     assert_eq!(call_state(shown.unit.items, "c1"), Some((false, Some(0), None)), "as it read, not ended without its result");
     calls.read(&read);
     assert!(calls.is_empty(), "nothing is held once the record is read with the result");
+}
+
+#[test]
+fn detached_call_stays_open_past_turn_end_until_settled_or_released() {
+    let record = |result: bool| {
+        let stored = json!({
+            "type": "toolCall", "id": "a1", "name": "ask_user", "input": {},
+            "run": { "callId": "c1", "count": 1, "completedCount": 1 }, "meta": { "status": "interrupted" },
+        });
+        let mut item: ThreadItem = serde_json::from_value(stored).expect("an item");
+        if result && let ThreadItem::ToolCall { run, meta, .. } = &mut item {
+            run.result = Some(mixdog_protocol::MaybeBlob::Inline(mixdog_protocol::SharedText::from("{\"answers\":{}}")));
+            meta.status = Some(mixdog_protocol::ItemStatus::Completed);
+        }
+        let unit = mixdog_app_protocol::v2::thread::TranscriptUnit { position: super::reads::record_position("a1"), items: vec![item], ordinal: Some(6) };
+        super::reads::StoredUnit { ordinal: 6, unit, bytes: 0 }
+    };
+    let (unread, read) = (record(false), record(true));
+    let detached = std::collections::HashSet::from(["c1".to_owned()]);
+
+    // Released without settling: held open across turn end, then released and re-read as ended.
+    let mut calls = super::window::Calls::default();
+    calls.opened("c1", "t1", "a1");
+    calls.opened("c2", "t1", "a2");
+    assert_eq!(calls.turn_ended("t1", &detached), ["a2"], "only non-detached unanswered call ends with the turn");
+    let open = calls.settled(&unread).expect("detached call stays held open past turn end");
+    assert_eq!(call_state(open.unit.items, "c1"), Some((false, Some(0), None)), "detached call stays open");
+    assert_eq!(calls.released("c1").as_deref(), Some("a1"), "releasing unsettled detached call re-reads its record");
+    assert!(calls.is_empty());
+
+    // Settled before release: release does not drop or re-read prematurely before the amended record is read.
+    calls.opened("c1", "t2", "a1");
+    assert!(calls.turn_ended("t2", &detached).is_empty());
+    calls.settle_detached("c1", &read.unit.items[0]);
+    assert_eq!(calls.released("c1"), None, "settled detached call waits for the amended record read");
+    let closed = calls.settled(&unread).expect("settled detached call shows final result before amend is read");
+    assert_eq!(call_state(closed.unit.items, "c1"), Some((true, Some(1), Some(mixdog_protocol::ItemStatus::Completed))));
+    calls.read(&read);
+    assert!(calls.is_empty(), "reading the amended record clears the settled detached call");
 }
 
 /// Two calls of one record, the first answered at once: its result is shown after the record is shown and before it is
@@ -12631,4 +12716,33 @@ async fn consume_steers_commits_dequeue_and_transcript_row_atomically() {
     assert!(ok_thread.cell.queue.load().is_empty(), "queue must be empty after atomic consume");
     release_turn.notify_one();
     directory.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_rig_closes_and_joins_its_state_writer() {
+    struct OnExit(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for OnExit {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    let rig = Rig::new();
+    let other = rig.state.clone();
+    let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = exited.clone();
+    rig.state
+        .write(move |_| {
+            thread_local! {
+                static GUARD: std::cell::RefCell<Option<OnExit>> = const { std::cell::RefCell::new(None) };
+            }
+            GUARD.with(|g| *g.borrow_mut() = Some(OnExit(flag)));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(!exited.load(std::sync::atomic::Ordering::SeqCst));
+    drop(rig);
+    assert!(exited.load(std::sync::atomic::Ordering::SeqCst), "Rig::drop must stop and join its state writer");
+    assert!(matches!(other.write(|_| Ok(())).await, Err(mixdog_store::sqlite::DbError::Stopped)));
 }

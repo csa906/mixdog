@@ -267,6 +267,9 @@ pub struct AgentSession {
     host: Host,
     /// Fired once nothing more of the session arrives: its process ended, or it left the shared server.
     pub(crate) gone: CancellationToken,
+    /// It was taken off its shared server, which may have been stopped for it since: its end is its leaving, not the
+    /// server's exit.
+    pub(crate) left: std::sync::atomic::AtomicBool,
     pub session_id: String,
     pub cwd: AbsPath,
     /// The stored session could not be reopened and a new one was started.
@@ -687,6 +690,7 @@ impl AgentSession {
         };
         let (session, answer) = Self::open_session(open, on, wake).await?;
         let (own, capabilities) = server.disarm();
+        own.set_session_id(session.session_id.clone());
         let owned = OwnedSession::new(session.clone());
         drop(mixdog_rt::spawn("acp.route.own", mixdog_rt::TaskClass::Work, route_own(session.clone(), incoming, tools, files, on_exit)));
         own.first_answered(&session.preset, &capabilities, &answer).await;
@@ -840,6 +844,7 @@ impl AgentSession {
             connection,
             host,
             gone,
+            left: std::sync::atomic::AtomicBool::new(false),
             session_id,
             cwd: open.cwd,
             restarted,
@@ -887,6 +892,11 @@ impl AgentSession {
     /// Records that a prompt (carrying any required conversation handoff) has been sent on this session.
     pub fn mark_handoff_sent(&self) {
         self.handoff_pending.store(false, Ordering::SeqCst);
+    }
+
+    /// Exit token of this session's dedicated `Host::Own` process (`None` for shared or own-server hosts).
+    pub(crate) fn own_connection_exited(&self) -> Option<CancellationToken> {
+        matches!(self.host, Host::Own).then(|| self.connection.exited().clone())
     }
 
     /// Ends the session's own process, closes its dedicated managed server tree via stdin EOF, or takes the session
@@ -995,7 +1005,7 @@ impl AgentSession {
 
     /// What a turn of the session fails with once it is gone: the end of its process, or its leaving the shared server.
     pub fn closed(&self) -> Fault {
-        if self.connection.exited().is_cancelled() {
+        if !self.left.load(Ordering::SeqCst) && self.connection.exited().is_cancelled() {
             return self.connection.closed();
         }
         Fault::Rpc(RpcError { code: 0, message: "The agent's session was closed.".to_owned(), data: Value::Null })
@@ -1487,6 +1497,7 @@ impl AgentSession {
             connection,
             host,
             gone: CancellationToken::new(),
+            left: std::sync::atomic::AtomicBool::new(false),
             session_id: session_id.to_owned(),
             cwd,
             restarted: false,
@@ -1956,6 +1967,7 @@ mod tests {
             connection,
             host: Host::Own,
             gone: CancellationToken::new(),
+            left: std::sync::atomic::AtomicBool::new(false),
             session_id: "sess-stalled".into(),
             cwd: here(),
             restarted: false,

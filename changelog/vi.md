@@ -4,6 +4,58 @@ Các thay đổi đáng chú ý, mới nhất ở trên cùng. Quy trình Deploy
 
 ## Unreleased
 
+## v1.5.5 - 2026-12-09
+
+Bản phát hành này bổ sung tính năng chỉnh sửa Goal ngay trong cuộc trò chuyện, ổn định thao tác cuộn bản ghi hội thoại, đồng thời sửa lỗi thẻ câu hỏi đang chờ trả lời và lỗi không xóa được worktree dùng chung.
+
+### Tính năng mới
+
+- **Chỉnh sửa Goal trong cuộc trò chuyện** — Bổ sung `revise` vào công cụ `goal` để agent có thể thay đổi Goal đang hoạt động khi bạn yêu cầu (#495, thanks @moooohung).
+
+### Thay đổi
+
+- Thay đổi cách hiển thị bản ghi hội thoại để vị trí đọc của bạn giữ ổn định hơn khi cuộn, thay đổi kích thước cửa sổ hoặc mở rộng các hàng công cụ.
+- Thay đổi các agent ACP để tự động tiếp tục trả lời sau khi chạm giới hạn đầu ra và thử lại một lần khi gặp phản hồi từ chối.
+- Thay đổi cơ chế nén để chỉ cắt bớt các kết quả `read` và `grep` cũ trước đối với những cuộc trò chuyện vượt quá ngữ cảnh của mọi mô hình.
+- Thay đổi Cài đặt › Quản lý mô hình để hiển thị trạng thái đang tải hoặc thất bại thay vì số 0 trong lúc tải danh sách mô hình.
+- Điều chỉnh tính năng tìm kiếm, trình khám phá, phát trực tuyến và theo dõi không gian làm việc để tiêu thụ ít CPU và bộ nhớ hơn.
+- Thay đổi màn hình cảm ứng để hiển thị Sao chép và Hoàn tác bên dưới tin nhắn của bạn dưới dạng các biểu tượng riêng biệt thay vì menu ⋯.
+- Điều chỉnh khoảng trống bên dưới tin nhắn của bạn để hai biểu tượng Sao chép và Hoàn tác không còn chạm vào phản hồi ở dưới.
+- Thay đổi agent để trả lời tin nhắn bạn gửi giữa chừng khi đang làm việc trước khi quay lại chờ tác vụ nền.
+- Thay đổi cơ chế nén để giữ lại mục lục các tệp và tìm kiếm mà agent vừa duyệt gần đây, giúp agent không mất phương hướng sau khi nén.
+- Thay đổi cơ chế nén tự động để dừng trong phần còn lại của lượt kèm thông báo và yêu cầu agent kết thúc rồi trả lời bằng những gì đang có khi quá trình nén lặp lại ba lần mà không có chỉnh sửa hay phản hồi nào ở giữa.
+- Thay đổi các câu trả lời bằng ngôn ngữ khác tiếng Anh để giữ nguyên những từ mượn mà người nói ngôn ngữ đó thường dùng thay vì thay bằng từ bản địa.
+
+### Sửa lỗi
+
+- Sửa lỗi thẻ câu hỏi vẫn đang chờ câu trả lời bị thu gọn như đã đóng khi lượt của nó kết thúc (#523).
+- Sửa lỗi worktree từng được các phiên dùng chung trong một lượt chạy trước không thể xóa sau khi tất cả các phiên đã rời khỏi (#526).
+- Sửa lỗi phiên ACP bị thay thế bằng một phiên mới kèm bản tóm tắt cuộc trò chuyện mà không có thông báo nào (#527).
+- Sửa lỗi các nhà cung cấp dùng chung một giới hạn không cộng dồn mức dùng với nhau, và giới hạn 7D của Antigravity tính cả các mô hình Argon.
+- Sửa lỗi phiên lập trình có các lượt chạy công cụ đang thu gọn bị nhảy xuống cuối khi mở, và các bảng agent phụ bị nhấp nháy trước khi sẵn sàng.
+- Sửa lỗi thử lại một lượt chạy lịch biểu hoặc webhook thất bại lại biến nó thành một tin nhắn nhập thông thường.
+- Sửa lỗi các máy chủ MCP stdio không khởi động được hoặc đã thoát chỉ hiển thị `transport closed` mà không nêu lý do.
+- Sửa lỗi các thay đổi bên trong submodule Git và `.git/info/attributes` không đi tới được không gian làm việc.
+- Sửa lỗi gợi ý tin nhắn tiếp theo đề xuất định dạng Markdown hoặc các thông báo của trợ lý.
+- Sửa lỗi nút gửi trên điện thoại không chạm tới mép phải của ô nhập trong khi một lượt đang chạy.
+- Sửa lỗi dấu tích đã đọc bên dưới tin nhắn đã gửi nằm cách xa nút sao chép trên điện thoại.
+- Sửa lỗi giới hạn lượt trao đổi qua lại giữa một bot với agent khác không đặt lại từ đầu khi chính bạn gửi tin nhắn cho bot (#529).
+- Sửa lỗi phần phân tích chi tiết của bảng Ngữ cảnh bị nhấp nháy mỗi khi chỉ số ngữ cảnh cập nhật.
+- Sửa lỗi chế độ một tab vẫn ở lại Studio khi bạn quay về qua nút Phiên, và nút Quay lại bỏ qua phiên bạn vừa xem.
+- Sửa lỗi tìm kiếm bị dừng do giới hạn thời gian đôi khi không nêu tên tệp nơi nó dừng lại.
+- Sửa lỗi quá trình tắt ứng dụng đôi khi vẫn để lại một tiến trình kiểm tra CLI của agent đang chạy.
+- Sửa lỗi các phiên bị nhảy hoặc giật khi chuyển giữa các danh mục trong thanh bên Phiên, giúp các hàng giờ trượt mượt vào vị trí mới mà không làm xê dịch danh sách khi bạn đang cuộn.
+- Sửa lỗi bản ghi hội thoại bị nhảy hoặc xô lệch bố cục trong khi một phiên đang tải xong.
+- Sửa lỗi danh sách mô hình Dreamina bị kẹt hoặc mất các mô hình đã tải trong lúc tải, và thao tác kiểm tra giá tín dụng trong Studio đôi khi tải mãi không dừng thay vì hết thời gian chờ.
+- Sửa lỗi các phiên ACP tính sai mức dùng ngữ cảnh qua các bước công cụ và nén sớm hơn giới hạn đã cấu hình.
+- Sửa lỗi chỉnh sửa một lịch biểu dùng biểu thức cron tùy chỉnh rồi lưu lại khiến nó bị thay bằng hằng ngày lúc 09:00 (#530).
+- Sửa lỗi phiên ACP bị thay thế và tóm tắt cuộc trò chuyện sau khi thay đổi cài đặt hoặc kỹ năng ngay sau một lần nén thủ công (#527).
+- Sửa lỗi nút Kết nối lại của Dreamina không đăng nhập lại khi phiên đăng nhập đã lưu hết hạn.
+- Sửa lỗi ô nhập, dock bên và bảng phiên bị xê dịch trong khi một khung chuyển sang phiên khác.
+- Sửa lỗi bản cập nhật tự động của runtime mô hình cục bộ có thể bị kẹt ở mức 99% thay vì chuyển sang runtime mới nếu hoàn tất đúng lúc một yêu cầu mô hình cục bộ đang kết thúc, khiến việc cập nhật thủ công, cài đặt và hoàn nguyên bị chặn.
+- Sửa lỗi các máy chủ MCP, terminal và các chương trình khác trên macOS đôi khi bị treo lúc khởi động khi có nhiều chương trình cùng khởi chạy đồng thời.
+- Sửa lỗi bộ nhớ không khởi động được trên Windows khi hệ thống đã dành riêng các cổng mà bộ nhớ thử dùng đầu tiên.
+
 ## v1.5.4 - 2026-12-07
 
 Bản phát hành này bổ sung tính năng Hoàn tác để đưa cuộc trò chuyện cùng các thay đổi tệp quay lại thời điểm của một tin nhắn, bổ sung nhà cung cấp StepFun, đồng thời sửa lỗi daemon bị sập khi xử lý văn bản tiếng Hàn và lỗi bản ghi hội thoại bị nhảy.

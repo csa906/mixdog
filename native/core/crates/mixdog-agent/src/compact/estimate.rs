@@ -19,6 +19,18 @@ use serde_json::json;
 
 use crate::message::AgentMessage;
 use mixdog_js::token_estimate::estimate_tokens;
+use mixdog_js::token_estimate::estimate_tokens_with_chars_per_token;
+
+/// Measured plain-text density (hundredths of chars/token) for `acp-antigravity` (Gemini 4 Neon):
+/// session measurements gave 2.86 chars/tok on handoffs (R²=0.97) and 3.28-3.33 chars/tok on tool
+/// results (R²=0.83), matching the harness's 3.0 chars/tok text counter.
+pub const ACP_ANTIGRAVITY_CHARS_PER_TOKEN_X100: u16 = 300;
+
+/// Plain-text chars/token density override for a provider whose tokenizer is denser than the
+/// default 4.0 floor; `None` leaves Mixdog's own loop providers on the default estimator.
+pub fn provider_chars_per_token(provider: &str) -> Option<f64> {
+    (provider == "acp-antigravity").then_some(f64::from(ACP_ANTIGRAVITY_CHARS_PER_TOKEN_X100) / 100.0)
+}
 
 /// Vision models downscale past this, so no image bills above it; also the
 /// flat allowance of an image whose size was never learned.
@@ -256,30 +268,30 @@ struct Projection {
 }
 
 impl MessageMeter<'_> {
-    fn replay_items(&self, m: &AgentMessage) -> Option<JsonValue> {
-        if m.role() != Role::Assistant {
+    fn replay_items(&self, m: &mixdog_core_api::domain::provider::Message) -> Option<JsonValue> {
+        if m.role != Role::Assistant {
             return None;
         }
-        m.message.replay_for(self.replay_owner).map(|r| &r.items).find(|items| non_empty_array(items).is_some()).cloned()
+        m.replay_for(self.replay_owner).map(|r| &r.items).find(|items| non_empty_array(items).is_some()).cloned()
     }
 
-    fn projection(&self, m: &AgentMessage) -> Projection {
-        let assistant = m.role() == Role::Assistant;
-        let assistant_blocks = m.message.assistant_blocks.as_ref().filter(|_| assistant);
-        self.projection_with(m, self.replay_items(m), m.message.thinking_blocks.as_ref(), assistant_blocks)
+    fn projection(&self, m: &mixdog_core_api::domain::provider::Message) -> Projection {
+        let assistant = m.role == Role::Assistant;
+        let assistant_blocks = m.assistant_blocks.as_ref().filter(|_| assistant);
+        self.projection_with(m, self.replay_items(m), m.thinking_blocks.as_ref(), assistant_blocks)
     }
 
     /// The projection with the replay items and native block lists given instead of the
     /// message's own (the reasoning split prices the message without its reasoning blocks).
     fn projection_with(
         &self,
-        m: &AgentMessage,
+        m: &mixdog_core_api::domain::provider::Message,
         replay_items: Option<JsonValue>,
         thinking_blocks: Option<&JsonValue>,
         assistant_blocks: Option<&JsonValue>,
     ) -> Projection {
         let mut media_tokens = 0;
-        let mut text = match &m.message.content {
+        let mut text = match &m.content {
             Content::Text(text) => text.to_string(),
             Content::Parts(parts) => parts
                 .iter()
@@ -298,9 +310,9 @@ impl MessageMeter<'_> {
                 .collect::<Vec<_>>()
                 .join("\n"),
         };
-        let assistant = m.role() == Role::Assistant;
-        if assistant && !m.message.tool_calls.is_empty() {
-            let calls: Vec<JsonValue> = m.message.tool_calls.iter().map(|c| json!({"id": c.id, "name": c.name, "arguments": c.arguments})).collect();
+        let assistant = m.role == Role::Assistant;
+        if assistant && !m.tool_calls.is_empty() {
+            let calls: Vec<JsonValue> = m.tool_calls.iter().map(|c| json!({"id": c.id, "name": c.name, "arguments": c.arguments})).collect();
             text.push('\n');
             text.push_str(&mixdog_js::json_stringify(&JsonValue::Array(calls)));
         }
@@ -323,8 +335,8 @@ impl MessageMeter<'_> {
                 }
             }
         }
-        if m.role() == Role::Tool
-            && let Some(id) = m.tool_call_id().filter(|id| !id.is_empty())
+        if m.role == Role::Tool
+            && let Some(id) = m.tool_call_id.as_deref().filter(|id| !id.is_empty())
         {
             text.push('\n');
             text.push_str(id);
@@ -332,22 +344,29 @@ impl MessageMeter<'_> {
         Projection { text, replay, media_tokens }
     }
 
-    fn text_tokens(projection: &Projection) -> u64 {
+    pub(crate) fn text_tokens_of(&self, text: &str) -> u64 {
+        match provider_chars_per_token(self.replay_owner.as_str()) {
+            Some(cpt) => estimate_tokens_with_chars_per_token(text, cpt),
+            None => estimate_tokens(text),
+        }
+    }
+
+    fn text_tokens(&self, projection: &Projection) -> u64 {
         match &projection.replay {
-            None => estimate_tokens(&projection.text),
+            None => self.text_tokens_of(&projection.text),
             Some(replay) => {
                 // The estimator's minimum-cost floors apply to the joined
                 // string, so each half is metered on its own and the larger
                 // wire projection wins.
                 let base_end = projection.text.len() - replay.len() - 1;
-                estimate_tokens(&projection.text[..base_end]).max(estimate_tokens(replay))
+                self.text_tokens_of(&projection.text[..base_end]).max(self.text_tokens_of(replay))
             }
         }
     }
 
     /// `messageEstimateText`: the text projection the meter prices (and transcript signatures hash).
     pub fn estimate_text(&self, m: &AgentMessage) -> String {
-        self.projection(m).text
+        self.projection(&m.message).text
     }
 
     /// messageReasoningBreakdown(m).tokens: what the message's reasoning blocks cost inside its
@@ -365,7 +384,7 @@ impl MessageMeter<'_> {
                 None => (Vec::new(), items.clone()),
             }
         };
-        let replay = self.replay_items(m);
+        let replay = self.replay_items(&m.message);
         let array_replay = m.message.replay_for(self.replay_owner).any(|r| r.items.is_array());
         let assistant_blocks = m.message.assistant_blocks.as_ref();
         let (mut blocks, mut sent) = (Vec::new(), Vec::new());
@@ -394,16 +413,26 @@ impl MessageMeter<'_> {
         if replay.is_none() {
             sent = blocks;
         }
-        let priced: u64 = sent.iter().map(|b| estimate_tokens(&native_blocks_text(b))).sum();
-        let whole = Self::text_tokens(&self.projection(m)) as i64;
-        let visible = Self::text_tokens(&self.projection_with(m, visible_replay, visible_thinking.as_ref(), visible_assistant.as_ref())) as i64;
+        let priced: u64 = sent.iter().map(|b| self.text_tokens_of(&native_blocks_text(b))).sum();
+        let whole = self.text_tokens(&self.projection(&m.message)) as i64;
+        let visible = self.text_tokens(&self.projection_with(&m.message, visible_replay, visible_thinking.as_ref(), visible_assistant.as_ref())) as i64;
         priced.min((whole - visible).max(0) as u64)
+    }
+
+    /// Prices one wire message without wrapping it in an [`AgentMessage`].
+    pub fn wire_message(&self, m: &mixdog_core_api::domain::provider::Message) -> u64 {
+        let projection = self.projection(m);
+        self.text_tokens(&projection) + projection.media_tokens + PER_MESSAGE_TOKENS
+    }
+
+    /// Prices wire messages without cloning them into [`AgentMessage`]s.
+    pub fn wire_messages(&self, messages: &[mixdog_core_api::domain::provider::Message]) -> u64 {
+        messages.iter().map(|m| self.wire_message(m)).sum()
     }
 
     /// The one per-message meter.
     pub fn message(&self, m: &AgentMessage) -> u64 {
-        let projection = self.projection(m);
-        Self::text_tokens(&projection) + projection.media_tokens + PER_MESSAGE_TOKENS
+        self.wire_message(&m.message)
     }
 
     pub fn messages(&self, messages: &[AgentMessage]) -> u64 {
@@ -415,7 +444,7 @@ impl MessageMeter<'_> {
     pub(super) fn compact_message(&self, message: &AgentMessage) -> u64 {
         let schemas =
             message.message.native_tool_search.as_ref().and_then(|payload| payload.get("openaiTools")).filter(|tools| non_empty_array(tools).is_some());
-        self.message(message) + schemas.map_or(0, |tools| estimate_tokens(&mixdog_js::json_stringify(tools)))
+        self.message(message) + schemas.map_or(0, |tools| self.text_tokens_of(&mixdog_js::json_stringify(tools)))
     }
 
     pub(super) fn compact_messages(&self, messages: &[AgentMessage]) -> u64 {

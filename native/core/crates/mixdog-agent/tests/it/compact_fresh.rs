@@ -239,7 +239,7 @@ async fn a_goal_prefix_on_the_latest_request_rebinds_the_thinking_after_it() {
     assert!(!body.to_string().contains("signature"), "{body}");
     let roles: Vec<&str> = body["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["user", "assistant", "user", "assistant", "user"], "{body}");
-    assert_eq!(body["messages"][3]["content"], ".", "{body}");
+    assert_eq!(body["messages"][3]["content"][0]["text"], ".", "{body}");
     assert_pairs(&body);
 }
 
@@ -264,7 +264,7 @@ async fn a_closed_turn_that_loses_its_replay_rebinds_the_thinking_after_it() {
     assert!(!body.to_string().contains("web_search_tool_result"), "the closed turn's replay was dropped: {body}");
     assert!(!body.to_string().contains("signature"), "{body}");
     let sent = body["messages"].as_array().unwrap();
-    assert_eq!(sent[sent.len() - 2]["content"], ".", "the round is ended: {body}");
+    assert_eq!(sent[sent.len() - 2]["content"][0]["text"], ".", "the round is ended: {body}");
     assert_pairs(&body);
 }
 
@@ -281,7 +281,7 @@ async fn an_omitted_signed_step_ends_the_open_round() {
     let body = wire_of(&compacted);
     assert!(!body.to_string().contains("signature"), "{body}");
     let sent = body["messages"].as_array().unwrap();
-    assert_eq!(sent[sent.len() - 2]["content"], ".", "the round is ended: {body}");
+    assert_eq!(sent[sent.len() - 2]["content"][0]["text"], ".", "the round is ended: {body}");
     assert_pairs(&body);
 }
 
@@ -349,7 +349,7 @@ async fn a_compacted_round_with_signed_thinking_is_a_request_anthropic_accepts()
     assert!(!body.to_string().contains("signature"), "{body}");
     let roles: Vec<&str> = body["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["user", "user", "assistant", "user", "assistant", "user", "assistant", "user"], "{body}");
-    assert_eq!(body["messages"][6]["content"], ".", "{body}");
+    assert_eq!(body["messages"][6]["content"][0]["text"], ".", "{body}");
     assert_pairs(&body);
 }
 
@@ -415,7 +415,7 @@ async fn rebind_ack_on_widened_budget_is_counted_before_fitting() {
     let body = wire_of(&compacted.messages);
     assert!(!body.to_string().contains("signature"), "{body}");
     let sent = body["messages"].as_array().unwrap();
-    assert_eq!(sent[sent.len() - 2]["content"], ".", "the open round is ended: {body}");
+    assert_eq!(sent[sent.len() - 2]["content"][0]["text"], ".", "the open round is ended: {body}");
     assert_pairs(&body);
 
     // At the exact pre-rebind token count (5 tokens short of the ack), the hard cap must fail the
@@ -940,5 +940,731 @@ async fn execution_tail_keeps_recent_reads_verbatim_skips_older_stubs_and_never_
         assert!(rendered.contains("RECENT_VERBATIM_READ_FINDING"), "accessible={accessible}: {rendered}");
         assert_eq!(rendered.contains("Outcome must be read from the original result if needed."), accessible, "accessible={accessible}: {rendered}");
         assert_eq!(rendered.contains("run it again only if its exact content is needed"), !accessible, "accessible={accessible}: {rendered}");
+    }
+}
+
+struct TestDir(std::path::PathBuf);
+
+#[allow(clippy::disallowed_methods, reason = "test-only: creates temporary fixture files on disk")]
+impl TestDir {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("mixdog-file-restore-{}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed), tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[allow(clippy::disallowed_methods, reason = "test-only: removes temporary fixture files on disk")]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "test-only: writes temporary fixture files on disk")]
+async fn fresh_compaction_restores_omitted_disk_files_with_ranges_skips_tail_and_deleted_and_bounds_consecutive_runs() {
+    use mixdog_agent::compact::file_restore::{DiskFileRestorer, MAX_INDEX_LINES};
+    use mixdog_agent::compact::fresh::{Handoff, fresh_context_compact_messages_with_file_restore};
+    use mixdog_agent::message::Source;
+    use serde_json::json;
+
+    let temp = TestDir::new("main");
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+
+    let alpha_lines: String = (1..=120).map(|i| format!("alpha_line_{i:03}_payload\n")).collect();
+    let beta_lines: String = (1..=40).map(|i| format!("beta_modified_line_{i:02}\n")).collect();
+    let gamma_lines: String = (1..=30).map(|i| format!("gamma_grep_hot_line_{i:02}\n")).collect();
+    let tail_lines: String = (1..=25).map(|i| format!("tail_already_visible_{i:02}\n")).collect();
+
+    std::fs::write(root.join("src/alpha.rs"), &alpha_lines).expect("write alpha");
+    std::fs::write(root.join("src/beta.rs"), &beta_lines).expect("write beta");
+    std::fs::write(root.join("src/gamma.rs"), &gamma_lines).expect("write gamma");
+    std::fs::write(root.join("src/tail.rs"), &tail_lines).expect("write tail");
+    // `src/deleted.rs` is intentionally absent on disk to verify deletion pruning.
+
+    let restorer = DiskFileRestorer::new(Some(root.to_path_buf()), mixdog_rt::testing::tokens().interactive_io);
+    let owner = replay_owner();
+    let meter = MessageMeter { media: &TextOnly, replay_owner: &owner };
+    let rows = Rows;
+    let archive = PreviewArchive { session: "file-restore".into() };
+    let ctx = FreshContext {
+        tail: TailContext { meter: &meter, rows: &rows, archive: &archive, redactor: &compact_support::NoRedaction, preview: false },
+        attachments: &NoAttachments,
+    };
+
+    let filler = "older_history_filler_text ".repeat(260);
+    let messages: Vec<_> = [
+        json!({ "role": "user", "content": "Fix the bug across alpha, beta, gamma" }),
+        // Older reads & edits that will be omitted from the kept tail.
+        json!({
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [
+                { "id": "r_alpha", "name": "read", "arguments": { "file_path": "src/alpha.rs", "offset": 50, "limit": 10 } },
+                { "id": "r_del", "name": "read", "arguments": { "file_path": "src/deleted.rs" } },
+                { "id": "e_beta", "name": "edit", "arguments": { "file_path": "src/beta.rs", "old_string": "a", "new_string": "b" } }
+            ]
+        }),
+        json!({ "role": "tool", "toolCallId": "r_alpha", "content": format!("[lines 50-59]\n{filler}") }),
+        json!({ "role": "tool", "toolCallId": "r_del", "content": format!("deleted content\n{filler}") }),
+        json!({ "role": "tool", "toolCallId": "e_beta", "content": "Updated src/beta.rs (1 replacement)" }),
+        // Two grep calls hitting `src/gamma.rs` so it qualifies via repeated search hits without direct read.
+        json!({
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [
+                { "id": "g1", "name": "grep", "arguments": { "pattern": "gamma_grep", "path": "src" } },
+                { "id": "g2", "name": "grep", "arguments": { "pattern": "hot_line", "path": "src" } }
+            ]
+        }),
+        json!({ "role": "tool", "toolCallId": "g1", "content": format!("# src/gamma.rs:1 [lines 1-3]\ngamma_grep_hot_line_01\n{filler}") }),
+        json!({ "role": "tool", "toolCallId": "g2", "content": format!("# src/gamma.rs:2 [lines 1-3]\ngamma_grep_hot_line_02\n{filler}") }),
+        // Latest group: stays verbatim in the execution tail (`src/tail.rs` must not be duplicated in restore).
+        json!({
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [{ "id": "r_tail", "name": "read", "arguments": { "file_path": "src/tail.rs" } }]
+        }),
+        json!({ "role": "tool", "toolCallId": "r_tail", "content": tail_lines }),
+    ]
+    .iter()
+    .map(node_message)
+    .collect();
+
+    let opts = FreshOptions {
+        force: true,
+        active_turn: true,
+        handoff_text: "## Goal\nFix bug.\n## Progress\nInspected files.".into(),
+        context_window: 30_000,
+        require_reduction: false,
+        ..Default::default()
+    };
+
+    let compacted =
+        fresh_context_compact_messages_with_file_restore(&ctx, &messages, 80_000, &opts, Some(&restorer)).await.expect("compacts with file restore");
+
+    let restore_msgs: Vec<_> = compacted.messages.iter().filter(|m| m.source == Some(Source::CompactFileRestore)).collect();
+    assert_eq!(restore_msgs.len(), 1, "exactly one CompactFileRestore row expected");
+    let restore_text = restore_msgs[0].text();
+
+    assert!(restore_text.contains("<compacted-exploration-index>"), "{restore_text}");
+    assert!(restore_text.contains("<restored-files>"), "{restore_text}");
+    // Modified beta and ranged alpha (L50-59) are restored fresh from disk; search-only gamma stays index-only.
+    assert!(restore_text.contains("### src/alpha.rs [lines 50-59 of 120]"), "must preserve read offset/limit: {restore_text}");
+    assert!(restore_text.contains("alpha_line_050_payload") && !restore_text.contains("alpha_line_001_payload"), "{restore_text}");
+    assert!(restore_text.contains("beta_modified_line_01"), "modified file must be restored: {restore_text}");
+    assert!(restore_text.contains("`src/gamma.rs`"), "grepped file must appear in exploration index: {restore_text}");
+    assert!(!restore_text.contains("### src/gamma.rs"), "search-only hit must stay index-only (no unverified disk dump): {restore_text}");
+    // Tail-visible file must NOT be duplicated into `<restored-files>`.
+    assert!(!restore_text.contains("### src/tail.rs"), "tail-visible read must not duplicate into restored-files: {restore_text}");
+    // Deleted file must be pruned from both restored-files and index.
+    assert!(!restore_text.contains("src/deleted.rs"), "deleted file must be pruned: {restore_text}");
+    // ACP handoff (`archive_accessible = false`) must still include the restored index and excerpts.
+    let acp_handoff = Handoff::from_messages(compacted.messages.clone()).render_body(false);
+    assert!(acp_handoff.contains("<compacted-exploration-index>") && acp_handoff.contains("alpha_line_050_payload"), "{acp_handoff}");
+
+    // 5 consecutive compactions must never multiply `CompactFileRestore` rows or grow index lines past `MAX_INDEX_LINES`.
+    let mut current = compacted.messages;
+    let first_tokens = meter.messages(&current);
+    for round in 0..5 {
+        current.push(node_message(&json!({
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [{ "id": format!("extra_{round}"), "name": "grep", "arguments": { "pattern": format!("pat_{round}"), "path": "src" } }]
+        })));
+        current.push(node_message(&json!({
+            "role": "tool",
+            "toolCallId": format!("extra_{round}"),
+            "content": format!("# src/alpha.rs:1 [lines 1-2]\nmatch {round}\n{filler}")
+        })));
+        current.push(node_message(&json!({
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [{ "id": format!("tail_ls_{round}"), "name": "list", "arguments": { "path": "src" } }]
+        })));
+        current.push(node_message(&json!({
+            "role": "tool",
+            "toolCallId": format!("tail_ls_{round}"),
+            "content": "alpha.rs\nbeta.rs"
+        })));
+        let next =
+            fresh_context_compact_messages_with_file_restore(&ctx, &current, 80_000, &opts, Some(&restorer)).await.expect("consecutive compact succeeds");
+        let count = next.messages.iter().filter(|m| m.source == Some(Source::CompactFileRestore)).count();
+        assert_eq!(count, 1, "round {round}: must keep at most one CompactFileRestore message");
+        let idx_msg = next.messages.iter().find(|m| m.source == Some(Source::CompactFileRestore)).unwrap().text();
+        let bullet_lines = idx_msg
+            .split("<compacted-exploration-index>")
+            .nth(1)
+            .and_then(|s| s.split("</compacted-exploration-index>").next())
+            .unwrap_or("")
+            .lines()
+            .filter(|l| l.starts_with("- "))
+            .count();
+        assert!(bullet_lines <= MAX_INDEX_LINES, "round {round}: index bullets {bullet_lines} > {MAX_INDEX_LINES}");
+        current = next.messages;
+    }
+    let final_tokens = meter.messages(&current);
+    assert!(final_tokens <= first_tokens + 600, "consecutive compactions must stay bounded: first={first_tokens}, final={final_tokens}");
+}
+
+#[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "test-only: writes temporary fixture files on disk")]
+async fn fresh_compaction_file_restore_respects_require_reduction_guard() {
+    use mixdog_agent::compact::file_restore::DiskFileRestorer;
+    use mixdog_agent::compact::fresh::fresh_context_compact_messages_with_file_restore;
+    use mixdog_agent::message::Source;
+    use serde_json::json;
+
+    let temp = TestDir::new("guard");
+    let big_file: String = (1..=350).map(|i| format!("big_disk_file_line_{i:03}_0123456789abcdef\n")).collect();
+    std::fs::write(temp.path().join("big.rs"), &big_file).expect("write big.rs");
+
+    let restorer = DiskFileRestorer::new(Some(temp.path().to_path_buf()), mixdog_rt::testing::tokens().interactive_io);
+    let owner = replay_owner();
+    let meter = MessageMeter { media: &TextOnly, replay_owner: &owner };
+    let rows = Rows;
+    let archive = PreviewArchive { session: "file-restore-guard".into() };
+    let ctx = FreshContext {
+        tail: TailContext { meter: &meter, rows: &rows, archive: &archive, redactor: &compact_support::NoRedaction, preview: false },
+        attachments: &NoAttachments,
+    };
+
+    // Case 1: older omitted read of `big.rs` (~2,200 tokens > `tool_budget` 1,500 at `context_window: 30_000`)
+    // + small latest group. `reclaimed_cap = (before - after_skills) / 2` fits the index + a shrunk excerpt
+    // but NOT the full 350-line file (~3,500 tokens). Verify unconditionally that restore IS emitted,
+    // shrunk under `reclaimed_cap`, and `after_tokens < before_tokens`.
+    let older_body = "older_read_body_chunk_0123456789 ".repeat(200);
+    let messages: Vec<_> = [
+        json!({ "role": "user", "content": "Check big.rs" }),
+        json!({ "role": "assistant", "content": "", "toolCalls": [{ "id": "r_old", "name": "read", "arguments": { "file_path": "big.rs" } }] }),
+        json!({ "role": "tool", "toolCallId": "r_old", "content": older_body }),
+        json!({ "role": "assistant", "content": "", "toolCalls": [{ "id": "r_last", "name": "list", "arguments": { "path": "." } }] }),
+        json!({ "role": "tool", "toolCallId": "r_last", "content": "big.rs" }),
+    ]
+    .iter()
+    .map(node_message)
+    .collect();
+
+    let before_tokens = meter.messages(&messages);
+    let opts = FreshOptions {
+        force: true,
+        active_turn: true,
+        handoff_text: "Short summary.".into(),
+        context_window: 30_000,
+        require_reduction: true,
+        ..Default::default()
+    };
+
+    let compacted =
+        fresh_context_compact_messages_with_file_restore(&ctx, &messages, 25_000, &opts, Some(&restorer)).await.expect("compacts with reduction guard");
+    let after_tokens = meter.messages(&compacted.messages);
+    assert!(
+        after_tokens < before_tokens,
+        "require_reduction must strictly reduce tokens even with a large file on disk: before={before_tokens}, after={after_tokens}"
+    );
+    let restore =
+        compacted.messages.iter().find(|m| m.source == Some(Source::CompactFileRestore)).expect("file restore row must be emitted within reclaimed_cap");
+    assert!(restore.text().contains("`big.rs`"), "index must mention big.rs: {}", restore.text());
+    assert!(!restore.text().contains("big_disk_file_line_350"), "full 350-line disk file must be shrunk/shed under reclaimed_cap: {}", restore.text());
+
+    // Case 2: even with `require_reduction: false` (forced ACP rollover), when the omitted read is
+    // replaced by a larger handoff narrative so `after_skills >= before_tokens` (`reclaimed_cap == 0`),
+    // it must NOT inflate with disk excerpts, while still preserving the compact exploration index.
+    let forced_rollover_opts = FreshOptions { handoff_text: "Very detailed summary narrative chunk_0123456789 ".repeat(220), require_reduction: false, ..opts };
+    let no_gain =
+        fresh_context_compact_messages_with_file_restore(&ctx, &messages, 25_000, &forced_rollover_opts, Some(&restorer)).await.expect("compacts cleanly");
+    let no_gain_restore = no_gain
+        .messages
+        .iter()
+        .find(|m| m.source == Some(Source::CompactFileRestore))
+        .expect("compact exploration index must survive forced rollover within available budget")
+        .text();
+    assert!(no_gain_restore.contains("`big.rs`"), "index must retain big.rs: {no_gain_restore}");
+    assert!(
+        !no_gain_restore.contains("<restored-files>") && !no_gain_restore.contains("big_disk_file_line_"),
+        "forced rollover with zero reclaimed tokens must NOT inflate with disk excerpts: {no_gain_restore}"
+    );
+
+    // Case 3: a forced rollover shortly after compaction 1 (only 1 tiny turn later, where
+    // `reclaimed_cap` is smaller than the index itself) must keep the previously persisted
+    // exploration index instead of dropping it.
+    let mut second_round = compacted.messages.clone();
+    second_round.push(node_message(&json!({ "role": "user", "content": "Next tiny step" })));
+    second_round.push(node_message(&json!({
+        "role": "assistant",
+        "content": "",
+        "toolCalls": [{ "id": "l_tiny", "name": "list", "arguments": { "path": "." } }]
+    })));
+    second_round.push(node_message(&json!({ "role": "tool", "toolCallId": "l_tiny", "content": "big.rs" })));
+    let short_rollover_opts = FreshOptions {
+        force: true,
+        active_turn: true,
+        handoff_text: "Short summary continued.".into(),
+        context_window: 30_000,
+        require_reduction: false,
+        ..Default::default()
+    };
+    let round2 = fresh_context_compact_messages_with_file_restore(&ctx, &second_round, 25_000, &short_rollover_opts, Some(&restorer))
+        .await
+        .expect("second forced rollover");
+    let round2_restore = round2
+        .messages
+        .iter()
+        .find(|m| m.source == Some(Source::CompactFileRestore))
+        .expect("persisted exploration index must survive forced short rollover")
+        .text();
+    assert!(round2_restore.contains("`big.rs`"), "persisted big.rs must remain in index: {round2_restore}");
+}
+
+#[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "test-only: writes temporary fixture files on disk")]
+async fn fresh_compaction_file_restore_unifies_abs_rel_paths_keeps_globs_coords_base_path_brackets_redaction_and_determinism() {
+    use mixdog_agent::compact::file_restore::DiskFileRestorer;
+    use mixdog_agent::compact::fresh::{Handoff, fresh_context_compact_messages_with_file_restore};
+    use mixdog_agent::message::Source;
+    use mixdog_agent::message_row::{message_of, row_of};
+    use serde_json::json;
+
+    let temp = TestDir::new("edges");
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+    std::fs::create_dir_all(root.join("nested")).expect("mkdir nested");
+    std::fs::create_dir_all(root.join("app/[id]")).expect("mkdir app/[id]");
+
+    let shared_body = "shared_file_content_line\n".repeat(15);
+    let coord_body: String = (1..=40).map(|i| format!("coord_line_{i:02}\n")).collect();
+    let offset_body: String = (1..=30).map(|i| format!("offset_zero_limit_line_{i:02}\n")).collect();
+    let patched_body = "nested_patched_file_body\napi_key = \"sk-ant-supersecretvalue123456789\"\n".repeat(3);
+    let bracket_body = "nextjs_dynamic_route_component\n".repeat(8);
+    let ranged_body: String = (1..=50).map(|i| format!("ranged_file_line_{i:02}\n")).collect();
+    std::fs::write(root.join("src/shared.rs"), &shared_body).expect("write shared");
+    std::fs::write(root.join("src/coord.rs"), &coord_body).expect("write coord");
+    std::fs::write(root.join("src/offset0.rs"), &offset_body).expect("write offset0");
+    std::fs::write(root.join("nested/patched.rs"), &patched_body).expect("write patched");
+    std::fs::write(root.join("app/[id]/page.tsx"), &bracket_body).expect("write bracket route");
+    std::fs::write(root.join("src/ranged.rs"), &ranged_body).expect("write ranged");
+
+    let restorer = DiskFileRestorer::new(Some(root.to_path_buf()), mixdog_rt::testing::tokens().interactive_io);
+    let owner = replay_owner();
+    let meter = MessageMeter { media: &TextOnly, replay_owner: &owner };
+    let rows = Rows;
+    let archive = PreviewArchive { session: "file-restore-edges".into() };
+    let ctx = FreshContext {
+        tail: TailContext { meter: &meter, rows: &rows, archive: &archive, redactor: &compact_support::NoRedaction, preview: false },
+        attachments: &NoAttachments,
+    };
+
+    let abs_shared = root.join("src").join("shared.rs").display().to_string();
+    let filler = "older_history_filler_word ".repeat(220);
+
+    let messages: Vec<_> = [
+        json!({ "role": "user", "content": "Inspect coordinates, globs, brackets, nested patches, secrets, and bare grep" }),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [
+                { "id": "r_shared_old", "name": "read", "arguments": { "file_path": "src/shared.rs" } },
+                { "id": "r_single_coord", "name": "read", "arguments": { "file_path": "src/coord.rs#L20" } },
+                { "id": "r_off0", "name": "read", "arguments": { "file_path": "src/offset0.rs", "offset": 15, "limit": 0 } },
+                { "id": "r_glob", "name": "read", "arguments": { "file_path": "src/*.rs" } },
+                { "id": "r_bracket", "name": "read", "arguments": { "file_path": "app/[id]/page.tsx" } },
+                { "id": "p_nested", "name": "apply_patch", "arguments": { "base_path": "nested", "patch": "*** Begin Patch\n*** Update File: patched.rs\n@@\n-a\n+b\n*** End Patch" } },
+                { "id": "g_bare", "name": "grep", "arguments": { "pattern": "coord_line", "path": "src", "context": 0 } }
+            ]
+        }),
+        json!({ "role": "tool", "toolCallId": "r_shared_old", "content": format!("shared\n{filler}") }),
+        json!({ "role": "tool", "toolCallId": "r_single_coord", "content": format!("[lines 20-20]\ncoord_line_20\n{filler}") }),
+        json!({ "role": "tool", "toolCallId": "r_off0", "content": format!("off0\n{filler}") }),
+        json!({ "role": "tool", "toolCallId": "r_glob", "content": format!("read 1\n\nsrc/coord.rs [ok]\n[lines 1-5]\n{filler}") }),
+        json!({ "role": "tool", "toolCallId": "r_bracket", "content": format!("[lines 1-8]\n{bracket_body}\n{filler}") }),
+        json!({ "role": "tool", "toolCallId": "p_nested", "content": "Applied patch to nested/patched.rs" }),
+        // Bare `context: 0` grep output (no `# path` headers).
+        json!({ "role": "tool", "toolCallId": "g_bare", "content": format!("src/coord.rs:20:coord_line_20\nsrc/coord.rs:21:coord_line_21\n{filler}") }),
+        // Latest group: verbatim read of `shared.rs` via ABSOLUTE path.
+        json!({
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [{ "id": "r_abs_shared", "name": "read", "arguments": { "file_path": abs_shared } }]
+        }),
+        json!({ "role": "tool", "toolCallId": "r_abs_shared", "content": shared_body }),
+    ]
+    .iter()
+    .map(node_message)
+    .collect();
+
+    let opts = FreshOptions {
+        force: true,
+        active_turn: true,
+        handoff_text: "Working on edge cases.".into(),
+        context_window: 100_000,
+        require_reduction: false,
+        ..Default::default()
+    };
+
+    let compacted = fresh_context_compact_messages_with_file_restore(&ctx, &messages, 80_000, &opts, Some(&restorer)).await.expect("compacts cleanly");
+    let restore_text = compacted.messages.iter().find(|m| m.source == Some(Source::CompactFileRestore)).expect("file restore emitted").text();
+
+    // 1. Absolute read in tail suppresses restoring relative `src/shared.rs`, and `src/shared.rs` is not duplicated.
+    assert!(!restore_text.contains("### src/shared.rs"), "tail absolute read must suppress relative disk restore: {restore_text}");
+    assert_eq!(restore_text.matches("`src/shared.rs`").count(), 1, "shared.rs must appear once in index: {restore_text}");
+    // 2. Literal Next.js `[id]` route is kept in index AND restored (never dropped as a glob).
+    assert!(restore_text.contains("`app/[id]/page.tsx`"), "literal [id] route must stay in index: {restore_text}");
+    assert!(restore_text.contains("nextjs_dynamic_route_component"), "literal [id] route must restore from disk: {restore_text}");
+    // 3. `apply_patch` with `base_path: "nested"` restores `nested/patched.rs` AND redacts embedded secrets!
+    assert!(restore_text.contains("`nested/patched.rs`") && restore_text.contains("nested_patched_file_body"), "{restore_text}");
+    assert!(!restore_text.contains("sk-ant-supersecretvalue123456789"), "secret in disk excerpt must be redacted: {restore_text}");
+    assert!(restore_text.contains("[redacted]"), "redaction marker must replace secret: {restore_text}");
+    // 4. `offset: 15, limit: 0` shows `L15+` in index and restores from line 15.
+    assert!(restore_text.contains("`src/offset0.rs` (L15+)"), "offset with limit 0 must format as L15+: {restore_text}");
+    // 5. Glob read `src/*.rs` stays in index as a query (never pruned as deleted).
+    assert!(restore_text.contains("[read] 'src/*.rs'"), "glob read must remain in index: {restore_text}");
+    // 6. Bare `context: 0` grep does NOT report `0 hits`.
+    assert!(restore_text.contains("[grep] 'coord_line' in src -> 2 hits"), "bare context:0 grep must count hits: {restore_text}");
+
+    // 7. Single-line coordinate `#L20` restores ONLY line 20 (`[lines 20-20 of 40]`), NOT lines 20..40,
+    // and range-aware tail suppression does NOT let a tail read of lines 1-5 suppress omitted lines 30-35!
+    let range_msgs: Vec<_> = [
+        json!({ "role": "user", "content": "Check single line and disjoint tail range" }),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [
+                { "id": "r_c20", "name": "read", "arguments": { "file_path": "src/coord.rs#L20" } },
+                { "id": "r_rng_old", "name": "read", "arguments": { "file_path": "src/ranged.rs", "offset": 30, "limit": 6 } }
+            ]
+        }),
+        json!({ "role": "tool", "toolCallId": "r_c20", "content": format!("coord_line_20\n{filler}") }),
+        json!({ "role": "tool", "toolCallId": "r_rng_old", "content": format!("ranged_file_line_30\n{filler}") }),
+        // Tail reads ONLY lines 1-5 of `src/ranged.rs`: must NOT suppress restoring omitted lines 30-35!
+        json!({
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [{ "id": "r_rng_tail", "name": "read", "arguments": { "file_path": "src/ranged.rs", "offset": 1, "limit": 5 } }]
+        }),
+        json!({ "role": "tool", "toolCallId": "r_rng_tail", "content": "[lines 1-5]\nranged_file_line_01\nranged_file_line_02" }),
+    ]
+    .iter()
+    .map(node_message)
+    .collect();
+    let range_out = fresh_context_compact_messages_with_file_restore(&ctx, &range_msgs, 80_000, &opts, Some(&restorer)).await.expect("range compact");
+    let range_text = range_out.messages.iter().find(|m| m.source == Some(Source::CompactFileRestore)).unwrap().text();
+    assert!(range_text.contains("### src/coord.rs [lines 20-20 of 40]"), "#L20 must restore exactly 1 line: {range_text}");
+    assert!(range_text.contains("coord_line_20") && !range_text.contains("coord_line_21"), "{range_text}");
+    assert!(range_text.contains("### src/ranged.rs [lines 30-35 of 50]"), "tail L1-5 must not suppress omitted L30-35: {range_text}");
+    assert!(range_text.contains("ranged_file_line_30") && !range_text.contains("ranged_file_line_01"), "{range_text}");
+
+    // 8. Stored-row round-trip: `message_of(stored_row) -> compact (supersedes earlier read) -> row_of -> message_of -> render_body(false)`
+    // must preserve `meta.compactStub` so archive pointers never leak into archive-inaccessible ACP handoffs!
+    let big_read_body = "stored_row_read_content_0123456789abcdef\n".repeat(25);
+    let stored_rows = [
+        json!({ "role": "user", "content": "Inspect shared twice" }),
+        json!({ "role": "assistant", "content": "", "toolCalls": [{ "id": "s1", "name": "read", "arguments": { "file_path": "src/shared.rs" } }] }),
+        json!({ "role": "tool", "toolCallId": "s1", "content": big_read_body }),
+        json!({ "role": "assistant", "content": "", "toolCalls": [{ "id": "s2", "name": "read", "arguments": { "file_path": "src/shared.rs" } }] }),
+        json!({ "role": "tool", "toolCallId": "s2", "content": big_read_body }),
+    ];
+    let stored_msgs: Vec<_> = stored_rows.iter().map(|r| message_of(r).expect("stored row")).collect();
+    let rt_compacted =
+        fresh_context_compact_messages_with_file_restore(&ctx, &stored_msgs, 80_000, &opts, Some(&restorer)).await.expect("stored round-trip compact");
+    let reloaded: Vec<_> = rt_compacted.messages.iter().map(row_of).map(|r| message_of(&r).expect("reload")).collect();
+    let acp_rendered = Handoff::from_messages(reloaded).render_body(false);
+    assert!(
+        !acp_rendered.contains("Original tool result:"),
+        "stored-row row_of round-trip must preserve compact_stub and strip archive pointers for ACP: {acp_rendered}"
+    );
+    assert!(
+        acp_rendered.contains("[File read of src/shared.rs superseded: a newer read of this file follows.]"),
+        "superseded stub text without archive pointer must survive round-trip: {acp_rendered}"
+    );
+
+    // 9. Determinism: batch read of 5 files in one tool call produces identical output across repeated runs.
+    for name in ["f1.rs", "f2.rs", "f3.rs", "f4.rs", "f5.rs"] {
+        std::fs::write(root.join("src").join(name), format!("body of {name}\n")).expect("write batch file");
+    }
+    let batch_opts = FreshOptions { context_window: 30_000, ..opts };
+    let batch_msgs: Vec<_> = [
+        json!({ "role": "user", "content": "Batch read" }),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [{ "id": "b1", "name": "read", "arguments": { "file_path": ["src/f1.rs", "src/f2.rs", "src/f3.rs", "src/f4.rs", "src/f5.rs"] } }]
+        }),
+        json!({ "role": "tool", "toolCallId": "b1", "content": format!("read 5\n{filler}\n{filler}") }),
+        json!({ "role": "assistant", "content": "", "toolCalls": [{ "id": "l1", "name": "list", "arguments": { "path": "src" } }] }),
+        json!({ "role": "tool", "toolCallId": "l1", "content": "f1.rs\nf2.rs\nf3.rs\nf4.rs\nf5.rs" }),
+    ]
+    .iter()
+    .map(node_message)
+    .collect();
+    let baseline = fresh_context_compact_messages_with_file_restore(&ctx, &batch_msgs, 25_000, &batch_opts, Some(&restorer))
+        .await
+        .expect("baseline")
+        .messages
+        .into_iter()
+        .find(|m| m.source == Some(Source::CompactFileRestore))
+        .expect("restore row")
+        .text();
+    for run in 0..8 {
+        let again = fresh_context_compact_messages_with_file_restore(&ctx, &batch_msgs, 25_000, &batch_opts, Some(&restorer))
+            .await
+            .expect("repeat")
+            .messages
+            .into_iter()
+            .find(|m| m.source == Some(Source::CompactFileRestore))
+            .expect("restore row")
+            .text();
+        assert_eq!(again, baseline, "run {run} diverged from deterministic baseline");
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "test-only: writes temporary fixture files on disk")]
+async fn fresh_compaction_file_restore_suppresses_truncated_tail_reread_and_parses_batch_headers() {
+    use mixdog_agent::compact::file_restore::DiskFileRestorer;
+    use mixdog_agent::compact::fresh::fresh_context_compact_messages_with_file_restore;
+    use mixdog_agent::message::Source;
+    use serde_json::json;
+
+    let temp = TestDir::new("tail-dup-batch");
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("app/[id]")).expect("mkdir app/[id]");
+    let big_body: String = (1..=200).map(|i| format!("large_file_line_{i:03}_payload\n")).collect();
+    let tail_body: String = (1..=40).map(|i| format!("tail_target_line_{i:02}\n")).collect();
+    let route_body = "dynamic_bracket_route_tsx\n".repeat(4);
+    std::fs::write(root.join("big.rs"), &big_body).expect("write big.rs");
+    std::fs::write(root.join("tail.rs"), &tail_body).expect("write tail.rs");
+    std::fs::write(root.join("app/[id]/page.tsx"), &route_body).expect("write route");
+    std::fs::write(root.join("app/a.ts"), "export const a = 1;\n").expect("write a.ts");
+    std::fs::write(root.join("app/b.ts"), "export const b = 2;\n").expect("write b.ts");
+
+    let restorer = DiskFileRestorer::new(Some(root.to_path_buf()), mixdog_rt::testing::tokens().interactive_io);
+    let owner = replay_owner();
+    let meter = MessageMeter { media: &TextOnly, replay_owner: &owner };
+    let rows = Rows;
+    let archive = PreviewArchive { session: "file-restore-tail-batch".into() };
+    let ctx = FreshContext {
+        tail: TailContext { meter: &meter, rows: &rows, archive: &archive, redactor: &compact_support::NoRedaction, preview: false },
+        attachments: &NoAttachments,
+    };
+    let opts = FreshOptions {
+        force: true,
+        active_turn: true,
+        handoff_text: "Investigating large file and batch reads.".into(),
+        context_window: 30_000,
+        require_reduction: false,
+        ..Default::default()
+    };
+    let filler = "older_context_filler_word ".repeat(300);
+
+    // 1. Re-read large file in kept tail (truncated with `[lines 1-120]`): must NOT duplicate line 1..N in `<restored-files>`.
+    let reread_msgs: Vec<_> = [
+        json!({ "role": "user", "content": "Inspect big.rs" }),
+        json!({ "role": "assistant", "content": "", "toolCalls": [{ "id": "r1", "name": "read", "arguments": { "file_path": "big.rs" } }] }),
+        json!({ "role": "tool", "toolCallId": "r1", "content": format!("[lines 1-120]\nlarge_file_line_001_payload\n[output capped at 40 KB; lines 121-200 of 200 omitted]\n{filler}") }),
+        json!({ "role": "assistant", "content": "", "toolCalls": [{ "id": "r2", "name": "read", "arguments": { "file_path": "big.rs" } }] }),
+        json!({ "role": "tool", "toolCallId": "r2", "content": "[lines 1-120]\nlarge_file_line_001_payload\n[output capped at 40 KB; lines 121-200 of 200 omitted]" }),
+    ]
+    .iter()
+    .map(node_message)
+    .collect();
+    let reread_out = fresh_context_compact_messages_with_file_restore(&ctx, &reread_msgs, 80_000, &opts, Some(&restorer)).await.expect("reread compact");
+    let reread_text = reread_out.messages.iter().find(|m| m.source == Some(Source::CompactFileRestore)).expect("restore row").text();
+    assert!(reread_text.contains("`big.rs`"), "big.rs stays in index: {reread_text}");
+    assert!(!reread_text.contains("### big.rs"), "truncated tail reread must not duplicate big.rs from line 1: {reread_text}");
+
+    // 2. Truncated tail read WITHOUT `[lines a-b]` header (`[preview truncated; ...]`): also must not duplicate line 1..N.
+    let preview_msgs: Vec<_> = [
+        json!({ "role": "user", "content": "Inspect big.rs preview" }),
+        json!({ "role": "assistant", "content": "", "toolCalls": [{ "id": "p1", "name": "read", "arguments": { "file_path": "big.rs" } }] }),
+        json!({ "role": "tool", "toolCallId": "p1", "content": format!("large_file_line_001_payload\n[preview truncated; full result saved]\n{filler}") }),
+        json!({ "role": "assistant", "content": "", "toolCalls": [{ "id": "p2", "name": "read", "arguments": { "file_path": "big.rs" } }] }),
+        json!({ "role": "tool", "toolCallId": "p2", "content": "large_file_line_001_payload\n[preview truncated; full result saved]" }),
+    ]
+    .iter()
+    .map(node_message)
+    .collect();
+    let preview_out = fresh_context_compact_messages_with_file_restore(&ctx, &preview_msgs, 80_000, &opts, Some(&restorer)).await.expect("preview compact");
+    let preview_text = preview_out.messages.iter().find(|m| m.source == Some(Source::CompactFileRestore)).expect("restore row").text();
+    assert!(!preview_text.contains("### big.rs"), "headerless truncated tail reread must not duplicate big.rs: {preview_text}");
+
+    // 3. Partial-failure batch with tagged (`[tail n=20]`) and truncated (`(truncated 200L/40KB)`) ok entries,
+    // plus a batch containing both a brace glob (`app/{a,b}.ts`) and a literal bracket route (`app/[id]/page.tsx`).
+    let batch_msgs: Vec<_> = [
+        json!({ "role": "user", "content": "Read batch with partial failure and brace glob" }),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [
+                { "id": "b_part", "name": "read", "arguments": { "file_path": ["big.rs", { "file_path": "tail.rs", "tail": 20 }, "missing.rs"] } },
+                { "id": "b_glob", "name": "read", "arguments": { "file_path": ["app/{a,b}.ts", "app/[id]/page.tsx"] } }
+            ]
+        }),
+        json!({
+            "role": "tool",
+            "toolCallId": "b_part",
+            "content": format!(
+                "read 3 (1 failed)\n\nbig.rs [ok] (truncated 200L/40KB)\n[lines 1-50]\nlarge_file_line_001_payload\n\ntail.rs [tail n=20] [ok]\n... [tail of tail.rs]\ntail_target_line_40\n\nmissing.rs [error]\nError: not found\n{filler}"
+            )
+        }),
+        json!({
+            "role": "tool",
+            "toolCallId": "b_glob",
+            "content": format!(
+                "read 2\n\napp/{{a,b}}.ts [ok]\nread 2\n\napp/a.ts [ok]\nexport const a = 1;\n\napp/b.ts [ok]\nexport const b = 2;\n\napp/[id]/page.tsx [ok]\n{route_body}\n{filler}"
+            )
+        }),
+        json!({ "role": "assistant", "content": "", "toolCalls": [{ "id": "l_end", "name": "list", "arguments": { "path": "." } }] }),
+        json!({ "role": "tool", "toolCallId": "l_end", "content": "big.rs\ntail.rs" }),
+    ]
+    .iter()
+    .map(node_message)
+    .collect();
+    let batch_out = fresh_context_compact_messages_with_file_restore(&ctx, &batch_msgs, 80_000, &opts, Some(&restorer)).await.expect("batch compact");
+    let batch_text = batch_out.messages.iter().find(|m| m.source == Some(Source::CompactFileRestore)).expect("restore row").text();
+    assert!(batch_text.contains("`big.rs`"), "truncated [ok] batch entry must survive partial failure: {batch_text}");
+    assert!(batch_text.contains("`tail.rs`"), "tagged [tail n=20] [ok] batch entry must survive partial failure: {batch_text}");
+    assert!(!batch_text.contains("`missing.rs`"), "failed batch entry must be excluded: {batch_text}");
+    assert!(batch_text.contains("[read] 'app/{a,b}.ts'"), "expanded brace glob in batch must survive as query: {batch_text}");
+    assert!(batch_text.contains("`app/[id]/page.tsx`"), "literal bracket route in batch must stay as file: {batch_text}");
+    assert!(batch_text.contains("dynamic_bracket_route_tsx"), "literal bracket route in batch must restore from disk: {batch_text}");
+}
+
+#[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "test-only: writes temporary fixture files on disk")]
+async fn fresh_compaction_index_only_with_cwd_unifies_paths_keeps_bracket_route_and_never_reads_disk() {
+    use async_trait::async_trait;
+    use mixdog_agent::compact::file_restore::{DiskReadOutcome, FileRestorer, IndexOnlyFileRestorer, LineWindow};
+    use mixdog_agent::compact::fresh::fresh_context_compact_messages_with_file_restore;
+    use mixdog_agent::message::Source;
+    use serde_json::json;
+
+    struct NoDiskSpy(std::path::PathBuf);
+
+    #[async_trait]
+    impl FileRestorer for NoDiskSpy {
+        fn cwd(&self) -> Option<&std::path::Path> {
+            Some(self.0.as_path())
+        }
+
+        fn reads_disk(&self) -> bool {
+            false
+        }
+
+        async fn literal_file_exists(&self, path: &str) -> bool {
+            panic!("index-only mode must not check disk for {path}");
+        }
+
+        async fn read_slice(&self, path: &str, _window: Option<LineWindow>, _max_chars: usize) -> DiskReadOutcome {
+            panic!("index-only mode must not read disk for {path}");
+        }
+    }
+
+    let temp = TestDir::new("index-only");
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+    std::fs::write(root.join("src/app.rs"), "DISK_SENTINEL_MUST_NOT_BE_READ\n").expect("write app.rs");
+    // Deliberately do NOT create `app/[id]/page.tsx` on disk: classification must rely on the
+    // transcript's batch headers rather than a disk check.
+
+    let index_only = IndexOnlyFileRestorer::new(root.to_path_buf());
+    let spy = NoDiskSpy(root.to_path_buf());
+    let owner = replay_owner();
+    let meter = MessageMeter { media: &TextOnly, replay_owner: &owner };
+    let rows = Rows;
+    let archive = PreviewArchive { session: "file-restore-index-only".into() };
+    let ctx = FreshContext {
+        tail: TailContext { meter: &meter, rows: &rows, archive: &archive, redactor: &compact_support::NoRedaction, preview: false },
+        attachments: &NoAttachments,
+    };
+    let opts = FreshOptions {
+        force: true,
+        active_turn: true,
+        handoff_text: "Index-only compaction with session cwd.".into(),
+        context_window: 80_000,
+        require_reduction: false,
+        ..Default::default()
+    };
+
+    let abs_app = root.join("src").join("app.rs").display().to_string();
+    let abs_app_slash = abs_app.replace('\\', "/");
+    let filler = "older_context_filler_word ".repeat(260);
+
+    let messages: Vec<_> = [
+        json!({ "role": "user", "content": "Inspect app.rs and dynamic routes" }),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [
+                { "id": "r_rel", "name": "read", "arguments": { "file_path": "src/app.rs" } },
+                { "id": "e_abs", "name": "edit", "arguments": { "file_path": abs_app, "old_string": "a", "new_string": "b" } },
+                { "id": "r_batch", "name": "read", "arguments": { "file_path": ["app/[id]/page.tsx", "app/{a,b}.ts"] } },
+                { "id": "r_single_bracket", "name": "read", "arguments": { "file_path": "app/[slug]/layout.tsx" } }
+            ]
+        }),
+        json!({ "role": "tool", "toolCallId": "r_rel", "content": format!("app body\n{filler}") }),
+        json!({ "role": "tool", "toolCallId": "e_abs", "content": "Updated src/app.rs (1 replacement)" }),
+        json!({
+            "role": "tool",
+            "toolCallId": "r_batch",
+            "content": format!(
+                "read 3\n\napp/[id]/page.tsx [ok]\n[lines 1-4]\nexport default function Page() {{}}\n\napp/a.ts [ok]\nexport const a = 1;\n\napp/b.ts [ok]\nexport const b = 2;\n{filler}"
+            )
+        }),
+        json!({ "role": "tool", "toolCallId": "r_single_bracket", "content": format!("[lines 1-2]\nexport default function Layout() {{}}\n{filler}") }),
+        // Keep a bracket-path batch read in the volatile tail as well to cover `tail_visible_read_windows`.
+        json!({
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [{ "id": "r_tail_batch", "name": "read", "arguments": { "file_path": ["app/[id]/page.tsx"] } }]
+        }),
+        json!({ "role": "tool", "toolCallId": "r_tail_batch", "content": "read 1\n\napp/[id]/page.tsx [ok]\nexport default function Page() {}" }),
+    ]
+    .iter()
+    .map(node_message)
+    .collect();
+
+    for restorer in [&index_only as &dyn FileRestorer, &spy as &dyn FileRestorer] {
+        let round1 = fresh_context_compact_messages_with_file_restore(&ctx, &messages, 60_000, &opts, Some(restorer)).await.expect("round1 index-only compact");
+        let restore_msg = round1.messages.iter().find(|m| m.source == Some(Source::CompactFileRestore)).expect("file index emitted");
+        let restore_text = restore_msg.text();
+
+        assert_eq!(restore_text.matches("`src/app.rs`").count(), 1, "relative and absolute spellings must unify into one entry: {restore_text}");
+        assert!(restore_text.contains("Modified files:\n- `src/app.rs`"), "unified entry must stay under Modified files: {restore_text}");
+        assert!(!restore_text.contains(&abs_app) && !restore_text.contains(&abs_app_slash), "absolute path must not duplicate relative entry: {restore_text}");
+        assert!(restore_text.contains("`app/[id]/page.tsx`"), "bracket path in batch read must stay a file entry: {restore_text}");
+        assert!(!restore_text.contains("[read] 'app/[id]/page.tsx'"), "bracket path in batch read must not become a glob query: {restore_text}");
+        assert!(restore_text.contains("`app/[slug]/layout.tsx`"), "single bracket path read must stay a file entry: {restore_text}");
+        assert!(restore_text.contains("[read] 'app/{a,b}.ts'"), "expanded brace glob in batch read must stay a query: {restore_text}");
+        assert!(!restore_text.contains("<restored-files>"), "index-only mode must not emit disk excerpts: {restore_text}");
+        assert!(!restore_text.contains("DISK_SENTINEL_MUST_NOT_BE_READ"), "index-only mode must not read disk: {restore_text}");
+
+        // Second compaction seeded from the first: touching the absolute path again must not duplicate `src/app.rs`.
+        let mut round2_msgs = vec![restore_msg.clone()];
+        round2_msgs.extend(
+            [
+                json!({ "role": "user", "content": "Edit app.rs again" }),
+                json!({ "role": "assistant", "content": "", "toolCalls": [{ "id": "e_abs2", "name": "edit", "arguments": { "file_path": abs_app, "old_string": "b", "new_string": "c" } }] }),
+                json!({ "role": "tool", "toolCallId": "e_abs2", "content": format!("Updated src/app.rs\n{filler}") }),
+                json!({ "role": "assistant", "content": "", "toolCalls": [{ "id": "l_tail", "name": "list", "arguments": { "path": "src" } }] }),
+                json!({ "role": "tool", "toolCallId": "l_tail", "content": "app.rs" }),
+            ]
+            .iter()
+            .map(node_message),
+        );
+        let round2 =
+            fresh_context_compact_messages_with_file_restore(&ctx, &round2_msgs, 60_000, &opts, Some(restorer)).await.expect("round2 index-only compact");
+        let round2_text = round2.messages.iter().find(|m| m.source == Some(Source::CompactFileRestore)).expect("round2 file index emitted").text();
+        assert_eq!(round2_text.matches("`src/app.rs`").count(), 1, "seeded compaction must keep unified entry without duplicates: {round2_text}");
+        assert!(!round2_text.contains(&abs_app) && !round2_text.contains(&abs_app_slash), "seeded compaction must not emit absolute path: {round2_text}");
+        assert!(!round2_text.contains("<restored-files>") && !round2_text.contains("DISK_SENTINEL_MUST_NOT_BE_READ"), "{round2_text}");
     }
 }

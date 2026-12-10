@@ -21,6 +21,10 @@ use crate::encode::Encoded;
 use crate::fold::LineageIndex;
 use crate::fsio::IoError;
 use crate::log::*;
+use crate::projection::FrameKind;
+use crate::projection::ProjectedFrame;
+use crate::projection::Projection;
+use crate::schema::checkpoint::FramePos;
 use crate::sqlite::*;
 use crate::title::PlaceholderLabels;
 
@@ -1322,6 +1326,12 @@ fn every_interactive_query_is_index_backed() {
     }
     check("page", crate::sqlite::PAGE_SQL, false);
     check("page after", crate::sqlite::PAGE_AFTER_SQL, false);
+    check("batch kept copies", crate::sqlite::BATCH_KEPT_SQL, false);
+    check("batch model switches", crate::sqlite::BATCH_MODEL_SWITCHES_SQL, false);
+    check("batch row amends", crate::sqlite::BATCH_ROW_AMENDS_SQL, false);
+    check("has compaction after", crate::sqlite::HAS_COMPACTION_AFTER_SQL, false);
+    check("batch kept entry", crate::archive_index::BATCH_KEPT_ENTRY_SQL, false);
+    check("batch dropped", crate::archive_index::BATCH_DROPPED_SQL, false);
     check("user candidates after", crate::sqlite::USER_CANDIDATES_AFTER_SQL, false);
     check("boundaries", crate::sqlite::BOUNDARIES_SQL, false);
     check("boundaries newest first", crate::sqlite::BOUNDARIES_NEWEST_SQL, false);
@@ -5112,4 +5122,160 @@ async fn an_append_and_a_retry_check_ownership_before_they_run_a_pending_rollbac
     assert!(matches!(retried, Err(AppendError::Fenced { .. })), "{retried:?}");
     assert!(matches!(w.state(), WriterState::Fenced(_)));
     assert_eq!(std::fs::metadata(&path).unwrap().len(), left, "a writer that lost the log cut its file");
+}
+
+/// Defect caught: batching `history_row` hydration (`verdicts_batch`, `BATCH_KEPT_SQL`, `BATCH_MODEL_SWITCHES_SQL`,
+/// `BATCH_ROW_AMENDS_SQL`) must preserve exact `DropMode::All` / `DropMode::Ids` verdicts, kept copies, model switches,
+/// amends, and newest-first / oldest-first page parity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batched_page_hydration_preserves_verdicts_kept_switches_and_amends() {
+    let env = Env::new();
+    let w = env.create("s1", None).await;
+    let assistant_calls = rec(json!({
+        "k": "item", "iid": "a1", "role": "assistant", "form": "message", "model": true, "visible": true, "refs": [],
+        "body": { "inline": { "role": "assistant", "content": "checking", "toolCalls": [
+            { "id": "c1", "name": "read", "arguments": {} },
+            { "id": "c2", "name": "read", "arguments": {} }
+        ] } }
+    }));
+    let (w, o) = env.commit(w, vec![user("u1", "first"), user("u2", "second"), assistant_calls, user("u3", "third")]).await;
+    let amend1 = rec(json!({"k":"amend","iid":"u2","refs":[],"body":{"inline":{"role":"user","content":"second v2"}}}));
+    let amend2 = rec(json!({"k":"amend","iid":"u2","refs":[],"body":{"inline":{"role":"user","content":"second v3"}}}));
+    let (w, _) = env.commit(w, vec![amend1, amend2, model_switch("a1", o[2], "m1", 10), model_switch("a1", o[2], "m2", 20)]).await;
+    let ids_comp = rec(json!({
+        "k": "compacted", "cid": "k_ids", "at": 30,
+        "dropped": { "messageIds": ["u1"], "callIds": ["c1"] },
+        "replacement": { "inline": [
+            { "iid": "u2", "body": { "role": "user", "content": "second v3" } },
+            { "iid": "a1", "body": { "role": "assistant", "content": "checking" } },
+            { "iid": "u3", "body": { "role": "user", "content": "third" } }
+        ] }
+    }));
+    let all_comp = rec(json!({
+        "k": "compacted", "cid": "k_all", "at": 40,
+        "dropped_count": 2,
+        "replacement": { "inline": [
+            { "iid": "a1", "body": { "role": "assistant", "content": "checking" } }
+        ] }
+    }));
+    let (_w, _) = env.commit(w, vec![ids_comp, all_comp, user("u4", "live")]).await;
+
+    let mut desc = Vec::new();
+    let mut cur = None;
+    loop {
+        let (page, next) = env.store.unit_page(lineage(&[("s1", None)]), None, cur, 3).await.unwrap();
+        desc.extend(page);
+        match next {
+            Some(c) => cur = Some(c),
+            None => break,
+        }
+    }
+
+    let mut asc = Vec::new();
+    let mut after = None;
+    loop {
+        let (page, next) = env.store.unit_page_after(lineage(&[("s1", None)]), None, after, 3).await.unwrap();
+        asc.extend(page);
+        match next {
+            Some(c) => after = Some(c),
+            None => break,
+        }
+    }
+
+    let mut desc_rev = desc.clone();
+    desc_rev.reverse();
+    assert_eq!(desc_rev, asc, "paginated unit_page reversed must exactly match unit_page_after");
+
+    let by_iid = |iid: &str| {
+        asc.iter()
+            .find_map(|u| match u {
+                UnitRow::Item(row) if row.iid == iid => Some(row),
+                _ => None,
+            })
+            .expect("row present")
+    };
+    let r_u1 = by_iid("u1");
+    assert!(r_u1.archived && r_u1.dropped_text && r_u1.kept.is_empty());
+    let r_u2 = by_iid("u2");
+    assert!(r_u2.archived && r_u2.dropped_text);
+    assert_eq!(r_u2.amends.len(), 2, "both live amends must be hydrated in order");
+    assert!(r_u2.amends[0].0.ordinal < r_u2.amends[1].0.ordinal);
+    assert_eq!(r_u2.kept.len(), 1, "u2 kept copy from k_ids must be hydrated");
+    let r_a1 = by_iid("a1");
+    assert!(!r_a1.archived, "a1 kept by k_all and only c1 dropped by k_ids");
+    assert_eq!(r_a1.dropped_calls, vec!["c1"]);
+    assert_eq!(r_a1.kept.len(), 2, "a1 kept copies from both k_ids and k_all in oldest-first order");
+    assert!(r_a1.kept[0].compaction.ordinal < r_a1.kept[1].compaction.ordinal);
+    assert_eq!(r_a1.model_switches.iter().map(|s| s.model_id.as_str()).collect::<Vec<_>>(), vec!["m1", "m2"]);
+    let r_u4 = by_iid("u4");
+    assert!(!r_u4.archived && r_u4.kept.is_empty() && r_u4.amends.is_empty() && r_u4.model_switches.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_the_last_handle_joins_the_index_writer_thread() {
+    struct OnExit(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for OnExit {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    struct ExitSink(Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>);
+    impl crate::sqlite::RowSink for ExitSink {
+        fn writing(&self, _: usize) {
+            if let Some(flag) = self.0.lock().unwrap().take() {
+                thread_local! {
+                    static GUARD: std::cell::RefCell<Option<OnExit>> = const { std::cell::RefCell::new(None) };
+                }
+                GUARD.with(|g| *g.borrow_mut() = Some(OnExit(flag)));
+            }
+        }
+        fn dropped(&self, _: usize) {}
+        fn written(&self, _: crate::sqlite::RowEdge) {}
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_index(tmp.path()).unwrap();
+    let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    store.observe_rows(Arc::new(ExitSink(Mutex::new(Some(exited.clone()))))).unwrap();
+    store.upsert(head("s1", "task", "Title"), DirtyMark::Set).await.unwrap();
+    assert!(!exited.load(std::sync::atomic::Ordering::SeqCst), "writer thread is still alive before last handle drops");
+    drop(store);
+    assert!(exited.load(std::sync::atomic::Ordering::SeqCst), "writer thread must have exited before drop returned");
+
+    // Reopen with an owed repair thread waiting at open, then drop without calling close().
+    let reopened = open_index(tmp.path()).unwrap();
+    let reopened_exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    reopened.observe_rows(Arc::new(ExitSink(Mutex::new(Some(reopened_exited.clone()))))).unwrap();
+    reopened.upsert(head("s2", "task", "Other"), DirtyMark::Clear).await.unwrap();
+    assert!(!reopened_exited.load(std::sync::atomic::Ordering::SeqCst));
+    drop(reopened);
+    assert!(reopened_exited.load(std::sync::atomic::Ordering::SeqCst), "writer thread must exit on drop even while a repair thread was spawned");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_the_last_handle_finishes_accepted_work_before_joining() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_index(tmp.path()).unwrap();
+    let projection = Projection {
+        session: "s-drain".to_owned(),
+        head: Arc::new(head("s-drain", "task", "Drained")),
+        frames: vec![ProjectedFrame {
+            pos: FramePos { ordinal: 0, file_no: 0, offset: 0 },
+            frame_len: 1,
+            kind: FrameKind::Session { base: None },
+            op: None,
+            receipt: None,
+            history_rev: 0,
+            rows: 0,
+            visible_rows: 0,
+        }],
+    };
+    let committed = store.queue_projection(projection).await.unwrap();
+    drop(store);
+    committed.await.expect("queued projection accepted before drop must commit, not return Stopped");
+
+    let reopened = open_index(tmp.path()).unwrap();
+    let summary = reopened.summary("s-drain").await.unwrap().expect("drained row persisted on disk");
+    assert!(summary.contains("Drained"), "{summary}");
+    reopened.close();
 }
