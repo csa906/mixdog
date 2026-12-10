@@ -663,6 +663,7 @@ async fn prepare_drive(
                 }
                 NextPhase::Outside(Box::new(Outside {
                     parts: parts.clone(),
+                    liveness: liveness.clone(),
                     agents,
                     thread: thread.clone(),
                     turn: turn.clone(),
@@ -738,6 +739,7 @@ async fn prepare_drive(
                     }
                     NextPhase::Outside(Box::new(Outside {
                         parts: parts.clone(),
+                        liveness: liveness.clone(),
                         agents,
                         thread: thread.clone(),
                         turn: turn.clone(),
@@ -895,6 +897,7 @@ async fn handle_outside_outcome(ctx: &DriveContext, outcome: super::outside::Out
                 }
                 PhaseOutcome::Next(NextPhase::Outside(Box::new(Outside {
                     parts: ctx.parts.clone(),
+                    liveness: ctx.liveness.clone(),
                     agents,
                     thread: ctx.thread.clone(),
                     turn: ctx.turn.clone(),
@@ -1179,7 +1182,7 @@ async fn drive_loop(ctx: &DriveContext, state: LoopState) -> PhaseOutcome {
             goal_reminder: goal_reminder.as_ref(),
             notice: &carried_notice,
             hidden_agent: config.hidden_agent,
-            config: Some(&config),
+            effort: outgoing_effort(&config),
             clock: &clock,
             blobs: &blobs,
             guards: &guards,
@@ -1531,6 +1534,7 @@ async fn drive_loop(ctx: &DriveContext, state: LoopState) -> PhaseOutcome {
                 let (stored_ids, prior) = left.ahead.into_iter().unzip();
                 return PhaseOutcome::Next(NextPhase::Outside(Box::new(Outside {
                     parts: parts.clone(),
+                    liveness: liveness.clone(),
                     agents,
                     thread: thread.clone(),
                     turn: turn.clone(),

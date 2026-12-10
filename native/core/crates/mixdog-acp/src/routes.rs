@@ -266,10 +266,17 @@ impl RouteFacts for AgentRouteFacts {
     }
 
     fn auto_effort_capable(&self, provider: &str, model: &str, meta: &Value, params: &Value) -> Option<bool> {
-        if self.agents.preset_of_route(provider).is_some() {
-            return Some(false);
+        match self.agents.preset_of_route(provider) {
+            Some(preset) => self.agents.auto_effort_capable(preset, model),
+            None => self.inner.auto_effort_capable(provider, model, meta, params),
         }
-        self.inner.auto_effort_capable(provider, model, meta, params)
+    }
+
+    fn agent_model_row(&self, provider: &str, model: &str) -> Option<Value> {
+        match self.agents.preset_of_route(provider) {
+            Some(preset) => Some(self.agents.model_row(preset, model)),
+            None => self.inner.agent_model_row(provider, model),
+        }
     }
 
     fn provider_effort(&self, provider: &str) -> Option<String> {

@@ -55,6 +55,35 @@ impl ProcessLadder {
     }
 }
 
+/// The turn judge's ladder sources: a route an agent serves has no provider row, so its row is the one the route
+/// facts hold of the agent's model.
+pub struct RouteLadder {
+    pub inner: Arc<dyn LadderSources>,
+    pub routes: Arc<dyn mixdog_core_ports::ports::route_facts::RouteFacts>,
+}
+
+#[async_trait]
+impl LadderSources for RouteLadder {
+    fn cached_row(&self, provider: &str, model: &str) -> Option<Map<String, Value>> {
+        match self.routes.agent_model_row(provider, model) {
+            Some(row) => row.as_object().cloned(),
+            None => self.inner.cached_row(provider, model),
+        }
+    }
+
+    async fn rejected(&self, provider: &str, model_id: &str) -> Option<RejectionEntry> {
+        self.inner.rejected(provider, model_id).await
+    }
+
+    fn custom_config(&self, provider: &str) -> Option<(Protocol, String)> {
+        self.inner.custom_config(provider)
+    }
+
+    fn anthropic_levels(&self, model: &str) -> Vec<String> {
+        self.inner.anthropic_levels(model)
+    }
+}
+
 #[async_trait]
 impl LadderSources for ProcessLadder {
     fn cached_row(&self, provider: &str, model: &str) -> Option<Map<String, Value>> {

@@ -423,6 +423,124 @@ async fn a_sub_agents_turn_on_an_outside_route_carries_its_route_while_the_agent
     assert_eq!((route["provider"].as_str(), route["model"].as_str(), route["effort"].as_str()), (Some("outside"), Some("gem"), Some("high")));
 }
 
+/// Auto effort whose judge answers every request `high`, over a route that takes `low`, `medium` and `high`.
+async fn judging_high(root: &std::path::Path) -> Arc<crate::run_host::auto_effort::TurnAutoEffort> {
+    use crate::run_host::auto_effort::{ConfigAutoEffort, EffortConfiguration, EffortDiagnostics, JudgeAnswer, TurnAutoEffort, TurnJudge, TurnJudgeInput};
+    struct AlwaysHigh;
+    #[async_trait]
+    impl EffortConfiguration for AlwaysHigh {
+        async fn configured(&self, _: &mixdog_store::schema::record::Header) -> bool {
+            true
+        }
+    }
+    #[async_trait]
+    impl crate::run_host::step_judge::LadderSources for AlwaysHigh {
+        fn cached_row(&self, _: &str, _: &str) -> Option<serde_json::Map<String, Value>> {
+            json!({ "reasoningLevels": ["low", "medium", "high"] }).as_object().cloned()
+        }
+        async fn rejected(&self, _: &str, _: &str) -> Option<mixdog_ai::effort::RejectionEntry> {
+            None
+        }
+        fn custom_config(&self, _: &str) -> Option<(mixdog_ai::providers::custom::Protocol, String)> {
+            None
+        }
+        fn anthropic_levels(&self, _: &str) -> Vec<String> {
+            Vec::new()
+        }
+    }
+    #[async_trait]
+    impl TurnJudge for AlwaysHigh {
+        async fn judge(&self, _: TurnJudgeInput) -> JudgeAnswer {
+            JudgeAnswer::Probs { probs: vec![0.0, 0.0, 1.0, 0.0], ms: 0 }
+        }
+    }
+    impl EffortDiagnostics for AlwaysHigh {
+        fn record(&self, _: serde_json::Map<String, Value>) {}
+        fn warn(&self, _: &str) {}
+    }
+    let tokens = mixdog_rt::testing::tokens();
+    let (cfg, _) = mixdog_core_config::config::Config::open(
+        root.join("config.json"),
+        Arc::new(mixdog_core_api::mock::MockStatePublisher::default()),
+        mixdog_core_config::config::ConfigLanes { read: tokens.interactive_io, write: tokens.durability_io },
+    )
+    .await
+    .unwrap();
+    Arc::new(TurnAutoEffort::new(
+        Arc::new(ConfigAutoEffort::new(cfg, Arc::new(|name| (name == "MIXDOG_AUTO_EFFORT").then(|| "on".to_owned())))),
+        Arc::new(AlwaysHigh),
+        Arc::new(AlwaysHigh),
+        Arc::new(AlwaysHigh),
+        Arc::new(AlwaysHigh),
+        Arc::new(String::new),
+    ))
+}
+
+/// A turn on an outside agent's route under Auto effort is handed to the agent at the judged effort: its input
+/// records that effort as judged, clients are told it as the turn's effort, and a sub-agent's panel route carries it;
+/// the route the session saved keeps its own. A route with Auto off is handed over at the effort it saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_auto_effort_turn_is_handed_to_the_outside_agent_at_the_judged_effort() {
+    let root = tempfile::tempdir().unwrap();
+    for (auto, owner, handed) in [(true, "user", "high"), (false, "user", "low"), (true, "agent", "high")] {
+        let liveness = mixdog_services::task_reports::runtime_state::RuntimeLiveness::new();
+        LIVENESS.with(|slot| *slot.borrow_mut() = Some(liveness.clone()));
+        let agent = Arc::new(Agent { liveness: Some(liveness), ..Agent::default() });
+        OUTSIDE.with(|slot| *slot.borrow_mut() = Some(agent.clone()));
+        let world = turn_world_at(
+            scripted(&[]),
+            Arc::new(NoMcp),
+            Vec::new(),
+            false,
+            None,
+            None,
+            Arc::new(MockFileService::default()),
+            false,
+            Arc::new(Fixed),
+            Arc::new(Config),
+            false,
+            Some(judging_high(root.path()).await),
+        )
+        .await;
+        let mut route = json!({ "provider": "outside", "model": "gem", "effort": "low", "effortAuto": auto });
+        if owner == "agent" {
+            route["owner"] = json!("agent");
+        }
+        let (id, handle) = started_thread(&world, route).await;
+
+        start_turn(&id, &handle, "hard problem").await;
+        until(&world, &handle, "the agent's turn", || !lock(&agent.turns).is_empty()).await;
+
+        let (header, input) = lock(&agent.turns)[0].clone();
+        assert_eq!(header["effort"], handed, "Auto {auto}, owner {owner}");
+        let told: Vec<Value> = world
+            .rig
+            .feeds
+            .frames(id.as_str())
+            .into_iter()
+            .filter(|(_, name, _)| name == "thread/route/updated")
+            .map(|(_, _, params)| params["value"]["turnEffort"].clone())
+            .filter(|effort| !effort.is_null())
+            .collect();
+        assert_eq!(told, if auto { vec![json!("high")] } else { Vec::new() }, "Auto {auto}, owner {owner}");
+        if owner == "agent" {
+            let route = lock(&agent.routes)[0].clone().expect("the turn's route is published");
+            assert_eq!(route["effort"], handed);
+        }
+        let recorded = input.pointer("/meta/effortConfiguration");
+        if auto {
+            let recorded = recorded.expect("the judged effort is recorded on the turn's input");
+            assert_eq!(
+                (&recorded["provider"], &recorded["model"], &recorded["effort"], &recorded["judged"]),
+                (&json!("outside"), &json!("gem"), &json!("high"), &json!(true))
+            );
+        } else {
+            assert_eq!(recorded, None);
+        }
+        assert_eq!(handle.live_header().header()["effort"], "low");
+    }
+}
+
 /// The result an outside agent's finished turn gave is what the session keeps as its result for its owner, as a turn of
 /// the loop keeps its own: an earlier turn's kept result is not read in its place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

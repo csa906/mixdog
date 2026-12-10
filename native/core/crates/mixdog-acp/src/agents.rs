@@ -1010,9 +1010,30 @@ impl Agents {
             row["reasoningLevels"] = listed.efforts.iter().map(|(effort, _)| Value::String(effort.clone())).collect();
             let items = mixdog_ai::effort::effort_items_for(&preset.provider, &row, None, None);
             row["effortOptions"] = items.into_iter().map(|item| json!({ "value": item.value, "label": item.label, "description": item.description })).collect();
-            row["notApplicable"] = NOT_APPLICABLE.iter().filter(|control| **control != "effort").map(|control| Value::String((*control).to_owned())).collect();
+            // The turn's effort picks the tier the agent runs, so a judged effort picks it as a chosen one does.
+            let auto = Self::takes_judged_effort(listed);
+            row["autoEffortCapable"] = Value::Bool(auto);
+            row["notApplicable"] = NOT_APPLICABLE
+                .iter()
+                .filter(|control| **control != "effort" && !(auto && **control == "autoEffort"))
+                .map(|control| Value::String((*control).to_owned()))
+                .collect();
         }
         row
+    }
+
+    /// The model is listed at a tier Auto effort moves along (`auto_effort_ladder`).
+    fn takes_judged_effort(listed: &crate::tiers::Listed) -> bool {
+        let tiers: Vec<&str> = listed.efforts.iter().map(|(tier, _)| tier.as_str()).collect();
+        !mixdog_ai::effort::auto_effort_ladder(&tiers).is_empty()
+    }
+
+    /// Whether a route on `model` of `preset`'s agent takes Auto effort. `None` until the agent's models are known:
+    /// a route saved with Auto keeps it while the agent is still being checked.
+    pub fn auto_effort_capable(&self, preset: &AgentPreset, model: &str) -> Option<bool> {
+        let found = lock(&self.slots).get(&preset.id).and_then(|slot| slot.readiness.clone());
+        let Some(Readiness::Ready { models, .. }) = found else { return None };
+        Some(crate::tiers::find(&models, &preset.quirks, model).is_some_and(|listed| Self::takes_judged_effort(&listed)))
     }
 
     fn plain_row(preset: &AgentPreset, model: &str, display: &str) -> Value {

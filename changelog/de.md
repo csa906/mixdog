@@ -4,6 +4,10 @@ Wichtige Änderungen, die neuesten zuerst. Die Deploy-Pipeline verweigert einen 
 
 ## Unreleased
 
+### Neue Funktionen
+
+- **Auto-Reasoning für Antigravity** — Auto zum Reasoning-Aufwand von Antigravity-Modellen hinzugefügt, die auf mehreren Stufen laufen, sodass jede Nachricht auf der für sie gewählten Stufe läuft.
+
 ## v1.5.5 - 2026-12-09
 
 Diese Version fügt die Goal-Überarbeitung im Chat hinzu, stabilisiert das Scrollen im Transkript und behebt Probleme mit wartenden Fragekarten und dem Entfernen gemeinsam genutzter Worktrees.

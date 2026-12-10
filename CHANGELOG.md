@@ -5,6 +5,10 @@ the Unreleased section is empty, and stamps it with the released version.
 
 ## Unreleased
 
+### New features
+
+- **Auto reasoning on Antigravity** — Added Auto to the reasoning effort of Antigravity models that run at several levels, so each message runs at the level picked for it.
+
 ## v1.5.5 - 2026-12-09
 
 This release adds Goal revision in chat, steadies transcript scrolling, and fixes waiting question cards and shared worktree removal.

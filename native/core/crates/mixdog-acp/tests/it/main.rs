@@ -2559,6 +2559,10 @@ async fn an_agent_tells_its_accounts_plan_and_is_signed_out_with_the_protocols_l
 async fn a_model_the_agent_lists_at_several_tiers_is_one_row_and_the_routes_effort_picks_what_is_run() {
     let models = r#"[{"modelId":"gem-low","name":"Gem (Low)"},{"modelId":"gem-high","name":"Gem (High)"},{"modelId":"solo","name":"Solo"}]"#;
     let world = World::new(&[("FAKE_AGENT_MODELS", models)]);
+    let facts = AgentRouteFacts { inner: Arc::new(AnyCatalog), agents: world.agents.clone() };
+    let provider = world.preset.provider.clone();
+    // Before the agent's models are known a route says nothing of Auto effort: one saved with it keeps it.
+    assert_eq!(facts.auto_effort_capable(&provider, "gem", &Value::Null, &Value::Null), None);
     let agent = world.checked().await;
     assert_eq!(agent["models"], json!([{ "id": "gem", "name": "Gem" }, { "id": "solo", "name": "Solo" }]));
     let rows = world.agents.picker_rows();
@@ -2572,6 +2576,15 @@ async fn a_model_the_agent_lists_at_several_tiers_is_one_row_and_the_routes_effo
     assert!(row("solo").get("effortOptions").is_none() && row("solo")["notApplicable"].as_array().unwrap().contains(&json!("effort")));
     // The row a route on the model resolves to is the picker's.
     assert_eq!(world.agents.model_row(&world.preset, "gem"), gem);
+    // A model listed at tiers Auto effort moves along takes a judged effort, which picks the tier as a chosen one
+    // does; a model listed once has no tier to pick.
+    assert_eq!(gem["autoEffortCapable"], true);
+    assert!(!gem["notApplicable"].as_array().unwrap().contains(&json!("autoEffort")));
+    assert!(row("solo").get("autoEffortCapable").is_none() && row("solo")["notApplicable"].as_array().unwrap().contains(&json!("autoEffort")));
+    assert_eq!(facts.auto_effort_capable(&provider, "gem", &Value::Null, &Value::Null), Some(true));
+    assert_eq!(facts.auto_effort_capable(&provider, "solo", &Value::Null, &Value::Null), Some(false));
+    assert_eq!(facts.agent_model_row(&provider, "gem"), Some(gem.clone()));
+    assert_eq!(facts.agent_model_row("openai", "gpt-5"), None);
 
     let run = |effort: Option<&'static str>| {
         let turns = Arc::new(Turns::default());

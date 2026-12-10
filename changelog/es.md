@@ -5,6 +5,10 @@ la sección Unreleased esté vacía, y la marca con la versión publicada.
 
 ## Unreleased
 
+### Nuevas funciones
+
+- **Razonamiento automático en Antigravity** — Se añadió Auto al esfuerzo de razonamiento de los modelos de Antigravity que funcionan en varios niveles, para que cada mensaje se ejecute en el nivel elegido para él.
+
 ## v1.5.5 - 2026-12-09
 
 Esta versión añade la revisión de Goal en el chat, estabiliza el desplazamiento en la transcripción y corrige las tarjetas de preguntas en espera y la eliminación de worktrees compartidos.

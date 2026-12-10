@@ -5,6 +5,10 @@ la section Unreleased est vide, et l'estampille avec la version publiée.
 
 ## Unreleased
 
+### Nouvelles fonctionnalités
+
+- **Raisonnement automatique sur Antigravity** — Ajout d'Auto à l'effort de raisonnement des modèles Antigravity qui fonctionnent à plusieurs niveaux, afin que chaque message s'exécute au niveau choisi pour lui.
+
 ## v1.5.5 - 2026-12-09
 
 Cette version ajoute la révision de Goal dans la discussion, stabilise le défilement de la transcription, et corrige les cartes de question en attente ainsi que la suppression des worktrees partagés.

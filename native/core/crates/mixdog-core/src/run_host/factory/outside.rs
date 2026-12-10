@@ -396,6 +396,9 @@ pub struct OutsideAssembled {
     pub tail: Option<Arc<dyn mixdog_agent::env::TailReminder>>,
     pub route: Option<Arc<mixdog_core_run::run_host::route_fallback::RouteHop>>,
     pub switch_bus: Option<Arc<RouteSwitchBus>>,
+    /// The effort Auto effort gives the turn on its route, and whether the judge answered it: the agent is asked for
+    /// its model at that effort in place of the header's. `None` where Auto effort does not apply.
+    pub judged: Option<(&'static str, bool)>,
 }
 
 /// Async hook invoked once a terminal-steer prompt has been written and its frozen rows durably committed.
@@ -959,6 +962,7 @@ impl History {
 /// What [`drive_outside`] takes over from the turn's start.
 pub(super) struct Outside {
     pub(super) parts: Arc<dyn RunParts>,
+    pub(super) liveness: Arc<mixdog_services::task_reports::runtime_state::RuntimeLiveness>,
     pub(super) agents: Arc<dyn OutsideAgents>,
     pub(super) thread: ThreadId,
     pub(super) turn: TurnId,
@@ -1142,6 +1146,8 @@ struct PreparedOutside {
     compaction_guard: CompactionGuard,
     initial_history: Option<History>,
     round_header: Header,
+    /// The effort Auto effort gave the turn, held through its rounds.
+    turn_effort: Option<String>,
     current_input: Value,
     pending_terminal: Option<PendingTerminalSteers>,
     stop_continuations: u32,
@@ -1254,6 +1260,7 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
 async fn prepare_outside(outside: Outside) -> Result<Box<PreparedOutside>, OutsideOutcome> {
     let Outside {
         parts,
+        liveness,
         agents,
         thread,
         turn,
@@ -1345,6 +1352,7 @@ async fn prepare_outside(outside: Outside) -> Result<Box<PreparedOutside>, Outsi
         tail,
         route,
         switch_bus,
+        judged,
     } = match assembled {
         Ok(assembled) => assembled,
         Err(error) => return Err(OutsideOutcome::Done(RunOutcome::Failed(error))),
@@ -1354,6 +1362,16 @@ async fn prepare_outside(outside: Outside) -> Result<Box<PreparedOutside>, Outsi
     tool_env.review = Some(review.api());
     review.start(&worktree);
     let prompts_turn = agents.prompts(&input_body);
+    // The agent takes its effort with each prompt, as a custom route takes its own with each request: the snapshot
+    // records it on the turn's input and projects nothing.
+    let turn_effort = judged.filter(|_| prompts_turn).map(|(effort, judged)| mixdog_agent::effort::EffortSnapshot {
+        provider: header.get("provider").and_then(Value::as_str).unwrap_or_default().to_owned(),
+        model: mixdog_agent::effort::model_key(header.get("model").and_then(Value::as_str).unwrap_or_default()),
+        mode: mixdog_agent::effort::EffortMode::Custom,
+        initial_effort: effort.to_owned(),
+        effort: effort.to_owned(),
+        judged,
+    });
     let (input_body, retried) = if !already_carried && taken_over.is_none() && prompts_turn {
         let carried = carry_turn(Carry {
             parts: &parts,
@@ -1369,7 +1387,7 @@ async fn prepare_outside(outside: Outside) -> Result<Box<PreparedOutside>, Outsi
             goal_reminder: goal_reminder.as_ref(),
             notice: &notice,
             hidden_agent,
-            config: None,
+            effort: turn_effort.as_ref(),
             clock: &clock,
             blobs: &blobs,
             guards: &guards,
@@ -1384,6 +1402,20 @@ async fn prepare_outside(outside: Outside) -> Result<Box<PreparedOutside>, Outsi
     } else {
         (input_body, false)
     };
+    // The effort the turn in flight runs at, as a run of the loop tells it at its start: none without a judged one.
+    let effort = turn_effort.as_ref().map(|snapshot| snapshot.effort.clone());
+    let told = prompts_turn && port.section(mixdog_core_ports::ports::threads::Section::TurnEffort(effort)).await.is_ok();
+    // A sub-agent's panel row reads the route its turn runs on: the judged effort, where the turn's start published
+    // the saved one.
+    if told
+        && let Some(snapshot) = &turn_effort
+        && header.get("owner").and_then(Value::as_str) == Some("agent")
+    {
+        let mut route: serde_json::Map<String, Value> =
+            ["provider", "model", "fast"].into_iter().filter_map(|key| Some((key.to_owned(), header.get(key)?.clone()))).collect();
+        route.insert("effort".into(), Value::String(snapshot.effort.clone()));
+        liveness.publish_request_route(thread.as_str(), route);
+    }
     let redactor = context.clone();
     let turn_id = turn;
     let observer: Arc<dyn RunObserver> = Arc::new(HandedObserver { progress: progress.clone(), clock: clock.clone() });
@@ -1637,6 +1669,7 @@ async fn prepare_outside(outside: Outside) -> Result<Box<PreparedOutside>, Outsi
         compaction_guard,
         initial_history,
         round_header: header,
+        turn_effort: turn_effort.map(|snapshot| snapshot.effort),
         current_input: initial_outgoing_input,
         pending_terminal: None,
         stop_continuations: 0,
@@ -1760,10 +1793,14 @@ async fn next_outside_turn(state: &mut PreparedOutside) -> Result<(OutsideTurn, 
         state.took_model_notice_this_round = true;
     }
     let pre_progress = state.progress.borrow().snapshot(state.clock.now_ms());
+    let mut header = state.round_header.clone();
+    if let Some(effort) = &state.turn_effort {
+        header.insert("effort".into(), Value::String(effort.clone()));
+    }
     let begun = OutsideTurn {
         thread: state.thread.clone(),
         turn: state.turn_id.clone(),
-        header: state.round_header.clone(),
+        header,
         input: prompt_input,
         port: state.port.clone(),
         cancel: state.cancel.clone(),

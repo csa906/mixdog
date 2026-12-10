@@ -4,6 +4,10 @@ Các thay đổi đáng chú ý, mới nhất ở trên cùng. Quy trình Deploy
 
 ## Unreleased
 
+### Tính năng mới
+
+- **Suy luận tự động trên Antigravity** — Thêm Auto vào mức suy luận của các mô hình Antigravity chạy ở nhiều mức, để mỗi tin nhắn chạy ở mức được chọn cho nó.
+
 ## v1.5.5 - 2026-12-09
 
 Bản phát hành này bổ sung tính năng chỉnh sửa Goal ngay trong cuộc trò chuyện, ổn định thao tác cuộn bản ghi hội thoại, đồng thời sửa lỗi thẻ câu hỏi đang chờ trả lời và lỗi không xóa được worktree dùng chung.

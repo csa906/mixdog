@@ -857,7 +857,7 @@ pub fn turn_path_parts(process: &ProcessServices, facts: Arc<dyn RouteFacts>, ea
             pricing: Arc::new(mixdog_ai::catalog::CatalogPricing(process.catalog.clone())),
             clock: owed.clock.clone(),
         })),
-        ready.ladder.clone(),
+        Arc::new(super::ladder_sources::RouteLadder { inner: ready.ladder.clone(), routes: facts.clone() }),
         Arc::new(super::auto_effort::RouteConfiguration::new(
             facts.clone(),
             ready.hop.source.clone(),

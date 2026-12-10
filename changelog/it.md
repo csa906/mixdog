@@ -4,6 +4,10 @@ Modifiche rilevanti, dalla più recente. La pipeline di deploy rifiuta di rilasc
 
 ## Unreleased
 
+### Nuove funzionalità
+
+- **Ragionamento automatico su Antigravity** — Aggiunto Auto allo sforzo di ragionamento dei modelli Antigravity che funzionano a più livelli, così ogni messaggio viene eseguito al livello scelto per esso.
+
 ## v1.5.5 - 2026-12-09
 
 Questa versione aggiunge la revisione di Goal in chat, rende più stabile lo scorrimento della trascrizione e risolve i problemi con le schede domanda in attesa e la rimozione dei worktree condivisi.

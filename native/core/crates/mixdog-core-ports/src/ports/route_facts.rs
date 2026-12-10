@@ -67,6 +67,11 @@ pub trait RouteFacts: Send + Sync {
     fn effort_meta(&self, _provider: &str, _model: &str) -> Option<Value> {
         None
     }
+    /// The model row of a route an agent serves, as the agent lists the model (the tiers it runs it at are its
+    /// `reasoningLevels`): where the turn judge reads the route's ladder. `None` for a provider's route.
+    fn agent_model_row(&self, _provider: &str, _model: &str) -> Option<Value> {
+        None
+    }
     /// Who sends on a route on `provider`: a one-shot request, or a run of the loop ([`RouteSender::adapter`]).
     /// `Some` readies the runtime's loaded providers first (`ProviderReadiness::provider_ready`): an empty map every
     /// provider they enable, a map the ones it enables; `None` looks up what is already registered. `Ok(None)`: no

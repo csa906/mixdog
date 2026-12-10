@@ -32,11 +32,21 @@ impl HistoryRow {
 /// Responses projects from stamped rows, not from the current request option
 /// alone. The current row must supersede an earlier turn even at saved effort.
 pub(super) fn stamp_outgoing_effort(row: &mut Value, config: &RunConfig) {
-    if let Some(seed) = config.effort.as_ref().and_then(|wiring| wiring.route.seed.as_ref())
-        && let Some(row) = row.as_object_mut()
+    if let Some(seed) = outgoing_effort(config) {
+        stamp_effort(row, seed);
+    }
+}
+
+/// The snapshot the loop's turn is stamped with: its route's seed.
+pub(super) fn outgoing_effort(config: &RunConfig) -> Option<&mixdog_agent::effort::EffortSnapshot> {
+    config.effort.as_ref().and_then(|wiring| wiring.route.seed.as_ref())
+}
+
+pub(super) fn stamp_effort(row: &mut Value, effort: &mixdog_agent::effort::EffortSnapshot) {
+    if let Some(row) = row.as_object_mut()
         && let Some(meta) = row.entry("meta").or_insert_with(|| json!({})).as_object_mut()
     {
-        meta.insert("effortConfiguration".into(), seed.to_value());
+        meta.insert("effortConfiguration".into(), effort.to_value());
     }
 }
 

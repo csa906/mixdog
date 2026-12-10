@@ -1866,9 +1866,17 @@ impl RunParts for HostRunParts {
             None => self.turn_guards(&input, header, hidden).await,
         };
         let (route, switch_bus) = self.route_hop_with_bus(thread, header, input.turn, Some(input.cancel)).unzip();
+        let judged_fut = async {
+            match &s.settings.first_auto_effort {
+                Some(auto) => auto.first_request_effort(thread.as_str(), header, input.prior, input.request, input.injected, input.cancel).await,
+                None => None,
+            }
+        };
+        let (tools, judged) = tokio::join!(self.run_tools(thread, header, &surface), judged_fut);
         Ok(super::factory::OutsideAssembled {
             header: header.clone(),
-            tools: self.run_tools(thread, header, &surface).await?,
+            tools: tools?,
+            judged,
             tool_env: self.tool_env(&input, header, &cwd)?,
             guards,
             gate: self.gate_builder(&directory, &input, &cwd, &Arc::default()),

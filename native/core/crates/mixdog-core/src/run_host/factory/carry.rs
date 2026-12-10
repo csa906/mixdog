@@ -22,8 +22,8 @@ pub(super) struct Carry<'a> {
     pub(super) goal_reminder: Option<&'a mixdog_core_session::session::goal_reminder::GoalReminder>,
     pub(super) notice: &'a mixdog_core_session::session::prompt_notice::CarriedNotice,
     pub(super) hidden_agent: bool,
-    /// The loop's run configuration, whose effort the outgoing message is stamped with; none for a turn the loop does not run.
-    pub(super) config: Option<&'a RunConfig>,
+    /// The effort the outgoing message is stamped with: the loop's route seed, or the judged effort of an agent's turn.
+    pub(super) effort: Option<&'a mixdog_agent::effort::EffortSnapshot>,
     pub(super) clock: &'a Arc<dyn Clock>,
     pub(super) blobs: &'a Arc<dyn mixdog_agent::compact::blob_reads::BlobReads>,
     pub(super) guards: &'a Arc<dyn TurnGuards>,
@@ -65,7 +65,7 @@ pub(super) async fn carry_turn(carry: Carry<'_>) -> Result<(Value, bool), RunOut
         goal_reminder,
         notice,
         hidden_agent,
-        config,
+        effort,
         clock,
         blobs,
         guards,
@@ -134,8 +134,8 @@ pub(super) async fn carry_turn(carry: Carry<'_>) -> Result<(Value, bool), RunOut
         };
         (carried, reminders.revisions)
     };
-    if let Some(config) = config {
-        stamp_outgoing_effort(&mut carried, config);
+    if let Some(effort) = effort {
+        stamp_effort(&mut carried, effort);
     }
     // Told means sent: the one point where the start reminder is on the outgoing message, built now or retained from the
     // failed attempt. A retained message stored without it (an older build) leaves the ten-call reminder to fire.

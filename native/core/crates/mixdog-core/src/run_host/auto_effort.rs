@@ -139,6 +139,11 @@ impl EffortConfiguration for RouteConfiguration {
             header.get("preset").and_then(|p| p.get("effort")).and_then(Value::as_str).map(mixdog_js::js_trim).filter(|e| !e.is_empty())
         };
         let parameters = header.get("modelParameters").filter(|p| !p.is_null()).cloned().unwrap_or_else(|| Value::Object(Map::new()));
+        // An agent runs its own turns, so no provider is wired: its route takes a judged effort where the agent
+        // lists the model at the judge's levels, the turn's effort picking the tier that is run.
+        if let Some(row) = self.routes.agent_model_row(provider, model) {
+            return self.routes.auto_effort_capable(provider, model, &row, &parameters) == Some(true);
+        }
         // `getProvider(session.provider)`: none, an agent's route included, reads as a provider without config or row.
         let facts = match self.routes.sender(None, provider).await.ok().flatten().and_then(RouteSender::adapter) {
             Some(adapter) => self.wiring.facts(provider, model, &adapter),
@@ -596,6 +601,75 @@ mod route_configuration_tests {
         let header = json!({ "provider": "acp-agent", "model": "m", "effort": "high" }).as_object().cloned().unwrap();
         assert!(!configuration.configured(&header).await);
         assert!(builder.0.lock().unwrap().is_empty(), "the registry was asked about {:?}", builder.0.lock().unwrap());
+    }
+
+    /// Route facts of an agent that lists `gem` at two of the judge's levels and every other model once.
+    struct TieredAgent;
+
+    #[async_trait]
+    impl RouteFacts for TieredAgent {
+        fn is_known(&self, _: &str, _: &Map<String, Value>) -> bool {
+            true
+        }
+        async fn ensure_ready(&self, _: &Map<String, Value>, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn model_meta(&self, _: &str, _: &str) -> Value {
+            Value::Null
+        }
+        fn window_meta(&self, _: &str, _: &str, _: &Value) -> Option<Value> {
+            None
+        }
+        fn catalog_knows(&self, _: &str, _: &str) -> bool {
+            true
+        }
+        fn fast_capable(&self, _: &str, _: &Value, _: Option<&str>, _: &Value) -> bool {
+            false
+        }
+        fn ultrafast_capable(&self, _: &str, _: &Value) -> bool {
+            false
+        }
+        fn auto_effort_capable(&self, _: &str, model: &str, _: &Value, _: &Value) -> Option<bool> {
+            Some(model == "gem")
+        }
+        fn agent_model_row(&self, provider: &str, model: &str) -> Option<Value> {
+            (provider == "acp-agent").then(|| if model == "gem" { json!({ "id": "gem", "reasoningLevels": ["low", "high"] }) } else { json!({ "id": model }) })
+        }
+    }
+
+    /// A provider's stored row, the same for every model.
+    struct StoredRow;
+
+    #[async_trait]
+    impl LadderSources for StoredRow {
+        fn cached_row(&self, _: &str, _: &str) -> Option<Map<String, Value>> {
+            json!({ "reasoningLevels": ["medium"] }).as_object().cloned()
+        }
+        async fn rejected(&self, _: &str, _: &str) -> Option<mixdog_ai::effort::RejectionEntry> {
+            None
+        }
+        fn custom_config(&self, _: &str) -> Option<(mixdog_ai::providers::custom::Protocol, String)> {
+            None
+        }
+        fn anthropic_levels(&self, _: &str) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    /// An agent's route takes a judged effort where the agent lists the model at the judge's levels, and the ladder
+    /// the judge moves along is those tiers; a model it lists once takes none, and a provider's route keeps its own row.
+    #[tokio::test]
+    async fn an_agents_route_takes_a_judged_effort_along_the_tiers_the_agent_lists() {
+        let routes: Arc<dyn RouteFacts> = Arc::new(TieredAgent);
+        let codex_declared: Arc<CodexDeclared> = Arc::new(|_: &str| None::<bool>);
+        let configuration = RouteConfiguration::new(routes.clone(), Arc::new(Unwired), Arc::default(), codex_declared);
+        let header = |model: &str| json!({ "provider": "acp-agent", "model": model, "effort": "high" }).as_object().cloned().unwrap();
+        assert!(configuration.configured(&header("gem")).await);
+        assert!(!configuration.configured(&header("solo")).await);
+
+        let ladder = crate::run_host::ladder_sources::RouteLadder { inner: Arc::new(StoredRow), routes };
+        assert_eq!(ladder_facts(&ladder, "acp-agent", "gem").await.options, ["low", "high"]);
+        assert_eq!(ladder_facts(&ladder, "openai", "m").await.options, ["medium"]);
     }
 }
 
