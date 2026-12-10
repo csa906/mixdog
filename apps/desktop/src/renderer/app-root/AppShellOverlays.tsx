@@ -24,6 +24,7 @@ import { OnboardingWizard, SettingsView } from '../app-shell-components';
 import { loadCommandSurfaceModule } from '../command-surface-loader';
 import { t } from '../i18n';
 import type { useAppShellPanels } from '../use-app-shell-panels';
+import { forgetUsageFocus } from '../usage-surface-mode';
 import type { useDesktopUpdater } from '../use-desktop-updater';
 import type { WorkbenchCommand } from '../WorkbenchOverlays';
 import { BRIDGE_UNAVAILABLE_ERROR } from './use-app-invocation';
@@ -213,6 +214,8 @@ export function AppShellOverlays({
               onCancel={
                 commandSurface && !onboardingOpen
                   ? () => {
+                      // The usage dialog never showed: what it was asked to open on must not reach the next one.
+                      forgetUsageFocus();
                       setCommandSurface(null);
                       setCommandSurfaceSessionId('');
                     }

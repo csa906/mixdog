@@ -62,6 +62,7 @@ import { groupProjectSessions } from './session-sidebar-sections';
 import { sessionProjectMove } from './session-project-move';
 import { defaultSessionLaneStore, useSessionLane } from './session-lane-store';
 import { useContextUsage } from './transcript-status';
+import { focusRequestSession } from './usage-surface-mode';
 import { BranchIslandSegment } from './WorktreeIslandSegment';
 import type { ComposerIslandFlash } from './ComposerIsland';
 
@@ -459,7 +460,14 @@ export function InfoSection({
           <ComposerRoutineReadout sessionId={sessionId} hidden={!open} />
         </div>
       ) : (
-        <RailUsageRow snapshot={snapshot} sessionId={sessionId} onOpen={() => onOpenCommandSurface('stats')} />
+        <RailUsageRow
+          snapshot={snapshot}
+          sessionId={sessionId}
+          onOpen={() => {
+            if (sessionId) focusRequestSession({ id: sessionId, name: t('Current session') });
+            onOpenCommandSurface('stats');
+          }}
+        />
       )}
     </RailSection>
   );

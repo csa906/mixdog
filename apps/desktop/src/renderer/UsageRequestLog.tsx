@@ -21,6 +21,7 @@ import {
   type Row,
   type StatsView,
 } from './usage-stats-model';
+import type { RequestSessionFocus } from './usage-surface-mode';
 import { UsagePeriodControls, usagePeriodOptions } from './UsagePeriodControls';
 import { emptyStateHost } from './empty-state-host';
 
@@ -79,12 +80,16 @@ function internalKindLabel(kind: string): string {
   return t('Background task');
 }
 
+const CLOCK: Intl.DateTimeFormatOptions = { hour: '2-digit', minute: '2-digit', second: '2-digit' };
+
+function requestClock(ts: number): string {
+  return new Date(ts).toLocaleTimeString(uiFormatLocale(), CLOCK);
+}
+
 function requestTime(ts: number, today: string): string {
-  const date = new Date(ts);
-  const clock: Intl.DateTimeFormatOptions = { hour: '2-digit', minute: '2-digit', second: '2-digit' };
   return localDayKey(ts) === today
-    ? date.toLocaleTimeString(uiFormatLocale(), clock)
-    : date.toLocaleString(uiFormatLocale(), { month: 'numeric', day: 'numeric', ...clock });
+    ? requestClock(ts)
+    : new Date(ts).toLocaleString(uiFormatLocale(), { month: 'numeric', day: 'numeric', ...CLOCK });
 }
 
 // A subscription request shows what it would have cost at list (API) prices:
@@ -104,14 +109,21 @@ function RequestTokens({ row }: { row: Row }) {
   const hit = read !== null && prompt !== null && prompt > 0 ? `${Math.round((read / prompt) * 100)}%` : '—';
   return (
     <>
-      <td className="request-log-num">{statsTokens(row.input)}</td>
-      <td className="request-log-num" title={`${t('Cache hit rate')}: ${hit}`}>
-        {statsTokens(row.cacheRead)}
-      </td>
-      <td className="request-log-num">{statsTokens(row.cacheWrite)}</td>
-      <td className="request-log-num">{statsTokens(row.output)}</td>
-      <td className="request-log-num">{statsTokens(row.tokens)}</td>
+      <Figure text={statsTokens(row.input)} />
+      <Figure text={statsTokens(row.cacheRead)} title={`${t('Cache hit rate')}: ${hit}`} />
+      <Figure text={statsTokens(row.cacheWrite)} />
+      <Figure text={statsTokens(row.output)} />
+      <Figure text={statsTokens(row.tokens)} className="request-log-num request-log-total" />
     </>
+  );
+}
+
+// A figure that says nothing (a zero, a dash for none reported) steps back, so the ones that do stand out.
+function Figure({ text, title, className = 'request-log-num' }: { text: string; title?: string; className?: string }) {
+  return (
+    <td className={className} title={title} data-quiet={text === '0' || text === '—' ? '' : undefined}>
+      {text}
+    </td>
   );
 }
 
@@ -182,22 +194,42 @@ function RequestRow({ row, today, providerNames }: { row: Row; today: string; pr
   // A background run on a session the user can open: named like the role.
   const background = row.backgroundKind ? internalKindLabel(String(row.backgroundKind)) : '';
   const suffix = [role, background].filter(Boolean).join(' · ');
-  const time = requestTime(statsNumber(row.ts), today);
+  const ts = statsNumber(row.ts);
+  const time = requestTime(ts, today);
+  // An earlier day's date goes under the clock, so the column is only as wide as a clock.
+  const earlier = localDayKey(ts) !== today;
   const accountId = typeof row.account === 'string' ? row.account.trim() : '';
   const accountLabel = typeof row.accountLabel === 'string' ? row.accountLabel.trim() : '';
-  const accountText = accountLabel || accountId;
+  const accountEmail = typeof row.accountEmail === 'string' ? row.accountEmail.trim() : '';
+  const accountText = accountEmail || accountLabel || accountId;
   const answeringProvider = accountText ? `${providerLabel} · ${accountText}` : providerLabel;
-  const answeringProviderTitle = accountTitle(accountLabel, accountId) || undefined;
+  const accountName =
+    accountEmail && accountLabel && accountEmail !== accountLabel ? `${accountEmail} · ${accountLabel}` : accountEmail || accountLabel;
+  const answeringProviderTitle = accountTitle(accountName, accountId) || undefined;
   return (
     <tr>
       <td className="request-log-time" title={time}>
-        {time}
+        {requestClock(ts)}
+        {earlier && (
+          <small>
+            <span className="sr-only"> </span>
+            {new Date(ts).toLocaleDateString(uiFormatLocale(), { month: 'numeric', day: 'numeric' })}
+          </small>
+        )}
       </td>
       <td className="request-log-session" title={sessionCellTitle(title, internal, suffix)}>
-        {/* Before the name, so the ellipsis never cuts it off. */}
-        {internal && <em className="request-log-internal">{t('Internal')}</em>}
-        {title}
-        {suffix && <span> · {suffix}</span>}
+        <b>
+          {/* Before the name, so the ellipsis never cuts it off. */}
+          {internal && <em className="request-log-internal">{t('Internal')}</em>}
+          {title}
+        </b>
+        {/* On its own line, so a long title never cuts it off; read in one line it still follows a separator. */}
+        {suffix && (
+          <small>
+            <span className="sr-only"> · </span>
+            {suffix}
+          </small>
+        )}
       </td>
       <td className="request-log-model" title={modelTitle}>
         {fallbackFor ? (
@@ -217,20 +249,18 @@ function RequestRow({ row, today, providerNames }: { row: Row; today: string; pr
           </>
         )}
       </td>
-      <td className="request-log-effort">{requestEffort(row)}</td>
+      <Figure text={requestEffort(row)} className="request-log-effort" />
       <RequestTokens row={row} />
-      <td
-        className="request-log-num"
+      <Figure
+        text={requestCost(row)}
         title={
           subscription
             ? `${t('Est. value')} — ${t('OAuth values use list prices. API costs may be estimates; neither is an invoice.')}`
             : undefined
         }
-      >
-        {requestCost(row)}
-      </td>
-      <td className="request-log-num">{requestDuration(statsNumber(row.durationMs))}</td>
-      <td className="request-log-num">{requestSpeed(row)}</td>
+      />
+      <Figure text={requestDuration(statsNumber(row.durationMs))} />
+      <Figure text={requestSpeed(row)} />
       <td className="request-log-status" data-status={status}>
         {statusLabel(status)}
       </td>
@@ -244,7 +274,17 @@ function listedSessionName(session: Row): string {
   return session.agent === true ? `${title} · ${agentRoleLabel(session.agentRole)}` : title;
 }
 
-export function UsageRequestLog({ api }: { api: QuotaApi }) {
+export function UsageRequestLog({
+  api,
+  session = null,
+  onSessionChosen,
+}: {
+  api: QuotaApi;
+  /** The session the dialog was opened for: the log starts on its requests alone. */
+  session?: RequestSessionFocus | null;
+  /** A session, or every session, was chosen from the filter. */
+  onSessionChosen?(): void;
+}) {
   const { values: references } = useSidebarReferences(window.mixdogDesktop, REFERENCE_KEYS, true);
   const providerNames = useMemo(() => customProviderDisplayNames(references.providerSetup), [references.providerSetup]);
   const [question, setQuestion] = useState<Question>({
@@ -254,6 +294,10 @@ export function UsageRequestLog({ api }: { api: QuotaApi }) {
     session: '',
     sessionName: '',
   });
+  // The session asked for, until the host's first answer. A host that predates
+  // the session filter rejects a question naming a session and lists none, so
+  // the session is asked for only once the host lists the period's.
+  const opening = useRef(session);
   const [answer, setAnswer] = useState<Row | null>(null);
   const [requests, setRequests] = useState<Row[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -290,6 +334,16 @@ export function UsageRequestLog({ api }: { api: QuotaApi }) {
     readUsageRequestPage(api, { ...ask(current), ...(after ? { cursor: after, asOf } : {}) })
       .then((page) => {
         if (sequence.current !== ticket) return;
+        const asked = opening.current;
+        if (asked && !after) {
+          opening.current = null;
+          if (Array.isArray(page.sessions)) {
+            // Superseded unshown: the session's own first page is read next, and the list stays busy until it lands.
+            sequence.current += 1;
+            setQuestion((shown) => ({ ...shown, session: asked.id, sessionName: asked.name }));
+            return;
+          }
+        }
         if (!after) setAnswer(page);
         setRequests((shown) => [...(after ? shown : []), ...rows(page.requests)]);
         const next = typeof page.nextCursor === 'string' ? page.nextCursor : null;
@@ -352,27 +406,31 @@ export function UsageRequestLog({ api }: { api: QuotaApi }) {
     });
     if (sessionOptions[1]) sessionOptions[1].separatorBefore = false;
   }
+  const chosenSession = sessionOptions.find((option) => option.value === question.session)?.label ?? '';
   const change = (next: Partial<Question>) => setQuestion((current) => ({ ...current, ...next }));
+  // A filter that narrows the list is marked: one the dialog was opened on was not chosen here.
+  const filterClass = (chosen: string) => `request-log-filter${chosen ? ' request-log-filter-chosen' : ''}`;
   const filters = (
     <div className="request-log-filters">
       {sessions && (
         <OpenSelect
-          className="request-log-filter request-log-filter-session"
+          className={`${filterClass(question.session)} request-log-filter-session`}
           ariaLabel={t('Session')}
-          displayValue={`${t('Session')}: ${question.session ? question.sessionName : t('All')}`}
+          displayValue={`${t('Session')}: ${question.session ? chosenSession : t('All')}`}
           value={question.session}
           menuMinWidth={280}
           options={[{ value: '', label: t('All') }, ...sessionOptions]}
-          onChange={(session) =>
+          onChange={(session) => {
+            if (session !== question.session) onSessionChosen?.();
             change({
               session,
               sessionName: sessionOptions.find((option) => option.value === session)?.label ?? '',
-            })
-          }
+            });
+          }}
         />
       )}
       <OpenSelect
-        className="request-log-filter"
+        className={filterClass(question.status)}
         ariaLabel={t('Status')}
         displayValue={`${t('Status')}: ${statusLabel(question.status)}`}
         value={question.status}
@@ -388,7 +446,7 @@ export function UsageRequestLog({ api }: { api: QuotaApi }) {
         onChange={(status) => change({ status })}
       />
       <OpenSelect
-        className="request-log-filter"
+        className={filterClass(question.model)}
         ariaLabel={t('Model')}
         displayValue={`${t('Model')}: ${question.model || t('All')}`}
         value={question.model}

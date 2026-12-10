@@ -116,7 +116,10 @@ export function CommandSurface({
 
   // The usage dialog's two questions are its tabs; the dialog keeps its name.
   const requestsSupported = usageRequestsSupported(api);
-  const [usageMode, setUsageMode] = useUsageSurfaceMode(surface === 'stats' && open, requestsSupported);
+  const [usageMode, setUsageMode, usageSession, forgetUsageSession] = useUsageSurfaceMode(
+    surface === 'stats' && open,
+    requestsSupported
+  );
   const { data, loading, refreshing, pending, error, sessionId, run, requestCapability } = useCommandSurfaceLifecycle({
     surface,
     open,
@@ -217,6 +220,8 @@ export function CommandSurface({
                     request={requestCapability}
                     api={api}
                     usageMode={usageMode}
+                    usageSession={usageSession}
+                    onUsageSessionChosen={forgetUsageSession}
                   />
                 )}
               </div>

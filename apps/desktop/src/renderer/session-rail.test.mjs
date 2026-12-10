@@ -16,6 +16,7 @@ import { sessionProjectMove } from './session-project-move.ts';
 import { islandAgentRows } from './agent-activity-model.ts';
 import { requestOpenModelPicker, OPEN_MODEL_PICKER_EVENT } from './model-picker-event.ts';
 import { t } from './i18n.ts';
+import { forgetUsageFocus, peekRequestSession } from './usage-surface-mode.ts';
 
 const FRAME = PANE_SIDE_DOCK_SHEET_FRAME_WIDTH;
 
@@ -1667,6 +1668,12 @@ test("Info's usage row opens usage; a bot's home thread or a room reads its rout
   assert.match(usage.textContent, /\$1\.25/, 'the cost the footer shows');
   await act(async () => usage.click());
   assert.deepEqual(opened, ['stats']);
+  assert.deepEqual(
+    peekRequestSession(),
+    { id: LEAD, name: 'Current session' },
+    "the usage it opens is asked for this session's requests"
+  );
+  forgetUsageFocus();
   assert.ok(document.querySelector('[data-category="info"] .session-rail-model'));
 
   const cache = () => document.querySelector('[data-category="info"] .session-rail-cache');

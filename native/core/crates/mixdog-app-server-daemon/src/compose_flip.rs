@@ -2052,7 +2052,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         keys: media_keys.clone(), // the registry's `ApiKeyStore`
         vault: process.vault.clone(),
         accounts: account_store.clone(),
-        providers: oauth_providers,
+        providers: oauth_providers.clone(),
         builder: default_builder.clone(),
         keychain: keychain_live.clone(),
         local: Arc::new(crate::compose_mcp::LocalStatusOf(local_provider.clone())),
@@ -6368,6 +6368,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
             directory.clone(),
             usage_sources.clone(),
             account_store.clone(),
+            oauth_providers,
             dashboards.clone(),
         ),
         Arc::new(acp_agents.clone()),

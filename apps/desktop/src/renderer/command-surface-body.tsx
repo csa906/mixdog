@@ -4,7 +4,7 @@ import type { SurfaceApi } from './command-surface-cache';
 import { commandSurfaceDisplaySnapshot } from './command-surface-state';
 import { ContextBody } from './ContextBody';
 import { UsageSurfaceBody } from './UsageSurface';
-import type { UsageSurfaceMode } from './usage-surface-mode';
+import type { RequestSessionFocus, UsageSurfaceMode } from './usage-surface-mode';
 import { InheritBody } from './command-surface-inherit';
 import { DoctorBody } from './command-surface-doctor';
 
@@ -24,6 +24,8 @@ export function SurfaceBody({
   request,
   api,
   usageMode = 'tokens',
+  usageSession,
+  onUsageSessionChosen,
 }: {
   surface: CommandSurfaceName;
   data: Record<string, unknown>;
@@ -40,6 +42,9 @@ export function SurfaceBody({
   api: SurfaceApi;
   /** Which question the usage dialog shows (its header tabs choose). */
   usageMode?: UsageSurfaceMode;
+  /** The session the usage dialog's request log was opened for. */
+  usageSession?: RequestSessionFocus | null;
+  onUsageSessionChosen?: () => void;
 }) {
   const busy = Boolean(pending);
   if (surface === 'context') {
@@ -55,7 +60,17 @@ export function SurfaceBody({
     );
   }
   if (surface === 'stats') {
-    return <UsageSurfaceBody data={data} request={request} api={api} loading={loading} mode={usageMode} />;
+    return (
+      <UsageSurfaceBody
+        data={data}
+        request={request}
+        api={api}
+        loading={loading}
+        mode={usageMode}
+        session={usageSession}
+        onSessionChosen={onUsageSessionChosen}
+      />
+    );
   }
   if (surface === 'inherit') {
     return (

@@ -941,17 +941,23 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
 .request-log-filter-session {
   max-width: 240px;
 }
+.request-log-filter-chosen .mx-select-trigger {
+  background: var(--mx-bg-layer-2);
+  box-shadow: inset 0 0 0 1px var(--mx-border-strong);
+}
 /* Session has no width: it takes whatever the fixed columns leave. */
 .request-log-table {
   min-width: 1352px;
 }
-/* Room for an earlier day's date beside a clock with seconds. */
+/* A clock with seconds at the text size in use, between the cell's paddings:
+   an earlier day's date sits under it. */
 .request-log-table .request-log-col-time {
-  width: 156px;
+  width: calc(24px + 92px * var(--mx-content-scale, 1));
 }
-/* Wide enough for a full model name ("Claude Sonnet 4.5") and its fallback line. */
+/* Wide enough for a full model name ("Claude Sonnet 4.5") and its fallback
+   line, and for a provider with its account's email under it. */
 .request-log-table .request-log-col-model {
-  width: 232px;
+  width: 272px;
 }
 /* A request's tokens by part (input, cache read, cache write, output), then
    their total. A label of two words wraps in its header, bottom-aligned with
@@ -994,13 +1000,25 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
   font-variant-numeric: tabular-nums;
 }
 .request-log-time,
-.request-log-session span,
+.request-log-session small,
 .request-log-model small,
 .request-log-status[data-status="completed"] {
   color: var(--mx-text-muted);
 }
 .request-log-time {
   font-variant-numeric: tabular-nums;
+}
+/* A figure that says nothing steps back to the secondary ink, still readable
+   (a measured zero is not a missing figure); the total of the four parts leads. */
+.request-log-table td[data-quiet] {
+  color: var(--mx-text-muted);
+}
+.request-log-table td.request-log-total {
+  font-weight: var(--mx-weight-semibold);
+}
+/* A row is thirteen cells wide: the one under the pointer is read across as one. */
+.request-log-table tbody tr:not(.request-log-more):hover td:not(.usage-empty) {
+  background: var(--mx-hover);
 }
 /* Marks a background run the user cannot open: a small muted tag ahead of the name. */
 .request-log-internal {
@@ -1012,12 +1030,16 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
   font-size: var(--mx-font-meta);
   font-style: normal;
 }
+.request-log-session b,
+.request-log-session small,
+.request-log-time small,
 .request-log-model b,
 .request-log-model small {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.request-log-session b,
 .request-log-model b {
   font-weight: var(--mx-weight-regular, 400);
 }
@@ -1032,6 +1054,8 @@ html[data-mixdog-mobile-tabs] .stats-trend-detail-heading button {
 .request-log-requested {
   color: var(--mx-text-muted);
 }
+.request-log-session small,
+.request-log-time small,
 .request-log-model small {
   font-size: var(--mx-font-meta);
   line-height: var(--mx-line-meta);

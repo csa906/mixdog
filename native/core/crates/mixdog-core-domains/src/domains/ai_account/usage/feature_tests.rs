@@ -222,6 +222,7 @@ async fn the_sessions_of_a_request_log_are_those_the_user_can_name_never_an_inte
         Arc::new(stored),
         Arc::new(Quotas),
         accounts,
+        Vec::new(),
         super::super::dashboards::Dashboards::new(Arc::new(NoSetup)),
     );
     let listed = service
@@ -249,12 +250,32 @@ async fn the_sessions_of_a_request_log_are_those_the_user_can_name_never_an_inte
     );
 }
 
-/// A request names its account by the label the account has in its provider's pool; an account that left the roster, or
-/// a provider without accounts, names none.
+/// An OpenAI sign-in whose stored credential of the `WORK` account names an email.
+struct SignedIn;
+
+const WORK: &str = "00000000-0000-4000-8000-000000000001";
+
+#[async_trait::async_trait]
+impl super::super::collaborators::OAuthProvider for SignedIn {
+    fn id(&self) -> &'static str {
+        "openai-oauth"
+    }
+    async fn describe(&self, account: &str) -> Value {
+        if account == WORK { json!({ "authenticated": true, "email": " work@example.com " }) } else { json!({}) }
+    }
+    async fn forget(&self, _: &str) -> Result<Value, String> {
+        Err("not forgotten".into())
+    }
+    fn login_flow(&self, _: &str) -> Option<std::sync::Arc<dyn mixdog_core_api::domain::login::LoginFlow>> {
+        None
+    }
+}
+
+/// A request names its account by the label the account has in its provider's pool and the email it signed in with; an
+/// account that left the roster, or a provider without accounts, names none.
 #[tokio::test]
 async fn a_request_is_labelled_with_its_accounts_name_in_the_providers_pool() {
     use std::sync::Arc;
-    const WORK: &str = "00000000-0000-4000-8000-000000000001";
     let dir = tempfile::tempdir().unwrap();
     let tokens = mixdog_rt::testing::tokens();
     let accounts = mixdog_ai::accounts::AccountStore::new(
@@ -267,6 +288,7 @@ async fn a_request_is_labelled_with_its_accounts_name_in_the_providers_pool() {
         Arc::new(Stored(Vec::new())),
         Arc::new(Quotas),
         accounts,
+        vec![Arc::new(SignedIn)],
         super::super::dashboards::Dashboards::new(Arc::new(NoSetup)),
     );
     let described = service
@@ -278,6 +300,8 @@ async fn a_request_is_labelled_with_its_accounts_name_in_the_providers_pool() {
         .await;
     let labels: Vec<&Value> = described.iter().map(|row| &row["accountLabel"]).collect();
     assert_eq!(labels, [&json!("Work"), &json!(""), &json!("")]);
+    let emails: Vec<&Value> = described.iter().map(|row| &row["accountEmail"]).collect();
+    assert_eq!(emails, [&json!("work@example.com"), &Value::Null, &Value::Null]);
     assert_eq!(described[0]["account"], WORK, "the stored id stays as it is");
 }
 

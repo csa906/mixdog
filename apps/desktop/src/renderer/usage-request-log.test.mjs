@@ -5,6 +5,7 @@ import { createRoot } from 'react-dom/client';
 import { installTestDom } from './test-support/test-dom.mjs';
 import { CommandSurface } from './CommandSurface.tsx';
 import { t } from './i18n.ts';
+import { focusRequestSession, forgetUsageFocus } from './usage-surface-mode.ts';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -324,6 +325,145 @@ test('the request log lists the sessions of the period and shows one of them alo
   assert.equal(triggers()[0], `${t('Session')}: ${t('All')}`);
 });
 
+test('usage opened from a session shows the request log of that session alone, once', async (context) => {
+  const { render } = harness(context);
+  window.localStorage.setItem('mixdog.desktop.usage-surface-mode.v1', 'tokens');
+  const now = Date.now();
+  const request = (id, sessionId, sessionTitle) => ({
+    id,
+    ts: now - 60_000,
+    provider: 'openai',
+    model: 'gpt-5.6',
+    sessionId,
+    sessionTitle,
+    input: 1,
+    output: 1,
+    tokens: 2,
+    status: 'completed',
+  });
+  const { api, asked } = pagedLog(
+    [request('mine', 'dev', 'Dev session'), request('theirs', 'other', 'Other session')],
+    [
+      { id: 'dev', title: 'Dev session', agent: false, agentRole: '', lastTs: now - 60_000 },
+      { id: 'other', title: 'Other session', agent: false, agentRole: '', lastTs: now - 60_000 },
+    ]
+  );
+  const sessionFilter = () => document.querySelector('.request-log-filter-session .mx-select-trigger').textContent;
+  const shownSessions = () => bodyRows().map((row) => row.children[1].textContent);
+
+  focusRequestSession({ id: 'dev', name: 'Current session' });
+  await render({ surface: 'stats', open: true, onClose() {}, api });
+  assert.equal(asked.at(-1).session, 'dev');
+  assert.equal(sessionFilter(), `${t('Session')}: Dev session`, 'named as the period lists it');
+  assert.deepEqual(shownSessions(), ['Dev session']);
+
+  // The session is the opening's: another tab and back still shows it alone.
+  await act(async () => tab('Token usage').click());
+  await act(async () => tab('Request log').click());
+  assert.equal(sessionFilter(), `${t('Session')}: Dev session`);
+  assert.deepEqual(shownSessions(), ['Dev session']);
+
+  // Picking the session already shown changes nothing.
+  await openFilter(0);
+  await act(async () => option('Dev session').click());
+  await act(async () => tab('Token usage').click());
+  await act(async () => tab('Request log').click());
+  assert.equal(sessionFilter(), `${t('Session')}: Dev session`);
+
+  // Until every session is chosen: that choice is kept the same way.
+  await openFilter(0);
+  await act(async () => option(t('All')).click());
+  await act(async () => tab('Token usage').click());
+  await act(async () => tab('Request log').click());
+  assert.equal(sessionFilter(), `${t('Session')}: ${t('All')}`);
+  assert.equal(bodyRows().length, 2);
+
+  // Closed and opened again from elsewhere: every session, on the tab the click chose.
+  await render({ surface: 'stats', open: false, onClose() {}, api });
+  focusRequestSession({ id: 'dev', name: 'Current session' });
+  await render({ surface: 'stats', open: true, onClose() {}, api });
+  assert.equal(sessionFilter(), `${t('Session')}: Dev session`);
+  await render({ surface: 'stats', open: false, onClose() {}, api });
+  await render({ surface: 'stats', open: true, onClose() {}, api });
+  assert.equal(sessionFilter(), `${t('Session')}: ${t('All')}`);
+  assert.equal(bodyRows().length, 2);
+
+  // A session with no request in the period keeps the name it was asked for by.
+  await render({ surface: 'stats', open: false, onClose() {}, api });
+  focusRequestSession({ id: 'idle', name: 'Current session' });
+  await render({ surface: 'stats', open: true, onClose() {}, api });
+  assert.equal(sessionFilter(), `${t('Session')}: Current session`);
+  assert.equal(bodyRows()[0].textContent, t('No requests recorded in this period.'));
+});
+
+test('a host that lists no sessions is never asked for the session usage was opened from', async (context) => {
+  const { render } = harness(context);
+  const { api, asked } = requestApi(context, 3);
+  focusRequestSession({ id: 'dev', name: 'Current session' });
+  await render({ surface: 'stats', open: true, onClose() {}, api });
+  assert.equal(bodyRows().length, 3, 'every request the host has');
+  assert.ok(
+    asked.every((question) => !('session' in question)),
+    'a host that predates the session filter rejects a question that names a session'
+  );
+});
+
+test('a usage opening that never showed leaves its session to no later opening', async (context) => {
+  const { render } = harness(context);
+  window.localStorage.setItem('mixdog.desktop.usage-surface-mode.v1', 'tokens');
+  const { api, asked } = requestApi(context, 3);
+  focusRequestSession({ id: 'dev', name: 'Current session' });
+  forgetUsageFocus();
+  await render({ surface: 'stats', open: true, onClose() {}, api });
+  assert.ok(asked.every((question) => !('session' in question)));
+});
+
+test('a row keeps its role and an earlier day its date beside what a narrow column cuts', async (context) => {
+  const { render } = harness(context);
+  window.localStorage.setItem('mixdog.desktop.usage-surface-mode.v1', 'requests');
+  const now = Date.now();
+  const request = (id, ts, fields) => ({
+    id,
+    ts,
+    provider: 'openai',
+    model: 'gpt-5.6',
+    sessionTitle: 'A session title long enough to be cut by its column',
+    input: 1000,
+    cacheRead: 0,
+    cacheWrite: 0,
+    output: 500,
+    tokens: 1500,
+    status: 'completed',
+    ...fields,
+  });
+  const { api } = pagedLog([
+    request('agent', now, { agent: true, agentRole: 'reviewer' }),
+    request('earlier', now - 3 * 24 * 3_600_000, {}),
+  ]);
+  await render({ surface: 'stats', open: true, onClose() {}, api });
+  const cells = (row) => [...bodyRows()[row].children];
+  const lines = (cell) => [...cell.children].map((line) => line.textContent.trim());
+
+  // The title's ellipsis cannot reach the role: each is a line of its own.
+  assert.deepEqual(lines(cells(0)[1]), ['A session title long enough to be cut by its column', '· Reviewer']);
+  assert.equal(cells(1)[1].children.length, 1, 'a request of the session itself has the title alone');
+
+  assert.equal(cells(0)[0].children.length, 0, "today's request shows the clock alone");
+  const [date] = lines(cells(1)[0]);
+  assert.match(date, /\d/, 'an earlier day adds its date');
+  assert.match(cells(1)[0].textContent, /\d{2}:\d{2}:\d{2}/, 'under the same clock');
+  assert.ok(cells(1)[0].title.includes(date), 'and the cell still names both on hover');
+
+  // A zero steps back; a figure that says something does not.
+  assert.deepEqual(
+    cells(0)
+      .slice(4, 9)
+      .map((cell) => cell.hasAttribute('data-quiet')),
+    [false, true, true, false, false]
+  );
+  assertRowsSpanTheHeader();
+});
+
 test('a host that lists no sessions offers no session filter', async (context) => {
   await openRequestLog(context);
   assert.deepEqual(
@@ -421,12 +561,14 @@ test('a request shows its reasoning effort and puts its account on the answering
     }),
     request('empty', { effort: '', account: '', accountLabel: '' }),
     request('legacy', {}),
+    request('emailed', { account: 'acct-work-42', accountLabel: 'Work', accountEmail: 'work@example.com' }),
+    request('email-only', { account: 'acct-raw-99', accountLabel: '', accountEmail: 'raw@example.com' }),
   ]);
   await render({ surface: 'stats', open: true, onClose() {}, api });
   const cells = (row) => [...bodyRows()[row].children];
   assert.deepEqual(
     bodyRows().map((_, index) => cells(index)[3].textContent),
-    ['XHigh', 'Medium', 'High', '—', '—']
+    ['XHigh', 'Medium', 'High', '—', '—', '—', '—']
   );
 
   const labeledProvider = cells(0)[2].querySelector('small');
@@ -449,6 +591,14 @@ test('a request shows its reasoning effort and puts its account on the answering
     assert.equal(plainProvider.textContent, 'OpenAI', 'no account keeps the provider line unchanged');
     assert.equal(plainProvider.title, '');
   }
+
+  const emailedProvider = cells(5)[2].querySelector('small');
+  assert.equal(emailedProvider.textContent, 'OpenAI · work@example.com', 'the email names the account ahead of its label');
+  assert.equal(emailedProvider.title, 'work@example.com · Work (acct-work-42)');
+
+  const emailOnlyProvider = cells(6)[2].querySelector('small');
+  assert.equal(emailOnlyProvider.textContent, 'OpenAI · raw@example.com');
+  assert.equal(emailOnlyProvider.title, 'raw@example.com (acct-raw-99)');
   assertRowsSpanTheHeader();
 });
 

@@ -33,6 +33,8 @@ use serde_json::Value;
 use serde_json::json;
 
 use self::dashboard::UsageSources;
+use super::admin::ProviderAdmin;
+use super::collaborators::OAuthProvider;
 use super::dashboards::Dashboards;
 use super::failure::ledger_failure;
 use super::js::truthy;
@@ -106,6 +108,7 @@ pub struct UsageService {
     sessions: Arc<dyn SessionMetadata>,
     sources: Arc<dyn UsageSources>,
     accounts: AccountStore,
+    providers: Vec<Arc<dyn OAuthProvider>>,
     dashboards: Arc<Dashboards>,
 }
 
@@ -115,9 +118,10 @@ impl UsageService {
         sessions: Arc<dyn SessionMetadata>,
         sources: Arc<dyn UsageSources>,
         accounts: AccountStore,
+        providers: Vec<Arc<dyn OAuthProvider>>,
         dashboards: Arc<Dashboards>,
     ) -> Arc<Self> {
-        Arc::new(Self { ledger, sessions, sources, accounts, dashboards })
+        Arc::new(Self { ledger, sessions, sources, accounts, providers, dashboards })
     }
 
     async fn get_usage_requests(&self, options: Value) -> Result<Value, CoreError> {
@@ -134,17 +138,19 @@ impl UsageService {
         Ok(page)
     }
 
-    /// `describeRequestSessions`: the title/role/kind each request is named by, and the label its account has in its
-    /// provider's account pool.
+    /// `describeRequestSessions`: the title/role/kind each request is named by, the label its account has in its
+    /// provider's account pool and the email the account signed in with.
     async fn describe(&self, requests: Vec<Value>) -> Vec<Value> {
         let mut labels: Vec<(String, Value)> = Vec::new();
         let mut cache: Vec<(String, Option<Value>)> = Vec::new();
         let mut rosters: BTreeMap<String, Vec<Account>> = BTreeMap::new();
+        let mut emails: BTreeMap<(String, String), String> = BTreeMap::new();
         let mut out = Vec::new();
         for mut request in requests {
             let s = |k: &str| request.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
             let (sid, owner, source) = (s("sessionId"), s("ownerSessionId"), s("sourceType"));
             let account_label = self.account_label(&mut rosters, &s("provider"), &s("account")).await;
+            let account_email = self.account_email(&mut emails, &s("provider"), &s("account")).await;
             let key = format!("{sid}\u{0}{owner}\u{0}{source}");
             if !labels.iter().any(|(k, _)| *k == key) {
                 let label = self.label(&mut cache, &sid, &owner, &source).await;
@@ -160,10 +166,30 @@ impl UsageService {
                 map.insert("internalKind".into(), label.get("internalKind").cloned().unwrap_or(json!("")));
                 map.insert("backgroundKind".into(), label.get("backgroundKind").cloned().unwrap_or(json!("")));
                 map.insert("accountLabel".into(), json!(account_label));
+                if !account_email.is_empty() {
+                    map.insert("accountEmail".into(), json!(account_email));
+                }
             }
             out.push(request);
         }
         out
+    }
+
+    /// The email `account`'s stored sign-in of `provider` names: empty when the provider has no sign-in or the
+    /// credential names none. Each account's credential is read once per page.
+    async fn account_email(&self, emails: &mut BTreeMap<(String, String), String>, provider: &str, account: &str) -> String {
+        // Client mode: the request's account lives on the desktop, so this server's credential is another account's.
+        if account.is_empty() || ProviderAdmin::model_proxy_client_mode() {
+            return String::new();
+        }
+        let Some(oauth) = self.providers.iter().find(|p| p.id() == provider) else { return String::new() };
+        let key = (provider.to_owned(), account.to_owned());
+        if !emails.contains_key(&key) {
+            let auth = oauth.describe(account).await;
+            let email = auth.get("email").and_then(Value::as_str).map(mixdog_js::js_trim).unwrap_or("");
+            emails.insert(key.clone(), mixdog_js::slice_utf16(email, 200));
+        }
+        emails[&key].clone()
     }
 
     /// The label `account` has in `provider`'s account pool roster, as `labelQuotaHistory` reads it: empty when it has

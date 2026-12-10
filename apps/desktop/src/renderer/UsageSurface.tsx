@@ -6,7 +6,7 @@ import { Tabs } from './ui/primitives';
 import { UsageRequestLog } from './UsageRequestLog';
 import { UsageStatsBody } from './UsageStatsSurface';
 import type { StatsRequest } from './usage-stats-model';
-import type { UsageSurfaceMode } from './usage-surface-mode';
+import type { RequestSessionFocus, UsageSurfaceMode } from './usage-surface-mode';
 
 export function UsageModeTabs({
   mode,
@@ -47,6 +47,8 @@ export function UsageSurfaceBody({
   api,
   loading = false,
   mode,
+  session,
+  onSessionChosen,
 }: {
   data: Record<string, unknown>;
   request: StatsRequest;
@@ -54,8 +56,11 @@ export function UsageSurfaceBody({
   api: QuotaApi;
   loading?: boolean;
   mode: UsageSurfaceMode;
+  /** The session the dialog was opened for (useUsageSurfaceMode). */
+  session?: RequestSessionFocus | null;
+  onSessionChosen?(): void;
 }) {
-  if (mode === 'requests') return <UsageRequestLog api={api} />;
+  if (mode === 'requests') return <UsageRequestLog api={api} session={session} onSessionChosen={onSessionChosen} />;
   return mode === 'quota' ? (
     <QuotaUsageBody api={api} />
   ) : (
