@@ -2152,6 +2152,27 @@ impl mixdog_app_wire::common::HasOpId for ConfigSetKeylessSearchParams {
     }
 }
 
+/// Params of `config/setKeylessSearchKey`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(feature = "codegen", ts(optional_fields))]
+pub struct ConfigSetKeylessSearchKeyParams {
+    pub op_id: OpId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    /// The engine the key is for: `parallel`, `keenable`, `exa`, `firecrawl` or `tavily`.
+    pub engine: String,
+    /// The engine's API key, saved in the secret store; empty forgets it.
+    pub api_key: String,
+}
+
+impl mixdog_app_wire::common::HasOpId for ConfigSetKeylessSearchKeyParams {
+    fn op_id(&self) -> &OpId {
+        &self.op_id
+    }
+}
+
 /// Params of `config/setAutoEffortBase`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]

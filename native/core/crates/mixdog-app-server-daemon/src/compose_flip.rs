@@ -3847,6 +3847,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     let keyless_search: Arc<dyn mixdog_tools::web::NativeWebSearch> = mixdog_tools::web::KeylessWebSearch::new(
         hosted_search,
         Arc::new(move || keyless_config.agent().get("keylessSearch").cloned()),
+        keychain_store.clone(),
         &build_version,
         web_lanes,
     )

@@ -37,6 +37,8 @@ use crate::config::Config;
 use crate::config::ConfigError;
 use mixdog_ai::effort::EFFORT_JUDGE_SETTING;
 use mixdog_ai::effort::LOCAL_EFFORT_JUDGE;
+use mixdog_ai::service::keyless_search::KEYLESS_KEY_ENGINE_IDS;
+use mixdog_ai::service::keyless_search::keyless_search_answer;
 use mixdog_ai::service::keyless_search::normalize_keyless_search_config;
 use mixdog_core_base::state::change_of;
 
@@ -59,6 +61,8 @@ const INSTALLABLE_BUILTINS: [&str; 7] = ["git", "memory", "office", "tidy", "loc
 const ACP_AGENTS_OFF: &str = "Antigravity ACP is off. Turn it on in Settings > Providers to install it.";
 /// The longest remote effort judge API key `setEffortJudge` saves.
 const EFFORT_JUDGE_KEY_MAX: usize = 4096;
+/// The longest keyless search engine API key `setKeylessSearchKey` saves.
+const KEYLESS_SEARCH_KEY_MAX: usize = 4096;
 
 /// What the config cannot tell and the side effects the setters trigger. The owners of the
 /// local provider, the effort judge, the embedder and the session surface implement it; reads
@@ -88,6 +92,14 @@ pub trait ToolModulesHost: Send + Sync + 'static {
     }
     /// Points the effort judge at the remote `model` (with the saved key) or, for `None`, at the local model.
     async fn apply_effort_judge(&self, _model: Option<String>) {}
+    /// Saves a keyless search engine's API key in the secret store; `""` forgets it. A host without a store keeps nothing.
+    async fn save_keyless_search_key(&self, _engine: &str, _key: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// The keyless search engines with a saved API key.
+    async fn keyless_search_keys_saved(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
     fn invalidate_context_status_cache(&self);
     fn invalidate_pre_session_tool_surface(&self);
 
@@ -222,6 +234,7 @@ impl ToolModules {
     pub async fn settings(&self) -> Value {
         let external = self.host.external().await;
         let mut settings = value::tool_module_settings(&self.config.agent(), &external, &*self.env);
+        settings["keylessSearch"] = keyless_search_answer(&settings["keylessSearch"], &self.host.keyless_search_keys_saved().await);
         if let Some(agents) = self.host.acp_agents().await {
             settings["acpAgents"] = agents;
         }
@@ -256,19 +269,31 @@ impl ToolModules {
         Ok(self.refresh().await)
     }
 
-    /// `setKeylessSearch(next)`: stores `next` normalized under `keylessSearch` and answers the stored value.
+    /// `setKeylessSearch(next)`: stores `next` normalized under `keylessSearch` and answers the setting as
+    /// `getToolModuleSettings` does, with each engine's `keySaved`.
     pub async fn set_keyless_search(&self, next: &Value) -> Result<Value, ToolModulesError> {
         if !next.is_object() {
             return Err(ToolModulesError::InvalidArgument("Keyless search settings must be an object.".to_owned()));
         }
         let normalized = normalize_keyless_search_config(Some(next));
-        let stored = normalized.clone();
         self.write(move |doc| {
-            doc.insert("keylessSearch".into(), stored);
+            doc.insert("keylessSearch".into(), normalized);
         })
         .await?;
-        self.refresh().await;
-        Ok(normalized)
+        Ok(self.refresh().await["keylessSearch"].take())
+    }
+
+    /// `setKeylessSearchKey(engine, apiKey)`: saves the engine's API key in the secret store (`""` forgets it) and answers
+    /// the setting as `setKeylessSearch` does.
+    pub async fn set_keyless_search_key(&self, engine: &str, api_key: &str) -> Result<Value, ToolModulesError> {
+        if !KEYLESS_KEY_ENGINE_IDS.contains(&engine) {
+            return Err(ToolModulesError::InvalidArgument(format!("Keyless search keys are saved for {}.", KEYLESS_KEY_ENGINE_IDS.join(", "))));
+        }
+        if mixdog_js::utf16_len(api_key) > KEYLESS_SEARCH_KEY_MAX {
+            return Err(ToolModulesError::InvalidArgument(format!("The API key is longer than {KEYLESS_SEARCH_KEY_MAX} characters.")));
+        }
+        self.host.save_keyless_search_key(engine, mixdog_js::js_trim(api_key)).await.map_err(ToolModulesError::Failed)?;
+        Ok(self.refresh().await["keylessSearch"].take())
     }
 
     /// `setInstructionFiles`.

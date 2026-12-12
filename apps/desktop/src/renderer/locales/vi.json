@@ -7678,5 +7678,13 @@
   "Search queries are sent to the enabled search services.": "Truy vấn tìm kiếm được gửi tới các dịch vụ tìm kiếm đang bật.",
   "Search the web with no-key engines as a fallback or before model search.": "Tìm kiếm web bằng công cụ không cần khóa khi tìm kiếm của mô hình thất bại hoặc chạy trước.",
   "Tried in order from top to bottom.": "Được thử theo thứ tự từ trên xuống dưới.",
-  "Used when the model's search fails.": "Chỉ dùng khi tìm kiếm của mô hình thất bại."
+  "Used when the model's search fails.": "Chỉ dùng khi tìm kiếm của mô hình thất bại.",
+  "{{name}} API key": "Khóa API {{name}}",
+  "API key optional. Without one, it searches without a key.": "Khóa API là tùy chọn. Không có khóa thì tìm kiếm không cần khóa.",
+  "API keys stay in the OS secret store.": "Khóa API chỉ được lưu trong kho bí mật của hệ điều hành.",
+  "Set API keys in the desktop app on the host computer or in an SSH server window.": "Đặt khóa API trong ứng dụng máy tính trên máy chủ hoặc trong cửa sổ máy chủ SSH.",
+  "Forget {{name}} API key": "Quên khóa API {{name}}",
+  "Key saved": "Đã lưu khóa",
+  "Save {{name}} API key": "Lưu khóa API {{name}}",
+  "Searches only once an API key is saved.": "Chỉ tìm kiếm sau khi đã lưu khóa API."
 }

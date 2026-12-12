@@ -7678,5 +7678,13 @@
   "Search queries are sent to the enabled search services.": "検索クエリは有効になっている検索サービスに送信されます。",
   "Search the web with no-key engines as a fallback or before model search.": "モデル検索の失敗時や優先実行時に、APIキー不要のエンジンでウェブ検索します。",
   "Tried in order from top to bottom.": "上から順に試行されます。",
-  "Used when the model's search fails.": "モデル自身の検索が失敗したときに使用されます。"
+  "Used when the model's search fails.": "モデル自身の検索が失敗したときに使用されます。",
+  "{{name}} API key": "{{name}} のAPIキー",
+  "API key optional. Without one, it searches without a key.": "APIキーは任意です。キーがなければキーなしで検索します。",
+  "API keys stay in the OS secret store.": "APIキーはOSのシークレットストアにのみ保存されます。",
+  "Set API keys in the desktop app on the host computer or in an SSH server window.": "API キーは、ホストコンピューターのデスクトップアプリか SSH サーバーのウィンドウで設定してください。",
+  "Forget {{name}} API key": "{{name}} のAPIキーを削除",
+  "Key saved": "キー保存済み",
+  "Save {{name}} API key": "{{name}} のAPIキーを保存",
+  "Searches only once an API key is saved.": "APIキーを保存した後にのみ検索します。"
 }

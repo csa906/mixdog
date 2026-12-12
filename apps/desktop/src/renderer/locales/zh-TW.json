@@ -7678,5 +7678,13 @@
   "Search queries are sent to the enabled search services.": "搜尋查詢會傳送至已啟用的搜尋服務。",
   "Search the web with no-key engines as a fallback or before model search.": "在模型搜尋失敗時作為備援，或先於模型搜尋使用免金鑰引擎搜尋網頁。",
   "Tried in order from top to bottom.": "依由上到下的順序逐一嘗試。",
-  "Used when the model's search fails.": "僅在模型內建搜尋失敗時使用。"
+  "Used when the model's search fails.": "僅在模型內建搜尋失敗時使用。",
+  "{{name}} API key": "{{name}} API 金鑰",
+  "API key optional. Without one, it searches without a key.": "API 金鑰可選。沒有金鑰時將以免金鑰方式搜尋。",
+  "API keys stay in the OS secret store.": "API 金鑰只會儲存在系統金鑰儲存區中。",
+  "Set API keys in the desktop app on the host computer or in an SSH server window.": "請在主機電腦上的桌面應用程式或 SSH 伺服器視窗中設定 API 金鑰。",
+  "Forget {{name}} API key": "刪除 {{name}} API 金鑰",
+  "Key saved": "已儲存金鑰",
+  "Save {{name}} API key": "儲存 {{name}} API 金鑰",
+  "Searches only once an API key is saved.": "儲存 API 金鑰後才會搜尋。"
 }

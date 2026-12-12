@@ -4,8 +4,31 @@
 use serde_json::Value;
 use serde_json::json;
 
-/// The engines that answer without a key, in their default order.
-pub const KEYLESS_ENGINE_IDS: [&str; 5] = ["parallel", "keenable", "exa", "duckduckgo", "firecrawl"];
+/// The engines, in their default order. All but the ones in [`KEYLESS_KEY_REQUIRED`] answer without a key.
+pub const KEYLESS_ENGINE_IDS: [&str; 6] = ["parallel", "keenable", "exa", "duckduckgo", "firecrawl", "tavily"];
+
+/// The engines an API key can be saved for.
+pub const KEYLESS_KEY_ENGINE_IDS: [&str; 5] = ["parallel", "keenable", "exa", "firecrawl", "tavily"];
+
+/// The engines that are skipped while no key is saved for them.
+pub const KEYLESS_KEY_REQUIRED: [&str; 1] = ["tavily"];
+
+/// The secret-store account of an engine's saved API key.
+pub fn keyless_search_key_account(engine: &str) -> String {
+    format!("keylessSearch.{engine}.apiKey")
+}
+
+/// The setting as it is answered: each engine of the normalized setting with `keySaved`, true for an engine in `saved`.
+pub fn keyless_search_answer(normalized: &Value, saved: &[&str]) -> Value {
+    let mut answer = normalized.clone();
+    for entry in answer.get_mut("engines").and_then(Value::as_array_mut).into_iter().flatten() {
+        let key_saved = entry.get("id").and_then(Value::as_str).is_some_and(|id| saved.contains(&id) && KEYLESS_KEY_ENGINE_IDS.contains(&id));
+        if let Some(entry) = entry.as_object_mut() {
+            entry.insert("keySaved".into(), Value::Bool(key_saved));
+        }
+    }
+    answer
+}
 
 pub const KEYLESS_MODE_FALLBACK: &str = "fallback";
 pub const KEYLESS_MODE_FIRST: &str = "first";
@@ -70,7 +93,19 @@ mod tests {
         let normalized = normalize_keyless_search_config(None);
         assert_eq!(normalized["enabled"], json!(true));
         assert!(!keyless_runs_first(&normalized));
-        assert_eq!(keyless_engine_order(&normalized), ["parallel", "keenable", "exa", "duckduckgo", "firecrawl"]);
+        assert_eq!(keyless_engine_order(&normalized), ["parallel", "keenable", "exa", "duckduckgo", "firecrawl", "tavily"]);
+    }
+
+    #[test]
+    fn a_stored_key_saved_flag_is_dropped_and_the_answer_tells_only_the_saved_keys() {
+        let stored = json!({"engines": [{"id": "exa", "enabled": true, "keySaved": true}, {"id": "duckduckgo", "keySaved": true}]});
+        let normalized = normalize_keyless_search_config(Some(&stored));
+        assert!(normalized["engines"].as_array().unwrap().iter().all(|entry| entry.get("keySaved").is_none()), "{normalized}");
+        let answer = keyless_search_answer(&normalized, &["tavily", "duckduckgo"]);
+        let saved: Vec<(&str, bool)> =
+            answer["engines"].as_array().unwrap().iter().map(|entry| (entry["id"].as_str().unwrap(), entry["keySaved"].as_bool().unwrap())).collect();
+        assert_eq!(saved, [("exa", false), ("duckduckgo", false), ("parallel", false), ("keenable", false), ("firecrawl", false), ("tavily", true)]);
+        assert_eq!(keyless_search_key_account("tavily"), "keylessSearch.tavily.apiKey");
     }
 
     #[test]
@@ -86,8 +121,8 @@ mod tests {
         });
         let normalized = normalize_keyless_search_config(Some(&stored));
         assert!(keyless_runs_first(&normalized));
-        assert_eq!(keyless_engine_order(&normalized), ["exa", "keenable", "duckduckgo", "firecrawl"]);
-        assert_eq!(normalized["engines"].as_array().map(Vec::len), Some(5));
+        assert_eq!(keyless_engine_order(&normalized), ["exa", "keenable", "duckduckgo", "firecrawl", "tavily"]);
+        assert_eq!(normalized["engines"].as_array().map(Vec::len), Some(6));
     }
 
     #[test]

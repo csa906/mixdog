@@ -4327,6 +4327,30 @@
     },
     {
       "class": "C2",
+      "method": "config/setKeylessSearchKey",
+      "mutation": {
+        "domain": "config",
+        "kind": "op"
+      },
+      "opScope": {
+        "domain": "config",
+        "field": "threadId",
+        "kind": "threadOrDomain"
+      },
+      "origins": [
+        "local",
+        "ssh"
+      ],
+      "params": "ConfigSetKeylessSearchKeyParams",
+      "result": "JsonValue",
+      "scope": {
+        "field": "threadId",
+        "key": "config",
+        "kind": "threadOrGlobal"
+      }
+    },
+    {
+      "class": "C2",
       "method": "config/setAutoEffortBase",
       "mutation": {
         "domain": "config",

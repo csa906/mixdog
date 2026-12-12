@@ -1,6 +1,6 @@
-//! The keyless search engines: public search services that answer without an API key. Each turns a
-//! [`NativeSearchRequest`] into citations; requests go out under the public-only address policy, never through a proxy,
-//! and follow no redirect.
+//! The keyless search engines: public search services that answer without an API key, or with the one saved for them
+//! (Tavily answers only with one). Each turns a [`NativeSearchRequest`] into citations; requests go out under the
+//! public-only address policy, never through a proxy, and follow no redirect.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -11,7 +11,10 @@ use dom_query::Document;
 use mixdog_js::js_trim;
 use reqwest::Client;
 use reqwest::header::ACCEPT;
+use reqwest::header::AUTHORIZATION;
 use reqwest::header::CONTENT_TYPE;
+use reqwest::header::HeaderName;
+use reqwest::header::HeaderValue;
 use reqwest::header::REFERER;
 use reqwest::header::USER_AGENT;
 use serde_json::Value;
@@ -33,9 +36,13 @@ use super::ssrf::PolicyResolver;
 
 const PARALLEL_URL: &str = "https://mcp.parallel.ai/mcp";
 const KEENABLE_URL: &str = "https://api.keenable.ai/v1/search/public";
+const KEENABLE_KEYED_URL: &str = "https://api.keenable.ai/v1/search";
 const EXA_URL: &str = "https://mcp.exa.ai/mcp?tools=web_search_exa";
 const DUCKDUCKGO_URL: &str = "https://html.duckduckgo.com/html/";
 const FIRECRAWL_URL: &str = "https://api.firecrawl.dev/v2/search";
+const TAVILY_URL: &str = "https://api.tavily.com/search";
+const API_KEY_HEADER: &str = "x-api-key";
+const REDACTED: &str = "[redacted]";
 /// Keenable's keyless endpoint refuses a request that names no calling app.
 const KEENABLE_TITLE: &str = "mixdog";
 const JSON_TYPE: &str = "application/json";
@@ -43,10 +50,11 @@ const MCP_ACCEPT: &str = "application/json, text/event-stream";
 const FORM_TYPE: &str = "application/x-www-form-urlencoded";
 const ERROR_DETAIL_CAP: usize = 200;
 
-/// One keyless engine: a search it answers with at least one citation, or why it did not.
+/// One keyless engine: a search it answers with at least one citation, or why it did not. `key` is the API key saved
+/// for it, if any.
 #[async_trait]
 pub(super) trait KeylessEngine: Send + Sync {
-    async fn search(&self, request: &NativeSearchRequest) -> Result<NativeSearchResult, String>;
+    async fn search(&self, request: &NativeSearchRequest, key: Option<&str>) -> Result<NativeSearchResult, String>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,20 +64,36 @@ pub(super) enum Engine {
     Exa,
     DuckDuckGo,
     Firecrawl,
+    Tavily,
 }
 
 /// One POST an engine makes.
 #[derive(Debug)]
 pub(super) struct Call {
-    url: &'static str,
+    pub(super) url: &'static str,
     content_type: &'static str,
     accept: &'static str,
-    headers: Vec<(reqwest::header::HeaderName, &'static str)>,
+    pub(super) headers: Vec<(HeaderName, HeaderValue)>,
     pub(super) body: String,
 }
 
+/// A header carrying the saved key, marked sensitive so it is never printed.
+fn key_header(value: String) -> Result<HeaderValue, String> {
+    let mut header = HeaderValue::try_from(value).map_err(|_| "the saved API key cannot be sent in a request header".to_owned())?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+fn bearer(key: &str) -> Result<(HeaderName, HeaderValue), String> {
+    Ok((AUTHORIZATION, key_header(format!("Bearer {key}"))?))
+}
+
+fn api_key(key: &str) -> Result<(HeaderName, HeaderValue), String> {
+    Ok((HeaderName::from_static(API_KEY_HEADER), key_header(key.to_owned())?))
+}
+
 impl Engine {
-    pub(super) const ALL: [Engine; 5] = [Self::Parallel, Self::Keenable, Self::Exa, Self::DuckDuckGo, Self::Firecrawl];
+    pub(super) const ALL: [Engine; 6] = [Self::Parallel, Self::Keenable, Self::Exa, Self::DuckDuckGo, Self::Firecrawl, Self::Tavily];
 
     /// The engine's id in the `agent.keylessSearch` setting.
     pub(super) fn id(self) -> &'static str {
@@ -79,38 +103,65 @@ impl Engine {
             Self::Exa => "exa",
             Self::DuckDuckGo => "duckduckgo",
             Self::Firecrawl => "firecrawl",
+            Self::Tavily => "tavily",
         }
     }
 
-    pub(super) fn call(self, request: &NativeSearchRequest) -> Call {
+    /// The POST for `request`: with `key`, the service's authenticated call; DuckDuckGo takes none, Tavily needs one.
+    pub(super) fn call(self, request: &NativeSearchRequest, key: Option<&str>) -> Result<Call, String> {
         let query = js_trim(&request.query);
         let domains = request.site.as_deref().map(allowed_domains).unwrap_or_default();
         let scoped = site_query(query, &domains);
         let json_call =
             |url: &'static str, accept: &'static str, body: Value| Call { url, content_type: JSON_TYPE, accept, headers: Vec::new(), body: body.to_string() };
-        match self {
-            Self::Parallel => json_call(PARALLEL_URL, MCP_ACCEPT, mcp_call("web_search", json!({ "objective": query, "search_queries": [scoped] }))),
+        let with_key = |call: Call, header: fn(&str) -> Result<(HeaderName, HeaderValue), String>| -> Result<Call, String> {
+            Ok(match key {
+                Some(key) => Call { headers: vec![header(key)?], ..call },
+                None => call,
+            })
+        };
+        Ok(match self {
+            Self::Parallel => {
+                with_key(json_call(PARALLEL_URL, MCP_ACCEPT, mcp_call("web_search", json!({ "objective": query, "search_queries": [scoped] }))), bearer)?
+            }
             Self::Keenable => {
                 // Its `site` filter takes one domain; several go into the query as search operators.
                 let body = match domains.as_slice() {
                     [domain] => json!({ "query": query, "max_results": request.max_results, "site": domain }),
                     _ => json!({ "query": scoped, "max_results": request.max_results }),
                 };
-                Call {
-                    headers: vec![(reqwest::header::HeaderName::from_static("x-keenable-title"), KEENABLE_TITLE)],
-                    ..json_call(KEENABLE_URL, JSON_TYPE, body)
+                match key {
+                    Some(key) => Call { headers: vec![api_key(key)?], ..json_call(KEENABLE_KEYED_URL, JSON_TYPE, body) },
+                    None => Call {
+                        headers: vec![(HeaderName::from_static("x-keenable-title"), HeaderValue::from_static(KEENABLE_TITLE))],
+                        ..json_call(KEENABLE_URL, JSON_TYPE, body)
+                    },
                 }
             }
-            Self::Exa => json_call(EXA_URL, MCP_ACCEPT, mcp_call("web_search_exa", json!({ "query": scoped, "numResults": request.max_results }))),
+            Self::Exa => {
+                with_key(json_call(EXA_URL, MCP_ACCEPT, mcp_call("web_search_exa", json!({ "query": scoped, "numResults": request.max_results }))), api_key)?
+            }
             Self::DuckDuckGo => Call {
                 url: DUCKDUCKGO_URL,
                 content_type: FORM_TYPE,
                 accept: "text/html",
-                headers: vec![(REFERER, "https://html.duckduckgo.com/")],
+                headers: vec![(REFERER, HeaderValue::from_static("https://html.duckduckgo.com/"))],
                 body: url::form_urlencoded::Serializer::new(String::new()).append_pair("q", &scoped).append_pair("kl", "us-en").append_pair("b", "").finish(),
             },
-            Self::Firecrawl => json_call(FIRECRAWL_URL, JSON_TYPE, json!({ "query": scoped, "limit": request.max_results, "sources": [{ "type": "web" }] })),
-        }
+            Self::Firecrawl => {
+                with_key(json_call(FIRECRAWL_URL, JSON_TYPE, json!({ "query": scoped, "limit": request.max_results, "sources": [{ "type": "web" }] })), bearer)?
+            }
+            Self::Tavily => {
+                let key = key.ok_or_else(|| "an API key is required".to_owned())?;
+                // Its `include_domains` takes every domain of the site restriction.
+                let body = if domains.is_empty() {
+                    json!({ "query": query, "max_results": request.max_results })
+                } else {
+                    json!({ "query": query, "max_results": request.max_results, "include_domains": domains })
+                };
+                Call { headers: vec![bearer(key)?], ..json_call(TAVILY_URL, JSON_TYPE, body) }
+            }
+        })
     }
 
     /// The results the engine's reply lists, in its order.
@@ -121,6 +172,7 @@ impl Engine {
             Self::Exa => exa_sources(body),
             Self::DuckDuckGo => duckduckgo_sources(body),
             Self::Firecrawl => firecrawl_sources(body),
+            Self::Tavily => tavily_sources(body),
         }
     }
 }
@@ -155,7 +207,7 @@ impl KeylessHttp {
         Ok(Self { client, user_agent: format!("mixdog-web-search/{version}") })
     }
 
-    async fn post(&self, call: Call) -> Result<String, String> {
+    async fn post(&self, call: Call, key: Option<&str>) -> Result<String, String> {
         let mut request = self.client.post(call.url).header(USER_AGENT, &self.user_agent).header(CONTENT_TYPE, call.content_type).header(ACCEPT, call.accept);
         for (name, value) in call.headers {
             request = request.header(name, value);
@@ -166,9 +218,14 @@ impl KeylessHttp {
         if (200..300).contains(&status) {
             return body;
         }
-        let detail = body.map(|text| clip(&collapse(&text), ERROR_DETAIL_CAP)).unwrap_or_default();
-        Err(if detail.is_empty() { format!("HTTP {status}") } else { format!("HTTP {status}: {detail}") })
+        Err(refusal(status, body.ok(), key))
     }
+}
+
+/// A reply outside 2xx as a failure: its status and the start of its body, the saved key taken out before the cut.
+pub(super) fn refusal(status: u16, body: Option<String>, key: Option<&str>) -> String {
+    let detail = body.map(|text| clip(&collapse(&without_key(text, key)), ERROR_DETAIL_CAP)).unwrap_or_default();
+    if detail.is_empty() { format!("HTTP {status}") } else { format!("HTTP {status}: {detail}") }
 }
 
 /// An engine asked over the network.
@@ -185,9 +242,20 @@ impl EngineClient {
 
 #[async_trait]
 impl KeylessEngine for EngineClient {
-    async fn search(&self, request: &NativeSearchRequest) -> Result<NativeSearchResult, String> {
-        let body = self.http.post(self.engine.call(request)).await?;
-        finish(self.engine.id(), self.engine.sources(&body)?, request)
+    async fn search(&self, request: &NativeSearchRequest, key: Option<&str>) -> Result<NativeSearchResult, String> {
+        let answered = match self.http.post(self.engine.call(request, key)?, key).await {
+            Ok(body) => self.engine.sources(&body),
+            Err(reason) => Err(reason),
+        };
+        finish(self.engine.id(), answered.map_err(|reason| without_key(reason, key))?, request)
+    }
+}
+
+/// A failure's text, which may quote the service's reply, with the saved key taken out.
+pub(super) fn without_key(reason: String, key: Option<&str>) -> String {
+    match key {
+        Some(key) if !key.is_empty() => reason.replace(key, REDACTED),
+        _ => reason,
     }
 }
 
@@ -412,5 +480,19 @@ fn firecrawl_sources(body: &str) -> Result<Vec<NativeSource>, String> {
     Ok(listed(data, "web")?
         .iter()
         .map(|hit| NativeSource { url: text(hit, "url"), title: text(hit, "title"), snippet: text(hit, "description"), published_date: None })
+        .collect())
+}
+
+/// Tavily's search: `{results: [{title, url, content, published_date}]}`.
+fn tavily_sources(body: &str) -> Result<Vec<NativeSource>, String> {
+    let reply = parse_json(body)?;
+    Ok(listed(&reply, "results")?
+        .iter()
+        .map(|hit| NativeSource {
+            url: text(hit, "url"),
+            title: text(hit, "title"),
+            snippet: text(hit, "content"),
+            published_date: date(hit, "published_date"),
+        })
         .collect())
 }

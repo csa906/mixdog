@@ -45,7 +45,7 @@ fn provider(installations: Value, models: Value) -> Value {
 fn settings(local_provider: Value) -> Value {
     json!({
         "instructionFiles": "off", "autoEffortBase": "medium", "webSearch": { "enabled": true },
-        "keylessSearch": { "enabled": true, "mode": "first", "engines": [{ "id": "exa", "enabled": false }, { "id": "parallel", "enabled": true }] },
+        "keylessSearch": { "enabled": true, "mode": "first", "engines": [{ "id": "exa", "enabled": false, "keySaved": true }, { "id": "parallel", "enabled": true, "keySaved": false }] },
         "memory": { "enabled": false, "installed": false, "semanticSearchSupported": true,
             "info": { "model": "e5", "dtype": null, "dimensions": 384, "device": "", "engine": "onnx", "supported": true } },
         "git": { "enabled": true, "installed": false, "localGitAvailable": true }, "office": { "enabled": false, "installed": false },
@@ -84,6 +84,7 @@ fn a_settings_value_round_trips_with_its_modules_and_enums() {
     assert_eq!(typed.keyless_search.mode, KeylessSearchMode::First);
     assert_eq!(typed.keyless_search.engines[0].id, "exa");
     assert!(!typed.keyless_search.engines[0].enabled);
+    assert!(typed.keyless_search.engines[0].key_saved && !typed.keyless_search.engines[1].key_saved);
 }
 
 #[test]

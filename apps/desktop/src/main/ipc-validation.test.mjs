@@ -490,6 +490,27 @@ test('setKeylessSearch takes a single settings object and rejects non-objects or
   }
 });
 
+test('setKeylessSearchKey takes a key-taking engine id and a key of at most 4096 characters', () => {
+  const request = (args) => requiredDesktopCapabilityRequest({ capability: 'setKeylessSearchKey', args });
+  for (const engine of ['parallel', 'keenable', 'exa', 'firecrawl', 'tavily']) {
+    assert.deepEqual(request([engine, 'key-1']), { capability: 'setKeylessSearchKey', args: [engine, 'key-1'] });
+  }
+  assert.deepEqual(request(['tavily', '']), { capability: 'setKeylessSearchKey', args: ['tavily', ''] });
+  assert.doesNotThrow(() => request(['exa', 'k'.repeat(4096)]));
+  assert.throws(
+    () => request(['exa', 'k'.repeat(4097)]),
+    /setKeylessSearchKey apiKey must be a string of at most 4096/
+  );
+  for (const engine of ['duckduckgo', 'google', 'Tavily', '', null, 7]) {
+    assert.throws(() => request([engine, 'key']), /setKeylessSearchKey requires/);
+  }
+  for (const apiKey of [null, 7, {}, ['key']]) {
+    assert.throws(() => request(['exa', apiKey]), /setKeylessSearchKey apiKey must be a string/);
+  }
+  assert.throws(() => request(['exa']), /invalid number of arguments/);
+  assert.throws(() => request(['exa', 'key', 'extra']), /invalid number of arguments/);
+});
+
 test('visualize tab commands name a session, a tab, and activate or close', () => {
   assert.deepEqual(requiredVisualizeTabCommand({ sessionId: 'sess-1', tabId: 'v2', action: 'close' }), {
     sessionId: 'sess-1',

@@ -13,11 +13,19 @@ struct MockHost {
     prepare_error: Mutex<Option<String>>,
     calls: Mutex<Vec<Value>>,
     tick: watch::Sender<u64>,
+    /// The secret store the keyless search keys go to, as the real host's does.
+    secrets: mixdog_secrets::MemoryStore,
 }
 
 impl MockHost {
     fn new(external: External) -> Arc<Self> {
-        Arc::new(Self { external: Mutex::new(external), prepare_error: Mutex::default(), calls: Mutex::default(), tick: watch::channel(0).0 })
+        Arc::new(Self {
+            external: Mutex::new(external),
+            prepare_error: Mutex::default(),
+            calls: Mutex::default(),
+            tick: watch::channel(0).0,
+            secrets: mixdog_secrets::MemoryStore::default(),
+        })
     }
 
     fn record(&self, call: Value) {
@@ -65,6 +73,14 @@ impl ToolModulesHost for MockHost {
 
     async fn apply_effort_judge(&self, model: Option<String>) {
         self.record(json!(["applyJudge", model]));
+    }
+
+    async fn save_keyless_search_key(&self, engine: &str, key: &str) -> Result<(), String> {
+        host::save_keyless_search_key(&self.secrets, engine, key).await
+    }
+
+    async fn keyless_search_keys_saved(&self) -> Vec<&'static str> {
+        host::keyless_search_keys_saved(&self.secrets).await
     }
 
     fn invalidate_context_status_cache(&self) {
@@ -317,10 +333,14 @@ async fn an_unset_keyless_search_reports_the_defaults_and_writes_nothing() {
     let (modules, _, _, config, cancel) = service(&dir, Some(&json!({ "autoEffortBase": "low" })), plain_external(), Arc::new(|_| None)).await;
     let path = dir.path().join("mixdog-config.json");
     let before = std::fs::read(&path).unwrap();
-    let engine = |id: &str| json!({ "id": id, "enabled": true });
+    let engine = |id: &str| json!({ "id": id, "enabled": true, "keySaved": false });
     assert_eq!(
         modules.settings().await["keylessSearch"],
-        json!({ "enabled": true, "mode": "fallback", "engines": [engine("parallel"), engine("keenable"), engine("exa"), engine("duckduckgo"), engine("firecrawl")] })
+        json!({
+            "enabled": true,
+            "mode": "fallback",
+            "engines": [engine("parallel"), engine("keenable"), engine("exa"), engine("duckduckgo"), engine("firecrawl"), engine("tavily")],
+        })
     );
     modules.refresh().await;
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -335,24 +355,70 @@ async fn a_saved_keyless_search_keeps_its_order_switches_and_mode_after_a_reload
     let next = json!({
         "enabled": false,
         "mode": "first",
-        "engines": [{ "id": "duckduckgo", "enabled": false }, { "id": "exa", "enabled": true }, { "id": "parallel", "enabled": false }],
+        // `keySaved` is the answer's, never stored: a key is saved only through setKeylessSearchKey.
+        "engines": [{ "id": "duckduckgo", "enabled": false }, { "id": "exa", "enabled": true, "keySaved": true }, { "id": "parallel", "enabled": false }],
     });
     let expected = json!({
         "enabled": false,
         "mode": "first",
         "engines": [
-            { "id": "duckduckgo", "enabled": false },
-            { "id": "exa", "enabled": true },
-            { "id": "parallel", "enabled": false },
-            { "id": "keenable", "enabled": true },
-            { "id": "firecrawl", "enabled": true },
+            { "id": "duckduckgo", "enabled": false, "keySaved": false },
+            { "id": "exa", "enabled": true, "keySaved": false },
+            { "id": "parallel", "enabled": false, "keySaved": false },
+            { "id": "keenable", "enabled": true, "keySaved": false },
+            { "id": "firecrawl", "enabled": true, "keySaved": false },
+            { "id": "tavily", "enabled": true, "keySaved": false },
         ],
     });
     assert_eq!(modules.set_keyless_search(&next).await.unwrap(), expected);
+    assert!(!std::fs::read_to_string(dir.path().join("mixdog-config.json")).unwrap().contains("keySaved"));
     cancel.cancel();
 
     let (reloaded, _, _, _, cancel) = service(&dir, None, plain_external(), Arc::new(|_| None)).await;
     assert_eq!(reloaded.settings().await["keylessSearch"], expected);
+    cancel.cancel();
+}
+
+fn keys_saved(keyless_search: &Value) -> Vec<&str> {
+    keyless_search["engines"].as_array().unwrap().iter().filter(|entry| entry["keySaved"] == json!(true)).map(|entry| entry["id"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn a_keyless_search_key_is_saved_in_the_secret_store_only_and_every_answer_tells_it_is_saved() {
+    use mixdog_secrets::SecretStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (modules, host, _, _, cancel) = service(&dir, None, plain_external(), Arc::new(|_| None)).await;
+    let answer = modules.set_keyless_search_key("tavily", " tvly-secret-1 ").await.unwrap();
+    assert_eq!(keys_saved(&answer), ["tavily"]);
+    assert_eq!(answer["engines"].as_array().map(Vec::len), Some(6));
+    assert_eq!(host.secrets.get("keylessSearch.tavily.apiKey").await.unwrap().as_deref(), Some("tvly-secret-1"));
+    modules.set_keyless_search_key("exa", "exa-secret-1").await.unwrap();
+    assert_eq!(keys_saved(&modules.settings().await["keylessSearch"]), ["exa", "tavily"]);
+    assert_eq!(keys_saved(&modules.set_keyless_search(&json!({ "mode": "first" })).await.unwrap()), ["exa", "tavily"]);
+    let file = std::fs::read_to_string(dir.path().join("mixdog-config.json")).unwrap();
+    assert!(!file.contains("secret-1"), "a key is never in the config: {file}");
+
+    let forgotten = modules.set_keyless_search_key("tavily", "").await.unwrap();
+    assert_eq!(keys_saved(&forgotten), ["exa"]);
+    assert_eq!(host.secrets.get("keylessSearch.tavily.apiKey").await.unwrap(), None);
+    assert_eq!(keys_saved(&modules.settings().await["keylessSearch"]), ["exa"]);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn a_keyless_search_key_for_an_engine_that_takes_none_or_too_long_is_refused_and_not_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let (modules, _, _, _, cancel) = service(&dir, None, plain_external(), Arc::new(|_| None)).await;
+    for (engine, key) in [("duckduckgo", "k".to_owned()), ("bing", "k".to_owned()), ("parallel", "k".repeat(4097))] {
+        let error = modules.set_keyless_search_key(engine, &key).await.unwrap_err();
+        assert!(matches!(error, ToolModulesError::InvalidArgument(_)), "{engine}: {error}");
+        assert!(!error.to_string().contains("kkk"), "{error}");
+    }
+    assert!(keys_saved(&modules.settings().await["keylessSearch"]).is_empty());
+    assert!(keys_saved(&modules.set_keyless_search_key("parallel", &"k".repeat(4096)).await.unwrap()) == ["parallel"]);
+    modules.set_keyless_search_key("parallel", "").await.unwrap();
+    assert!(keys_saved(&modules.settings().await["keylessSearch"]).is_empty());
     cancel.cancel();
 }
 

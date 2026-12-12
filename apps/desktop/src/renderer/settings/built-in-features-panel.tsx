@@ -60,6 +60,8 @@ import { ComputerReadinessSection, useComputerReadiness } from './computer-readi
 import {
   KeylessSearchSettingsSection,
   normalizeKeylessSearch,
+  storedKeylessSearch,
+  type KeylessSearchEngineId,
   type KeylessSearchSettings,
   type KeylessSearchUpdater,
 } from './keyless-search-settings';
@@ -457,6 +459,7 @@ function FeatureDetailDialog({
   onEffortJudge,
   keylessSearch,
   onKeylessSearch,
+  onKeylessSearchKey,
 }: {
   api: PanelContext['api'];
   media: MediaGenerationData;
@@ -466,6 +469,7 @@ function FeatureDetailDialog({
   onEffortJudge(args: string[]): void;
   keylessSearch: KeylessSearchSettings;
   onKeylessSearch(update: KeylessSearchUpdater): void;
+  onKeylessSearchKey(engine: KeylessSearchEngineId, apiKey: string): void;
   state: FeatureState;
   computerReadiness: ReturnType<typeof useComputerReadiness>;
   gitStatus: DesktopGitCliStatus | null;
@@ -536,6 +540,7 @@ function FeatureDetailDialog({
           settings={keylessSearch}
           disabled={state.busy || Boolean(state.statusError)}
           onChange={onKeylessSearch}
+          onSaveKey={onKeylessSearchKey}
         />
       ) : null}
       {ready && feature.id === 'git' && state.info.localGitAvailable === false
@@ -724,11 +729,17 @@ export function BuiltInFeaturesPanel({
   const publishedKeylessRecord = useMemo(() => record(toolModules.keylessSearch), [toolModules.keylessSearch]);
   const publishedKeyless = useMemo(() => normalizeKeylessSearch(publishedKeylessRecord), [publishedKeylessRecord]);
   const publishedKeylessKey = JSON.stringify(publishedKeyless);
-  // One save at a time. Its value (asked, then stored) shows until the published setting differs from the one it was
-  // made on, so a reply never covers a newer published setting.
+  // Counts published changes, so a setting that returns to an earlier value is still a newer one.
+  const publishedKeylessTurn = useRef({ key: publishedKeylessKey, turn: 0 });
+  if (publishedKeylessTurn.current.key !== publishedKeylessKey) {
+    publishedKeylessTurn.current = { key: publishedKeylessKey, turn: publishedKeylessTurn.current.turn + 1 };
+  }
+  const keylessTurn = publishedKeylessTurn.current.turn;
+  // One save at a time. Its value (asked, then stored) shows until the published setting changes after the write was
+  // made, so a reply never covers a newer published setting.
   const keylessSaving = useRef(false);
-  const [keylessSave, setKeylessSave] = useState<{ madeOn: string; value: KeylessSearchSettings } | null>(null);
-  const ownKeyless = keylessSave?.madeOn === publishedKeylessKey ? keylessSave.value : undefined;
+  const [keylessSave, setKeylessSave] = useState<{ madeOn: number; value: KeylessSearchSettings } | null>(null);
+  const ownKeyless = keylessSave?.madeOn === keylessTurn ? keylessSave.value : undefined;
   const keylessReady = typeof publishedKeylessRecord.enabled === 'boolean';
   const keylessSearch = ownKeyless ?? publishedKeyless;
   const progress = voiceProgress(snapshot);
@@ -823,17 +834,21 @@ export function BuiltInFeaturesPanel({
     window.dispatchEvent(new CustomEvent('mixdog:voice-runtime-changed', { detail: answer }));
   };
 
-  const updateKeylessSearch = (updater: KeylessSearchUpdater) => {
-    if ((action && action.status !== 'failed') || pending || localJobActive) return;
-    if (keylessSaving.current || !keylessReady) return;
-    const next = updater(keylessSearch);
-    if (!next) return;
+  const keylessIdle = () =>
+    !((action && action.status !== 'failed') || pending || localJobActive || keylessSaving.current || !keylessReady);
+
+  // Both writes answer the whole setting, key state included; `shown` is what the UI shows while the write is on its way.
+  const saveKeyless = (
+    capability: 'setKeylessSearch' | 'setKeylessSearchKey',
+    args: unknown[],
+    shown: KeylessSearchSettings | null
+  ) => {
     const before = keylessSave;
-    const madeOn = publishedKeylessKey;
+    const madeOn = keylessTurn;
     keylessSaving.current = true;
     setAction({ id: 'keylessSearch', status: 'toggling' });
-    setKeylessSave({ madeOn, value: next });
-    void run('setKeylessSearch', [next], 'built-in-keylessSearch', true, true, 'throw')
+    if (shown) setKeylessSave({ madeOn, value: shown });
+    void run(capability, args, 'built-in-keylessSearch', true, true, 'throw')
       .then((response) => {
         const stored = record(response);
         if (typeof stored.enabled !== 'boolean') throw new Error(t('The setting could not be saved.'));
@@ -847,6 +862,18 @@ export function BuiltInFeaturesPanel({
       .finally(() => {
         keylessSaving.current = false;
       });
+  };
+
+  const updateKeylessSearch = (updater: KeylessSearchUpdater) => {
+    if (!keylessIdle()) return;
+    const next = updater(keylessSearch);
+    if (!next) return;
+    saveKeyless('setKeylessSearch', [storedKeylessSearch(next)], next);
+  };
+
+  const saveKeylessKey = (engine: KeylessSearchEngineId, apiKey: string) => {
+    if (!keylessIdle()) return;
+    saveKeyless('setKeylessSearchKey', [engine, apiKey], null);
   };
 
   const setEnabled = async (id: Exclude<BuiltInFeatureId, 'keylessSearch'>, next: boolean): Promise<boolean> => {
@@ -1117,6 +1144,7 @@ export function BuiltInFeaturesPanel({
       onEffortJudge={(args) => void run('setEffortJudge', args)}
       keylessSearch={keylessSearch}
       onKeylessSearch={updateKeylessSearch}
+      onKeylessSearchKey={saveKeylessKey}
       onInstall={() => install(open.id)}
       onToggle={(next) => toggle(open.id, next)}
       onClose={onDetailClose ?? (() => setOpenId(null))}

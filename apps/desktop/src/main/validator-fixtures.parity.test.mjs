@@ -277,6 +277,7 @@ diverge('capability_settings', 'wording', [
   'config/setReactionsEnabled|absent',
   'config/setWebSearchEnabled|absent',
   'config/setKeylessSearch|absent',
+  'config/setKeylessSearchKey|key absent',
   'config/setMemoryToolsEnabled|absent',
   'voice/toggleVoice|absent',
   'mcp/setMcpServerEnabled|absent',

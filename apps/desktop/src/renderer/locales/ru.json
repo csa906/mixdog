@@ -7927,5 +7927,13 @@
   "Search queries are sent to the enabled search services.": "Поисковые запросы отправляются во включённые поисковые сервисы.",
   "Search the web with no-key engines as a fallback or before model search.": "Поиск в интернете через движки без ключа в качестве резерва или до поиска модели.",
   "Tried in order from top to bottom.": "Проверяются по порядку сверху вниз.",
-  "Used when the model's search fails.": "Используется, когда собственный поиск модели не удаётся."
+  "Used when the model's search fails.": "Используется, когда собственный поиск модели не удаётся.",
+  "{{name}} API key": "API-ключ {{name}}",
+  "API key optional. Without one, it searches without a key.": "API-ключ необязателен. Без него поиск идёт без ключа.",
+  "API keys stay in the OS secret store.": "API-ключи хранятся только в защищённом хранилище ОС.",
+  "Set API keys in the desktop app on the host computer or in an SSH server window.": "Задайте API-ключи в настольном приложении на главном компьютере или в окне SSH-сервера.",
+  "Forget {{name}} API key": "Забыть API-ключ {{name}}",
+  "Key saved": "Ключ сохранён",
+  "Save {{name}} API key": "Сохранить API-ключ {{name}}",
+  "Searches only once an API key is saved.": "Ищет только после сохранения API-ключа."
 }

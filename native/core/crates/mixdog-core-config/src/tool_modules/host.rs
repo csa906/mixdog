@@ -11,6 +11,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use mixdog_ai::service::keyless_search::KEYLESS_KEY_ENGINE_IDS;
+use mixdog_ai::service::keyless_search::keyless_search_key_account;
 use mixdog_rt::CancellationToken;
 use mixdog_rt::InteractiveIo;
 use mixdog_rt::LaneToken;
@@ -80,8 +82,29 @@ pub struct HostParts {
     pub effects: Arc<dyn FeatureEffects>,
     /// Reads metadata files run on this lane.
     pub read_lane: InteractiveIo,
-    /// Where the remote effort judge's API key is saved ([`REMOTE_KEY_ACCOUNT`]).
+    /// Where the remote effort judge's API key ([`REMOTE_KEY_ACCOUNT`]) and the keyless search engines' keys
+    /// (`keyless_search_key_account`) are saved.
     pub secrets: Arc<dyn SecretStore>,
+}
+
+/// Saves a keyless search engine's API key in `secrets`; `""` forgets it.
+pub(super) async fn save_keyless_search_key(secrets: &dyn SecretStore, engine: &str, key: &str) -> Result<(), String> {
+    let account = keyless_search_key_account(engine);
+    let saved = if key.is_empty() { secrets.delete(&account).await } else { secrets.set(&account, key).await };
+    saved.map_err(|error| format!("The API key could not be saved: {error}"))
+}
+
+/// The keyless search engines with a key saved in `secrets`. A check that did not run reads as none saved.
+pub(super) async fn keyless_search_keys_saved(secrets: &dyn SecretStore) -> Vec<&'static str> {
+    let mut saved = Vec::new();
+    for engine in KEYLESS_KEY_ENGINE_IDS {
+        match secrets.has(&keyless_search_key_account(engine)).await {
+            Ok(true) => saved.push(engine),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, engine, "keyless search: whether an API key is saved could not be checked"),
+        }
+    }
+    saved
 }
 
 pub struct ServicesToolModulesHost {
@@ -227,6 +250,14 @@ impl ToolModulesHost for ServicesToolModulesHost {
 
     async fn shutdown_effort_judge(&self) {
         self.parts.judge.shutdown().await;
+    }
+
+    async fn save_keyless_search_key(&self, engine: &str, key: &str) -> Result<(), String> {
+        save_keyless_search_key(self.parts.secrets.as_ref(), engine, key).await
+    }
+
+    async fn keyless_search_keys_saved(&self) -> Vec<&'static str> {
+        keyless_search_keys_saved(self.parts.secrets.as_ref()).await
     }
 
     async fn save_effort_judge_key(&self, key: &str) -> Result<(), String> {

@@ -7844,5 +7844,13 @@
   "Search queries are sent to the enabled search services.": "As consultas de busca são enviadas aos serviços de busca ativados.",
   "Search the web with no-key engines as a fallback or before model search.": "Pesquise na web com mecanismos sem chave como fallback ou antes da busca do modelo.",
   "Tried in order from top to bottom.": "Tentados em ordem, de cima para baixo.",
-  "Used when the model's search fails.": "Usado quando a busca do modelo falha."
+  "Used when the model's search fails.": "Usado quando a busca do modelo falha.",
+  "{{name}} API key": "Chave de API do {{name}}",
+  "API key optional. Without one, it searches without a key.": "Chave de API opcional. Sem ela, a busca é feita sem chave.",
+  "API keys stay in the OS secret store.": "As chaves de API ficam no cofre de segredos do sistema operacional.",
+  "Set API keys in the desktop app on the host computer or in an SSH server window.": "Defina as chaves de API no app para desktop do computador host ou em uma janela de servidor SSH.",
+  "Forget {{name}} API key": "Esquecer a chave de API do {{name}}",
+  "Key saved": "Chave salva",
+  "Save {{name}} API key": "Salvar a chave de API do {{name}}",
+  "Searches only once an API key is saved.": "Só busca depois que uma chave de API é salva."
 }

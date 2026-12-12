@@ -7761,5 +7761,13 @@
   "Search queries are sent to the enabled search services.": "Suchanfragen werden an die aktivierten Suchdienste gesendet.",
   "Search the web with no-key engines as a fallback or before model search.": "Durchsucht das Web mit schlüssellosen Suchmaschinen als Fallback oder vor der Modellsuche.",
   "Tried in order from top to bottom.": "Wird der Reihe nach von oben nach unten versucht.",
-  "Used when the model's search fails.": "Wird verwendet, wenn die Suche des Modells fehlschlägt."
+  "Used when the model's search fails.": "Wird verwendet, wenn die Suche des Modells fehlschlägt.",
+  "{{name}} API key": "{{name}}-API-Schlüssel",
+  "API key optional. Without one, it searches without a key.": "API-Schlüssel optional. Ohne Schlüssel wird schlüssellos gesucht.",
+  "API keys stay in the OS secret store.": "API-Schlüssel bleiben im Geheimnisspeicher des Betriebssystems.",
+  "Set API keys in the desktop app on the host computer or in an SSH server window.": "Lege API-Schlüssel in der Desktop-App auf dem Hostcomputer oder in einem SSH-Serverfenster fest.",
+  "Forget {{name}} API key": "{{name}}-API-Schlüssel vergessen",
+  "Key saved": "Schlüssel gespeichert",
+  "Save {{name}} API key": "{{name}}-API-Schlüssel speichern",
+  "Searches only once an API key is saved.": "Sucht erst, wenn ein API-Schlüssel gespeichert ist."
 }

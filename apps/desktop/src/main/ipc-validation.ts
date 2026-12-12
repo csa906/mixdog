@@ -483,6 +483,7 @@ export const CAPABILITY_ARITY = {
   getToolModuleSettings: [0, 0],
   setWebSearchEnabled: [1, 1],
   setKeylessSearch: [1, 1],
+  setKeylessSearchKey: [2, 2],
   setInstructionFiles: [1, 1],
   setAutoEffortBase: [1, 1],
   setEffortJudge: [1, 2],
@@ -746,6 +747,9 @@ export const CUSTOM_MAX_WIRE_VALUE = 64;
 // `local` or a remote TypeSafe model id (core: config/setEffortJudge).
 const EFFORT_JUDGE_MODEL = /^[A-Za-z0-9._/:-]{1,200}$/;
 const EFFORT_JUDGE_MAX_API_KEY = 4_096;
+// The keyless search engines that take an API key (core: config/setKeylessSearchKey).
+const KEYLESS_KEY_ENGINES = new Set(['parallel', 'keenable', 'exa', 'firecrawl', 'tavily']);
+const KEYLESS_MAX_API_KEY = 4_096;
 
 // Same transport rules as provider-admin.mjs (validateCustomTransportFields).
 export const CUSTOM_MAX_API_KEY = 65_536;
@@ -1562,6 +1566,14 @@ function validateSettingCapabilityArgs(capability: DesktopCapability, args: read
   }
   if (capability === 'setKeylessSearch' && !optionalPlainRecord(args[0])) {
     throw new TypeError('setKeylessSearch requires an object.');
+  }
+  if (capability === 'setKeylessSearchKey') {
+    if (!KEYLESS_KEY_ENGINES.has(args[0] as string)) {
+      throw new TypeError(`setKeylessSearchKey requires ${orList(KEYLESS_KEY_ENGINES)}.`);
+    }
+    if (typeof args[1] !== 'string' || args[1].length > KEYLESS_MAX_API_KEY) {
+      throw new TypeError(`setKeylessSearchKey apiKey must be a string of at most ${KEYLESS_MAX_API_KEY} characters.`);
+    }
   }
   if (capability === 'setAutoEffortBase' && !['low', 'medium', 'high'].includes(args[0] as string)) {
     throw new TypeError('setAutoEffortBase requires low, medium, or high.');

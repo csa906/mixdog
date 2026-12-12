@@ -3165,6 +3165,35 @@
       ],
       "type": "object"
     },
+    "ConfigSetKeylessSearchKeyParams": {
+      "additionalProperties": false,
+      "description": "Params of `config/setKeylessSearchKey`.",
+      "properties": {
+        "apiKey": {
+          "description": "The engine's API key, saved in the secret store; empty forgets it.",
+          "type": "string"
+        },
+        "engine": {
+          "description": "The engine the key is for: `parallel`, `keenable`, `exa`, `firecrawl` or `tavily`.",
+          "type": "string"
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "apiKey",
+        "engine",
+        "opId"
+      ],
+      "type": "object"
+    },
     "ConfigSetKeylessSearchParams": {
       "additionalProperties": false,
       "description": "Params of `config/setKeylessSearch`.",
@@ -7501,11 +7530,16 @@
         },
         "id": {
           "type": "string"
+        },
+        "keySaved": {
+          "description": "Whether an API key is saved for the engine (the key itself stays in the secret store).",
+          "type": "boolean"
         }
       },
       "required": [
         "enabled",
-        "id"
+        "id",
+        "keySaved"
       ],
       "type": "object"
     },
@@ -26725,6 +26759,12 @@
     "config/setKeylessSearch": {
       "params": {
         "$ref": "#/definitions/ConfigSetKeylessSearchParams"
+      },
+      "result": true
+    },
+    "config/setKeylessSearchKey": {
+      "params": {
+        "$ref": "#/definitions/ConfigSetKeylessSearchKeyParams"
       },
       "result": true
     },

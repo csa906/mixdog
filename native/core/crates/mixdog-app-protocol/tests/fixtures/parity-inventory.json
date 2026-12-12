@@ -717,6 +717,7 @@
   "setAutoEffortBase",
   "setEffortJudge",
   "setKeylessSearch",
+  "setKeylessSearchKey",
   "setWebhookConfig",
   "setWebhookEnabled",
   "setWorkflow",

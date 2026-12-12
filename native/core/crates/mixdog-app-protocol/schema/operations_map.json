@@ -5744,6 +5744,14 @@
     },
     {
       "list": "actions",
+      "name": "setKeylessSearchKey",
+      "target": {
+        "kind": "method",
+        "target": "config/setKeylessSearchKey"
+      }
+    },
+    {
+      "list": "actions",
       "name": "setWebhookConfig",
       "target": {
         "kind": "method",

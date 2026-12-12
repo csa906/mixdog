@@ -10,6 +10,7 @@ const VALID: &[(&str, &str, &str)] = &[
     ("config/setHeartbeatInterval", "", r#"{"minutes":30}"#),
     ("config/setAutoEffortBase", "", r#"{"level":"low"}"#),
     ("config/setEffortJudge", "", r#"{"model":"local"}"#),
+    ("config/setKeylessSearchKey", "", r#"{"engine":"tavily"}"#),
     ("config/setBuiltinToolEnabled", "", r#"{"name":"git"}"#),
     ("config/installBuiltinFeature", "", r#"{"name":"git"}"#),
     ("config/setNetworkProxy", "", r#"{"patch":{"mode":"system"}}"#),

@@ -2,12 +2,14 @@ import { DESKTOP_IMPORT_CAPABILITIES } from './contract-import';
 import { remoteDesktopOnlyError } from './remote-error-codes';
 
 /** Capabilities the host refuses over remote access: host-internal items that
- *  make no sense remotely, and conversation import, which reads this PC's
- *  Codex/Claude folders and is local desktop only. Shared so the host
+ *  make no sense remotely, conversation import, which reads this PC's
+ *  Codex/Claude folders and is local desktop only, and keyless search keys,
+ *  which the core takes only from a local or SSH connection. Shared so the host
  *  (`REMOTE_BLOCKED_CAPABILITIES` in `main/remote-methods.ts`) and the
  *  renderer read one list. */
 export const REMOTE_BLOCKED_CAPABILITY_NAMES: ReadonlySet<string> = new Set([
   'resolveMediaFile',
+  'setKeylessSearchKey',
   ...DESKTOP_IMPORT_CAPABILITIES,
 ]);
 

@@ -27,6 +27,8 @@ mixdog-scm = { workspace = true }
 mixdog-protocol = { workspace = true }
 mixdog-core-api = { workspace = true }
 mixdog-app-protocol = { workspace = true }
+# The keyless search engines' saved API keys.
+mixdog-secrets = { workspace = true }
 # s4-tool-adapter: the browser engine runs the Browser Use actions when the claimed desktop serves `browserEngine`.
 mixdog-browser-engine = { workspace = true }
 async-trait = { workspace = true }

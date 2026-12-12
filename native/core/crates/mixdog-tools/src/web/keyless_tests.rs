@@ -1,5 +1,5 @@
-//! The keyless engines read from replies recorded from each service (trimmed), and the keyless search around a fake
-//! hosted search and fake engines.
+//! The keyless engines read from replies recorded from each service (trimmed; Tavily's follows its documented reply), and
+//! the keyless search around a fake hosted search, fake engines and an in-memory secret store.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -7,6 +7,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mixdog_core_api::ids::ThreadId;
+use mixdog_secrets::MemoryStore;
+use mixdog_secrets::SecretError;
+use mixdog_secrets::SecretStore;
 use serde_json::Value;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -20,6 +23,8 @@ use super::keyless_engines::KeylessEngine;
 use super::keyless_engines::KeylessHttp;
 use super::keyless_engines::duckduckgo_target;
 use super::keyless_engines::finish;
+use super::keyless_engines::refusal;
+use super::keyless_engines::without_key;
 use super::lanes::WebLanes;
 use super::search::NativeSearchError;
 use super::search::NativeSearchRequest;
@@ -32,6 +37,7 @@ const KEENABLE: &str = include_str!("corpus/keyless/keenable.json");
 const EXA: &str = include_str!("corpus/keyless/exa.sse");
 const DUCKDUCKGO: &str = include_str!("corpus/keyless/duckduckgo.html");
 const FIRECRAWL: &str = include_str!("corpus/keyless/firecrawl.json");
+const TAVILY: &str = include_str!("corpus/keyless/tavily.json");
 
 fn request(query: &str, site: Option<&str>, max_results: usize) -> NativeSearchRequest {
     NativeSearchRequest {
@@ -228,9 +234,107 @@ fn firecrawl_reads_its_web_results_and_reports_a_refusal() {
 }
 
 #[test]
+fn tavily_reads_its_results_with_their_dates() {
+    let sources = Engine::Tavily.sources(TAVILY).unwrap();
+    assert_eq!(
+        rows(&sources),
+        [
+            row("https://docs.rs/tokio/latest/tokio/macro.select.html", "select in tokio - Rust", None),
+            row("https://tokio.rs/tokio/tutorial/select", "Select | Tokio - An asynchronous Rust runtime", Some("Tue, 11 Mar 2025 17:00:00 GMT")),
+        ]
+    );
+    assert!(sources[1].snippet.starts_with("The tokio::select! macro allows waiting"), "{}", sources[1].snippet);
+    assert!(Engine::Tavily.sources(r#"{"detail":{"error":"Unauthorized: missing or invalid API key."}}"#).is_err());
+}
+
+type Shape = (&'static str, Vec<(String, String)>, Value);
+
+/// The URL, headers and JSON body of the POST an engine makes.
+fn shape(engine: Engine, asked: &NativeSearchRequest, key: Option<&str>) -> Shape {
+    let call = engine.call(asked, key).unwrap();
+    let headers = call.headers.iter().map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned())).collect();
+    (call.url, headers, serde_json::from_str(&call.body).unwrap())
+}
+
+type Headers = Vec<(String, String)>;
+
+fn header(name: &str, value: &str) -> Headers {
+    vec![(name.to_owned(), value.to_owned())]
+}
+
+#[test]
+fn an_engine_without_a_key_calls_its_keyless_endpoint_and_with_one_its_authenticated_endpoint() {
+    let asked = request("tokio select", Some("docs.rs"), 3);
+    let cases: [(Engine, &str, Headers, &str, Headers); 4] = [
+        (Engine::Parallel, "https://mcp.parallel.ai/mcp", Vec::new(), "https://mcp.parallel.ai/mcp", header("authorization", "Bearer key-1")),
+        (
+            Engine::Keenable,
+            "https://api.keenable.ai/v1/search/public",
+            header("x-keenable-title", "mixdog"),
+            "https://api.keenable.ai/v1/search",
+            header("x-api-key", "key-1"),
+        ),
+        (Engine::Exa, "https://mcp.exa.ai/mcp?tools=web_search_exa", Vec::new(), "https://mcp.exa.ai/mcp?tools=web_search_exa", header("x-api-key", "key-1")),
+        (Engine::Firecrawl, "https://api.firecrawl.dev/v2/search", Vec::new(), "https://api.firecrawl.dev/v2/search", header("authorization", "Bearer key-1")),
+    ];
+    for (engine, keyless_url, keyless_headers, keyed_url, keyed_headers) in cases {
+        let (url, headers, keyless_body) = shape(engine, &asked, None);
+        assert_eq!((url, headers), (keyless_url, keyless_headers), "{engine:?} without a key");
+        let (url, headers, keyed_body) = shape(engine, &asked, Some("key-1"));
+        assert_eq!((url, headers), (keyed_url, keyed_headers), "{engine:?} with a key");
+        assert_eq!(keyed_body, keyless_body, "{engine:?}: the same search either way");
+        // A call is logged by its debug form at most: the key is never in it.
+        assert!(!format!("{:?}", engine.call(&asked, Some("key-1")).unwrap()).contains("key-1"), "{engine:?}");
+    }
+}
+
+#[test]
+fn tavily_needs_a_key_and_restricts_the_search_to_the_site_by_its_domains() {
+    let asked = request(" tokio select ", Some("docs.rs"), 3);
+    assert!(Engine::Tavily.call(&asked, None).is_err());
+    assert_eq!(
+        shape(Engine::Tavily, &asked, Some("tvly-1")),
+        (
+            "https://api.tavily.com/search",
+            header("authorization", "Bearer tvly-1"),
+            json!({"query": "tokio select", "max_results": 3, "include_domains": ["docs.rs"]})
+        )
+    );
+    let several = request("tokio select", Some("site:docs.rs, tokio.rs"), 5);
+    assert_eq!(
+        shape(Engine::Tavily, &several, Some("tvly-1")).2,
+        json!({"query": "tokio select", "max_results": 5, "include_domains": ["docs.rs", "tokio.rs"]})
+    );
+    let unrestricted = request("tokio select", None, 5);
+    assert_eq!(shape(Engine::Tavily, &unrestricted, Some("tvly-1")).2, json!({"query": "tokio select", "max_results": 5}));
+}
+
+#[test]
+fn a_key_that_cannot_be_a_header_fails_without_quoting_it() {
+    let error = Engine::Firecrawl.call(&request("q", None, 3), Some("bad\nkey-1")).unwrap_err();
+    assert!(!error.contains("key-1"), "{error}");
+}
+
+#[test]
+fn a_failure_that_quotes_the_key_tells_it_redacted() {
+    assert_eq!(without_key("HTTP 401: invalid key tvly-1 for tvly-1".into(), Some("tvly-1")), "HTTP 401: invalid key [redacted] for [redacted]");
+    assert_eq!(without_key("HTTP 429".into(), None), "HTTP 429");
+}
+
+#[test]
+fn a_refusal_whose_body_quotes_the_key_across_the_cut_shows_no_part_of_it() {
+    let key = "tvly-0123456789abcdefghij";
+    let body = format!("{} {key} was refused", "x".repeat(190));
+    let reason = refusal(401, Some(body), Some(key));
+    assert!(reason.starts_with("HTTP 401: "), "{reason}");
+    assert!(!reason.contains("tvly-"), "{reason}");
+    assert_eq!(refusal(429, None, Some(key)), "HTTP 429");
+}
+
+#[test]
 fn each_engine_asks_for_max_results_within_the_site() {
     let asked = request(" tokio select ", Some("docs.rs"), 3);
-    let body = |engine: Engine, asked: &NativeSearchRequest| serde_json::from_str::<Value>(&engine.call(asked).body).unwrap();
+    let body = |engine: Engine, asked: &NativeSearchRequest| serde_json::from_str::<Value>(&engine.call(asked, None).unwrap().body).unwrap();
     assert_eq!(
         body(Engine::Parallel, &asked)["params"],
         json!({"name": "web_search", "arguments": {"objective": "tokio select", "search_queries": ["tokio select site:docs.rs"]}})
@@ -238,7 +342,7 @@ fn each_engine_asks_for_max_results_within_the_site() {
     assert_eq!(body(Engine::Keenable, &asked), json!({"query": "tokio select", "max_results": 3, "site": "docs.rs"}));
     assert_eq!(body(Engine::Exa, &asked)["params"], json!({"name": "web_search_exa", "arguments": {"query": "tokio select site:docs.rs", "numResults": 3}}));
     assert_eq!(body(Engine::Firecrawl, &asked), json!({"query": "tokio select site:docs.rs", "limit": 3, "sources": [{"type": "web"}]}));
-    assert_eq!(Engine::DuckDuckGo.call(&asked).body, "q=tokio+select+site%3Adocs.rs&kl=us-en&b=");
+    assert_eq!(Engine::DuckDuckGo.call(&asked, None).unwrap().body, "q=tokio+select+site%3Adocs.rs&kl=us-en&b=");
     // Several domains go out as search operators, to Keenable too: its `site` filter takes one domain only.
     let several = request("tokio select", Some("site:docs.rs, tokio.rs"), 3);
     assert_eq!(body(Engine::Firecrawl, &several)["query"], "tokio select site:docs.rs OR site:tokio.rs");
@@ -273,17 +377,20 @@ enum Answer {
 }
 
 type Log = Arc<Mutex<Vec<&'static str>>>;
+type KeyLog = Arc<Mutex<Vec<(&'static str, Option<String>)>>>;
 
 struct FakeEngine {
     id: &'static str,
     answer: Answer,
     log: Log,
+    keys: KeyLog,
 }
 
 #[async_trait]
 impl KeylessEngine for FakeEngine {
-    async fn search(&self, request: &NativeSearchRequest) -> Result<NativeSearchResult, String> {
+    async fn search(&self, request: &NativeSearchRequest, key: Option<&str>) -> Result<NativeSearchResult, String> {
         self.log.lock().unwrap().push(self.id);
+        self.keys.lock().unwrap().push((self.id, key.map(str::to_owned)));
         match self.answer {
             Answer::Found => {
                 let page = NativeSource { url: format!("https://{}.example/{}", self.id, request.query), title: self.id.into(), ..NativeSource::default() };
@@ -330,6 +437,7 @@ impl NativeWebSearch for FakeHosted {
 struct Rig {
     search: Arc<KeylessWebSearch>,
     log: Log,
+    keys: KeyLog,
     stored: Arc<Mutex<Option<Value>>>,
 }
 
@@ -341,24 +449,49 @@ impl Rig {
     fn log(&self) -> Vec<&'static str> {
         std::mem::take(&mut *self.log.lock().unwrap())
     }
+
+    /// Each engine asked, with the key it was given.
+    fn keys(&self) -> Vec<(&'static str, Option<String>)> {
+        std::mem::take(&mut *self.keys.lock().unwrap())
+    }
 }
 
-fn rig(hosted: Hosted, answers: [Answer; 5], stored: Option<Value>) -> Rig {
+fn rig(hosted: Hosted, answers: [Answer; 6], stored: Option<Value>) -> Rig {
+    rig_with_keys(hosted, answers, stored, Arc::new(MemoryStore::default()))
+}
+
+fn rig_with_keys(hosted: Hosted, answers: [Answer; 6], stored: Option<Value>, secrets: Arc<dyn SecretStore>) -> Rig {
     let log: Log = Arc::default();
+    let keys: KeyLog = Arc::default();
     let engines = Engine::ALL
         .into_iter()
         .zip(answers)
-        .map(|(engine, answer)| (engine.id(), Arc::new(FakeEngine { id: engine.id(), answer, log: log.clone() }) as Arc<dyn KeylessEngine>))
+        .map(|(engine, answer)| (engine.id(), Arc::new(FakeEngine { id: engine.id(), answer, log: log.clone(), keys: keys.clone() }) as Arc<dyn KeylessEngine>))
         .collect();
     let stored = Arc::new(Mutex::new(stored));
     let read = stored.clone();
     let setting: KeylessSetting = Arc::new(move || read.lock().unwrap().clone());
     let inner = Arc::new(FakeHosted { answer: hosted, honours: true, log: log.clone() });
-    Rig { search: KeylessWebSearch::with_engines(inner, setting, engines), log, stored }
+    Rig { search: KeylessWebSearch::with_engines(inner, setting, secrets, engines), log, keys, stored }
 }
 
-const ALL_FAIL: [Answer; 5] =
-    [Answer::Fails("HTTP 429"), Answer::Fails("no results"), Answer::Fails("HTTP 503"), Answer::Fails("blocked by a bot challenge"), Answer::Fails("HTTP 402")];
+/// A store holding `saved` as `(engine, key)` under the engines' accounts.
+async fn saved_keys(saved: &[(&str, &str)]) -> Arc<dyn SecretStore> {
+    let secrets = MemoryStore::default();
+    for (engine, key) in saved {
+        secrets.set(&mixdog_ai::service::keyless_search::keyless_search_key_account(engine), key).await.unwrap();
+    }
+    Arc::new(secrets)
+}
+
+const ALL_FAIL: [Answer; 6] = [
+    Answer::Fails("HTTP 429"),
+    Answer::Fails("no results"),
+    Answer::Fails("HTTP 503"),
+    Answer::Fails("blocked by a bot challenge"),
+    Answer::Fails("HTTP 402"),
+    Answer::Fails("HTTP 432"),
+];
 
 fn unavailable() -> NativeSearchError {
     NativeSearchError::Unavailable("web search provider unavailable".into())
@@ -369,10 +502,10 @@ async fn switched_off_or_without_an_enabled_engine_the_hosted_search_answers_alo
     let off: Vec<Value> = Engine::ALL.into_iter().map(|engine| json!({"id": engine.id(), "enabled": false})).collect();
     let all_off = json!({ "engines": off });
     for stored in [json!({"enabled": false}), all_off] {
-        let failing = rig(Hosted::Fails(unavailable()), [Answer::Found; 5], Some(stored.clone()));
+        let failing = rig(Hosted::Fails(unavailable()), [Answer::Found; 6], Some(stored.clone()));
         assert_eq!(failing.run(CancellationToken::new()).await.unwrap_err(), unavailable(), "{stored}");
         assert_eq!(failing.log(), ["hosted"]);
-        let answering = rig(Hosted::Answers, [Answer::Found; 5], Some(stored));
+        let answering = rig(Hosted::Answers, [Answer::Found; 6], Some(stored));
         assert_eq!(answering.run(CancellationToken::new()).await.unwrap().answer, "hosted answer");
         assert_eq!(answering.log(), ["hosted"]);
     }
@@ -380,10 +513,10 @@ async fn switched_off_or_without_an_enabled_engine_the_hosted_search_answers_alo
 
 #[tokio::test]
 async fn fallback_keeps_the_hosted_answer_and_otherwise_takes_the_first_engine_that_finds_pages() {
-    let answering = rig(Hosted::Answers, [Answer::Found; 5], None);
+    let answering = rig(Hosted::Answers, [Answer::Found; 6], None);
     assert_eq!(answering.run(CancellationToken::new()).await.unwrap().provider, "openai");
     assert_eq!(answering.log(), ["hosted"]);
-    let answers = [Answer::Fails("HTTP 429"), Answer::Found, Answer::Found, Answer::Found, Answer::Found];
+    let answers = [Answer::Fails("HTTP 429"), Answer::Found, Answer::Found, Answer::Found, Answer::Found, Answer::Found];
     for error in [unavailable(), NativeSearchError::Failed("native web search failed: openai/gpt/web_search: 429".into())] {
         let rig = rig(Hosted::Fails(error), answers, Some(json!({"mode": "fallback"})));
         let found = rig.run(CancellationToken::new()).await.unwrap();
@@ -404,13 +537,88 @@ async fn when_every_engine_fails_the_caller_still_sees_the_hosted_error() {
         for reason in ["parallel: HTTP 429", "keenable: no results", "exa: HTTP 503", "duckduckgo: blocked by a bot challenge", "firecrawl: HTTP 402"] {
             assert!(message.contains(reason), "{message} lacks {reason}");
         }
+        // Tavily has no saved key: it is skipped, not failed.
+        assert!(!message.contains("tavily"), "{message}");
+        assert!(!rig.log().contains(&"tavily"));
     }
+}
+
+#[tokio::test]
+async fn an_engine_with_a_saved_key_is_asked_with_it_and_one_without_keylessly() {
+    let secrets = saved_keys(&[("keenable", "keen-1"), ("tavily", "tvly-1")]).await;
+    let rig = rig_with_keys(Hosted::Fails(unavailable()), ALL_FAIL, None, secrets);
+    rig.run(CancellationToken::new()).await.unwrap_err();
+    assert_eq!(
+        rig.keys(),
+        [
+            ("parallel", None),
+            ("keenable", Some("keen-1".to_owned())),
+            ("exa", None),
+            ("duckduckgo", None),
+            ("firecrawl", None),
+            ("tavily", Some("tvly-1".to_owned())),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_key_fails_its_engine_and_the_next_is_asked_without_a_keyless_retry() {
+    let secrets = saved_keys(&[("parallel", "par-1")]).await;
+    let answers = [Answer::Fails("HTTP 401: Invalid API key"), Answer::Found, Answer::Found, Answer::Found, Answer::Found, Answer::Found];
+    let rig = rig_with_keys(Hosted::Fails(unavailable()), answers, None, secrets);
+    assert_eq!(rig.run(CancellationToken::new()).await.unwrap().provider, "keenable");
+    assert_eq!(rig.keys(), [("parallel", Some("par-1".to_owned())), ("keenable", None)]);
+    // When every engine fails, the refusal is among the failures.
+    let secrets = saved_keys(&[("parallel", "par-1")]).await;
+    let answers = [Answer::Fails("HTTP 401: Invalid API key"), ALL_FAIL[1], ALL_FAIL[2], ALL_FAIL[3], ALL_FAIL[4], ALL_FAIL[5]];
+    let failing = rig_with_keys(Hosted::Fails(unavailable()), answers, None, secrets);
+    let message = failing.run(CancellationToken::new()).await.unwrap_err().message().to_owned();
+    assert!(message.contains("parallel: HTTP 401: Invalid API key"), "{message}");
+    assert_eq!(failing.log().iter().filter(|id| **id == "parallel").count(), 1);
+}
+
+#[tokio::test]
+async fn tavily_with_a_saved_key_answers() {
+    let secrets = saved_keys(&[("tavily", "tvly-1")]).await;
+    let only_tavily = json!({"mode": "first", "engines": [{"id": "tavily"}, {"id": "parallel", "enabled": false}, {"id": "keenable", "enabled": false},
+        {"id": "exa", "enabled": false}, {"id": "duckduckgo", "enabled": false}, {"id": "firecrawl", "enabled": false}]});
+    let keyed = rig_with_keys(Hosted::Answers, [Answer::Found; 6], Some(only_tavily.clone()), secrets);
+    assert_eq!(keyed.run(CancellationToken::new()).await.unwrap().provider, "tavily");
+    // Without a key the same setting leaves the hosted search alone.
+    let keyless = rig(Hosted::Answers, [Answer::Found; 6], Some(only_tavily));
+    assert_eq!(keyless.run(CancellationToken::new()).await.unwrap().provider, "openai");
+    assert_eq!(keyless.log(), ["hosted"]);
+}
+
+/// A store whose reads fail.
+struct Unreadable;
+
+#[async_trait]
+impl SecretStore for Unreadable {
+    async fn get(&self, _: &str) -> Result<Option<String>, SecretError> {
+        Err(SecretError::new("[keychain] locked"))
+    }
+    async fn set(&self, _: &str, _: &str) -> Result<(), SecretError> {
+        Ok(())
+    }
+    async fn delete(&self, _: &str) -> Result<(), SecretError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_store_that_cannot_be_read_counts_as_no_saved_key() {
+    let only = json!({"engines": [{"id": "tavily"}, {"id": "exa"}, {"id": "parallel", "enabled": false}, {"id": "keenable", "enabled": false},
+        {"id": "duckduckgo", "enabled": false}, {"id": "firecrawl", "enabled": false}]});
+    let rig = rig_with_keys(Hosted::Fails(unavailable()), [Answer::Found; 6], Some(only), Arc::new(Unreadable));
+    assert_eq!(rig.run(CancellationToken::new()).await.unwrap().provider, "exa");
+    assert_eq!(rig.keys(), [("exa", None)]);
 }
 
 #[tokio::test]
 async fn first_mode_asks_the_engines_before_the_hosted_search() {
     let first = Some(json!({"mode": "first"}));
-    let found = rig(Hosted::Answers, [Answer::Fails("HTTP 429"), Answer::Found, Answer::Found, Answer::Found, Answer::Found], first.clone());
+    let found = rig(Hosted::Answers, [Answer::Fails("HTTP 429"), Answer::Found, Answer::Found, Answer::Found, Answer::Found, Answer::Found], first.clone());
     assert_eq!(found.run(CancellationToken::new()).await.unwrap().provider, "keenable");
     assert_eq!(found.log(), ["parallel", "keenable"]);
     let none_found = rig(Hosted::Answers, ALL_FAIL, first);
@@ -431,7 +639,7 @@ async fn the_stored_order_and_switches_decide_which_engines_run_and_are_read_for
 
 #[tokio::test(start_paused = true)]
 async fn an_engine_that_does_not_answer_in_time_gives_way_to_the_next() {
-    let rig = rig(Hosted::Answers, [Answer::Hangs, Answer::Found, Answer::Found, Answer::Found, Answer::Found], Some(json!({"mode": "first"})));
+    let rig = rig(Hosted::Answers, [Answer::Hangs, Answer::Found, Answer::Found, Answer::Found, Answer::Found, Answer::Found], Some(json!({"mode": "first"})));
     let started = tokio::time::Instant::now();
     assert_eq!(rig.run(CancellationToken::new()).await.unwrap().provider, "keenable");
     assert!(started.elapsed() >= ENGINE_TIMEOUT);
@@ -440,7 +648,7 @@ async fn an_engine_that_does_not_answer_in_time_gives_way_to_the_next() {
 
 #[tokio::test(start_paused = true)]
 async fn cancelling_a_search_stops_it_at_once() {
-    let hanging = [Answer::Hangs, Answer::Found, Answer::Found, Answer::Found, Answer::Found];
+    let hanging = [Answer::Hangs, Answer::Found, Answer::Found, Answer::Found, Answer::Found, Answer::Found];
     for stored in [None, Some(json!({"mode": "first"}))] {
         let rig = Arc::new(rig(Hosted::Fails(unavailable()), hanging, stored.clone()));
         let cancel = CancellationToken::new();
@@ -454,7 +662,7 @@ async fn cancelling_a_search_stops_it_at_once() {
         assert_eq!(rig.log().last(), Some(&"parallel"), "{stored:?}");
     }
     // A hosted search ended by the cancellation is not followed by any engine.
-    let rig = Arc::new(rig(Hosted::WaitsForCancel, [Answer::Found; 5], None));
+    let rig = Arc::new(rig(Hosted::WaitsForCancel, [Answer::Found; 6], None));
     let cancel = CancellationToken::new();
     let running = tokio::spawn({
         let (rig, cancel) = (rig.clone(), cancel.clone());
@@ -471,7 +679,7 @@ async fn context_size_follows_the_hosted_search() {
     for honours in [true, false] {
         let log: Log = Arc::default();
         let inner = Arc::new(FakeHosted { answer: Hosted::Answers, honours, log });
-        let search = KeylessWebSearch::with_engines(inner, Arc::new(|| None::<Value>), Vec::new());
+        let search = KeylessWebSearch::with_engines(inner, Arc::new(|| None::<Value>), Arc::new(MemoryStore::default()), Vec::new());
         assert_eq!(search.honours_context_size(&ThreadId::from("t")).await, honours);
     }
 }
@@ -484,9 +692,10 @@ async fn every_engine_answers_a_live_search() {
     let http = Arc::new(KeylessHttp::new(env!("CARGO_PKG_VERSION"), WebLanes { extract: tokens.cpu_interactive, dns: tokens.interactive_io }).unwrap());
     let asked = request("rust async cancellation safety", None, 5);
     let mut failed = Vec::new();
-    for engine in Engine::ALL {
+    // Tavily answers only with a key.
+    for engine in Engine::ALL.into_iter().filter(|engine| *engine != Engine::Tavily) {
         let started = std::time::Instant::now();
-        let outcome = EngineClient::new(engine, http.clone()).search(&asked).await;
+        let outcome = EngineClient::new(engine, http.clone()).search(&asked, None).await;
         let took = started.elapsed().as_millis();
         match outcome {
             Ok(found) => println!("{}: {} results in {took} ms, first {}", engine.id(), found.citations.len(), found.citations[0].url),

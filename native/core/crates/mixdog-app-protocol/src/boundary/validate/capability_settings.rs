@@ -52,6 +52,8 @@ const SECRET_MAX: usize = 65_536;
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const RUNTIME_TAKES_NO_MODEL: &str = "runtime installation does not accept modelId.";
 const EFFORT_JUDGE_KEY_MAX: usize = 4_096;
+const KEYLESS_KEY_ENGINES: &[&str] = &["parallel", "keenable", "exa", "firecrawl", "tavily"];
+const KEYLESS_SEARCH_KEY_MAX: usize = 4_096;
 
 /// `setEffortJudge`: `local` or a model id of 1 to 200 ASCII letters, digits and `._/:-`, and an optional key string.
 fn effort_judge(p: &Fields) -> Result<(), ErrorData> {
@@ -66,6 +68,15 @@ fn effort_judge(p: &Fields) -> Result<(), ErrorData> {
         None | Some(Value::Null) => Ok(()),
         Some(Value::String(key)) if utf16_len(key) <= EFFORT_JUDGE_KEY_MAX => Ok(()),
         Some(_) => Err(invalid("/apiKey", format!("setEffortJudge apiKey must be a string of at most {EFFORT_JUDGE_KEY_MAX} characters."))),
+    }
+}
+
+/// `setKeylessSearchKey`: one of the engines a key is saved for, and a key string (empty forgets it).
+fn keyless_search_key(p: &Fields) -> Result<(), ErrorData> {
+    one_of(p, "engine", KEYLESS_KEY_ENGINES, "setKeylessSearchKey requires parallel, keenable, exa, firecrawl, or tavily.")?;
+    match p.get("apiKey") {
+        Some(Value::String(key)) if utf16_len(key) <= KEYLESS_SEARCH_KEY_MAX => Ok(()),
+        _ => Err(invalid("/apiKey", format!("setKeylessSearchKey apiKey must be a string of at most {KEYLESS_SEARCH_KEY_MAX} characters."))),
     }
 }
 
@@ -85,6 +96,7 @@ pub fn check(method: &str, params: Option<&Value>) -> Option<Result<(), ErrorDat
             Some(Value::Object(_)) => Ok(()),
             _ => Err(invalid("/next", "setKeylessSearch requires an object.")),
         },
+        "config/setKeylessSearchKey" => keyless_search_key(&p),
         "config/setBuiltinToolEnabled" => builtin_tool(&p, method),
         "config/setDeveloperOption" => developer_option(&p, method),
         "config/setNetworkProxy" => network_proxy_set(&p),
@@ -545,6 +557,19 @@ mod validate_capability_settings {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_keyless_search_key_is_at_most_4096_characters() {
+        let params = |key: String| serde_json::json!({"engine": "firecrawl", "apiKey": key});
+        assert_eq!(check("config/setKeylessSearchKey", Some(&params("k".repeat(4096)))), Some(Ok(())));
+        assert_eq!(
+            check("config/setKeylessSearchKey", Some(&params("k".repeat(4097)))),
+            Some(Err(ErrorData::InvalidParams {
+                path: "/apiKey".into(),
+                expected: "setKeylessSearchKey apiKey must be a string of at most 4096 characters.".into()
+            }))
+        );
     }
 
     /// Every method this group owns has an accept row and a refuse row.

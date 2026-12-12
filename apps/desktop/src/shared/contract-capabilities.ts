@@ -45,6 +45,9 @@ export const DESKTOP_CAPABILITIES = [
   'getToolModuleSettings',
   'setWebSearchEnabled',
   'setKeylessSearch',
+  // setKeylessSearchKey(engine, apiKey): saves a keyless search engine's API key in the OS secret store ('' forgets
+  // it); the answer is the keylessSearch setting.
+  'setKeylessSearchKey',
   'setInstructionFiles',
   'setAutoEffortBase',
   'setEffortJudge',

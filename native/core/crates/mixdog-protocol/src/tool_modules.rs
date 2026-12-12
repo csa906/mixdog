@@ -55,9 +55,12 @@ pub enum KeylessSearchMode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
 pub struct KeylessSearchEngine {
     pub id: String,
     pub enabled: bool,
+    /// Whether an API key is saved for the engine (the key itself stays in the secret store).
+    pub key_saved: bool,
 }
 
 /// The keyless web-search setting, normalized: every known engine once, in the order they are tried.

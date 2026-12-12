@@ -769,6 +769,7 @@ pub static INVENTORY: &[(InventoryList, &str, Target)] = &[
     (InventoryList::Actions, "setAutoEffortBase", Target::Method("config/setAutoEffortBase")),
     (InventoryList::Actions, "setEffortJudge", Target::Method("config/setEffortJudge")),
     (InventoryList::Actions, "setKeylessSearch", Target::Method("config/setKeylessSearch")),
+    (InventoryList::Actions, "setKeylessSearchKey", Target::Method("config/setKeylessSearchKey")),
     (InventoryList::Actions, "setWebhookConfig", Target::Method("channel/setWebhookConfig")),
     (InventoryList::Actions, "setWebhookEnabled", Target::Method("channel/setWebhookEnabled")),
     (InventoryList::Actions, "setWorkflow", Target::Method("thread/setWorkflow")),
