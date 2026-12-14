@@ -8,11 +8,11 @@
 pub enum InventoryList {
     /// The 174 desktop operations.
     Operations,
-    /// The 61 DesktopService methods.
+    /// The 63 DesktopService methods.
     Services,
-    /// The 193 phone methods.
+    /// The 195 phone methods.
     Remote,
-    /// The 314 session actions.
+    /// The 320 session actions.
     Actions,
 }
 
@@ -262,6 +262,8 @@ pub static INVENTORY: &[(InventoryList, &str, Target)] = &[
     (InventoryList::Services, "getQuotaAutoResume", Target::Section("config")),
     (InventoryList::Services, "getTaskWorkspace", Target::Method("project/taskWorkspace")),
     (InventoryList::Services, "setQuotaAutoResume", Target::Method("config/value/write")),
+    (InventoryList::Services, "getQuotaAutoStart", Target::Section("config")),
+    (InventoryList::Services, "setQuotaAutoStart", Target::Method("config/value/write")),
     (InventoryList::Services, "setSessionArchived", Target::Methods(&["thread/archive", "thread/unarchive"])),
     (InventoryList::Services, "openAgentHome", Target::Method("agent/home/open")),
     (InventoryList::Services, "resetAgentHome", Target::Method("agent/home/reset")),
@@ -324,6 +326,8 @@ pub static INVENTORY: &[(InventoryList, &str, Target)] = &[
     (InventoryList::Remote, "getQuotaAutoResume", Target::Section("config")),
     (InventoryList::Remote, "getTaskWorkspace", Target::Method("project/taskWorkspace")),
     (InventoryList::Remote, "setQuotaAutoResume", Target::Method("config/value/write")),
+    (InventoryList::Remote, "getQuotaAutoStart", Target::Section("config")),
+    (InventoryList::Remote, "setQuotaAutoStart", Target::Method("config/value/write")),
     (InventoryList::Remote, "setSessionArchived", Target::Methods(&["thread/archive", "thread/unarchive"])),
     (InventoryList::Remote, "openAgentHome", Target::Method("agent/home/open")),
     (InventoryList::Remote, "resetAgentHome", Target::Method("agent/home/reset")),
@@ -531,6 +535,7 @@ pub static INVENTORY: &[(InventoryList, &str, Target)] = &[
     (InventoryList::Actions, "getProviderSetup", Target::Section("providerSetup")),
     (InventoryList::Actions, "getProviderAccounts", Target::Section("providerAccounts")),
     (InventoryList::Actions, "getQuotaAutoResume", Target::Section("config")),
+    (InventoryList::Actions, "getQuotaAutoStart", Target::Section("config")),
     (InventoryList::Actions, "getQuotaHistory", Target::Method("account/getQuotaHistory")),
     (InventoryList::Actions, "getRecapSettings", Target::Method("config/getRecapSettings")),
     (InventoryList::Actions, "getSessionTitleSettings", Target::Method("config/getSessionTitleSettings")),
@@ -671,6 +676,7 @@ pub static INVENTORY: &[(InventoryList, &str, Target)] = &[
     (InventoryList::Actions, "cancelQuotaResume", Target::Method("thread/quotaResume/cancel")),
     (InventoryList::Actions, "retryFailedTurn", Target::Method("turn/retryFailed")),
     (InventoryList::Actions, "setQuotaAutoResume", Target::Method("config/value/write")),
+    (InventoryList::Actions, "setQuotaAutoStart", Target::Method("config/value/write")),
     (InventoryList::Actions, "removeNotice", Target::Deleted("caller-less action (DS §17.1)")),
     (InventoryList::Actions, "removePlugin", Target::Method("plugins/removePlugin")),
     (InventoryList::Actions, "renameSessionTitle", Target::Method("thread/name/set")),

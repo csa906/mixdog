@@ -273,7 +273,7 @@ fn relay_may_write(edit: &ConfigEdit) -> bool {
     let path = edit.path.as_str();
     match edit.mode {
         ConfigWriteMode::Replace => {
-            RELAY_SETTING_PATHS.contains(&path) || path == "desktop.activityRailPins" || (path == "quotaAutoResume" && edit.value.is_boolean())
+            RELAY_SETTING_PATHS.contains(&path) || path == "desktop.activityRailPins" || (matches!(path, "quotaAutoResume" | "quotaAutoStart") && edit.value.is_boolean())
         }
         ConfigWriteMode::MergePatch | ConfigWriteMode::MergePatchBots => {
             path.strip_prefix("notifications.devices.").is_some_and(|id| !id.is_empty() && !id.contains('.'))

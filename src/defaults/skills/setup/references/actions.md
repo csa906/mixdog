@@ -31,6 +31,7 @@ change timing, or diagnosing MCP, plugin, or built-in failures.
 - `set_compaction` — Automatic context compaction, compaction on model change, summary model
 - `set_ai_session_titles` — Context → Let AI rename sessions
 - `set_quota_auto_resume` — Providers → Usage limits → Resume automatically when the limit resets
+- `set_quota_auto_start` — Usage limits: when a subscription's usage window resets, one minimal request per account starts the next window (off by default)
 - `set_model_preferences` — Model management: "Show in /model" and favorites, per provider model
 - `set_memory_enabled` — Memory capability
 - `set_recap_enabled` — Background memory cycles

@@ -68,6 +68,49 @@ test('a failed first read stays hidden, and a settings announcement shows the st
   assert.equal(document.querySelector('input[type="checkbox"]').checked, false);
 });
 
+test('the auto-start toggle sits in the same group, shows the stored off value and reports a failed save', async (t) => {
+  const writes = [];
+  let failWrite = false;
+  const { root, document } = mount(t, {
+    getQuotaAutoResume: async () => true,
+    setQuotaAutoResume: async (next) => next,
+    getQuotaAutoStart: async () => false,
+    setQuotaAutoStart: async (next) => {
+      writes.push(next);
+      if (failWrite) throw new Error('nope');
+      return next;
+    },
+  });
+  await act(async () => root.render(React.createElement(QuotaAutoResumeToggle)));
+  await settle();
+  assert.equal(document.querySelectorAll('.settings-group').length, 1);
+  const start = () => document.querySelectorAll('input[type="checkbox"]')[1];
+  assert.deepEqual(
+    [...document.querySelectorAll('input[type="checkbox"]')].map((input) => [input.getAttribute('aria-label'), input.checked]),
+    [
+      [translate('Resume automatically when the limit resets'), true],
+      [translate('Start the next usage window when a limit resets'), false],
+    ]
+  );
+
+  await act(async () => start().click());
+  await settle();
+  assert.deepEqual(writes, [true]);
+  assert.equal(start().checked, true);
+  assert.equal(document.querySelector('[role="alert"]'), null);
+
+  failWrite = true;
+  await act(async () => start().click());
+  await settle();
+  assert.deepEqual(writes, [true, false]);
+  assert.equal(start().checked, true, 'failed write keeps the confirmed value');
+  assert.equal(
+    document.querySelector('[role="alert"]')?.textContent.trim(),
+    translate('Could not save the auto-start setting. Try again.')
+  );
+  assert.equal(document.querySelectorAll('input[type="checkbox"]')[0].checked, true, 'the resume toggle is untouched');
+});
+
 test('the group stays hidden until the setting has been read', async (t) => {
   const { root, document } = mount(t, {
     getQuotaAutoResume: () => new Promise(() => {}),

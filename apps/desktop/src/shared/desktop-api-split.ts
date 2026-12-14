@@ -37,6 +37,8 @@ export const DIRECT_KEYS = {
     'subscribeAgentPool',
     'getQuotaAutoResume',
     'setQuotaAutoResume',
+    'getQuotaAutoStart',
+    'setQuotaAutoStart',
     'deleteSession',
     'previewSession',
     'prefetchSession',

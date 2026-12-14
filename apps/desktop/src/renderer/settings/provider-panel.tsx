@@ -591,7 +591,7 @@ export function ProvidersPanel({ api, data, pending, run, confirm }: PanelContex
     return (
       <>
         <ClientManagedProviders setup={setup} />
-        <QuotaAutoResumeToggle />
+        <QuotaAutoResumeToggle managedByClient />
       </>
     );
   }

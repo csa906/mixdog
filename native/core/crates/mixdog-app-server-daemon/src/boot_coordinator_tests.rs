@@ -32,6 +32,11 @@ impl BootSteps for Counting {
         push(&self.0, "quota-start");
         Ok(())
     }
+
+    fn start_quota_start(&self) -> Result<(), String> {
+        push(&self.0, "window-start");
+        Ok(())
+    }
 }
 
 /// One connection of the real app server over the mock core, as the transport would hand it in.
@@ -122,17 +127,17 @@ async fn the_servers_handshake_and_app_subscribe_start_the_lane_once() {
     quiesce(&coordinator).await;
     assert!(events().is_empty(), "a desktop's registration alone: {:?}", events());
 
-    // Its `app/subscribe` is `desktop.ready`: the lane runs, recovery before the quota clock.
+    // Its `app/subscribe` is `desktop.ready`: the lane runs, recovery before the quota clocks.
     desktop.request(1, "app/subscribe", serde_json::json!({}));
     desktop.response(1).await;
     for _ in 0..5_000 {
-        if events().len() == 2 {
+        if events().len() == 3 {
             break;
         }
         pause().await;
     }
     quiesce(&coordinator).await;
-    assert_eq!(events(), ["recover", "quota-start"]);
+    assert_eq!(events(), ["recover", "quota-start", "window-start"]);
 
     // A non-desktop client's handshake and a second desktop's ready join the lane that began.
     let cli = connect(2);
@@ -144,7 +149,7 @@ async fn the_servers_handshake_and_app_subscribe_start_the_lane_once() {
     other.request(1, "app/subscribe", serde_json::json!({}));
     other.response(1).await;
     quiesce(&coordinator).await;
-    assert_eq!(events(), ["recover", "quota-start"], "once, however many clients arrive");
+    assert_eq!(events(), ["recover", "quota-start", "window-start"], "once, however many clients arrive");
 }
 
 /// A non-desktop client's handshake alone opens the lane (Node's `onClientRegistered`).
@@ -172,11 +177,11 @@ async fn a_non_desktop_clients_handshake_starts_the_lane() {
     cli.initialize("cli");
     cli.response(0).await;
     for _ in 0..5_000 {
-        if trace.lock().unwrap().len() == 2 {
+        if trace.lock().unwrap().len() == 3 {
             break;
         }
         pause().await;
     }
     quiesce(&coordinator).await;
-    assert_eq!(*trace.lock().unwrap(), ["recover", "quota-start"]);
+    assert_eq!(*trace.lock().unwrap(), ["recover", "quota-start", "window-start"]);
 }

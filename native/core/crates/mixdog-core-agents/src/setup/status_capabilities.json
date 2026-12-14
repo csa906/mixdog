@@ -31,6 +31,7 @@
     "set_auto_update": "enabled",
     "set_ai_session_titles": "enabled",
     "set_quota_auto_resume": "enabled",
+    "set_quota_auto_start": "enabled",
     "set_model_preferences": "provider model hidden? favorite?",
     "set_heartbeat_enabled": "enabled",
     "set_heartbeat_interval": "minutes",

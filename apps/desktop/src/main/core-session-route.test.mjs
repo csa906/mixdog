@@ -181,6 +181,20 @@ test('quota auto-resume is the config key quotaAutoResume: read from the section
   ]);
 });
 
+test('quota auto-start is the config key quotaAutoStart: off unless true, written with config/value/write', async () => {
+  assert.equal(await coreClient({ config: { quotaAutoStart: true } }).client.getQuotaAutoStart(), true);
+  assert.equal(await coreClient({ config: { quotaAutoStart: false } }).client.getQuotaAutoStart(), false);
+  assert.equal(await coreClient({ config: { desktop: {} } }).client.getQuotaAutoStart(), false, 'off unless true');
+  assert.equal(await coreClient().client.getQuotaAutoStart(), false);
+  const { calls, client } = coreClient({ answer: async (_method, params) => ({ values: [params.value] }) });
+  assert.equal(await client.setQuotaAutoStart(true), true);
+  assert.equal(await client.setQuotaAutoStart(false), false);
+  assert.deepEqual(calls, [
+    { method: 'config/value/write', params: { path: 'quotaAutoStart', value: true } },
+    { method: 'config/value/write', params: { path: 'quotaAutoStart', value: false } },
+  ]);
+});
+
 test('deleteSession is thread/delete, and a session the core does not have is a no-op as in Node', async () => {
   const { calls, client } = coreClient();
   await client.deleteSession(SESSION);

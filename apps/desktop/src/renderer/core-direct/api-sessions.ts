@@ -125,6 +125,8 @@ export function createSessionsApi(ctx: DirectContext): SessionsApi {
     cancelQuotaResume: (sessionId) => svc('cancelQuotaResume', [trimmed(sessionId)]),
     getQuotaAutoResume: () => withDirectErrors(capability.getQuotaAutoResume()),
     setQuotaAutoResume: (enabled) => withDirectErrors(capability.setQuotaAutoResume(enabled)),
+    getQuotaAutoStart: () => withDirectErrors(capability.getQuotaAutoStart()),
+    setQuotaAutoStart: (enabled) => withDirectErrors(capability.setQuotaAutoStart(enabled)),
     stopShellJob: (sessionId, taskId) => withDirectErrors(capability.stopShellJob(trimmed(sessionId), trimmed(taskId))),
     releaseShellJob: (sessionId, taskId) =>
       withDirectErrors(capability.releaseShellJob(trimmed(sessionId), trimmed(taskId))),

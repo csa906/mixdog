@@ -265,6 +265,12 @@ export class DesktopServiceClient implements DesktopService {
   setQuotaAutoResume(enabled: boolean): Promise<boolean> {
     return this.options.capabilityLane.setQuotaAutoResume(enabled);
   }
+  getQuotaAutoStart(): Promise<boolean> {
+    return this.options.capabilityLane.getQuotaAutoStart();
+  }
+  setQuotaAutoStart(enabled: boolean): Promise<boolean> {
+    return this.options.capabilityLane.setQuotaAutoStart(enabled);
+  }
   readAttachmentImage(attachmentRef: string, maxBytes?: number): Promise<string | null> {
     return this.invokeRead('readAttachmentImage', maxBytes === undefined ? [attachmentRef] : [attachmentRef, maxBytes]);
   }

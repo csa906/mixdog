@@ -1158,9 +1158,14 @@ async fn compose_inner(
     }
     // The stop procedure's first steps, in this order: the quota resume timer ends before the directory it resumes sessions on shuts down, then the directory.
     let resume_timer = real.resume_timer.clone();
-    // Node's boot coordinator (`daemon.mjs:1129`): Goal recovery, then `startQuotaResume`, once a client is ready.
+    let quota_start = real.quota_start.clone();
+    // Node's boot coordinator (`daemon.mjs:1129`): Goal recovery, then `startQuotaResume`, once a client is ready; the quota start clock after it.
     let coordinator = crate::boot_coordinator::BootCoordinator::new(
-        Arc::new(crate::boot_coordinator::SessionBootSteps { recovery: real.goal_recovery.clone(), timer: resume_timer.clone() }),
+        Arc::new(crate::boot_coordinator::SessionBootSteps {
+            recovery: real.goal_recovery.clone(),
+            timer: resume_timer.clone(),
+            quota_start: quota_start.clone(),
+        }),
         log.line_log(),
     );
     if outgoing.set_client_hook(Arc::new(crate::boot_coordinator::BootHook(coordinator))).is_err() {
@@ -1229,7 +1234,7 @@ async fn compose_inner(
         stall_description,
         telemetry_started: std::sync::atomic::AtomicBool::new(false),
     };
-    register_stop_steps(&core, resume_timer, shutdown);
+    register_stop_steps(&core, resume_timer, quota_start, shutdown);
     for (name, step) in later {
         core.on_stop(name, step);
     }
@@ -1284,6 +1289,7 @@ async fn rebuild_state_rows(state: &CoreState, catalog_index: &mixdog_store::sql
 fn register_stop_steps(
     core: &ComposedCore,
     resume_timer: Arc<mixdog_core_session::session::quota_resume_scheduler::QuotaResumeScheduler>,
+    quota_start: Arc<mixdog_core_session::session::quota_start_scheduler::QuotaStartScheduler>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
     // Node's first step after the heartbeat (`daemon.mjs:302`): the relayed model calls are aborted and settle before anything they depend on stops.
@@ -1294,6 +1300,8 @@ fn register_stop_steps(
     let (name, ended) = core.real.heartbeat_ended_step(); // await heartbeatEnded right after the model proxy closed, before the session service stops (daemon.mjs:312)
     core.on_stop(name, ended);
     core.on_stop("quota resume timer", async move { resume_timer.stop().await });
+    // Its request in flight is dropped here, while the providers and the agents it is sent through still run.
+    core.on_stop("quota start timer", async move { quota_start.stop().await });
     // The retention cycle reads and deletes sessions through the directory: it has ended before the directory shuts down.
     let (name, retention) = core.real.sub_agent_retention_step();
     core.on_stop(name, retention);

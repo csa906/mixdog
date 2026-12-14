@@ -192,6 +192,9 @@ export interface CapabilityLane {
    *  `config/value/write`; on unless it is `false`. */
   getQuotaAutoResume(): Promise<boolean>;
   setQuotaAutoResume(enabled: boolean): Promise<boolean>;
+  /** The config key `quotaAutoStart`, read and written the same way; off unless it is `true`. */
+  getQuotaAutoStart(): Promise<boolean>;
+  setQuotaAutoStart(enabled: boolean): Promise<boolean>;
   /** `resolveToolApprovalForSession`: `thread/approval/answer` on the `item/*` server request the card of `sessionId` shows (the
    *  card's `id` is the request id). The core stamps the device itself, so the decision's `device` is not sent. `false` when the
    *  core is no longer asking for that id or another decision resolved it first, as Node answered a settled approval. */
@@ -571,6 +574,20 @@ export function createCapabilityLane({ protocol }: { protocol: CapabilityProtoco
       } | null;
       const saved = Array.isArray(reply?.values) ? reply.values[0] : undefined;
       if (typeof saved !== 'boolean') throw new Error('The quota auto-resume write did not return the stored value.');
+      return saved;
+    },
+    async getQuotaAutoStart() {
+      const held = protocol
+        .snapshot()
+        .entries.find((entry) => entry.section === 'config' && entry.key === 'quotaAutoStart');
+      return held?.value === true;
+    },
+    async setQuotaAutoStart(enabled) {
+      const reply = (await request('config/value/write', { path: 'quotaAutoStart', value: enabled })) as {
+        values?: unknown;
+      } | null;
+      const saved = Array.isArray(reply?.values) ? reply.values[0] : undefined;
+      if (typeof saved !== 'boolean') throw new Error('The quota auto-start write did not return the stored value.');
       return saved;
     },
     // The host rejects an empty normalized title with `TypeError('Session title is invalid.')`; the core cannot tell that

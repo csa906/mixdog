@@ -51,6 +51,7 @@
           "set_auto_update",
           "set_ai_session_titles",
           "set_quota_auto_resume",
+          "set_quota_auto_start",
           "set_model_preferences",
           "set_heartbeat_enabled",
           "set_heartbeat_interval",

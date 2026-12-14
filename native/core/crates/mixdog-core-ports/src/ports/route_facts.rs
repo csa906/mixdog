@@ -163,6 +163,12 @@ impl RouteSender {
 pub trait AgentAsk: Send + Sync {
     /// Asks `prompt` under the instructions `system`, on the route's `model` and `effort`. `Err` tells why no answer was made.
     async fn ask(&self, model: &str, effort: Option<&str>, system: &str, prompt: &str) -> Result<AgentAnswer, String>;
+
+    /// [`Self::ask`], answered under account `account` of the account pool the agent is started from, whichever account
+    /// the pool would choose. An agent started from no pool has no account to name.
+    async fn ask_under(&self, account: &str, _model: &str, _effort: Option<&str>, _system: &str, _prompt: &str) -> Result<AgentAnswer, String> {
+        Err(format!("the agent of this route is started from no account pool; it cannot answer under account {account}"))
+    }
 }
 
 /// An agent's answer to one question.

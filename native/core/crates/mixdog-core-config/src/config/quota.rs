@@ -75,10 +75,27 @@ pub(super) fn make_keys_agree(doc: &mut Doc) {
     }
 }
 
+/// The quota auto-start switch: one minimal request per account when a usage window resets. It has no 1.4.5 key.
+pub const AUTO_START_KEY: &str = "quotaAutoStart";
+
+/// Off unless the key is `true`.
+pub fn auto_start_enabled_in(doc: &Doc) -> bool {
+    doc.get(AUTO_START_KEY) == Some(&Value::Bool(true))
+}
+
+pub fn set_auto_start(doc: &mut Doc, enabled: bool) {
+    doc.insert(AUTO_START_KEY.into(), Value::Bool(enabled));
+}
+
 impl Config {
     /// The one reader of the switch, for every consumer.
     pub fn quota_auto_resume_enabled(&self) -> bool {
         auto_resume_enabled_in(&self.shared.doc.load())
+    }
+
+    /// The one reader of the auto-start switch, for every consumer.
+    pub fn quota_auto_start_enabled(&self) -> bool {
+        auto_start_enabled_in(&self.shared.doc.load())
     }
 }
 
@@ -209,6 +226,34 @@ mod tests {
         config.separate_defaults(1_800_000_000_123).await.unwrap();
         assert!(!read_as_1_4_5(&path), "the separation's file carries the 1.4.5 key");
         assert!(!config.quota_auto_resume_enabled());
+    }
+
+    #[test]
+    fn auto_start_is_on_only_for_an_explicit_true() {
+        assert!(!auto_start_enabled_in(&Doc::new()));
+        for off in [json!(false), json!(null), json!("true"), json!(1), json!({ "enabled": true })] {
+            assert!(!auto_start_enabled_in(&doc(json!({ "quotaAutoStart": off }))), "{off}");
+        }
+        assert!(auto_start_enabled_in(&doc(json!({ "quotaAutoStart": true }))));
+        let mut fresh = Doc::new();
+        set_auto_start(&mut fresh, true);
+        assert_eq!(Value::Object(fresh.clone()), json!({ "quotaAutoStart": true }));
+        set_auto_start(&mut fresh, false);
+        assert!(!auto_start_enabled_in(&fresh));
+    }
+
+    /// Writable through `config/value/write` (what `setQuotaAutoStart` sends), read back by the one reader, and a non-boolean refused.
+    #[tokio::test]
+    async fn auto_start_is_written_as_a_boolean_and_read_back() {
+        let (config, _dir, _path) = open_over(&json!({})).await;
+        assert!(!config.quota_auto_start_enabled());
+        config.write(AUTO_START_KEY, json!(true), mixdog_protocol::ConfigWriteMode::Replace).await.unwrap();
+        assert!(config.quota_auto_start_enabled());
+        assert!(config.write(AUTO_START_KEY, json!("yes"), mixdog_protocol::ConfigWriteMode::Replace).await.is_err());
+        assert!(config.quota_auto_start_enabled());
+        config.write(AUTO_START_KEY, json!(false), mixdog_protocol::ConfigWriteMode::Replace).await.unwrap();
+        assert!(!config.quota_auto_start_enabled());
+        assert_eq!(config.get(AUTO_START_KEY), Some(json!(false)));
     }
 
     #[test]

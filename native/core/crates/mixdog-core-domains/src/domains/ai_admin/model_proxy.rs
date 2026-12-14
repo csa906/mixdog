@@ -321,6 +321,8 @@ fn options_in(o: w::ProxyOptions) -> Result<p::RequestOptions, Invalid> {
         tail_purpose: Default::default(),
         tail_generation: None,
         tail_unreduced: None,
+        // The proxy wire names no account: this PC's pool chooses.
+        account_pin: None,
         max_output_tokens_override: o.max_output_tokens_override,
         max_output_tokens_at_most: o.max_output_tokens_at_most,
         fast: o.fast,

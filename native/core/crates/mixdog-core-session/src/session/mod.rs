@@ -176,6 +176,9 @@ pub mod quota_resume_host;
 pub mod quota_resume_scheduler;
 #[cfg(test)]
 mod quota_resume_scheduler_rules_tests;
+pub mod quota_start_scheduler;
+#[cfg(test)]
+mod quota_start_scheduler_tests;
 #[cfg(test)]
 mod receipt_shed_tests;
 pub mod report_runtime;

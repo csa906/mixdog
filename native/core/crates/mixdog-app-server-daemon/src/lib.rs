@@ -27,6 +27,7 @@ pub use mixdog_daemon_lifecycle::stop_watch;
 pub use mixdog_daemon_lifecycle::telemetry;
 pub use mixdog_daemon_lifecycle::verdict;
 
+pub mod acp_quota_start;
 pub mod acp_tools;
 pub mod acp_usage;
 pub mod agent_lifecycle;

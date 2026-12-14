@@ -33,7 +33,7 @@ use mixdog_core_run::run_host::hop_host::ConfigSnapshot;
 use mixdog_core_run::run_host::session_context_meta::session_context_meta_with;
 
 /// The Maintainer's agent id (the settings role of `cycle1-agent`'s `maintKey: memory`).
-const MAINTAINER_ROLE: &str = "maintainer";
+pub(crate) const MAINTAINER_ROLE: &str = "maintainer";
 const DAY_MS: f64 = 24.0 * 60.0 * 60_000.0;
 
 /// The summary's `ProgressSink`: it drops what it is given. Node's summary requests (`forked-summary.mjs` `provider.send(..)`, the isolated request in `runner.mjs`) carry no
@@ -53,6 +53,8 @@ pub(crate) struct AcpUsageScope<'a> {
     pub model: &'a str,
     /// The reasoning effort the agent was asked with.
     pub effort: Option<&'a str>,
+    /// The pool account the agent was asked under; empty where the agent chose its account itself.
+    pub account: &'a str,
     pub session_id: Option<&'a str>,
     pub owner_session_id: Option<&'a str>,
     pub source_type: &'a str,
@@ -95,7 +97,7 @@ impl SummaryDeps {
             input_tokens_inclusive: !answer.input_excludes_cache,
             request_service_tier: String::new(),
             effort: scope.effort.unwrap_or_default().to_owned(),
-            account: Ok(String::new()),
+            account: Ok(scope.account.to_owned()),
             request_id: random_uuid(),
             started_at: scope.started_at,
         };
@@ -119,6 +121,11 @@ impl SummaryServices {
     /// The heartbeat's Maintainer model over the same providers (`createMaintainerCall`).
     pub fn heartbeat_maintainer(&self) -> Arc<crate::run_host::heartbeat_parts::HeartbeatMaintainer> {
         crate::run_host::heartbeat_parts::HeartbeatMaintainer::new(self.deps.clone())
+    }
+
+    /// The request that starts an account's usage window, over the same providers.
+    pub fn quota_start_pings(&self) -> Arc<crate::run_host::quota_start::RoutePings> {
+        crate::run_host::quota_start::RoutePings::new(self.deps.clone())
     }
 
     /// The title model over the same providers (`generateSessionTitle`).
@@ -589,6 +596,7 @@ impl SummarySender for RouteSummarySender {
                         provider: &self.provider,
                         model: &call.model,
                         effort,
+                        account: "",
                         session_id: self.attributed.then(|| self.thread.as_str()),
                         owner_session_id: self.attributed.then_some(self.owner_session_id.as_deref()).flatten(),
                         source_type,

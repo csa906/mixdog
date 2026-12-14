@@ -86,6 +86,18 @@ impl QuotaAutoResume {
         }
         Ok(enabled)
     }
+
+    /// The `quotaAutoStart` switch beside it: no 1.4.5 key and nothing pending to drop.
+    async fn set_auto_start(&self, enabled: bool) -> Result<bool, PortError> {
+        self.config
+            .update(move |doc| {
+                mixdog_core_config::config::quota::set_auto_start(doc, enabled);
+                Ok(())
+            })
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        Ok(enabled)
+    }
 }
 
 pub struct SettingsSetup {
@@ -99,6 +111,7 @@ const ACTIONS: &[&str] = &[
     "set_auto_update",
     "set_ai_session_titles",
     "set_quota_auto_resume",
+    "set_quota_auto_start",
     "set_heartbeat_enabled",
     "set_heartbeat_interval",
     "set_reactions_enabled",
@@ -211,6 +224,7 @@ impl SetupActions for SettingsSetup {
             "set_auto_update" => self.update.set_auto_update(enabled()?).await,
             "set_ai_session_titles" => self.settings.set_ai_session_titles(&Value::Bool(enabled()?)).await.map_err(from_modules),
             "set_quota_auto_resume" => Ok(json!({ "quotaAutoResume": self.quota.set(enabled()?).await? })),
+            "set_quota_auto_start" => Ok(json!({ "quotaAutoStart": self.quota.set_auto_start(enabled()?).await? })),
             "set_heartbeat_enabled" => self.settings.set_heartbeat_enabled(&Value::Bool(enabled()?)).await.map_err(from_modules),
             "set_heartbeat_interval" => self.settings.set_heartbeat_interval(args.get("minutes").unwrap_or(&Value::Null)).await.map_err(from_modules),
             "set_reactions_enabled" => self.settings.set_reactions_enabled(&Value::Bool(enabled()?)).await.map_err(from_modules),

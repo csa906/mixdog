@@ -97,6 +97,8 @@ export interface DesktopService {
   /** The exact path of the app's "no project" working folder. */
   getTaskWorkspace(): Promise<string>;
   setQuotaAutoResume(enabled: boolean): Promise<boolean>;
+  getQuotaAutoStart(): Promise<boolean>;
+  setQuotaAutoStart(enabled: boolean): Promise<boolean>;
   setSessionArchived(sessionId: string, archived: boolean): unknown;
   /** The agent contact's one home thread (agent-home-sessions.ts). */
   openAgentHome(agentId: string): Promise<{ sessionId: string }>;
@@ -219,6 +221,8 @@ export const DESKTOP_SERVICE_METHODS = [
   'getQuotaAutoResume',
   'getTaskWorkspace',
   'setQuotaAutoResume',
+  'getQuotaAutoStart',
+  'setQuotaAutoStart',
   'setSessionArchived',
   'openAgentHome',
   'resetAgentHome',

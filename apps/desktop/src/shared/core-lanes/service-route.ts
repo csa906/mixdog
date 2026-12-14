@@ -125,6 +125,7 @@ const SINGLE: Readonly<Record<string, Single>> = {
     one('thread/backgroundTerminals/output', given({ threadId, taskId, offset, waitMs })),
   // `quotaAutoResume` is the config key the core reads; Node's `quotaResume.autoResume` is moved to it by the 1.4.5 migration.
   setQuotaAutoResume: ([enabled]) => one('config/value/write', { path: 'quotaAutoResume', value: enabled }),
+  setQuotaAutoStart: ([enabled]) => one('config/value/write', { path: 'quotaAutoStart', value: enabled }),
   readSessionFinalAnswer: ([threadId, startedAt]) => one('thread/finalAnswer/read', { threadId, startedAt }),
   // The window a read of the session's transcript asks for (the phone's adapter resumes the thread with it). The session
   // lane answers the desktop's own `prefetchSession`, the catalog, the transcript reads and the history pages.
@@ -185,7 +186,7 @@ const ROOM_ACTIONS: Readonly<Record<string, (args: readonly any[]) => ServiceReq
 };
 
 /** Methods that are not requests of this lane: it refuses them with `unknownMethod`. The client sends the first two through
- *  the capability lane (`getQuotaAutoResume` reads the `config` section, `resolveToolApprovalForSession` answers the server
+ *  the capability lane (`getQuotaAutoResume` and `getQuotaAutoStart` read the `config` section, `resolveToolApprovalForSession` answers the server
  *  request), the others through the capability and operation lanes. `perfLog` is the `client/perfLog` notification.
  *  `setModelRoute` is the capability lane's `setRoute`: Node answered the session's state after the change, which only that lane
  *  reads from the core (`thread/read`). */
@@ -193,6 +194,7 @@ export const SERVICE_NOT_ROUTED = [
   'setModelRoute',
   'setFast',
   'getQuotaAutoResume',
+  'getQuotaAutoStart',
   'resolveToolApprovalForSession',
   'invokeCapability',
   'readCapabilities',

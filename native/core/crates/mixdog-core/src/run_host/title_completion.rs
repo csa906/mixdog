@@ -174,6 +174,7 @@ impl TitleModel for TitleCompletion {
                         provider: &provider_name,
                         model: &model,
                         effort: Some(effort),
+                        account: "",
                         session_id: (!session_id.is_empty()).then_some(session_id),
                         owner_session_id: None,
                         source_type: "session-title",

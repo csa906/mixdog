@@ -166,6 +166,7 @@ impl MaintainerModel for HeartbeatMaintainer {
                         provider: &route.provider,
                         model: &route.model,
                         effort: Some(effort),
+                        account: "",
                         session_id: None,
                         owner_session_id: None,
                         source_type: "",

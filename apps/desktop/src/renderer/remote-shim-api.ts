@@ -279,11 +279,13 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
       return call('readShellJobOutput', [sessionId, taskId]);
     },
     getQuotaAutoResume: () => call('getQuotaAutoResume', []),
+    getQuotaAutoStart: () => call('getQuotaAutoStart', []),
     viewerDevice: () => call('viewerDevice', []),
     getTaskWorkspace: () => call('getTaskWorkspace', []),
     readTranscriptItem: (sessionId, itemId, replayToken) =>
       call('readTranscriptItem', replayToken === undefined ? [sessionId, itemId] : [sessionId, itemId, replayToken]),
     setQuotaAutoResume: (enabled) => call('setQuotaAutoResume', [enabled]),
+    setQuotaAutoStart: (enabled) => call('setQuotaAutoStart', [enabled]),
     setSessionArchived: (sessionId: string, archived: boolean) => call('setSessionArchived', [sessionId, archived]),
     openAgentHome: (agentId: string) => call('openAgentHome', [agentId]),
     resetAgentHome: (agentId: string) => call('resetAgentHome', [agentId]),

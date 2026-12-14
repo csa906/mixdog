@@ -1547,6 +1547,9 @@ pub struct RequestOptions {
     /// Node `session.wireRoute`: the wire the session pinned for a provider and model. A gateway sends on it while
     /// it names the gateway and the request's model and the model is still offered there (`sendWireRoute`).
     pub wire_pin: Option<WirePin>,
+    /// The roster account every attempt of this send goes out on: the provider's account pool sends on it alone, with no
+    /// walk to another account and whatever the roster selects. `None`: the pool chooses.
+    pub account_pin: Option<String>,
     /// The send these options belong to, for the ids Node mints once per send.
     pub send_identity: SendIdentity,
     /// The owner of the session's transcript-cache book, asked to admit each attempt immediately before transport.

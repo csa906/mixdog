@@ -204,6 +204,7 @@ const CASES = [
   ],
   ['readShellJobOutput', ['t1', 'j1'], [['thread/backgroundTerminals/output', { threadId: 't1', taskId: 'j1' }]]],
   ['setQuotaAutoResume', [false], [['config/value/write', { path: 'quotaAutoResume', value: false }]]],
+  ['setQuotaAutoStart', [true], [['config/value/write', { path: 'quotaAutoStart', value: true }]]],
   ['readSessionFinalAnswer', ['t1', 123], [['thread/finalAnswer/read', { threadId: 't1', startedAt: 123 }]]],
   ['prefetchSession', ['t1', 64, 'trace'], [['thread/read', { threadId: 't1', window: { lastItems: 64 } }]]],
   ['prefetchSession', ['t1'], [['thread/read', { threadId: 't1', window: { lastItems: 32 } }]]],

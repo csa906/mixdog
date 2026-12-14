@@ -826,6 +826,17 @@ impl ProviderAdapter for KeyPoolAdapter {
     }
     /// A walk that ends before any event is the attempt's own refusal; otherwise the events follow.
     async fn attempt(&self, request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
+        // A send fixed to one account never walks: its refusal is that account's answer, and the roster is left as it is.
+        if let Some(account) = request.options.account_pin.clone() {
+            let home = self.pool.engines.home().await;
+            let send = self.pool.current_send(request, SentOn { account, home }).await?;
+            let stream = send.engine.attempt(send.request.clone()).await?;
+            // Stamped as an answer of a roster walk is, where the pool has a roster to walk.
+            return Ok(match self.pool.engines.rotation() {
+                Some(_) => self.pool.current_stream(stream, send),
+                None => stream,
+            });
+        }
         let Some(rotation) = self.pool.engines.rotation() else {
             let send = self.pool.current_send(request, SentOn::current(self.pool.engines.home().await)).await?;
             return send.engine.attempt(send.request.clone()).await;

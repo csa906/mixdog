@@ -440,6 +440,49 @@ fn reported(events: &[StreamEvent]) -> ProviderState {
     events.iter().find_map(|e| if let StreamEvent::ProviderState(state) = e { Some(state.clone()) } else { None }).expect("the answer's state")
 }
 
+/// A send fixed to one account goes out on that account's engine alone, whichever account the roster selects; a refusal
+/// is that account's own answer, with no other account asked and the roster left as it was.
+#[tokio::test]
+async fn a_send_fixed_to_an_account_goes_out_on_it_alone() {
+    let fixed = |account: &str| {
+        let mut request = (*request_with(None)).clone();
+        request.options.account_pin = Some(account.to_owned());
+        Arc::new(request)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (store, rotation) = roster(&dir).await;
+    let selected = store.pool(PROVIDER).await.unwrap().selected_id;
+    assert_ne!(selected.as_deref(), Some(ID_B), "the roster selects the other account");
+    let (primary, a, b) = (engine("primary", None), engine("a", None), engine("b", None));
+    let answering = engines(Some(rotation.clone()), &[(ID_A, &a), (ID_B, &b)]);
+    let pool = KeyPoolAdapter::with_engines(PROVIDER, primary.clone(), answering.clone());
+
+    let events = drain(pool.attempt(fixed(ID_B)).await.expect("the named account answers")).await;
+
+    assert_eq!(*answering.handed.lock().unwrap(), [ID_B]);
+    let texts: Vec<&str> = events.iter().filter_map(|e| if let StreamEvent::TextDelta(text) = e { Some(text.as_str()) } else { None }).collect();
+    assert_eq!(texts, ["b"]);
+    assert!(a.states.lock().unwrap().is_empty() && primary.states.lock().unwrap().is_empty(), "no other engine sent");
+    assert!(
+        events.iter().any(|e| matches!(e, StreamEvent::AccountRouting(routing) if routing.provider == PROVIDER && routing.account_id == ID_B)),
+        "the answer names the account that served it"
+    );
+    assert!(matches!(events.last(), Some(StreamEvent::Completed { .. })));
+
+    let (a, b) = (engine("a", None), engine("b", Some(quota_refusal())));
+    let refusing = engines(Some(rotation), &[(ID_A, &a), (ID_B, &b)]);
+    let pool = KeyPoolAdapter::with_engines(PROVIDER, primary, refusing.clone());
+
+    let refused = pool.attempt(fixed(ID_B)).await.err().expect("the named account's own refusal");
+
+    assert_eq!(refused.kind, ErrorKind::QuotaExhausted);
+    assert_eq!(*refusing.handed.lock().unwrap(), [ID_B], "the request goes on to no other account");
+    assert!(a.states.lock().unwrap().is_empty());
+    let saved = store.pool(PROVIDER).await.unwrap();
+    assert_eq!(saved.selected_id, selected, "the selection stays");
+    assert!(saved.account(ID_B).unwrap().blocks().is_empty(), "nothing is recorded against the account");
+}
+
 /// The local refusal a proven exhaustion makes before the wire keeps the reset the proof found.
 #[test]
 fn a_local_exhaustion_refusal_keeps_the_proven_reset() {

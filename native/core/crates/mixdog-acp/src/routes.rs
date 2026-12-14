@@ -370,6 +370,13 @@ impl AgentAsk for AgentQuestion {
         let answered = crate::runs::ask_once(&self.agents, &self.preset, (model, effort), system, prompt, now_ms).await?;
         Ok(agent_answer(answered))
     }
+
+    async fn ask_under(&self, account: &str, model: &str, effort: Option<&str>, system: &str, prompt: &str) -> Result<AgentAnswer, String> {
+        use mixdog_core_session::session::Clock as _;
+        let now_ms = Arc::new(|| mixdog_core_session::session::SystemClock.now_ms());
+        let answered = crate::runs::ask_once_under(&self.agents, &self.preset, account, (model, effort), system, prompt, now_ms).await?;
+        Ok(agent_answer(answered))
+    }
 }
 
 fn agent_answer(answered: crate::runs::Answered) -> AgentAnswer {

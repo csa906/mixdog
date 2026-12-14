@@ -1040,6 +1040,24 @@ test('getQuotaAutoResume finds its own config subtree and is on unless it is exp
   }
 });
 
+test('getQuotaAutoStart finds its own config subtree and is off unless it is exactly true', async () => {
+  for (const [stored, enabled] of [
+    [true, true],
+    [false, false],
+    [undefined, false],
+    [null, false],
+    [1, false],
+    ['true', false],
+  ]) {
+    const { world, lane } = recordingLane();
+    world.shell.push({ section: 'config', key: 'quotaAutoResume', value: true });
+    if (stored !== undefined) {
+      world.shell.push({ section: 'config', key: 'quotaAutoStart', value: stored });
+    }
+    assert.equal(await lane.getQuotaAutoStart(), enabled, JSON.stringify(stored));
+  }
+});
+
 test("resolveToolApproval answers the server request the card shows with the core's acceptance, and false for an id the core no longer asks", async () => {
   const { emit, lane, calls } = recordingLane(async (_method, params) => ({ accepted: params.approvalId === '7' }));
   const ask = (id, thread, surface) => ({

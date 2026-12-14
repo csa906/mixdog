@@ -5323,6 +5323,72 @@ async fn a_questions_word_on_the_account_is_the_agents_state() {
     }
 }
 
+/// A pool of two signed-in accounts, the roster on the first alone.
+struct TwoAccounts;
+
+#[async_trait]
+impl mixdog_acp::pool::AccountPool for TwoAccounts {
+    async fn accounts(&self, _: &str) -> Vec<mixdog_acp::pool::PoolAccount> {
+        [("default", "a@x.com"), ("u2", "b@x.com")].map(|(id, email)| mixdog_acp::pool::PoolAccount { id: id.into(), email: email.into() }).to_vec()
+    }
+    async fn rule(&self, _: &str) -> mixdog_acp::pool::PoolRule {
+        mixdog_acp::pool::PoolRule { switching: mixdog_acp::pool::Switching::Manual, selected: Some("default".into()) }
+    }
+    async fn token(&self, _: &str, id: &str) -> Result<mixdog_acp::pool::PoolToken, String> {
+        let email = if id == "default" { "a@x.com" } else { "b@x.com" };
+        Ok(mixdog_acp::pool::PoolToken { access_token: format!("access-{id}"), refresh_token: format!("refresh-{id}"), expires_at_ms: 0, email: email.into() })
+    }
+}
+
+/// A named account the CLI opens no session under, its sign-in holding no longer, fails that question alone: the agent
+/// stays as its last check found it. The question that names no account finds the agent itself signed out.
+#[tokio::test]
+async fn a_named_account_a_question_cannot_be_opened_under_leaves_the_agent_as_it_was() {
+    let world = World::new(&[]);
+    world.agents.bind_account_pool(Arc::new(TwoAccounts));
+    assert_eq!(world.checked().await["state"], "ready");
+    let now: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(|| 0_i64);
+    #[allow(clippy::disallowed_methods, reason = "a test signs the fake agent out as the user would outside the app")]
+    std::fs::write(world.dir.path().join("signed-out"), "signed out").expect("the fake's sign-out");
+
+    let named = within("the refusal", mixdog_acp::runs::ask_once_under(&world.agents, &world.preset, "u2", "default", "RULES", "home", now.clone())).await;
+    assert!(named.as_ref().is_err_and(|why| why.contains("is signed out")), "{named:?}");
+    assert_eq!(world.agents.status()["agents"][0]["state"], "ready");
+    assert!(world.agents.reports_usage(&world.preset));
+
+    let chosen = within("the refusal", mixdog_acp::runs::ask_once(&world.agents, &world.preset, "default", "RULES", "home", now)).await;
+    assert!(chosen.is_err(), "{chosen:?}");
+    assert_eq!(world.agents.status()["agents"][0]["state"], "signedOut");
+}
+
+/// A question under a named account of the pool the CLI is started from is answered by a CLI started under that account,
+/// though the pool's roster starts every session under another; the question that names none stays on the roster's
+/// choice, and an account the pool does not hold is asked nothing.
+#[tokio::test]
+async fn a_question_under_a_named_pool_account_is_answered_under_that_account() {
+    /// The address of the sign-in kept in the home the CLI says it was started under.
+    #[allow(clippy::disallowed_methods, reason = "a test reads the sign-in the pool wrote")]
+    fn signed_in(answered: &mixdog_acp::runs::Answered) -> String {
+        let home = answered.text.strip_prefix("home=").unwrap_or_else(|| panic!("not the CLI's home: {answered:?}"));
+        let token = std::path::Path::new(home).join(".gemini").join("antigravity-cli").join("antigravity-oauth-token");
+        let kept: Value = serde_json::from_str(&std::fs::read_to_string(&token).expect("the account's sign-in in its home")).expect("JSON");
+        kept["id_token_email"].as_str().expect("its address").to_owned()
+    }
+
+    let world = World::new(&[]);
+    world.agents.bind_account_pool(Arc::new(TwoAccounts));
+    let now: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(|| 0_i64);
+    let named = within("the answer", mixdog_acp::runs::ask_once_under(&world.agents, &world.preset, "u2", "default", "RULES", "home", now.clone()))
+        .await
+        .expect("an answer");
+    assert_eq!(signed_in(&named), "b@x.com");
+    let chosen =
+        within("the answer", mixdog_acp::runs::ask_once(&world.agents, &world.preset, "default", "RULES", "home", now.clone())).await.expect("an answer");
+    assert_eq!(signed_in(&chosen), "a@x.com", "a question that names no account is the roster's");
+    let gone = within("the refusal", mixdog_acp::runs::ask_once_under(&world.agents, &world.preset, "gone", "default", "RULES", "home", now)).await;
+    assert!(gone.as_ref().is_err_and(|why| why.contains("holds no account gone")), "{gone:?}");
+}
+
 /// The official server's own tools, which every session of it has off.
 const OFFICIAL_TOOLS: [&str; 15] = [
     "list_directory",

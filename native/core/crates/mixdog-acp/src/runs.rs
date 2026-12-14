@@ -2134,7 +2134,34 @@ pub async fn ask_once<'a>(
     prompt: &str,
     now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
 ) -> Result<Answered, String> {
-    let (model, effort) = model.into_model_effort();
+    ask(agents, preset, None, model.into_model_effort(), system, prompt, now_ms).await
+}
+
+/// [`ask_once`] in a process started under account `account` of the pool `preset`'s CLI is started from
+/// ([`Agents::pool_accounts`]), whether or not that account has quota left and whichever account the pool's roster
+/// would choose. `Err` when the preset is started from no pool or its pool holds no such account. Whatever the question
+/// finds of that account, a sign-in that no longer holds included, leaves the agent's own state as it was.
+pub async fn ask_once_under<'a>(
+    agents: &Arc<Agents>,
+    preset: &AgentPreset,
+    account: &str,
+    model: impl AskModel<'a>,
+    system: &str,
+    prompt: &str,
+    now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+) -> Result<Answered, String> {
+    ask(agents, preset, Some(account), model.into_model_effort(), system, prompt, now_ms).await
+}
+
+async fn ask(
+    agents: &Arc<Agents>,
+    preset: &AgentPreset,
+    account: Option<&str>,
+    (model, effort): (&str, Option<&str>),
+    system: &str,
+    prompt: &str,
+    now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+) -> Result<Answered, String> {
     if !agents.enabled() {
         return Err(Refusal::Off.message(preset));
     }
@@ -2143,7 +2170,11 @@ pub async fn ask_once<'a>(
     }
     let cwd = AbsPath::new(agents.parts.probe_cwd.clone()).ok_or_else(|| "the agents have no folder to start a question's session in".to_owned())?;
     // Held to the answer: the CLI is not replaced under a process no session holds.
-    let (program, _starting) = agents.ready_program(preset).await.map_err(|refusal| refusal.message(preset))?;
+    let ready = match account {
+        Some(account) => agents.ready_program_under(preset, account).await,
+        None => agents.ready_program(preset).await,
+    };
+    let (program, _starting) = ready.map_err(|refusal| refusal.message(preset))?;
     agents.ensure_shared_storage_lock(preset).await;
     let open_guard = agents.begin_session_open();
     let open = crate::session::Open {
@@ -2180,7 +2211,10 @@ pub async fn ask_once<'a>(
     let owned = match opened {
         Ok(owned) => owned,
         Err(fault) => {
-            agents.open_failed(preset, &fault).await;
+            // A named account that cannot be started under says nothing of the one the agent's sessions run under.
+            if account.is_none() {
+                agents.open_failed(preset, &fault).await;
+            }
             return Err(Refusal::Fault(fault).message(preset));
         }
     };
@@ -2220,7 +2254,10 @@ pub async fn ask_once<'a>(
             fit: agents.parts.fit.clone(),
         };
         let end = crate::turn::run(&session, Arc::new(surface.clone()), Ask::Prompt(blocks), context).await;
-        account_learned(agents, preset, &end).await;
+        // What a named account's answer tells is of that account, not of the one the agent's sessions run under.
+        if account.is_none() {
+            account_learned(agents, preset, &end).await;
+        }
         match end {
             TurnEnd::Completed { text, stop_reason, .. } => {
                 if let Some(why) = crate::turn::cut_short(stop_reason.as_deref()) {

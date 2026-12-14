@@ -30,7 +30,7 @@ async fn the_switches_store_what_was_asked_and_answer_it() {
     assert_eq!(config.agent()["reactions"], false);
 
     // `enabled` must be a boolean: a word is not one.
-    for action in ["set_ai_session_titles", "set_heartbeat_enabled", "set_reactions_enabled", "set_auto_update", "set_quota_auto_resume"] {
+    for action in ["set_ai_session_titles", "set_heartbeat_enabled", "set_reactions_enabled", "set_auto_update", "set_quota_auto_resume", "set_quota_auto_start"] {
         let error = settings_call(&service, &json!({ "action": action, "enabled": "yes" })).await.unwrap_err();
         assert_eq!(error, "enabled (boolean) is required", "{action}");
     }
@@ -74,6 +74,26 @@ async fn turning_quota_auto_resume_off_drops_the_pending_resumes_and_on_keeps_th
     assert_eq!(off["quotaAutoResume"], false);
     assert!(store.list().is_empty(), "the pending resume was dropped");
     assert!(!config.quota_auto_resume_enabled());
+}
+
+#[tokio::test]
+async fn quota_auto_start_is_off_until_turned_on_and_leaves_pending_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, config, store) = human_service(dir.path(), true).await;
+    assert!(!config.quota_auto_start_enabled());
+    let on = settings_call(&service, &json!({ "action": "set_quota_auto_start", "enabled": true })).await.unwrap();
+    assert_eq!(on["quotaAutoStart"], true);
+    assert_eq!(
+        on["appliesTo"],
+        "now for subscription accounts whose usage window is not running (one tiny request each), then each usage-window reset; turning it off drops pending starts"
+    );
+    assert!(config.quota_auto_start_enabled());
+
+    let off = settings_call(&service, &json!({ "action": "set_quota_auto_start", "enabled": false })).await.unwrap();
+    assert_eq!(off["quotaAutoStart"], false);
+    assert!(!config.quota_auto_start_enabled());
+    assert_eq!(store.list().len(), 1, "the auto-resume queue is not touched");
+    assert!(config.quota_auto_resume_enabled());
 }
 
 #[tokio::test]

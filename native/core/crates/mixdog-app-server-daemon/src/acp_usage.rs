@@ -51,6 +51,10 @@ pub trait AgentQuotas: Send + Sync {
     fn presets(&self) -> Vec<AgentPreset>;
     /// The agent has a quota to report now: its feature is on and its CLI signed in.
     fn reports(&self, preset: &AgentPreset) -> bool;
+    /// [`Self::reports`] once the first check of the agent's CLI has answered: one never looked at is looked at now.
+    async fn reports_checked(&self, preset: &AgentPreset) -> bool {
+        self.reports(preset)
+    }
     /// An agent that reads this quota runs a session now: only then does the quota move by what Mixdog does.
     fn in_use(&self, preset: &AgentPreset) -> bool;
     /// The accounts the agent's CLI is started under, in its pool's order; none for a CLI that holds one sign-in of
@@ -75,6 +79,10 @@ impl AgentQuotas for Arc<Agents> {
 
     fn reports(&self, preset: &AgentPreset) -> bool {
         self.reports_usage(preset)
+    }
+
+    async fn reports_checked(&self, preset: &AgentPreset) -> bool {
+        self.checked(preset).await.is_ok() && self.reports_usage(preset)
     }
 
     fn in_use(&self, preset: &AgentPreset) -> bool {
@@ -199,7 +207,7 @@ fn usage_target_id(preset: &AgentPreset) -> Option<&str> {
     }
 }
 
-fn reports_own_usage(preset: &AgentPreset) -> bool {
+pub(crate) fn reports_own_usage(preset: &AgentPreset) -> bool {
     matches!(preset.usage, Some(UsageReport::Command { .. }))
 }
 

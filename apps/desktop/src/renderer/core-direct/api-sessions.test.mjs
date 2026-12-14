@@ -173,6 +173,7 @@ test('requests equal what the IPC handlers sent', async () => {
     ['scheduleQuotaResume', [S1], [['thread/quotaResume/schedule', { threadId: S1 }]]],
     ['cancelQuotaResume', [S1], [['thread/quotaResume/cancel', { threadId: S1 }]]],
     ['setQuotaAutoResume', [false], [['config/value/write', { path: 'quotaAutoResume', value: false }]]],
+    ['setQuotaAutoStart', [true], [['config/value/write', { path: 'quotaAutoStart', value: true }]]],
     ['getTaskWorkspace', [], [['project/taskWorkspace', {}]]],
     ['openAgentHome', [' bot '], [['agent/home/open', { agentId: 'bot' }]]],
     ['resetAgentHome', ['bot'], [['agent/home/reset', { agentId: 'bot' }]]],
@@ -253,6 +254,7 @@ test('answers keep the handlers shapes', async () => {
     dataUrl: 'data:image/png;base64,AAAA',
   });
   assert.equal(await api.getQuotaAutoResume(), true);
+  assert.equal(await api.getQuotaAutoStart(), false);
   const blank = await opened();
   blank.client.sections.set('x', { section: 'hostState', key: 'x', value: 1 });
   assert.equal(await blank.api.getSnapshot(), null);

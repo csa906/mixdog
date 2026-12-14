@@ -1685,6 +1685,22 @@
     },
     {
       "list": "services",
+      "name": "getQuotaAutoStart",
+      "target": {
+        "kind": "section",
+        "target": "config"
+      }
+    },
+    {
+      "list": "services",
+      "name": "setQuotaAutoStart",
+      "target": {
+        "kind": "method",
+        "target": "config/value/write"
+      }
+    },
+    {
+      "list": "services",
       "name": "setSessionArchived",
       "target": {
         "kind": "methods",
@@ -2194,6 +2210,22 @@
     {
       "list": "remote",
       "name": "setQuotaAutoResume",
+      "target": {
+        "kind": "method",
+        "target": "config/value/write"
+      }
+    },
+    {
+      "list": "remote",
+      "name": "getQuotaAutoStart",
+      "target": {
+        "kind": "section",
+        "target": "config"
+      }
+    },
+    {
+      "list": "remote",
+      "name": "setQuotaAutoStart",
       "target": {
         "kind": "method",
         "target": "config/value/write"
@@ -3836,6 +3868,14 @@
     },
     {
       "list": "actions",
+      "name": "getQuotaAutoStart",
+      "target": {
+        "kind": "section",
+        "target": "config"
+      }
+    },
+    {
+      "list": "actions",
       "name": "getQuotaHistory",
       "target": {
         "kind": "method",
@@ -4953,6 +4993,14 @@
     {
       "list": "actions",
       "name": "setQuotaAutoResume",
+      "target": {
+        "kind": "method",
+        "target": "config/value/write"
+      }
+    },
+    {
+      "list": "actions",
+      "name": "setQuotaAutoStart",
       "target": {
         "kind": "method",
         "target": "config/value/write"

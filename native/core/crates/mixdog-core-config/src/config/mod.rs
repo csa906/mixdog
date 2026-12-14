@@ -141,6 +141,8 @@ pub const PUBLISHED_SUBTREES: &[&str] = &[
     "notifications",
     // The quota auto-resume switch (`getQuotaAutoResume`; written with `config/value/write`, `desktop-services.md` A2/D1).
     "quotaAutoResume",
+    // The quota auto-start switch (`getQuotaAutoStart`; written with `config/value/write`).
+    "quotaAutoStart",
 ];
 
 #[derive(Debug)]

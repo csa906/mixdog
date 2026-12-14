@@ -6,7 +6,7 @@
 //! running, then replies on its own), `read <path>` (reads a file through the client), `whoami`
 //! (reports how it was started), `meta` (the `_meta` its session was opened with), and `servers`, `tools`,
 //! `tool <name> <json>` and `calls` (several such calls in one turn) (what the session's MCP server hands it), `cwd`
-//! (the folder the session was opened in), `readas <session id or -> <path>` (a read that names another session, or
+//! (the folder the session was opened in), `home` (the `HOME` it was started with), `readas <session id or -> <path>` (a read that names another session, or
 //! none) and `askas <session id>` (a question about a call that names another session). It holds any number of
 //! sessions, each its own: what it sends of one names that one.
 //! Started with `FAKE_AGENT_OFFICIAL` in its environment it is Google's official ACP server instead: no version
@@ -1340,6 +1340,10 @@ impl Agent {
             }
             "cwd" => {
                 self.say(&format!("cwd={}", self.held().cwd));
+                self.end(&id);
+            }
+            "home" => {
+                self.say(&format!("home={}", std::env::var("HOME").unwrap_or_default()));
                 self.end(&id);
             }
             // The whole reply of an account that may not use the agent.

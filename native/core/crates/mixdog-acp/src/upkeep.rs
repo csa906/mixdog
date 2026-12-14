@@ -1455,6 +1455,14 @@ impl Agents {
         Ok((program, held))
     }
 
+    /// [`Self::ready_program`] under account `account` of the pool `preset` is started from, spent or not
+    /// ([`Self::pooled_under`]).
+    pub(crate) async fn ready_program_under(self: &Arc<Self>, preset: &AgentPreset, account: &str) -> Result<(Program, Starting), crate::agents::Refusal> {
+        let (program, held) = self.ready_cli(preset).await?;
+        let program = self.pooled_under(preset, program, account).await.map_err(|why| crate::agents::Refusal::Fault(Fault::Start(why)))?;
+        Ok((program, held))
+    }
+
     async fn ready_cli(self: &Arc<Self>, preset: &AgentPreset) -> Result<(Program, Starting), crate::agents::Refusal> {
         use crate::agents::Refusal;
         let held = self.hold_program(preset);

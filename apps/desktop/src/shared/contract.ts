@@ -541,6 +541,8 @@ export interface DesktopApi {
   ): Promise<DesktopShellJobOutput>;
   /** Whether quota-stopped sessions resume by themselves at reset (default true). */
   getQuotaAutoResume(): Promise<boolean>;
+  /** Whether a reset usage window is started at once with one minimal request per account (default false). */
+  getQuotaAutoStart(): Promise<boolean>;
   /** The device name this window's own actions are stamped with (the host's
    *  name locally, the paired client's name on a remote surface). */
   viewerDevice?(): Promise<string>;
@@ -565,6 +567,7 @@ export interface DesktopApi {
     replayToken?: string;
   } | null>;
   setQuotaAutoResume(enabled: boolean): Promise<boolean>;
+  setQuotaAutoStart(enabled: boolean): Promise<boolean>;
   setSessionArchived?(sessionId: string, archived: boolean): Promise<void>;
   /** The agent contact's one home thread, resolved by the host from the agent
    *  id and created on its first open; the same id on every device. */

@@ -1,12 +1,13 @@
 import type { DesktopApi, DesktopGitCliStatus, DesktopLibreOfficeStatus, DesktopSettings } from '../../shared/contract';
 
 export type StatusApi = Partial<
-  Pick<DesktopApi, 'readSettings' | 'getQuotaAutoResume' | 'gitCliStatus' | 'libreOfficeStatus'>
+  Pick<DesktopApi, 'readSettings' | 'getQuotaAutoResume' | 'getQuotaAutoStart' | 'gitCliStatus' | 'libreOfficeStatus'>
 >;
 
 export interface DesktopStatus {
   settings: DesktopSettings;
   quotaAutoResume: boolean;
+  quotaAutoStart: boolean;
   gitCli: DesktopGitCliStatus;
   libreOffice: DesktopLibreOfficeStatus;
 }
@@ -17,13 +18,15 @@ export type StatusKey = keyof DesktopStatus;
 const readers: { [K in StatusKey]: (api: StatusApi, refresh: boolean) => Promise<DesktopStatus[K]> | undefined } = {
   settings: (api) => api.readSettings?.(),
   quotaAutoResume: (api) => api.getQuotaAutoResume?.(),
+  quotaAutoStart: (api) => api.getQuotaAutoStart?.(),
   gitCli: (api) => api.gitCliStatus?.(),
   libreOffice: (api, refresh) => (refresh ? api.libreOfficeStatus?.(true) : api.libreOfficeStatus?.()),
 };
 
 /** A write's own change, shown until the write ends: the fields it sets of the settings object, or the whole value. */
 type OptimisticChange<K extends WritableKey> = K extends 'settings' ? Partial<DesktopSettings> : DesktopStatus[K];
-type WritableKey = 'settings' | 'quotaAutoResume';
+type WritableKey = 'settings' | 'quotaAutoResume' | 'quotaAutoStart';
+const isQuotaKey = (key: StatusKey): boolean => key === 'quotaAutoResume' || key === 'quotaAutoStart';
 
 // Per api and key, two things kept apart:
 // - `confirmed`: the last value the core confirmed. Only read answers and successful write answers set it, and only
@@ -94,7 +97,7 @@ export function subscribeDesktopStatus(listener: StatusListener): () => void {
 function publish(api: object, key: StatusKey, held: Held): void {
   let next = held.confirmed;
   for (const { change, stamp } of held.pending) {
-    if (key !== 'quotaAutoResume' || stamp > held.quotaWriteStamp) next = applyChange(key, next, change);
+    if (!isQuotaKey(key) || stamp > held.quotaWriteStamp) next = applyChange(key, next, change);
   }
   const previous = held.visible;
   held.visible = next;
@@ -144,7 +147,7 @@ export function writeDesktopStatus<K extends WritableKey>(
       const left = leave();
       let taken = false;
       if (answer != null) {
-        if (key !== 'quotaAutoResume') {
+        if (!isQuotaKey(key)) {
           taken = confirm(state, answer, stamp);
         } else if (stamp > state.quotaWriteStamp) {
           state.quotaWriteStamp = stamp;

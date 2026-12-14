@@ -96,6 +96,8 @@ export interface ChatLane {
   ): Promise<DesktopShellJobOutput>;
   getQuotaAutoResume(): Promise<boolean>;
   setQuotaAutoResume(enabled: boolean): Promise<boolean>;
+  getQuotaAutoStart(): Promise<boolean>;
+  setQuotaAutoStart(enabled: boolean): Promise<boolean>;
   resolveToolApproval(sessionId: string, id: string, decision: Record<string, unknown>): Promise<boolean>;
 }
 
@@ -251,6 +253,8 @@ export function createChatApi(client: ChatClient, shared: ChatShared) {
       lane.readShellJobOutput(sessionId, taskId, offset, waitMs),
     getQuotaAutoResume: (): Promise<boolean> => lane.getQuotaAutoResume(),
     setQuotaAutoResume: (enabled: boolean): Promise<boolean> => lane.setQuotaAutoResume(enabled),
+    getQuotaAutoStart: (): Promise<boolean> => lane.getQuotaAutoStart(),
+    setQuotaAutoStart: (enabled: boolean): Promise<boolean> => lane.setQuotaAutoStart(enabled),
     getTaskWorkspace: async (): Promise<string> => String(record(await service('getTaskWorkspace', [])).path),
     readTranscriptItem: async (sessionId: string, itemId: string, replayToken?: string) => {
       const state = shared.sessionStateOf(sessionId);
@@ -444,6 +448,7 @@ const CHAT_CALLS = [
   'continueSessionInModel',
   'deleteSession',
   'getQuotaAutoResume',
+  'getQuotaAutoStart',
   'getTaskWorkspace',
   'inheritSession',
   'listAgentPool',
@@ -469,6 +474,7 @@ const CHAT_CALLS = [
   'searchSessionContent',
   'setModelRoute',
   'setQuotaAutoResume',
+  'setQuotaAutoStart',
   'setSessionArchived',
   'setSessionFavorite',
   'setSessionProject',

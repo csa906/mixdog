@@ -70,7 +70,7 @@ use crate::compose::compose;
 use adapters::DoctorHost;
 use mixdog_core_domains::domains::diagnostics::Probe;
 
-const EXPECTED_SETUP_ACTIONS: [&str; 29] = [
+const EXPECTED_SETUP_ACTIONS: [&str; 30] = [
     "install_local_model",
     "start_local_installation",
     "cancel_local_installation",
@@ -95,6 +95,7 @@ const EXPECTED_SETUP_ACTIONS: [&str; 29] = [
     "set_auto_update",
     "set_ai_session_titles",
     "set_quota_auto_resume",
+    "set_quota_auto_start",
     "set_heartbeat_enabled",
     "set_heartbeat_interval",
     "set_reactions_enabled",

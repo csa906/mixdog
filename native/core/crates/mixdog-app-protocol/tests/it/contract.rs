@@ -104,6 +104,8 @@ fn ds_dup_1_no_duplicate_rows() {
     let quota = [
         ("getQuotaAutoResume", Target::Section("config")),
         ("setQuotaAutoResume", Target::Method("config/value/write")),
+        ("getQuotaAutoStart", Target::Section("config")),
+        ("setQuotaAutoStart", Target::Method("config/value/write")),
         ("scheduleQuotaResume", Target::Method("thread/quotaResume/schedule")),
         ("cancelQuotaResume", Target::Method("thread/quotaResume/cancel")),
     ];
@@ -170,17 +172,17 @@ fn target_of(list: InventoryList, name: &str) -> Option<&'static Target> {
     INVENTORY.iter().find(|(l, n, _)| *l == list && *n == name).map(|(_, _, t)| t)
 }
 
-/// DS-ALL-1: each of the 174 operations, 61 service methods, 193 phone
-/// methods and 318 session actions is mapped exactly once, to a target that
+/// DS-ALL-1: each of the 174 operations, 63 service methods, 195 phone
+/// methods and 320 session actions is mapped exactly once, to a target that
 /// exists in the generated tables.
 #[test]
 fn ds_all_1_every_inventory_name_is_mapped_once() {
     let fixture: Value = serde_json::from_str(&std::fs::read_to_string(crate_dir().join("tests/fixtures/parity-inventory.json")).unwrap()).unwrap();
     let lists = [
         (InventoryList::Operations, "operations", 174),
-        (InventoryList::Services, "services", 61),
-        (InventoryList::Remote, "remote", 193),
-        (InventoryList::Actions, "actions", 318),
+        (InventoryList::Services, "services", 63),
+        (InventoryList::Remote, "remote", 195),
+        (InventoryList::Actions, "actions", 320),
     ];
     let methods: HashSet<&str> = CLIENT_METHODS.iter().map(|s| s.method).collect();
     let notifications: HashSet<&str> = SERVER_NOTIFICATIONS.iter().map(|s| s.method).collect();

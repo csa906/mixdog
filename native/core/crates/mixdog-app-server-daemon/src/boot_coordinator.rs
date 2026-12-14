@@ -1,7 +1,7 @@
 //! The daemon's boot coordinator (`standalone/daemon-boot-coordinator.mjs`): the background lane
 //! that opens once a client is ready and recovers the sessions that carry an active Goal after
 //! a daemon replacement (`recoverActiveGoals`, `:59`), then starts the quota auto-resume clock
-//! (`startQuotaResume`, `daemon.mjs:1132`).
+//! (`startQuotaResume`, `daemon.mjs:1132`) and, after it, the quota start clock.
 //!
 //! The lane opens at the first of: a non-desktop client completing its `initialize` (Node: its
 //! registration, the ready boundary of a client with no further handshake), or a desktop's
@@ -24,6 +24,7 @@ use mixdog_core_goal::goal::recovery::RecoverySource;
 use mixdog_core_goal::goal::recovery::RecoverySummary;
 use mixdog_core_goal::goal::recovery::recover_active_goals;
 use mixdog_core_session::session::quota_resume_scheduler::QuotaResumeScheduler;
+use mixdog_core_session::session::quota_start_scheduler::QuotaStartScheduler;
 use mixdog_protocol::ConnectionKind;
 use mixdog_rt::TaskClass;
 
@@ -34,12 +35,15 @@ pub trait BootSteps: Send + Sync {
     async fn recover_goals(&self) -> Result<RecoverySummary, String>;
     /// `startQuotaResume()`.
     fn start_quota_resume(&self) -> Result<(), String>;
+    /// Starts the quota start clock: its first look at the accounts' usage windows.
+    fn start_quota_start(&self) -> Result<(), String>;
 }
 
-/// The daemon's steps: Goal recovery through the session layer's source, and the quota clock.
+/// The daemon's steps: Goal recovery through the session layer's source, and the quota clocks.
 pub struct SessionBootSteps {
     pub recovery: Arc<dyn RecoverySource>,
     pub timer: Arc<QuotaResumeScheduler>,
+    pub quota_start: Arc<QuotaStartScheduler>,
 }
 
 #[async_trait]
@@ -50,6 +54,11 @@ impl BootSteps for SessionBootSteps {
 
     fn start_quota_resume(&self) -> Result<(), String> {
         self.timer.start();
+        Ok(())
+    }
+
+    fn start_quota_start(&self) -> Result<(), String> {
+        self.quota_start.start();
         Ok(())
     }
 }
@@ -101,6 +110,9 @@ impl BootCoordinator {
         (self.log)(&format!("active Goal recovery found={} resumed={} skipped={} failed={}", summary.found, summary.resumed, summary.skipped, summary.failed));
         if let Err(error) = self.steps.start_quota_resume() {
             (self.log)(&format!("quota resume start failed (non-fatal): {error}"));
+        }
+        if let Err(error) = self.steps.start_quota_start() {
+            (self.log)(&format!("quota start clock failed to start (non-fatal): {error}"));
         }
     }
 

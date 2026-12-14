@@ -15,12 +15,12 @@ use tokio::sync::{Notify, Semaphore};
 use super::quota_resume_scheduler::{FireOutcome, QuotaResumeScheduler, ResumeClock, ResumeHost, ResumeLog, SessionRoute, UsageError};
 
 /// A clock only the test moves: `sleep` returns when `advance` brings the clock to its deadline.
-struct ManualClock {
+pub(super) struct ManualClock {
     now: Mutex<f64>,
     sleepers: Arc<Mutex<Vec<Sleeper>>>,
     next: Mutex<u64>,
     /// Signals every change a test waits on: a timer set or cleared, a line logged.
-    changed: Arc<Notify>,
+    pub(super) changed: Arc<Notify>,
 }
 
 struct Sleeper {
@@ -45,11 +45,16 @@ impl Drop for Registered {
 }
 
 impl ManualClock {
-    fn new(now: f64) -> Self {
+    pub(super) fn new(now: f64) -> Self {
         Self { now: Mutex::new(now), sleepers: Arc::default(), next: Mutex::new(0), changed: Arc::default() }
     }
 
-    fn advance(&self, ms: f64) {
+    /// How many sleeps began so far.
+    pub(super) fn begun(&self) -> u64 {
+        *self.next.lock().unwrap()
+    }
+
+    pub(super) fn advance(&self, ms: f64) {
         let now = {
             let mut now = self.now.lock().unwrap();
             *now += ms;
@@ -61,7 +66,7 @@ impl ManualClock {
     }
 
     /// The delay the live timer was set for, none when no timer is set.
-    fn armed(&self) -> Option<u64> {
+    pub(super) fn armed(&self) -> Option<u64> {
         self.sleepers.lock().unwrap().last().map(|s| s.ms)
     }
 }

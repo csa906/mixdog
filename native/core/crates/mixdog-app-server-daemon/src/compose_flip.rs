@@ -1171,6 +1171,8 @@ pub struct Real {
     pub worktree_stop: tokio_util::sync::CancellationToken,
     /// The quota resume timer: `start()` at the boot step, `stop()` on the session-service stop path.
     pub resume_timer: Arc<mixdog_core_session::session::quota_resume_scheduler::QuotaResumeScheduler>,
+    /// The quota start clock: `start()` at the boot step after the resume timer's, `stop()` beside it.
+    pub quota_start: Arc<mixdog_core_session::session::quota_start_scheduler::QuotaStartScheduler>,
     /// Goal recovery's source, for the boot coordinator (`recoverActiveGoals`, `daemon.mjs:1131`).
     pub goal_recovery: Arc<mixdog_core_session::session::goal_recovery_host::SessionGoalRecovery>,
     /// Node's `closeRequested`: cancelled when the directory's shutdown step starts (see `session_shutdown_step`).
@@ -4849,6 +4851,26 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         auto_resume.clone(), // the one switch
         b.log.line_log(),    // `ResumeLog`
     ));
+    // The quota start clock (the `quotaAutoStart` switch, off unless `true`): started by the boot step after the resume timer and stopped on the same
+    // path. In the model-proxy client mode the accounts are the connected PC's, whose own daemon starts their windows: nothing is read or sent here.
+    let quota_start = {
+        let pings = summaries.quota_start_pings();
+        let hosts: Vec<Arc<dyn mixdog_core_session::session::quota_start_scheduler::StartHost>> = vec![
+            Arc::new(mixdog_core::run_host::quota_start::RosterQuotaStart::new(
+                Arc::new(mixdog_core::run_host::quota_usage::UsageReadings { store: account_store.clone(), usage: oauth_usage.clone() }),
+                pings.clone(),
+            )),
+            Arc::new(crate::acp_quota_start::AgentQuotaStart::new(Arc::new(acp_agents.clone()), pings)),
+        ];
+        let switch = config.clone();
+        Arc::new(mixdog_core_session::session::quota_start_scheduler::QuotaStartScheduler::new(
+            hosts,
+            Arc::new(mixdog_core_session::session::quota_resume_scheduler::SystemResumeClock),
+            Arc::new(move || !model_proxy_client_mode && switch.quota_auto_start_enabled()),
+            config.changes(),
+            b.log.line_log(),
+        ))
+    };
     let goal_recovery = Arc::new(mixdog_core_session::session::goal_recovery_host::SessionGoalRecovery::new(
         directory.clone(),
         mixdog_core_goal::goal::recovery::StoredGoals::new(b.data_dir.to_string_lossy().into_owned(), b.tokens.durability_io),
@@ -6645,6 +6667,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         config,
         close_requested,
         resume_timer,
+        quota_start,
         goal_recovery,
         worktree_stop,
         maintenance_stop,
