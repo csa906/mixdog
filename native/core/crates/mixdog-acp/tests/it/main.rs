@@ -5450,9 +5450,7 @@ async fn a_prompt_the_official_server_answers_with_the_lost_session_code_leaves_
     assert!(world.agents.running(&thread()).is_none());
 }
 
-/// Antigravity's two presets split its models: each lists and runs only its own, the official server alone runs its
-/// default model (which neither lists), and a route on a model of the other preset is refused naming that preset,
-/// before any agent is asked.
+/// Both routes offer Neon, but default and legacy Gemini routes still belong to the official server.
 #[tokio::test]
 async fn each_preset_offers_and_runs_only_its_own_models() {
     let models = json!([
@@ -5468,10 +5466,13 @@ async fn each_preset_offers_and_runs_only_its_own_models() {
     within("the CLI's check", world.agents.look(&cli)).await;
     let rows = world.agents.picker_rows();
     let listed: Vec<(&str, &str)> = rows.iter().map(|row| (row["provider"].as_str().unwrap(), row["id"].as_str().unwrap())).collect();
-    assert_eq!(listed, [("acp-antigravity", "gemini-4-neon"), ("acp-antigravity-cli", "claude-opus-5-5")]);
+    assert_eq!(listed, [("acp-antigravity", "gemini-4-neon"), ("acp-antigravity-cli", "gemini-4-neon"), ("acp-antigravity-cli", "claude-opus-5-5")]);
+    assert_eq!(rows[0]["modelName"], "Gemini 4 Neon (Server)");
+    assert_eq!(rows[1]["modelName"], "Gemini 4 Neon (CLI)");
+    assert_eq!(rows[2]["modelName"], "Claude Opus 5.5");
     let status = world.agents.status();
     assert_eq!(status["agents"][0]["models"], json!([{ "id": "gemini-4-neon", "name": "Gemini 4 Neon" }]));
-    assert_eq!(status["agents"][1]["models"], json!([{ "id": "claude-opus-5-5", "name": "Claude Opus 5.5" }]));
+    assert_eq!(status["agents"][1]["models"], json!([{ "id": "gemini-4-neon", "name": "Gemini 4 Neon" }, { "id": "claude-opus-5-5", "name": "Claude Opus 5.5" }]));
 
     let now: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(|| 0_i64);
     for (preset, model, said) in [
@@ -5482,8 +5483,8 @@ async fn each_preset_offers_and_runs_only_its_own_models() {
         ),
         (
             &cli,
-            "gemini-4-neon-high",
-            "Antigravity (acp-antigravity-cli) does not run the model \"gemini-4-neon-high\". Choose it under Antigravity (acp-antigravity).",
+            "gemini-3.8-flash-high",
+            "Antigravity (acp-antigravity-cli) does not run the model \"gemini-3.8-flash-high\". Choose it under Antigravity (acp-antigravity).",
         ),
         (&cli, "default", "Antigravity (acp-antigravity-cli) does not run its agent's default model. Choose it under Antigravity (acp-antigravity)."),
     ] {
@@ -5501,6 +5502,8 @@ async fn each_preset_offers_and_runs_only_its_own_models() {
     }
     assert!(world.agents.running(&thread()).is_none());
     assert_eq!((world.logged("session/set_model"), world.logged("session/prompt")), (0, 0), "{:?}", world.log());
+    let end = within("the CLI Gemini turn", world.serve_on(&cli, "gemini-4-neon")).await;
+    assert!(matches!(end, TurnEnd::Completed { .. }), "{end:?}");
 }
 
 /// A route on a model of the other preset is refused by that model first, whatever this preset's state: an official
@@ -8531,18 +8534,19 @@ async fn cold_reopen_adding_rules_without_prior_digest_opens_fresh_session() {
     assert_eq!(second_session.prompt, Some(mixdog_acp::session::digest("NEW-RULES")));
 }
 
-/// Live User Bug #1: Built-in official Antigravity (Neon) preset enforces real context window caps (256k for
-/// Gemini/Claude and the `default` route, 128k for gpt-oss), and a reading below the session's trigger raises no
-/// notice.
+/// Antigravity caps the advertised window at the agent's compaction limit.
 #[tokio::test]
 async fn antigravity_context_window_cap_enforced() {
     // Verify built-in Antigravity preset caps directly.
     let presets = mixdog_acp::preset::builtin();
     let neon = presets.iter().find(|p| p.id == "antigravity").expect("official antigravity preset");
     assert!(!neon.quirks.fs_read_text_file, "official Neon preset must disable fs.readTextFile");
-    assert_eq!(neon.quirks.effective_context_window("gemini-4-neon", 1_048_576), 256_000);
-    assert_eq!(neon.quirks.effective_context_window("claude-opus-4-6", 1_000_000), 256_000);
-    assert_eq!(neon.quirks.effective_context_window("gpt-oss-120b", 1_048_576), 128_000);
+    for model in ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"] {
+        assert_eq!(neon.quirks.effective_context_window(model, 1_048_576), 256_000);
+    }
+    let cli = presets.iter().find(|p| p.id == "antigravity-cli").expect("antigravity CLI preset");
+    assert_eq!(cli.quirks.effective_context_window("claude-opus-4-6", 1_000_000), 256_000);
+    assert_eq!(cli.quirks.effective_context_window("gpt-oss-120b", 1_048_576), 128_000);
     assert_eq!(neon.quirks.effective_context_window_for("default", None, 1_048_576), 256_000);
 
     // End-to-end turn check on the real built-in official Neon preset (`World::official`) and `"default"` route:
@@ -8562,6 +8566,56 @@ async fn antigravity_context_window_cap_enforced() {
     assert_eq!(windows.len(), 1, "{:?}", surface.events());
     assert_eq!(windows[0].set.get("contextWindow"), Some(&json!(256_000)), "reported 1M window capped to 256k on official default route");
     assert!(surface.notices().is_empty(), "a reading below the trigger is no notice: {:?}", surface.notices());
+}
+
+#[tokio::test]
+async fn antigravity_cli_refreshes_the_window_without_overriding_a_smaller_selection() {
+    let models = r#"[{"modelId":"claude-sonnet-5-5-low"},{"modelId":"claude-sonnet-5-5-high"},{"modelId":"claude-opus-5-5-low"},{"modelId":"claude-opus-5-5-high"},{"modelId":"gemini-4-neon-low"},{"modelId":"gemini-4-neon-high"}]"#;
+    let world = World::new(&[("FAKE_AGENT_MODELS", models)]);
+    world.checked().await;
+    for (model, reported, selected, maximum, boundary) in [
+        ("claude-sonnet-5-5", 256_000, None, 256_000, 256_000),
+        ("claude-sonnet-5-5", 1_000_000, None, 840_000, 840_000),
+        ("claude-opus-5-5", 1_000_000, Some(400_000), 840_000, 400_000),
+        ("gemini-4-neon", 1_048_576, None, 512_000, 512_000),
+        ("gemini-4-neon-high", 1_048_576, Some(200_000), 512_000, 200_000),
+    ] {
+        let surface = Surface::default();
+        let input = json!({ "role": "user", "content": format!("cliff 16000 {reported}") });
+        let turns = Turns { selected_window: selected, ..Turns::default() };
+        let end = within("the turn", world.serve_with(&surface, input, None, Some("RULES"), model, CancellationToken::new(), turns)).await;
+        assert!(matches!(end, TurnEnd::Completed { .. }), "{end:?}");
+        let header = surface.headers().into_iter().find(|h| h.set.contains_key("compactBoundaryTokens")).expect("window report");
+        assert_eq!(header.set["compactBoundaryTokens"], json!(boundary), "{model}");
+        assert_eq!(world.agents.model_row(&world.preset, model)["maxContextWindow"], json!(maximum), "{model}");
+        world.agents.end_process(&thread());
+    }
+}
+
+#[tokio::test]
+async fn switching_from_cli_gemini_to_claude_does_not_compact_at_the_previous_models_limit() {
+    let models = r#"[{"modelId":"gemini-4-neon-high"},{"modelId":"claude-sonnet-5-5-high"}]"#;
+    let world = World::new(&[("FAKE_AGENT_MODELS", models)]);
+    let first = Surface::default();
+    let input = json!({ "role": "user", "content": "cliff 511999 1048576" });
+    let end = within("Gemini turn", world.serve(&first, input, None, "gemini-4-neon", CancellationToken::new())).await;
+    assert!(matches!(end, TurnEnd::Completed { .. }), "{end:?}");
+    let next = Surface::default();
+    let turns = Turns {
+        summary: Some(Ok("UNEXPECTED_SUMMARY")),
+        auto_compact: true,
+        last_context_tokens: Some(511_999),
+        context_window: Some(840_000),
+        ..Turns::default()
+    };
+    let input = json!({ "role": "user", "content": "whoami with enough text to cross the previous limit" });
+    let end = within(
+        "Claude turn",
+        world.serve_with(&next, input, Some(held("sess-1")), Some("RULES"), "claude-sonnet-5-5", CancellationToken::new(), turns),
+    )
+    .await;
+    assert!(matches!(end, TurnEnd::Completed { .. }), "{end:?}");
+    assert!(!next.events().iter().any(|e| matches!(e, Event::Compact(CompactStatus::Compacted))));
 }
 
 /// Neon `SharedServer` (`World::official`) initializes with `fs.readTextFile: false`, and `Agents::release_all` clears

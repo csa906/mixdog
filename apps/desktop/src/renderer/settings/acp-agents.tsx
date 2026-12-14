@@ -143,20 +143,21 @@ function faultLine(agent: AcpAgentStatus): string {
     : t('Update failed: {{message}}', message);
 }
 
-/** What each Antigravity preset's sign-in is for, as its step of the agent's one sign-in. */
+/** What each Antigravity preset's sign-in is for, as its step of the agent's one sign-in: the models the picker tags
+ *  "(Server)" or "(CLI)", a model both presets run being listed under each. */
 const SIGN_IN_STEP_TITLES: Readonly<Record<string, () => string>> = {
-  'acp-antigravity': () => t('Google sign-in for Gemini models'),
-  'acp-antigravity-cli': () => t('Google sign-in for Claude models'),
+  'acp-antigravity': () => t('Google sign-in for Server models'),
+  'acp-antigravity-cli': () => t('Google sign-in for CLI models'),
 };
 
 function signInStepTitle(member: AcpAgentStatus): string {
   return SIGN_IN_STEP_TITLES[member.provider]?.() ?? t('Sign in to {{name}}', { name: member.label });
 }
 
-/** Each Antigravity preset's state as its step of connecting the agent, the official server's (Gemini) first. */
+/** Each Antigravity preset's state as its step of connecting the agent, the official server's first. */
 const CONNECT_STEPS: Readonly<Record<string, (description: string) => string>> = {
-  'acp-antigravity': (description) => t('Gemini: {{description}}', { description }),
-  'acp-antigravity-cli': (description) => t('Claude and GPT: {{description}}', { description }),
+  'acp-antigravity': (description) => t('Server: {{description}}', { description }),
+  'acp-antigravity-cli': (description) => t('CLI: {{description}}', { description }),
 };
 
 /** Why a sign-in step closed before it was done, in the words its flow left; empty for one that completed. */
@@ -526,7 +527,7 @@ function AcpAgentRow({
       },
     });
   };
-  // Only the official server (Gemini) has a platform it does not run on; the CLI's models stay.
+  // Only the official server has a platform it does not run on; the CLI's models stay.
   const geminiUnavailable = agent.state !== 'unsupported' && members.some((member) => member.state === 'unsupported');
   // What a row in `shown`'s state offers: the progress of its install or update, else its install, update, sign-in
   // or check-again action, alongside Disconnect whenever any usable member is signed in (or Disconnect alone on a
@@ -622,7 +623,7 @@ function AcpAgentRow({
       )}
       {geminiUnavailable && (
         <ExtensionNote>
-          {t('Gemini models do not run on this computer. Antigravity offers its Claude and GPT models here.')}
+          {t('Server models do not run on this computer. Antigravity offers its CLI models here.')}
         </ExtensionNote>
       )}
       {dialogFlow && !hidden && (

@@ -105,8 +105,7 @@ pub struct Quirks {
     /// Whether `initialize` advertises `clientCapabilities.fs.readTextFile`. Off for Neon / Google's official ACP
     /// server so it uses Mixdog's `read` tool instead of exposing its own `client_view_file`.
     pub fs_read_text_file: bool,
-    /// Actual usable context window caps by model id prefix (lowercase), capping inflated server reports (e.g. 1.0m)
-    /// to real limits (256,000 / 128,000).
+    /// Agent compaction limits by lowercase model id prefix, first match wins. ACP reports the larger model window.
     pub context_window_caps: Vec<(String, u64)>,
     /// Fallback context window cap used on the `"default"` route when the active model id does not match a specific
     /// prefix in [`Self::context_window_caps`].
@@ -124,6 +123,15 @@ pub struct Quirks {
 pub enum ModelScope {
     OnlyPrefixes(Vec<String>),
     ExceptPrefixes(Vec<String>),
+    AntigravityCli,
+}
+
+pub(crate) fn shared_gemini(id: &str) -> bool {
+    let model = match id.rsplit_once('-') {
+        Some((model, "low" | "medium" | "high" | "xhigh")) => model,
+        _ => id,
+    };
+    matches!(model, "gemini-4-neon" | "gemini-4-carbon" | "gemini-4-hydrogen")
 }
 
 impl ModelScope {
@@ -133,6 +141,7 @@ impl ModelScope {
         match self {
             Self::OnlyPrefixes(prefixes) => starts(prefixes),
             Self::ExceptPrefixes(prefixes) => !starts(prefixes),
+            Self::AntigravityCli => !id.starts_with("gemini-") || shared_gemini(id),
         }
     }
 }
@@ -156,6 +165,9 @@ impl Quirks {
         let lower = model.trim().to_ascii_lowercase();
         if lower.is_empty() {
             return None;
+        }
+        if self.model_scope == ModelScope::AntigravityCli && shared_gemini(&lower) {
+            return Some(512_000);
         }
         self.context_window_caps
             .iter()
@@ -529,21 +541,27 @@ fn antigravity_quirks() -> Quirks {
         effort_tiers: ["low", "medium", "high", "xhigh"].map(str::to_owned).to_vec(),
         own_orchestration: vec!["gemini-pro-orchestrator".into()],
         plan_name: Some(["antigravity", "tier", "name"].map(str::to_owned).to_vec()),
-        model_scope: ModelScope::ExceptPrefixes(gemini()),
+        model_scope: ModelScope::AntigravityCli,
         runs_default: false,
         append_tool_guidance: true,
         mcp_max_output_bytes: None,
         max_inline_text_bytes: None,
         fs_read_text_file: true,
-        context_window_caps: vec![("gpt-oss".into(), 128_000), ("gemini-4-".into(), 256_000), ("gemini-".into(), 256_000), ("claude-".into(), 256_000)],
+        context_window_caps: vec![
+            ("gpt-oss".into(), 128_000),
+            ("gemini-4-".into(), 256_000),
+            ("gemini-".into(), 256_000),
+            ("claude-opus-5-5".into(), 840_000),
+            ("claude-sonnet-5-5".into(), 840_000),
+            ("claude-".into(), 256_000),
+        ],
         default_context_window_cap: None,
         account_pool: None,
         chars_per_token_x100: None,
     }
 }
 
-/// The presets Mixdog ships. Antigravity's Gemini models run on Google's official ACP server, every other model on the
-/// agy CLI: each preset is a provider of its own, and both read the quota of the provider that signs in with Google.
+/// Each Antigravity backend has its own provider and session storage, but both share the Google account's quota.
 pub fn builtin() -> Vec<AgentPreset> {
     let official = AgentPreset {
         id: "antigravity".into(),
@@ -726,15 +744,18 @@ mod tests {
         builtin().into_iter().find(|preset| preset.id == id).expect("the preset")
     }
 
-    /// Antigravity's two presets are two providers that split its models between them, every model to exactly one, and
-    /// both price their usage as the provider that signs in with Google.
+    /// Both presets run the verified Gemini 4 models and share the Google sign-in's pricing.
     #[test]
-    fn the_official_server_runs_the_gemini_models_and_the_cli_every_other() {
+    fn the_cli_also_runs_the_verified_gemini_4_models() {
         let (official, cli) = (shipped("antigravity"), shipped("antigravity-cli"));
         // One Antigravity to the user: one name, and one name for its own tools' cards.
         assert_eq!((official.provider.as_str(), official.label.as_str(), official.tool_prefix.as_str()), ("acp-antigravity", "Antigravity", "antigravity"));
         assert_eq!((cli.provider.as_str(), cli.label.as_str(), cli.tool_prefix.as_str()), ("acp-antigravity-cli", "Antigravity", "antigravity"));
-        for model in ["gemini-4-neon-high", "gemini-3.8-flash", "claude-opus-5-5-low", "gpt-oss-120b-medium", "m1"] {
+        for model in ["gemini-4-neon-high", "gemini-4-carbon", "gemini-4-hydrogen-xhigh"] {
+            assert!(official.quirks.model_scope.admits(model) && cli.quirks.model_scope.admits(model));
+            assert_eq!(cli.quirks.effective_context_window(model, 1_048_576), 512_000);
+        }
+        for model in ["gemini-3.8-flash", "gemini-4-argon", "gemini-4-neon-preview", "claude-opus-5-5-low", "gpt-oss-120b-medium", "m1"] {
             let runs = [&official, &cli].map(|preset| preset.quirks.model_scope.admits(model));
             assert_eq!(runs, [model.starts_with("gemini-"), !model.starts_with("gemini-")], "{model}");
         }

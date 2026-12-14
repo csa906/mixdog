@@ -1002,8 +1002,16 @@ impl Agents {
     /// agent names each by the model alone), and, for a model the agent runs at several efforts, those efforts as a
     /// provider's row states its own.
     fn listed_row(preset: &AgentPreset, listed: &crate::tiers::Listed) -> Value {
-        let mut row = Self::plain_row(preset, &listed.id, &format!("{} · {}", preset.label, listed.name));
-        row["modelName"] = Value::String(listed.name.clone());
+        let mut name = listed.name.clone();
+        if crate::preset::shared_gemini(&listed.id) {
+            match preset.id.as_str() {
+                "antigravity" => name.push_str(" (Server)"),
+                "antigravity-cli" => name.push_str(" (CLI)"),
+                _ => {}
+            }
+        }
+        let mut row = Self::plain_row(preset, &listed.id, &format!("{} · {name}", preset.label));
+        row["modelName"] = Value::String(name);
         row["agentLabel"] = Value::String(preset.label.clone());
         if !listed.efforts.is_empty() {
             row["supportsReasoning"] = Value::Bool(true);

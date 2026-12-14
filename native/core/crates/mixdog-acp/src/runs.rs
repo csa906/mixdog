@@ -734,8 +734,12 @@ fn pre_turn_compaction_due(
     conversation: &dyn Conversation,
     sending: u64,
 ) -> Option<Due> {
-    let running = agents.running(thread).filter(|session| session.preset.id == preset.id);
-    let active_model = running.as_ref().and_then(|session| session.models().current);
+    // Named routes select their new model after this check; only the default route keeps the previous one.
+    let active_model = if context.model == DEFAULT_MODEL {
+        agents.running(thread).filter(|session| session.preset.id == preset.id).and_then(|session| session.models().current)
+    } else {
+        None
+    };
     let known_window = header_window.or_else(|| agents.reported_window(preset, &context.model));
     let effective = resolve_effective_context_window(&preset.quirks, &context.model, active_model.as_deref(), known_window, context.selected_window);
     let policy_due = conversation.compaction_due();

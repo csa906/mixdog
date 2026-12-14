@@ -12,7 +12,7 @@ window.HTMLElement.prototype.scrollIntoView = () => {};
 const { createRoot } = await import('react-dom/client');
 const { ModelCatalog, filterConfiguredModels } = await import('./model-catalog.tsx');
 const { routeOption } = await import('./model-route-utils.ts');
-const { normalizeModelOptions } = await import('./provider-display.tsx');
+const { modelDisplayName, normalizeModelOptions } = await import('./provider-display.tsx');
 const { agentRouteSummary } = await import('./workflows-agent-rows.tsx');
 const { routeEditorModels } = await import('./workflows-editors.tsx');
 const { normalizedProviderModels } = await import('../shared/desktop-transcript-limits.ts');
@@ -21,13 +21,15 @@ const NOT_APPLICABLE = ['effort', 'autoEffort', 'fast', 'fallbacks'];
 const provider = (id, model, display) => ({ provider: id, id: model, name: display, display });
 // `model/list` as the core answers it with Antigravity ready: providers' models, then the rows of its two presets,
 // both labelled "Antigravity" (mixdog-acp agents.rs `picker_rows`): the official server's Gemini models, then the
-// CLI's every other model, with no entry for the agent's default model. A model the agent runs at
-// several tiers is one row whose tiers are its efforts; the others take no effort.
+// CLI's models, with no entry for the agent's default model. A Gemini 4 model both presets run is listed by each,
+// the core tagging its name "(Server)" or "(CLI)". A model the agent runs at several tiers is one row whose tiers
+// are its efforts; the others take no effort.
 const OFFICIAL = { provider: 'acp-antigravity', agent: 'antigravity' };
 const CLI = { provider: 'acp-antigravity-cli', agent: 'antigravity-cli' };
 const agentRows = [
   [OFFICIAL, 'gemini-3.8-flash', 'Antigravity · Gemini 3.8 Flash', ['low', 'medium', 'high']],
-  [OFFICIAL, 'gemini-4-neon', 'Antigravity · Gemini 4 Neon', ['low', 'high']],
+  [OFFICIAL, 'gemini-4-neon', 'Antigravity · Gemini 4 Neon (Server)', ['low', 'high']],
+  [CLI, 'gemini-4-neon', 'Antigravity · Gemini 4 Neon (CLI)', ['low', 'high']],
   [CLI, 'gpt-oss-120b', 'Antigravity · GPT-OSS 120B', ['medium']],
   [CLI, 'claude-opus-5-5', 'Antigravity · Claude Opus 5.5', []],
 ].map(([agent, id, display, efforts]) => ({
@@ -47,7 +49,13 @@ const providerRows = [
 ];
 const models = normalizedProviderModels([...providerRows, ...agentRows]);
 const setup = { oauth: [{ id: 'openai-oauth', authenticated: true }], api: [], local: [] };
-const AGENT_ROWS = ['Gemini 3.8 Flash', 'Gemini 4 Neon', 'GPT-OSS 120B', 'Claude Opus 5.5'];
+const AGENT_ROWS = [
+  'Gemini 3.8 Flash',
+  'Gemini 4 Neon (Server)',
+  'Gemini 4 Neon (CLI)',
+  'GPT-OSS 120B',
+  'Claude Opus 5.5',
+];
 
 const groups = () =>
   [...document.querySelectorAll('.model-group')].map((section) => [
@@ -161,6 +169,52 @@ test("an agent's model is marked, recent and searched like a provider's, and cho
   );
 });
 
+test('a model both presets run is two rows of the one group, told apart by their tags, each picking its own route', async (t) => {
+  window.localStorage.setItem(
+    'mixdog.desktop-recent-models',
+    JSON.stringify(['model:acp-antigravity-cli:gemini-4-neon', 'model:acp-antigravity:gemini-4-neon'])
+  );
+  t.after(() => window.localStorage.clear());
+  const chosen = [];
+  await mount(t, {
+    provider: 'acp-antigravity-cli',
+    model: 'gemini-4-neon',
+    onSelect: (option) => chosen.push(`${option.provider}/${option.model}`),
+  });
+  assert.deepEqual(groups()[0], [
+    'Recent',
+    ['Gemini 4 Neon (CLI) (Antigravity ACP)', 'Gemini 4 Neon (Server) (Antigravity ACP)'],
+  ]);
+  assert.equal(groups().filter(([title]) => title === 'Antigravity ACP').length, 1);
+  assert.deepEqual(
+    [...agentGroup().querySelectorAll('[aria-selected="true"]')].map((node) => node.textContent),
+    ['Gemini 4 Neon (CLI)']
+  );
+
+  const search = document.querySelector('.model-search input');
+  await act(async () => {
+    search.value = 'neon';
+    search.dispatchEvent(new window.Event('input', { bubbles: true }));
+  });
+  const rows = [...agentGroup().querySelectorAll('[role="option"]')];
+  assert.deepEqual(
+    rows.map((node) => node.textContent),
+    ['Gemini 4 Neon (Server)', 'Gemini 4 Neon (CLI)']
+  );
+  await act(async () => rows[0].click());
+  assert.deepEqual(chosen, ['acp-antigravity/gemini-4-neon']);
+
+  // The selected route is named with its tag once, from the row or the core's model name alike.
+  for (const [provider, tagged] of [
+    ['acp-antigravity', 'Gemini 4 Neon (Server)'],
+    ['acp-antigravity-cli', 'Gemini 4 Neon (CLI)'],
+  ]) {
+    assert.equal(modelDisplayName('gemini-4-neon', provider, `Antigravity · ${tagged}`), tagged);
+    assert.equal(modelDisplayName('gemini-4-neon', provider, tagged), tagged);
+    assert.equal(agentRouteSummary({ provider, model: 'gemini-4-neon' }, models, {}).model, tagged);
+  }
+});
+
 test("an agent's models are offered where a pick is saved, as a connected provider's are", () => {
   for (const [providerSetup, error] of [
     [setup, ''],
@@ -174,6 +228,7 @@ test("an agent's models are offered where a pick is saved, as a connected provid
       [
         'acp-antigravity/gemini-3.8-flash',
         'acp-antigravity/gemini-4-neon',
+        'acp-antigravity-cli/gemini-4-neon',
         'acp-antigravity-cli/gpt-oss-120b',
         'acp-antigravity-cli/claude-opus-5-5',
       ]
@@ -197,6 +252,7 @@ test('ACP web-search models survive routeOption and filterConfiguredModels for t
       .sort(),
     [
       'acp-antigravity-cli/claude-opus-5-5',
+      'acp-antigravity-cli/gemini-4-neon',
       'acp-antigravity-cli/gpt-oss-120b',
       'acp-antigravity/gemini-3.8-flash',
       'acp-antigravity/gemini-4-neon',

@@ -189,11 +189,10 @@ mod tests {
         let (official, cli) = (quirks("antigravity"), quirks("antigravity-cli"));
         let ids = |quirks: &Quirks| offered(&agy(), quirks).into_iter().map(|row| row.id).collect::<Vec<_>>();
         assert_eq!(ids(&official), ["gemini-4-neon"]);
-        assert_eq!(ids(&cli), ["claude-opus-5-5", "gpt-oss-120b"]);
+        assert_eq!(ids(&cli), ["gemini-4-neon", "claude-opus-5-5", "gpt-oss-120b"]);
         assert_eq!(find(&agy(), &official, "gemini-pro-orchestrator"), None);
-        // A route names a model of the other preset: neither finds the other's.
         assert_eq!(find(&agy(), &official, "claude-opus-5-5-high"), None);
-        assert_eq!(find(&agy(), &cli, "gemini-4-neon"), None);
+        assert_eq!(find(&agy(), &cli, "gemini-4-neon-high"), find(&agy(), &official, "gemini-4-neon"));
         assert_eq!(find(&agy(), &cli, "claude-opus-5-5-high").map(|row| row.id), Some("claude-opus-5-5".to_owned()));
         assert_eq!(agent_model(&agy(), &official.effort_tiers, "gemini-pro-orchestrator-neon", None), "gemini-pro-orchestrator-neon");
     }
