@@ -378,7 +378,11 @@ impl Run {
         if let Some(wiring) = &self.config.effort {
             options.effort_projection = wiring.carried(&self.messages);
         }
-        let messages = if self.unprojected { self.messages.iter().map(AgentMessage::wire).collect() } else { crate::project::project_for_wire(&self.messages) };
+        let mut messages: Vec<Message> =
+            if self.unprojected { self.messages.iter().map(AgentMessage::wire).collect() } else { crate::project::project_for_wire(&self.messages) };
+        // After the transcript, as the rows they become once this request's reply begins.
+        let carried = crate::project::project_for_wire(self.carry_persistent_rows());
+        messages.extend(carried);
         let messages = self.with_image_choices(messages);
         // The tail reminder rides on this request only; the assistant turn it
         // produces keeps its text.
@@ -499,6 +503,7 @@ impl Run {
         self.send_started_ms = self.request_started_ms;
         self.send_identity = Default::default();
         self.reissue = None;
+        self.begin_persistent_round();
         self.emit(RunEvent::ProviderSendStarted);
         // A new logical request: nothing the previous one owned is current.
         self.emit(RunEvent::SubmissionStarted { id: mixdog_core_api::domain::provider::next_submission_id() });
@@ -953,7 +958,8 @@ impl Run {
             } else {
                 request.options.effort_projection.as_ref().map(|p| p.updates.last_key_value().map_or(p.initial_effort.as_str(), |(_, e)| e.as_str()))
             };
-            self.env.observer.request_started(provider.id().as_str(), &request, effort.or(request.options.effort.as_deref()));
+            let shown = effort.or(request.options.effort.as_deref()).map(|effort| mixdog_ai::effort::session_effort(provider.id().as_str(), effort));
+            self.env.observer.request_started(provider.id().as_str(), &request, shown);
             match wiring {
                 // The provider's re-issue carries the same projection as a normal attempt.
                 _ if reissued => {
@@ -1049,6 +1055,9 @@ impl Run {
             }
             if is_semantic_output(&event) {
                 identity.observe(mixdog_core_api::domain::provider::Boundary::FirstSemanticOutput);
+                // Whatever is kept of this reply, by the run or by a stop's or a crash's finalization, follows the rows its
+                // request carried.
+                self.keep_persistent_rows().await?;
             }
             identity.deliver_pending(|stage, payload| self.deliver_raised(stage, payload));
             if let StreamEvent::ChunkProgress(kind) = &event {
@@ -1483,6 +1492,7 @@ impl Run {
             let text = partial.content.clone();
             if let Some(mut message) = crate::response::intermediate_message(&partial) {
                 message.turn_reminder = self.last_reminder.clone();
+                self.keep_persistent_rows().await?;
                 self.push(message).await?;
                 self.record_segment(&text, true);
                 if partial.tool_calls.is_empty() && !mixdog_js::js_trim(&text).is_empty() {
@@ -1497,6 +1507,8 @@ impl Run {
             // A notice already at the tail is not repeated.
             let tail_is_notice = self.messages.last().is_some_and(|m| m.source == Some(Source::StreamCutRecovery));
             if !tail_is_notice {
+                // The notice follows the rows the cut request carried, whether its reply had begun or not.
+                self.keep_persistent_rows().await?;
                 self.push(AgentMessage::sourced(Source::StreamCutRecovery, TOOL_INPUT_CUT_NOTICE)).await?;
             }
         }
@@ -1607,6 +1619,8 @@ impl Run {
         // `appendRecoveryNotice`: a repeated refusal keeps the single notice already at the tail.
         let tail_is_notice = self.messages.last().is_some_and(|m| m.source == Some(Source::ContentFilterRecovery));
         if !tail_is_notice {
+            // The notice follows the rows the refused request carried.
+            self.keep_persistent_rows().await?;
             self.push(AgentMessage::sourced(Source::ContentFilterRecovery, CONTENT_FILTER_NOTICE)).await?;
         }
         // `scheduleTransportReplay`: the loop's replay, a new round.

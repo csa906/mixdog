@@ -13,6 +13,7 @@ use mixdog_mcp::hub::normalize_scope;
 use mixdog_mcp::mcp_glue::McpScopes;
 use mixdog_mcp::scopes::ExtensionScopes;
 use mixdog_store::schema::record::Header;
+use mixdog_tools::exec::SLEEP_TOOL_NAME;
 use mixdog_tools::policy::SessionSurface;
 use mixdog_tools::policy::Withdrawal;
 use mixdog_tools::policy::surface::{AGENT_DENIED_TOOLS, READONLY_FS_TOOL_NAMES};
@@ -124,10 +125,12 @@ const STANDALONE_ORDER: &[&str] = &[
     "agent",
 ];
 
+/// `sleep` is in no catalog: it joins a turn's tools only where the turn's surface has the persistent harness
+/// ([`SessionToolBuilder::tools`]).
 pub fn internal_tools(pool: &[Arc<dyn Tool>]) -> Tools {
     let mut tools: Tools = pool
         .iter()
-        .filter(|t| t.spec().public && (!is_builtin(name(t)) || name(t) == CODE_GRAPH) && ![TODO, "call_tool"].contains(&name(t)))
+        .filter(|t| t.spec().public && (!is_builtin(name(t)) || name(t) == CODE_GRAPH) && ![TODO, "call_tool", SLEEP_TOOL_NAME].contains(&name(t)))
         .cloned()
         .collect();
     tools.sort_by_key(|t| STANDALONE_ORDER.iter().position(|n| *n == name(t)).unwrap_or(STANDALONE_ORDER.len()));
@@ -418,10 +421,14 @@ impl SessionToolBuilder {
             })
             .collect();
         let builtins = tools.iter().map(name).filter(|n| is_builtin(n)).map(str::to_owned).collect();
+        // The client `sleep` follows the session's own tools on a surface a turn gave the persistent harness
+        // (`SessionSurface::persistent_harness`: no header's surface has it), so the harness coming into force or leaving it
+        // moves only the tail of the list; no stored list ever holds it.
+        let sleep = if surface.refusal(SLEEP_TOOL_NAME, None).is_none() { named(&self.pool, &[SLEEP_TOOL_NAME]) } else { Vec::new() };
         // A `public: false` tool is in no list a model is sent, but a call the runtime rewrites onto it
         // (`web_fetch` to `local_fetch` / `image_fetch`) is dispatched by name, whatever the session.
         let unlisted = self.pool.iter().filter(|t| !t.spec().public).cloned();
-        Ok(SessionTools { tools: tools.into_iter().chain(unlisted).collect(), builtins, agent: surface.agent_owned })
+        Ok(SessionTools { tools: tools.into_iter().chain(sleep).chain(unlisted).collect(), builtins, agent: surface.agent_owned })
     }
 
     fn stored_entry_from(stored_by_name: &HashMap<&str, &Value>, active: &str) -> Option<StoredTool> {
@@ -728,5 +735,55 @@ mod tests {
         let denied = header(json!({ "tools": [{ "name": "shell" }, { "name": "edit" }], "disallowedTools": ["edit", "apply_patch", "write"] }));
         assert!(!holds_edit_tool(&denied, "claude-opus-4-6"), "a held tool the session denies is not held");
         assert!(holds_edit_tool(&header(json!({ "tools": [], "deferredToolCatalog": [{ "name": "apply_patch" }] })), "gpt-5"));
+    }
+
+    struct NoServers;
+
+    impl SessionMcp for NoServers {
+        fn tools(&self, _: Option<&str>, _: &Path) -> Tools {
+            Vec::new()
+        }
+    }
+
+    struct NoSkills;
+
+    #[async_trait]
+    impl SkillsListed for NoSkills {
+        async fn any_for(&self, _: &Path) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    /// The definitions a turn of the session `header` is sent from `pool`, the persistent harness `in_force` at it or not.
+    async fn sent(pool: &[Arc<dyn Tool>], header: &Value, in_force: bool) -> Vec<Value> {
+        let header = header.as_object().cloned().expect("a header");
+        let surface = SessionSurface { persistent_harness: in_force, ..SessionSurface::from_header(&header, Vec::new()) };
+        let builder = SessionToolBuilder::new(pool.to_vec(), Arc::new(NoServers), Arc::new(NoSkills)).expect("a pool");
+        builder.tools(&header, &surface).await.expect("the tools").tools.iter().map(|tool| tool.definition()).collect()
+    }
+
+    /// `sleep` follows the session's own tools on a surface a turn gave the persistent harness, the headless exec's
+    /// allowlisted one too; any other surface is sent exactly what a pool without it gives, whatever effort its header
+    /// states, as is one whose session denies the tool, and no catalog holds it.
+    #[tokio::test]
+    async fn only_a_surface_under_the_persistent_harness_is_sent_sleep() {
+        let without = vec![stub("read"), stub("session")];
+        let sleep: Arc<dyn Tool> = Arc::new(mixdog_tools::exec::SleepTool::new(mixdog_tools::exec::WakeHub::new()));
+        let with: Tools = without.iter().cloned().chain([sleep.clone()]).collect();
+        let session = |fields: Value| {
+            let mut header = json!({ "provider": "openai-oauth", "model": "gpt-6.3-astra", "effort": "persistent", "tools": [{ "name": "read", "inputSchema": {} }] });
+            header.as_object_mut().expect("object").extend(fields.as_object().cloned().unwrap_or_default());
+            header
+        };
+        let headless = json!({ "toolProfile": "headless", "schemaAllowedTools": ["read"] });
+        for under in [json!({}), json!({ "effort": "max" }), headless.clone()] {
+            assert_eq!(sent(&with, &session(under.clone()), true).await, [with[0].definition(), sleep.definition()], "{under}");
+        }
+        for other in [json!({}), json!({ "effort": "max" }), json!({ "owner": "agent" }), headless] {
+            assert_eq!(sent(&with, &session(other.clone()), false).await, sent(&without, &session(other.clone()), false).await, "{other}");
+        }
+        let denied = session(json!({ "disallowedTools": ["sleep"] }));
+        assert_eq!(sent(&with, &denied, true).await, sent(&without, &denied, true).await);
+        assert_eq!(names(&internal_tools(&with)), names(&internal_tools(&without)));
     }
 }

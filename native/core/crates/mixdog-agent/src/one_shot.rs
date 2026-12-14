@@ -232,7 +232,7 @@ impl OneShot {
 
     fn independent_options(&self, call: &OneShotCall) -> RequestOptions {
         RequestOptions {
-            effort: Some(call.shape.effort.clone()),
+            effort: Some(mixdog_ai::effort::served_effort(self.provider.id().as_str(), &call.shape.effort).to_owned()),
             effort_projection: None,
             tool_choice: None,
             hosted_tools: Vec::new(),

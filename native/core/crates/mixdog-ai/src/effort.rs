@@ -20,7 +20,32 @@ use crate::service::admin_route::truthy;
 
 /// Every effort name a session may carry, weakest first (`ALL_EFFORT_LEVELS`,
 /// and the rejection store's `EFFORT_ORDER`).
-pub const ALL_EFFORT_LEVELS: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+pub const ALL_EFFORT_LEVELS: [&str; 9] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", PERSISTENT_EFFORT];
+
+/// Keeps a turn working toward its deadline in place of a fixed reasoning depth. Only the ChatGPT-subscription
+/// Responses route serves it, and its wire calls it [`PERSISTENT_WIRE_EFFORT`].
+pub const PERSISTENT_EFFORT: &str = "persistent";
+pub const PERSISTENT_WIRE_EFFORT: &str = "disabled";
+
+/// Whether `provider`'s route serves [`PERSISTENT_EFFORT`].
+pub fn serves_persistent(provider: &str) -> bool {
+    provider == "openai-oauth"
+}
+
+/// A session effort as a route that serves [`PERSISTENT_EFFORT`] sends it.
+pub fn persistent_wire(effort: &str) -> &str {
+    if effort == PERSISTENT_EFFORT { PERSISTENT_WIRE_EFFORT } else { effort }
+}
+
+/// The session name of a wire effort `provider`'s route sent.
+pub fn session_effort<'a>(provider: &str, wire: &'a str) -> &'a str {
+    if wire == PERSISTENT_WIRE_EFFORT && serves_persistent(provider) { PERSISTENT_EFFORT } else { wire }
+}
+
+/// `effort` as `provider`'s route can take it: one that does not serve [`PERSISTENT_EFFORT`] runs the level below it.
+pub fn served_effort<'a>(provider: &str, effort: &'a str) -> &'a str {
+    if mixdog_js::js_trim(effort).eq_ignore_ascii_case(PERSISTENT_EFFORT) && !serves_persistent(provider) { "ultra" } else { effort }
+}
 
 /// Names a remote decision model (`typesafe/jev-1.14.0`) as the effort judge in place of the local
 /// ONNX one. Auto effort then needs no ONNX Runtime binding. The agent config's
@@ -82,6 +107,7 @@ fn family_options(family: &str) -> Option<&'static [&'static str]> {
 /// The levels to try, in order, when the requested one is not offered.
 fn fallbacks(effort: &str) -> &'static [&'static str] {
     match effort {
+        PERSISTENT_EFFORT => &[PERSISTENT_EFFORT, "ultra", "max", "xhigh", "high", "medium", "low", "minimal"],
         "ultra" => &["ultra", "max", "xhigh", "high", "medium", "low", "minimal"],
         "max" => &["max", "xhigh", "high", "medium", "low", "minimal"],
         "xhigh" => &["xhigh", "high", "medium", "low", "minimal"],
@@ -104,6 +130,7 @@ fn label(level: &str) -> Option<&'static str> {
         "xhigh" => "Extra High",
         "max" => "Max",
         "ultra" => "Ultra",
+        PERSISTENT_EFFORT => "Persistent",
         _ => return None,
     })
 }
@@ -441,14 +468,14 @@ fn lower_clean(v: &Value) -> String {
     clean(Some(v)).to_lowercase()
 }
 
-fn catalog_values(values: Vec<String>) -> Vec<String> {
+fn catalog_values(provider: &str, values: Vec<String>) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for v in values {
         if v.is_empty() || !seen.insert(v.clone()) {
             continue;
         }
-        if ALL_EFFORT_LEVELS.contains(&v.as_str()) {
+        if ALL_EFFORT_LEVELS.contains(&v.as_str()) && (v != PERSISTENT_EFFORT || serves_persistent(provider)) {
             out.push(v);
         }
     }
@@ -480,10 +507,10 @@ fn catalog_effort_options(provider: &str, model: &Value) -> Vec<String> {
     // Catalog first: declared values are trusted as they are; the provider and
     // family lists are fallbacks for catalog-empty models.
     if !option_values.is_empty() {
-        return catalog_values(option_values);
+        return catalog_values(provider, option_values);
     }
     if !declared.is_empty() {
-        return catalog_values(declared);
+        return catalog_values(provider, declared);
     }
     if model.get("supportsReasoning") == Some(&Value::Bool(false)) {
         return Vec::new();
@@ -668,6 +695,7 @@ pub fn resolve_route_effort(input: &EffortResolveInput<'_>) -> Option<String> {
     let resolved_meta = input.model_meta.filter(|meta| meta_resolved_for_effort(input.provider, Some(*meta)));
     let coerce_or_keep = |raw: &str| -> Option<String> {
         let level = raw.to_lowercase();
+        let level = served_effort(input.provider, &level).to_owned();
         if let Some(meta) = resolved_meta {
             coerce_effort_for(input.provider, meta, &level, input.rejected).or_else(|| manual_anthropic_effort(input.provider, input.model, Some(meta), &level))
         } else {
@@ -728,6 +756,7 @@ pub fn coerce_effort_for(provider: &str, model: &Value, effort: &str, rejected: 
     if effort.is_empty() {
         return None;
     }
+    let effort = served_effort(provider, effort);
     if truthy(model.get("customReasoning")) {
         return snap_effort(custom_levels(model).as_deref(), effort).map(str::to_owned);
     }

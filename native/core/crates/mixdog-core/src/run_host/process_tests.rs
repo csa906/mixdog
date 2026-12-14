@@ -626,6 +626,11 @@ async fn the_hop_wires_a_route_as_the_turn_start_does() {
     assert_eq!((effort.route.provider.as_str(), effort.route.model.as_str()), ("openai", "gpt-6-astra"));
     assert!(text_only.is_none());
 
+    // The subscription route projects the persistent effort under its wire name.
+    let (effort, _) = bindings.wiring.wiring(&json!({"provider": "openai-oauth", "model": "gpt-6.3-astra", "effort": "persistent", "messages": []}), &openai);
+    let projection = effort.expect("the subscription route projects efforts").route.project(&[]).expect("the turn's own effort seeds it");
+    assert_eq!(projection.initial_effort, "disabled");
+
     // A custom route's effort rides each request: nothing is projected.
     let (effort, _) = bindings.wiring.wiring(&json!({"provider": "custom-acme", "model": "m1", "effort": "high", "messages": []}), &openai);
     assert!(effort.is_none());

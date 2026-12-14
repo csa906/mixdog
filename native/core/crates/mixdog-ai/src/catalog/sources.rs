@@ -676,6 +676,7 @@ fn catalog_record_row(provider: &ProviderId, listed: mixdog_core_api::domain::pr
     record.wire = listed.wire;
     record.picker = listed.picker;
     record.family = listed.family;
+    record.persistent_messages = listed.persistent_messages;
     record.effective = listed.raw.as_ref().is_some_and(|raw| raw.get("inherited").is_some());
     let row = if record.effective {
         Some(effective_row_of(&record, display.as_deref(), images, reasoning, raw.as_ref(), listed.enriched.0.as_ref()))

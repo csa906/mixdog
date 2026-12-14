@@ -28,6 +28,8 @@ use super::hop_host::HopWiring;
 
 /// The levels of every route that is not a custom one.
 const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+/// [`EFFORTS`] of a route that serves the persistent effort.
+const PERSISTENT_ROUTE_EFFORTS: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", mixdog_ai::effort::PERSISTENT_EFFORT];
 
 /// The session fields the configuration reads.
 pub struct TurnRoute<'a> {
@@ -84,8 +86,8 @@ pub struct ProviderFacts {
     /// Stored endpoint effort rejection entry for `(provider, model)`, if any.
     pub rejected: Option<mixdog_ai::effort::RejectionEntry>,
     pub gates: AnthropicEffortGates,
-    /// The route's wire value for a session effort name: the identity for the official
-    /// Responses routes, the row's own mapping for a custom one.
+    /// The route's wire value for a session effort name: [`official_wire`], or the row's own
+    /// mapping for a custom route.
     pub wire: WireEffort,
 }
 
@@ -143,7 +145,22 @@ pub fn turn_effort_configuration_mode(
 }
 
 fn efforts_for(mode: EffortMode, provider: &str) -> &'static [&'static str] {
-    if mode == EffortMode::Custom || is_custom_provider_name(provider) { &CUSTOM_EFFORT_LEVELS } else { &EFFORTS }
+    if mode == EffortMode::Custom || is_custom_provider_name(provider) {
+        &CUSTOM_EFFORT_LEVELS
+    } else if mixdog_ai::effort::serves_persistent(provider) {
+        &PERSISTENT_ROUTE_EFFORTS
+    } else {
+        &EFFORTS
+    }
+}
+
+/// [`ProviderFacts::wire`] of a route that is not a custom one.
+pub fn official_wire(provider: &str) -> WireEffort {
+    if mixdog_ai::effort::serves_persistent(provider) {
+        Arc::new(|effort| Some(mixdog_ai::effort::persistent_wire(effort).to_owned()))
+    } else {
+        Arc::new(|effort| Some(effort.to_owned()))
+    }
 }
 
 /// `normalizedEffort(provider, model, effort)`; `None` is Node's `null`.
@@ -447,6 +464,32 @@ mod tests {
         let explicit_route = TurnRoute { provider: "openai-oauth", model: "gpt-6.2-sol", effort: Some("low"), model_parameters: &parameters, messages: &[] };
         let explicit_snap = prepare_turn_effort_configuration(&explicit_route, &oai_facts, None, &unsupported, &|_| Some(true)).unwrap();
         assert_eq!(explicit_snap.effort.as_str(), "low");
+    }
+
+    #[test]
+    fn the_subscription_route_stamps_the_persistent_effort_and_wires_it_as_disabled() {
+        let parameters = json!({});
+        let unsupported = UnsupportedEfforts::default();
+        let facts = ProviderFacts {
+            cached_model: Some(json!({ "id": "gpt-6.3-astra", "provider": "openai-oauth", "reasoningLevels": ["low", "high", "max", "persistent"] })),
+            wire: official_wire("openai-oauth"),
+            ..ProviderFacts::plain(json!({}))
+        };
+        let route = TurnRoute { provider: "openai-oauth", model: "gpt-6.3-astra", effort: Some("persistent"), model_parameters: &parameters, messages: &[] };
+        let first = prepare_turn_effort_configuration(&route, &facts, None, &unsupported, &|_| Some(true)).unwrap();
+        assert_eq!((first.mode, first.initial_effort.as_str(), first.effort.as_str()), (EffortMode::Responses, "persistent", "persistent"));
+
+        // The next turn at another effort still starts the conversation from the persistent one.
+        let mut stamped = AgentMessage::user("");
+        stamped.effort = Some(first);
+        let messages = [stamped];
+        let later = TurnRoute { effort: Some("high"), messages: &messages, ..route };
+        let next = prepare_turn_effort_configuration(&later, &facts, None, &unsupported, &|_| Some(true)).unwrap();
+        assert_eq!((next.initial_effort.as_str(), next.effort.as_str()), ("persistent", "high"));
+
+        assert_eq!((facts.wire)("persistent").as_deref(), Some("disabled"));
+        assert_eq!((facts.wire)("high").as_deref(), Some("high"));
+        assert_eq!(official_wire("openai")("persistent").as_deref(), Some("persistent"), "no other route renames it");
     }
 
     #[test]

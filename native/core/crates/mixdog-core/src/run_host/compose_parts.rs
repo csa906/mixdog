@@ -968,6 +968,10 @@ pub fn ready_rows(process: &ProcessServices, input: ReadyIn) -> ReadyRows {
         auto_effort: auto_effort.clone(),
         first_auto_effort: None,
         vision: Some(Arc::new(CatalogVision::new(process.catalog.clone(), process.config.clone()))),
+        persistent: Some(Arc::new({
+            let catalog = process.catalog.clone();
+            move |provider: &str, model: &str| catalog.persistent_facts(provider, model)
+        })),
     };
     ReadyRows {
         ladder: Arc::new(super::ladder_sources::ProcessLadder::new(process)),

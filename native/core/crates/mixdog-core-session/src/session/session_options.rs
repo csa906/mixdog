@@ -332,6 +332,33 @@ mod tests {
         assert_eq!(header["sourceType"], "exec");
     }
 
+    /// A headless exec session is a person's own Lead session: a turn of it under the persistent harness runs `sleep`,
+    /// which the profile's allowlist does not hold, so any other headless turn is fenced from it as before. A heartbeat
+    /// run's session is no such session.
+    #[test]
+    fn a_headless_exec_turn_under_the_persistent_harness_runs_sleep_past_its_allowlist() {
+        use mixdog_tools::policy::surface::harness_session;
+        for (granted, disallow) in [(false, Some(true)), (true, Some(false))] {
+            let mut options = headless();
+            options.disallow_delegation = disallow;
+            let mut header = Header::new();
+            write_header_granted(&options, &mut header, granted);
+            write_lead_record(&mut header, 1, 1);
+            assert!(harness_session(&header), "granted={granted}");
+            assert_eq!(header_profile_allowlist(&header).map(|tools| tools.contains(&"sleep")), Some(false));
+            let surface = SessionSurface::from_header(&header, Vec::new());
+            assert_eq!(refusal(&surface, "sleep").as_deref(), Some("Error: tool \"sleep\" is not available on this session's schema allowlist."));
+            let under = SessionSurface { persistent_harness: true, ..surface };
+            assert_eq!(refusal(&under, "sleep"), None, "granted={granted}");
+            assert!(refusal(&under, "browser").is_some(), "granted={granted}: the fence stays");
+        }
+        let heartbeat: ThreadSessionOptions = serde_json::from_value(json!({ "toolProfile": "heartbeat" })).expect("options");
+        let mut header = Header::new();
+        write_header(&heartbeat, &mut header);
+        write_lead_record(&mut header, 1, 1);
+        assert!(!harness_session(&header));
+    }
+
     #[test]
     fn delegation_and_goal_tools_are_denied_and_readonly_comes_from_the_tool_mode() {
         let mut header = Header::new();

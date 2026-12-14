@@ -67,7 +67,7 @@ impl WiringSource for ProcessWiring {
                 let row = reasoning_row(row.as_ref().unwrap_or(&Value::Null));
                 Arc::new(move |effort| resolve(&protocol, &row, Some(effort), &base_url).level.map(str::to_owned))
             }
-            _ => Arc::new(|effort| Some(effort.to_owned())),
+            _ => mixdog_core_run::run_host::route_wiring::official_wire(provider),
         };
         ProviderFacts {
             config,

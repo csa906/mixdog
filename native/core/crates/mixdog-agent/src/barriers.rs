@@ -56,6 +56,13 @@ pub(crate) fn uses_result_cache(name: &str) -> bool {
     matches!(bare(name), "read" | "grep" | "glob" | "list" | "code_graph")
 }
 
+/// A call that only waits (the persistent harness's `sleep`). It changes nothing, yet its result is how long its own run
+/// waited and the model waits on it before going on: no identical call's result stands in for it, it starts once every
+/// call before it has ended, and no call after it starts until it has.
+pub(crate) fn waits(name: &str) -> bool {
+    name == mixdog_tools::exec::SLEEP_TOOL_NAME
+}
+
 struct Started {
     id: String,
     /// `Some(key)` for an edit: its file, or `None` when it names none.

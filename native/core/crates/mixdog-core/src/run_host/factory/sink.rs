@@ -465,6 +465,19 @@ impl PortSink {
     }
 }
 
+/// What the row of a message of `role` is committed as: the role's stored name, and whether a transcript lists rows of
+/// that role at all (a user row is judged further, by what it says). A developer row is the runtime's own note to the
+/// model, the persistent harness's: it is part of the context and no client lists it as a message.
+pub(super) fn row_class(role: Role) -> (&'static str, bool) {
+    match role {
+        Role::System => ("system", true),
+        Role::User => ("user", true),
+        Role::Assistant => ("assistant", true),
+        Role::Tool => ("tool", true),
+        Role::Developer => ("developer", false),
+    }
+}
+
 /// The compacted record's identities from the loop's report.
 pub(super) fn dropped_of(dropped: &mixdog_agent::env::Dropped) -> mixdog_core_session::session::run::Dropped {
     mixdog_core_session::session::run::Dropped { message_ids: dropped.message_ids.clone(), call_ids: dropped.call_ids.clone() }
@@ -500,7 +513,7 @@ impl TranscriptSink for PortSink {
             let (visible, prompt) = facts.map_or((true, None), |facts| (facts.visible, facts.prompt));
             (row, visible, prompt)
         } else {
-            (row, true, None)
+            (row, row_class(message.role()).1, None)
         };
         // The segments the reply was shown as: its row names them, so the transcript shows the same rows, live and on reload.
         let shown = if message.role() == Role::Assistant { lock(&self.streaming).take() } else { None };
@@ -538,13 +551,7 @@ impl TranscriptSink for PortSink {
         if let (Some(id), Some(iid)) = (&message.message_id, &shown) {
             lock(&self.iids).insert(id.clone(), iid.clone());
         }
-        let role = match message.role() {
-            Role::System => "system",
-            Role::User => "user",
-            Role::Assistant => "assistant",
-            Role::Tool => "tool",
-            Role::Developer => "developer",
-        };
+        let role = row_class(message.role()).0;
         // The turn's final reply seals its draft first (`sealed` checkpoint), durable before the row is sent: a turn whose
         // reply row then fails to land is still recovered finished.
         let turn_final = terminal.is_some();

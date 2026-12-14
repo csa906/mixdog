@@ -165,6 +165,20 @@ impl ToolSet {
         self
     }
 
+    /// The set with `tool` as its tool `name`, after the session's own, or with no tool of that name: the persistent
+    /// harness's tool, which a request holds only while the harness is in force ([`crate::persistent`]).
+    #[must_use]
+    pub fn harnessed(&self, name: &str, tool: Option<&Arc<dyn Tool>>) -> Self {
+        let held = self.tools.iter().find(|held| held.spec().name == name);
+        match (held, tool) {
+            (None, None) => return self.clone(),
+            (Some(held), Some(tool)) if Arc::ptr_eq(held, tool) => return self.clone(),
+            _ => {}
+        }
+        let tools = self.tools.iter().filter(|held| held.spec().name != name).chain(tool).cloned().collect();
+        Self { agent: self.agent, registry: self.registry.clone(), unavailable: self.unavailable.clone(), ..Self::with_builtins(tools, self.builtin.to_vec()) }
+    }
+
     /// A tool of the surface.
     pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
         self.index.get(name).or_else(|| self.folded.get(&name.to_lowercase())).map(|i| &self.tools[*i])
@@ -276,9 +290,10 @@ impl ToolSet {
 
     /// A read-only result may stand in for an identical call in the same turn
     /// (`isToolCallDedupEligible`): the call is read-only ([`Self::call_read_only`]), and the
-    /// loaders (`load_tool`, `tool_search`) are read-only but must run to report state.
+    /// loaders (`load_tool`, `tool_search`) are read-only but must run to report state, as a call that only waits must
+    /// to have waited ([`crate::barriers::waits`]).
     pub(crate) fn dedup_eligible(&self, name: &str, args: &JsonValue) -> bool {
-        !matches!(name, "load_tool" | "tool_search") && self.call_read_only(name, args)
+        !matches!(name, "load_tool" | "tool_search") && !crate::barriers::waits(name) && self.call_read_only(name, args)
     }
 }
 

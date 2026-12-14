@@ -2320,6 +2320,7 @@ async fn turn_world_routed(
             auto_effort: Arc::new(AutoOff),
             first_auto_effort,
             vision: None,
+            persistent: None,
         },
         ladder: Arc::new(NoLadder),
         shells: None,

@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 use serde_json::Map;
 use serde_json::Value;
 
+use crate::exec::SLEEP_TOOL_NAME;
 use crate::exec::scan::JsRegex;
 use crate::exec::scan::cs;
 use mixdog_core_api::domain::tool::Tool;
@@ -126,6 +127,11 @@ pub struct SessionSurface {
     pub bridge: bool,
     /// An agent worker or sub-agent session.
     pub agent_owned: bool,
+    /// The persistent harness is in force at the request the call came from, as the turn's run decided it for the effort
+    /// that request carried: the client `sleep` tool runs then and at no other time, whatever allowlist or read-only
+    /// surface the session has. A surface read off a header alone never has it; the turn sets it ([`harness_session`]
+    /// says which sessions' turns can).
+    pub persistent_harness: bool,
     /// Tools the provider's route left out of this session's requests, with
     /// the model text of why (the run owns this state; it is not persisted).
     pub route_excluded: Vec<(String, String)>,
@@ -168,6 +174,43 @@ fn listed(list: &[String], name: &str) -> bool {
     list.iter().any(|item| item.eq_ignore_ascii_case(name))
 }
 
+fn is_sleep(name: &str) -> bool {
+    name.eq_ignore_ascii_case(SLEEP_TOOL_NAME)
+}
+
+/// Whether the session of `header` is a Lead: not an agent's (`owner` `agent`) and of no `agent` other than `lead`. The
+/// one definition the Lead registry lists its sessions by (`upsertLeadSession`), so a named bot's home or room session,
+/// which runs under its own agent name with a Lead's tool policy, is none.
+pub fn lead_session(header: &Map<String, Value>) -> bool {
+    let lower = |key: &str| match header.get(key) {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => mixdog_js::js_trim(text).to_lowercase(),
+        Some(other) => mixdog_js::js_trim(&mixdog_js::value_to_string(other)).to_lowercase(),
+    };
+    let agent = lower("agent");
+    lower("owner") != "agent" && (agent.is_empty() || agent == "lead")
+}
+
+fn agent_owned(header: &Map<String, Value>) -> bool {
+    let text = |key: &str| header.get(key).and_then(Value::as_str).unwrap_or("");
+    text("scope").starts_with("agent:") || mixdog_js::js_trim(text("owner")).to_lowercase() == "agent"
+}
+
+/// Whether the session of `header` is one whose own turns can run under the persistent harness: a person's Lead session
+/// ([`lead_session`]), on its whole surface or the headless exec's. An agent's session, a named bot's, a heartbeat run's
+/// and any other session narrowed to a schema allowlist are none.
+pub fn harness_session(header: &Map<String, Value>) -> bool {
+    let text = |key: &str| header.get(key).and_then(Value::as_str).map_or("", mixdog_js::js_trim);
+    let flagged = |key: &str| header.get(key) == Some(&Value::Bool(true));
+    let heartbeat = flagged("heartbeat") || flagged("isHeartbeat") || text("routineKind") == "heartbeat";
+    let narrowed = match text("toolProfile") {
+        "headless" => false,
+        "" => header.get("schemaAllowedTools").is_some_and(Value::is_array),
+        _ => true,
+    };
+    lead_session(header) && !agent_owned(header) && !heartbeat && !narrowed
+}
+
 fn refused(rule: &str, text: String) -> ToolError {
     ToolError::new(ToolErrorCode::DeniedByPolicy { rule: rule.into() }, text)
 }
@@ -201,7 +244,9 @@ impl SessionSurface {
             return Some(refused("route-excluded", format!("Error: {reason}")));
         }
         let bridge_discovery = self.bridge && BRIDGE_DISCOVERY_TOOLS.contains(&schema);
-        if !bridge_discovery && self.schema_allowed.as_ref().is_some_and(|allowed| !listed(allowed, schema)) {
+        // The harness's own tool is no surface's: a turn under the harness has it whatever its profile lists.
+        let harness_tool = self.persistent_harness && is_sleep(schema);
+        if !bridge_discovery && !harness_tool && self.schema_allowed.as_ref().is_some_and(|allowed| !listed(allowed, schema)) {
             return Some(refused("schema-allowlist", format!("Error: tool \"{name}\" is not available on this session's schema allowlist.")));
         }
         if listed(&self.workflow_denied, schema) {
@@ -244,6 +289,12 @@ impl SessionSurface {
         }
         if has_compacted_patch_placeholder(name, args) {
             return Some(refused("compacted-patch", COMPACTED_PATCH_REFUSAL.into()));
+        }
+        if !self.persistent_harness && std::iter::once(schema).chain(tool.map(|spec| spec.name.as_str())).any(is_sleep) {
+            return Some(refused(
+                "persistent-only",
+                format!("Error: tool \"{name}\" is available only in a Lead session's turn under the persistent effort."),
+            ));
         }
         if self.agent_owned && AGENT_DENIED_TOOLS.contains(&name) {
             return Some(refused("lead-only", format!("Error: control-plane tool \"{name}\" is Lead-only and not available to agent workers.")));
@@ -295,7 +346,8 @@ impl SessionSurface {
             active_tools: tool_names("tools"),
             catalog_tools,
             bridge: text("toolExposureMode") == BRIDGE_EXPOSURE,
-            agent_owned: text("scope").starts_with("agent:") || mixdog_js::js_trim(text("owner")).to_lowercase() == "agent",
+            agent_owned: agent_owned(header),
+            persistent_harness: false,
             workflow_name: overlay.and_then(|o| o.pointer("/workflow/name")).and_then(Value::as_str).unwrap_or_default().to_owned(),
             workflow_denied: overlay
                 .and_then(|o| o.get("deniedTools"))
@@ -348,7 +400,12 @@ impl SessionSurface {
     /// catalog tools (whose read-only gate is [`readonly_selectable`]) and
     /// skill-list plumbing.
     fn off_readonly_surface(&self, name: &str) -> bool {
-        self.readonly && !name.is_empty() && !INACTIVE_INFRA.contains(&name) && !listed(&self.active_tools, name) && !listed(&self.catalog_tools, name)
+        self.readonly
+            && !name.is_empty()
+            && !INACTIVE_INFRA.contains(&name)
+            && !listed(&self.active_tools, name)
+            && !listed(&self.catalog_tools, name)
+            && !(self.persistent_harness && is_sleep(name))
     }
 }
 
@@ -536,5 +593,61 @@ mod tests {
         assert!(!readonly_selectable("shell", &ToolAnnotations::default()));
         assert!(readonly_selectable("recall", &ToolAnnotations::default()));
         assert!(readonly_selectable("Skill", &destructive));
+    }
+
+    /// `sleep` runs where the turn says the persistent harness is in force and nowhere else: a surface read off a header
+    /// has it for no session, whatever effort the header states, and under the harness neither a read-only surface nor a
+    /// profile's allowlist keeps it out, while the session's own denial still does.
+    #[test]
+    fn sleep_runs_exactly_where_the_turn_says_the_harness_is_in_force() {
+        let refused = |value: Value, in_force: bool| {
+            let surface = SessionSurface { persistent_harness: in_force, ..SessionSurface::from_header(&header(value), vec![]) };
+            surface.refusal("sleep", None).map(|error| error.message_for_model)
+        };
+        let lead = serde_json::json!({"provider": "openai-oauth", "effort": "persistent"});
+        assert_eq!(
+            refused(lead.clone(), false).as_deref(),
+            Some("Error: tool \"sleep\" is available only in a Lead session's turn under the persistent effort."),
+            "the effort a header states decides nothing"
+        );
+        assert_eq!(refused(lead, true), None);
+        let read_only = serde_json::json!({"toolSpec": "readonly", "tools": [{"name": "read"}]});
+        assert_eq!(refused(read_only.clone(), false).as_deref(), Some("Error: tool \"sleep\" is not available in this read-only session."));
+        assert_eq!(refused(read_only, true), None);
+        let headless = serde_json::json!({"toolProfile": "headless", "schemaAllowedTools": ["read", "shell"]});
+        assert_eq!(refused(headless.clone(), false).as_deref(), Some("Error: tool \"sleep\" is not available on this session's schema allowlist."));
+        assert_eq!(refused(headless, true), None);
+        let denied = serde_json::json!({"disallowedTools": ["sleep"]});
+        assert_eq!(refused(denied, true).as_deref(), Some("Error: tool \"sleep\" is not available in this session."));
+        let off = SessionSurface::from_header(&header(serde_json::json!({})), vec![]);
+        assert!(off.refusal("Sleep", None).is_some(), "a call in another case is the same tool");
+    }
+
+    /// A person's Lead session, on its whole surface or the headless exec's, can run under the harness; an agent's
+    /// session, a named bot's home or room session (a Lead's tool policy under the bot's own agent name), a heartbeat
+    /// run's and a session narrowed to an allowlist of another kind cannot.
+    #[test]
+    fn only_a_persons_lead_session_can_run_under_the_harness() {
+        for own in [
+            serde_json::json!({}),
+            serde_json::json!({"owner": "cli", "agent": "lead", "schemaAllowedTools": null}),
+            serde_json::json!({"owner": "user", "agent": " Lead "}),
+            serde_json::json!({"toolProfile": "headless", "schemaAllowedTools": ["read", "shell"]}),
+        ] {
+            assert!(harness_session(&header(own.clone())), "{own}");
+        }
+        for other in [
+            serde_json::json!({"owner": "user", "agent": "bob", "provider": "openai-oauth", "effort": "persistent"}),
+            serde_json::json!({"owner": "agent", "agent": "lead"}),
+            serde_json::json!({"owner": "agent"}),
+            serde_json::json!({"scope": "agent:worker"}),
+            serde_json::json!({"owner": "cli", "agent": "lead", "toolProfile": "heartbeat", "schemaAllowedTools": ["session", "setup", "load_tool"]}),
+            serde_json::json!({"schemaAllowedTools": ["read"]}),
+            serde_json::json!({"schemaAllowedTools": []}),
+            serde_json::json!({"routineKind": "heartbeat"}),
+            serde_json::json!({"isHeartbeat": true}),
+        ] {
+            assert!(!harness_session(&header(other.clone())), "{other}");
+        }
     }
 }

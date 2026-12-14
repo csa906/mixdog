@@ -5131,6 +5131,9 @@ impl SessionActor {
             return;
         }
         let is_assistant = item.role.as_deref() == Some("assistant");
+        // A developer row is the runtime's own note beside what the request ends with: the turn's last model row, which
+        // a failure is recorded on and a retry resends, stays the row it follows.
+        let is_note = item.role.as_deref() == Some("developer");
         if is_assistant {
             self.stamp_provisional_tool_identities(&mut item.body);
         }
@@ -5166,6 +5169,7 @@ impl SessionActor {
             Ok(record) => {
                 if let (Record::Item(row), Some(run)) = (&record, self.run.as_mut())
                     && row.model
+                    && !is_note
                 {
                     run.last_model = Some(row.clone());
                 }

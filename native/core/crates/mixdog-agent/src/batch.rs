@@ -21,7 +21,7 @@ use mixdog_rt::TaskClass;
 
 use mixdog_core_api::domain::tool::ToolOutput;
 
-use crate::barriers::{invalidates_reuse, may_affect_read, uses_result_cache};
+use crate::barriers::{invalidates_reuse, may_affect_read, uses_result_cache, waits};
 use crate::env::GateCall;
 use crate::env::ReuseKind;
 use crate::env::ReuseWrite;
@@ -485,15 +485,20 @@ impl Run {
         *step.malformed[i].get_or_init(|| self.tools.may_fail_validation(&step.calls[i]))
     }
 
-    /// Whether `call` only reads: a read-only call, or one the result cache serves.
+    /// Whether `call` only reads: a read-only call, or one the result cache serves. A call that only waits is neither: it
+    /// takes its turn among the calls of its batch.
     fn read_like(&self, call: &ToolCall) -> bool {
-        self.tools.call_read_only(&call.name, &call.arguments) || uses_result_cache(&call.name)
+        !waits(&call.name) && (self.tools.call_read_only(&call.name, &call.arguments) || uses_result_cache(&call.name))
     }
 
     /// Whether the earlier call `writer` may change what the read `reader` observes: a workspace write what its targets may
     /// overlap ([`may_affect_read`]); any other write what a call of a tool with writing calls of its own reads, and nothing
-    /// a tool that declares every call read-only reads.
+    /// a tool that declares every call read-only reads. A call that only waits holds every read after it: what the read
+    /// observes is meant to be what there is once the wait is over.
     fn may_change_read(&self, writer: &ToolCall, reader: &ToolCall, cwd: &std::path::Path) -> bool {
+        if waits(&writer.name) {
+            return true;
+        }
         if invalidates_reuse(&writer.name, &writer.arguments) {
             return may_affect_read(&writer.name, &writer.arguments, &reader.name, &reader.arguments, cwd);
         }
@@ -609,6 +614,10 @@ impl Run {
             return false;
         }
         if self.config.limits.is_some_and(|l| l.max_tool_calls.is_some() || l.wrap_up_at_ms.is_some()) {
+            return false;
+        }
+        // A call that only waits starts in its turn, and so does every call behind one that has not ended.
+        if (0..=k).any(|i| waits(&step.calls[i].name) && (i == k || (decided.of(i) != Some(false) && !decided.is_finished(i)))) {
             return false;
         }
         let changes = !step.read_like[k];

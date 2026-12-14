@@ -579,7 +579,7 @@ async fn a_missing_message_or_route_stops_before_anything_starts() {
         (|opts| opts.message = " \u{feff}\n".into(), "mixdog: message is required\n"),
         (|opts| opts.provider = None, "mixdog: mixdog exec requires both --provider <name> and --model <name>; host route fallback is disabled\n"),
         (|opts| opts.model = Some(" ".into()), "mixdog: mixdog exec requires both --provider <name> and --model <name>; host route fallback is disabled\n"),
-        (|opts| opts.effort = Some("turbo".into()), "mixdog: invalid --effort \"turbo\"; expected low, medium, high, xhigh, or max\n"),
+        (|opts| opts.effort = Some("turbo".into()), "mixdog: invalid --effort \"turbo\"; expected low, medium, high, xhigh, max, or persistent\n"),
     ];
     for (mutate, expected) in cases {
         let launcher = FakeLauncher::new("never", vec![]);

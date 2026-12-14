@@ -71,7 +71,8 @@ pub fn trailing_unanswered_prompt_index(messages: &[Value], prompt: &str) -> Opt
     if resubmitted.is_empty() {
         return None;
     }
-    let (index, message) = messages.iter().enumerate().rev().find(|(_, message)| !is_role(message, "system"))?;
+    // A developer row is the runtime's own note to the model: it answers nothing, and a prompt it follows is unanswered.
+    let (index, message) = messages.iter().enumerate().rev().find(|(_, message)| !is_role(message, "system") && !is_role(message, "developer"))?;
     if !is_role(message, "user") {
         return None;
     }
@@ -111,5 +112,19 @@ mod tests {
         assert_eq!(repeated_routine_trigger(&answered, &json!("report the numbers")), None);
         // A typed prompt carries no trigger to keep.
         assert_eq!(repeated_routine_trigger(&history[..1], &json!("hello")), None);
+    }
+
+    /// The developer rows a request carried are stored once its reply begins: a turn that failed with nothing of that
+    /// reply kept leaves them behind its prompt, which is still the unanswered prompt a retry repeats.
+    #[test]
+    fn a_prompt_followed_only_by_developer_rows_is_unanswered() {
+        let note = json!({ "role": "developer", "content": "<persistent_mode>\nKeep going.\n</persistent_mode>" });
+        let history = vec![json!({ "role": "user", "content": "hello" }), json!({ "role": "assistant", "content": "hi" }), json!({ "role": "user", "content": "go" })];
+        let mut noted = history.clone();
+        noted.push(note.clone());
+        assert_eq!(trailing_unanswered_prompt_index(&noted, "go"), Some(2));
+        noted.push(json!({ "role": "assistant", "content": "done" }));
+        noted.push(note);
+        assert_eq!(trailing_unanswered_prompt_index(&noted, "go"), None);
     }
 }

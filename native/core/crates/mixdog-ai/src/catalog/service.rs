@@ -374,6 +374,14 @@ impl CatalogService {
         self.effort_rejections().remove(&crate::effort::rejection_key(provider, model))
     }
 
+    /// What the catalog row of `provider`'s `model` states for its persistent effort; empty where it states nothing.
+    pub fn persistent_facts(&self, provider: &str, model: &str) -> crate::persistent::PersistentFacts {
+        let snapshot = self.catalog.snapshot();
+        let messages =
+            snapshot.models_of(&ProviderId::from(provider)).iter().find(|record| record.id == model).and_then(|record| record.persistent_messages.clone());
+        messages.map(|messages| crate::persistent::PersistentFacts::of_catalog_row(&serde_json::json!({ "model_messages": messages }))).unwrap_or_default()
+    }
+
     /// Authoritative Anthropic effort metadata row for `model`, built from `CatalogCaps`.
     pub fn anthropic_route_effort_row(self: &Arc<Self>, model: &str) -> serde_json::Value {
         self.anthropic_caps().route_effort_row(model)

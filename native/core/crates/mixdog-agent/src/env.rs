@@ -1350,6 +1350,9 @@ pub struct PolicyGate {
     /// The turn's folder, for a call that carries none of its own.
     cwd: std::path::PathBuf,
     cancel: CancellationToken,
+    /// What the turn's run decided of the persistent harness for the request its calls came from; `None` for a gate no
+    /// such turn owns, whose surface never has the harness in force.
+    harness: Option<crate::persistent::InForce>,
 }
 
 /// Everything [`PolicyGate::new`] needs; `connectors` is the one `policy` was built with.
@@ -1382,12 +1385,27 @@ impl PolicyGate {
             thread_id: parts.thread_id,
             cwd: parts.cwd,
             cancel: parts.cancel,
+            harness: None,
         }
+    }
+
+    /// The gate of a turn that may run under the persistent harness: its calls are judged by what the turn's run decided.
+    #[must_use]
+    pub fn with_harness(mut self, in_force: crate::persistent::InForce) -> Self {
+        self.harness = Some(in_force);
+        self
+    }
+
+    /// The session's surface as this gate's turn has it.
+    fn session_surface(&self) -> mixdog_tools::policy::SessionSurface {
+        let mut surface = self.session.surface();
+        surface.persistent_harness = self.harness.as_ref().is_some_and(crate::persistent::InForce::get);
+        surface
     }
 
     /// The session surface with the flags that depend on the called tool.
     fn surface_for(&self, name: &str) -> mixdog_tools::policy::SessionSurface {
-        let mut surface = self.session.surface();
+        let mut surface = self.session_surface();
         surface.connector_disabled = self.connectors.disabled(&self.session.connector_agent_id(), name);
         surface.project_disabled = self.connectors.project_disabled(&self.thread_id, name);
         surface.live_feature_denied = Some(self.session.live_setting_denied());
@@ -1396,7 +1414,7 @@ impl PolicyGate {
     /// Runs `policy.authorize_with_accounts` against an already-fetched `facts` snapshot so
     /// decisions that inspect `facts` before authorizing never see a second, drifted snapshot.
     async fn check_call_with_facts(&self, call_id: &str, call: &GateCall, facts: &mixdog_tools::policy::SessionFacts) -> GateDecision {
-        let mut surface = self.session.surface();
+        let mut surface = self.session_surface();
         surface.live_feature_denied = Some(self.session.live_setting_denied());
         let call_id = ToolCallId::from(call_id);
         let authorized = self
@@ -1494,7 +1512,7 @@ impl ToolGate for PolicyGate {
     }
 
     fn deferred_call_denial(&self, call: &GateCall) -> Option<String> {
-        let surface = self.session.surface();
+        let surface = self.session_surface();
         let annotations = self.tools.resolve(surface.mcp_scope.as_deref(), &call.name).map(|tool| tool.spec().annotations.clone()).unwrap_or_default();
         surface.deferred_call_refusal(&call.name, &annotations)
     }

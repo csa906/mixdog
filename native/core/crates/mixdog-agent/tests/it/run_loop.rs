@@ -81,6 +81,9 @@ mod stream_cut_burst_cases;
 #[path = "loop_behaviours.rs"]
 mod loop_behaviours;
 
+#[path = "persistent_harness.rs"]
+mod persistent_harness;
+
 // ---------------------------------------------------------------------------
 // Scripted provider
 // ---------------------------------------------------------------------------

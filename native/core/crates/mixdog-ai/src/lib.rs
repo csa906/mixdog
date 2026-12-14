@@ -25,6 +25,7 @@ pub mod effort;
 pub mod image_route;
 pub mod netproxy;
 pub mod oauth;
+pub mod persistent;
 pub mod pid;
 pub mod providers;
 pub mod random;

@@ -208,6 +208,9 @@ fn a_retry_of_a_failed_turn_is_a_continuation_unless_the_failed_turn_was_the_run
     assert_eq!(turn_kind(&retry, Some(&not_failed)), TurnKind::Continuation);
     let by_meta = json!([{"role": "user", "meta": {"transcript": {"completion": {"status": "failed"}}, "origin": "agent-report"}}]);
     assert_eq!(turn_kind(&retry, Some(&by_meta)), TurnKind::System, "the older meta shape names origin and source directly");
+    let mut under_harness = failed_user_turn(json!({"source": "goal-continuation"}));
+    under_harness.as_array_mut().unwrap().push(json!({"role": "developer", "content": "<persistent_mode>\nkeep going\n</persistent_mode>"}));
+    assert_eq!(turn_kind(&retry, Some(&under_harness)), TurnKind::System, "the rows its request carried do not hide the failed turn");
 }
 
 #[test]

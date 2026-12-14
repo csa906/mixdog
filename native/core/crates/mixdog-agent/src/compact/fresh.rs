@@ -168,6 +168,10 @@ fn render_handoff_messages(messages: &[AgentMessage], archive_accessible: bool) 
         {
             continue;
         }
+        // The persistent harness's rows are the route's own, stated again to whatever context follows: nobody said them.
+        if crate::persistent::kind_of(message).is_some() {
+            continue;
+        }
         let name = (message.role() == Role::Tool).then(|| message.tool_call_id().and_then(|id| call_names.get(id).copied())).flatten();
         match message.role() {
             Role::Assistant => {

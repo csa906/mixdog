@@ -3,7 +3,9 @@
 //! Node's rows) but one file per identity.
 //!
 //! - File: `<route>-models.<key>.json`, `{ "version": <n>, "fetchedAt": <ms>, "account": <key>, "provenance": "fetched",
-//!   "clientVersion"?: <v>, "clientVersionConfirmed"?: true, "models": [<row>, ...] }`. `<key>` is [`roster_key`]: the account of the credential that fetched
+//!   "clientVersion"?: <v>, "clientVersionConfirmed"?: true, "models": [<row>, ...] }`; a Codex file also holds
+//!   `"persistentMessages": { <model id>: <its persistent-mode messages>, ... }`, beside the rows so that the readers that
+//!   spread a row into the picker do not carry them. `<key>` is [`roster_key`]: the account of the credential that fetched
 //!   the roster (the provider account the credential names, else the roster row it sits in), bound to the endpoint (base
 //!   URL, region, auth mode) it was fetched from. A roster is read only under the key it names, so another account's
 //!   roster is never served; when the route's signed-in account changes, the other accounts' files of the route are
@@ -234,7 +236,8 @@ pub enum Cached {
     /// A fetched roster of this schema version past its TTL.
     Stale(Vec<ModelRecord>),
     /// A fetched roster of this schema version within its TTL but fetched for an older client than the one asking (or for
-    /// one it did not record): the backend lists what the reported client version unlocks, so it is not fresh.
+    /// one it did not record): the backend lists what the reported client version unlocks, so it is not fresh. A Codex
+    /// roster that records no persistent-mode messages, not even none, was written by a client that did not keep them.
     OlderClient(Vec<ModelRecord>),
     /// No file for this identity (an identity of no account has none), one of another schema version, or one that does not
     /// state that it was fetched for exactly this identity: a file proves nothing about an account it does not name.
@@ -475,11 +478,17 @@ impl OauthModelCache {
             Err(Invalid::Missing) => return Cached::Missing,
             Err(Invalid::Damaged(why)) => return damaged(why),
         };
-        let rows: Vec<ModelRecord> = models.iter().filter_map(|row| self.roster.record_of(row)).collect();
+        let mut rows: Vec<ModelRecord> = models.iter().filter_map(|row| self.roster.record_of(row)).collect();
+        let persistent = record.get("persistentMessages").and_then(Value::as_object);
+        if let Some(messages) = persistent {
+            for row in &mut rows {
+                row.persistent_messages = messages.get(&row.id).cloned();
+            }
+        }
         let older_client = if self.roster == Roster::Codex {
             let confirmed = record.get("clientVersionConfirmed").and_then(Value::as_bool) == Some(true);
             let sent = confirmed.then(|| record.get("clientVersion").and_then(Value::as_str).filter(|v| !v.is_empty())).flatten();
-            match (sent, client_version.filter(|v| !v.is_empty())) {
+            let older = match (sent, client_version.filter(|v| !v.is_empty())) {
                 (Some(sent), Some(current)) if crate::client_versions::is_semver(sent) && crate::client_versions::is_semver(current) => {
                     crate::client_versions::compare_semver(current, sent) == std::cmp::Ordering::Greater
                 }
@@ -487,7 +496,8 @@ impl OauthModelCache {
                 // A Codex roster written without live confirmation (a fallback or pre-fix file) or checked without a
                 // live version is never fresh.
                 _ => true,
-            }
+            };
+            older || persistent.is_none()
         } else {
             client_version.is_some_and(|current| {
                 let sent = record.get("clientVersion").and_then(Value::as_str).filter(|v| crate::client_versions::is_semver(v));
@@ -607,6 +617,10 @@ impl OauthModelCache {
             if self.roster == Roster::Codex {
                 record["clientVersionConfirmed"] = json!(true);
             }
+        }
+        if self.roster == Roster::Codex {
+            let messages: Map<String, Value> = listed.rows.iter().filter_map(|m| Some((m.id.clone(), m.persistent_messages.clone()?))).collect();
+            record["persistentMessages"] = Value::Object(messages);
         }
         let legacy = self.dir.join(self.roster.file());
         let opts = mixdog_statefile::Opts { lock: true, fsync_dir: true, ..mixdog_statefile::Opts::default() };

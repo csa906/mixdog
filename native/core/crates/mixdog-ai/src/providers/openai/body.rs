@@ -111,7 +111,11 @@ pub(super) fn build_with_tool_outputs(
         reasoning: caps.reasoning.then(|| ReasoningSpec {
             summary: caps.reasoning_summaries,
             default_effort: Some(crate::effort::DEFAULT_EFFORT.to_owned()),
-            effort_aliases: vec![("ultra".to_owned(), "max".to_owned())],
+            effort_aliases: [("ultra", "max")]
+                .into_iter()
+                .chain(codex.then_some((crate::effort::PERSISTENT_EFFORT, crate::effort::PERSISTENT_WIRE_EFFORT)))
+                .map(|(from, to)| (from.to_owned(), to.to_owned()))
+                .collect(),
         }),
         store: config.store,
         stream: true,

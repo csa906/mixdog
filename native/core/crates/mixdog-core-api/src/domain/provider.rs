@@ -2788,6 +2788,9 @@ pub struct ModelRecord {
     pub raw: Option<JsonValue>,
     /// What the catalog lookup made of this row (`enrichModels`), for the roster row a provider persists.
     pub enriched: EnrichedRow,
+    /// The persistent-mode entries of the provider catalog's `model_messages` (Codex `persistent_instructions`,
+    /// `persistent_turn_budget`) as the row states them; `None` when it states neither.
+    pub persistent_messages: Option<JsonValue>,
 }
 impl ModelRecord {
     pub fn new(id: impl Into<String>) -> Self {
@@ -2825,6 +2828,7 @@ impl ModelRecord {
             wire: None,
             raw: None,
             enriched: EnrichedRow::default(),
+            persistent_messages: None,
         }
     }
 }

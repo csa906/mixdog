@@ -158,6 +158,9 @@ pub struct ModelRecord {
     pub reasoning_efforts: Vec<String>,
     /// Source of the limits and rates.
     pub source: MetadataSource,
+    /// The listing's persistent-mode `model_messages` entries (`ModelRecord::persistent_messages` of the listed record).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_messages: Option<serde_json::Value>,
 }
 
 impl ModelRecord {
@@ -199,6 +202,7 @@ impl ModelRecord {
             fast_mode: Capability::Unknown,
             reasoning_efforts: Vec::new(),
             source: MetadataSource::Native,
+            persistent_messages: None,
         }
     }
 }

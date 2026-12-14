@@ -112,6 +112,9 @@ pub struct RunConfig {
     /// turn is assembled: a choice made while the turn runs applies from the next turn. They are a projection of the history that
     /// goes on the wire: the transcript itself is never rewritten by them.
     pub image_overlay: Option<ImageOverlayLoad>,
+    /// A person's own Lead turn: its requests carry the persistent harness's rows and its tool while that is in force,
+    /// and retire the rows once it no longer is ([`crate::persistent`]). Without one no request carries either.
+    pub persistent: Option<crate::persistent::PersistentTurn>,
 }
 
 /// Reads the session's image overlay; the text is why it could not be read.
@@ -147,6 +150,7 @@ impl RunConfig {
             live_cwd: None,
             history: None,
             image_overlay: None,
+            persistent: None,
         }
     }
 }
@@ -576,6 +580,8 @@ pub struct Run {
     pub(crate) tool_schema_drop_used: bool,
     pub(crate) step_effort: Option<crate::step_effort::PendingStep>,
     pub(crate) auto_effort_steps: u32,
+    /// What the request under way was decided by for the persistent harness, and its rows ([`RunConfig::persistent`]).
+    pub(crate) persistent: crate::persistent::Carried,
     /// A one-shot call: messages go to the wire as given, with no synthetic-row
     /// envelope (a provider-level send, not a loop request).
     pub(crate) unprojected: bool,
@@ -743,6 +749,7 @@ impl Run {
             tool_schema_drop_used: false,
             step_effort: None,
             auto_effort_steps: 0,
+            persistent: Default::default(),
             unprojected: false,
             outside: false,
             answer_by: Default::default(),
@@ -894,6 +901,7 @@ impl Run {
                 crate::send::SendResult::RetryRound => continue,
                 crate::send::SendResult::Proceed(response) => *response,
             };
+            self.keep_persistent_rows().await?;
             self.settle_send(&response)?;
             // A turn without client tool calls is not automatically the final
             // answer: each case owns a bounded recovery ladder.

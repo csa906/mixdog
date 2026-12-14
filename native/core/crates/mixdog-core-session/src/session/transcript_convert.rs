@@ -716,6 +716,20 @@ mod tests {
         assert_eq!(typed_of(&display_item(&record, &archived).expect("a row")), (None, None));
     }
 
+    /// A developer row is the model's alone: the transcript shows nothing for it.
+    #[test]
+    fn a_developer_row_shows_nothing() {
+        let mut state = SessionState::new(16);
+        commit(&mut state, "u1", json!({ "role": "user", "content": "go" }));
+        let row = json!({
+            "role": "developer",
+            "content": "<persistent_mode>\nKeep going.\n</persistent_mode>",
+            "meta": { "persistentHarness": { "kind": "mode" } },
+        });
+        assert!(commit(&mut state, "d1", row).is_empty());
+        assert_eq!(state.window.len(), 1);
+    }
+
     /// A prompt stored with the read mark of one that waited in the queue carries it on its item, live and restored alike.
     #[test]
     fn a_prompt_from_the_queue_carries_its_read_mark_on_its_item() {

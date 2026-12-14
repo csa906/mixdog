@@ -3802,6 +3802,9 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     tool_pool.push(Arc::new(
         mixdog_tools::exec::TaskTool::new(b.exec.clone()).with_agent_tasks(Arc::new(job_board.clone())).with_agent_tasks(Arc::new(call_board.clone())),
     ));
+    // `sleep` hears new input through the hub the sessions report it to (`Exec.wakes`); only a surface under the persistent
+    // harness offers it (`session_tools::SessionToolBuilder::tools`).
+    tool_pool.push(Arc::new(mixdog_tools::exec::SleepTool::new(b.wakes.clone())));
     tool_pool.push(Arc::new(mixdog_tools::fs::GrepTool::new()));
     tool_pool.push(Arc::new(mixdog_tools::fs::GlobTool::new()));
     tool_pool.push(Arc::new(mixdog_tools::fs::FindTool::new()));

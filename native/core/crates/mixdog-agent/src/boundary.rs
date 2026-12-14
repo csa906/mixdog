@@ -633,7 +633,10 @@ impl Run {
             if let Some(live) = mcp.tools().await.map_err(AgentError::RequestTools)? {
                 self.tools = live;
             }
+            self.seat_persistent_tool();
             candidate = Some(mcp.snapshot(self.candidate_tools(), &self.messages).await.map_err(AgentError::RequestTools)?);
+        } else {
+            self.seat_persistent_tool();
         }
         let candidate = candidate.unwrap_or_else(|| self.candidate_tools());
         // An unchanged dynamic part leaves the surface, and the allocation its holders share, as it was.

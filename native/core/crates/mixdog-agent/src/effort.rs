@@ -186,6 +186,15 @@ impl EffortRoute {
         }
         EffortProjection::from_session(&seed.initial_effort, changes, &*self.wire)
     }
+
+    /// The effort, in the session's own name, the request after `messages` runs at: the one the latest stamped row
+    /// recorded, else the turn's own. `None` for a route without effort configuration or a turn without a valid one.
+    pub fn effort_in_force<'a>(&'a self, messages: &'a [AgentMessage]) -> Option<&'a str> {
+        let mode = self.mode?;
+        let stamped = messages.iter().rev().filter(|m| matches!(m.role(), Role::User | Role::Tool)).filter_map(|m| m.effort.as_ref());
+        let latest = stamped.into_iter().find(|s| self.valid(s, mode)).or_else(|| self.seed.as_ref().filter(|s| self.valid(s, mode)));
+        latest.map(|snapshot| snapshot.effort.as_str())
+    }
 }
 
 /// An adapter that takes the projection with each attempt (the Responses
@@ -343,6 +352,24 @@ mod tests {
         // The first two turns project as they did when they were sent: a later row adds an update and moves none.
         let earlier = route(None).project(&messages[..3]).unwrap();
         assert_eq!(earlier.updates.into_iter().collect::<Vec<_>>(), updates[..1]);
+    }
+
+    /// The effort a request runs at is the one its projection ends on: a step's mark over the turn's, the turn's own
+    /// when no row is stamped, none where the route has no configuration.
+    #[test]
+    fn the_effort_in_force_is_the_latest_stamped_rows_else_the_turns_own() {
+        let mut r = route();
+        r.seed = Some(snap("low", "medium"));
+        assert_eq!(r.effort_in_force(&[AgentMessage::user("u")]), Some("medium"));
+        let messages = vec![
+            marked(Role::User, Some(snap("low", "low"))),
+            marked(Role::Tool, Some(snap("low", "high"))),
+            AgentMessage::assistant("a", Vec::new()),
+            marked(Role::User, Some(EffortSnapshot { provider: "anthropic".into(), ..snap("low", "medium") })),
+        ];
+        assert_eq!(r.effort_in_force(&messages), Some("high"), "another route's stamp is not this route's effort");
+        r.mode = None;
+        assert_eq!(r.effort_in_force(&messages), None);
     }
 
     #[test]

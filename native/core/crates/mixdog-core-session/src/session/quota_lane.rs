@@ -196,9 +196,9 @@ impl Retained {
 }
 
 /// `retainedRetryInput()`: the last non-system model message, when it is the failed turn's own
-/// user message.
+/// user message. The developer rows a request of that turn carried answer nothing and are passed over.
 pub(crate) fn retained_retry_input(messages: &[Value]) -> Option<Retained> {
-    let message = messages.iter().rev().find(|m| m.get("role").and_then(Value::as_str) != Some("system"))?;
+    let message = messages.iter().rev().find(|m| !matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer")))?;
     let transcript = message.pointer("/meta/transcript");
     let id = transcript.and_then(|t| t.get("messageId")).filter(|id| truthy(Some(id)));
     (message.get("role").and_then(Value::as_str) == Some("user")

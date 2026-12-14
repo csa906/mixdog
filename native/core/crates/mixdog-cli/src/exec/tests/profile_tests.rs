@@ -140,7 +140,7 @@ fn a_route_profile_the_exec_cannot_apply_is_refused_by_name() {
     let lead = refused(&|p| p["routes"]["lead"]["model"] = json!("claude-opus-5"));
     assert!(lead.contains("route \"lead\""), "{lead}");
     let effort = refused(&|p| p["leadFallback"]["effort"] = json!("ultra"));
-    assert_eq!(effort, "--route-profile route \"leadFallback\" field \"effort\" must be low, medium, high, xhigh, or max");
+    assert_eq!(effort, "--route-profile route \"leadFallback\" field \"effort\" must be low, medium, high, xhigh, max, or persistent");
     let custom = refused(&|p| p["routes"]["worker"]["provider"] = json!("custom-x"));
     assert!(custom.contains("\"custom-x\""), "{custom}");
     // A role is the exact name of a shipped agent, never a path to one or another spelling of it.

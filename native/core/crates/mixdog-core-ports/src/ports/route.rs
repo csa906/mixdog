@@ -206,17 +206,18 @@ pub fn held_route_pick(route: &Route) -> Route {
 }
 
 /// `modelSwitchAnchorIndex`: the last message before a trailing unanswered prompt, which a
-/// retry may rewind; else the last non-system message.
+/// retry may rewind; else the last non-system message. The developer rows a request of that
+/// prompt carried are rewound with it.
 pub fn model_switch_anchor_index(messages: &[Value]) -> Option<usize> {
     let role = |m: &Value| m.get("role").and_then(Value::as_str).map(str::to_owned);
     let mut index = messages.len() as isize - 1;
-    while index >= 0 && matches!(role(&messages[index as usize]).as_deref(), Some("user" | "system")) {
+    while index >= 0 && matches!(role(&messages[index as usize]).as_deref(), Some("user" | "system" | "developer")) {
         index -= 1;
     }
     if index >= 0 {
         return Some(index as usize);
     }
-    messages.iter().rposition(|m| role(m).as_deref() != Some("system"))
+    messages.iter().rposition(|m| !matches!(role(m).as_deref(), Some("system" | "developer")))
 }
 
 /// `recordTranscriptBoundary`: appends `boundary` to `meta[field]` of the switch anchor
@@ -1245,6 +1246,12 @@ mod tests {
         // Nothing but prompts: the last non-system message (`findLastIndex`), not none.
         assert_eq!(model_switch_anchor_index(&[json!({"role": "user"}), json!({"role": "system"})]), Some(0));
         assert_eq!(model_switch_anchor_index(&[json!({"role": "system"})]), None);
+        // An unanswered prompt whose request carried developer rows: the answer before it, and with nothing
+        // answered the prompt itself.
+        let unanswered = |role: &str| json!({"role": role});
+        let with_rows = [unanswered("user"), unanswered("assistant"), unanswered("user"), unanswered("developer"), unanswered("developer")];
+        assert_eq!(model_switch_anchor_index(&with_rows), Some(1));
+        assert_eq!(model_switch_anchor_index(&with_rows[2..]), Some(0));
     }
 
     struct Chats;

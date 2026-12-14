@@ -270,10 +270,11 @@ fn provenance_kind(source: Option<&Value>, origin: Option<&Value>) -> TurnKind {
     }
 }
 
-/// `failedTurnMessage(messages, input)`: the input message of the failed turn a retry reruns.
+/// `failedTurnMessage(messages, input)`: the input message of the failed turn a retry reruns. The developer rows a
+/// request of that turn carried answer nothing and are passed over.
 fn failed_turn_message<'a>(messages: Option<&'a Value>, input: &Value) -> Option<&'a Value> {
     let list = messages.and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
-    let end_index = list.iter().rposition(|item| item.get("role").and_then(Value::as_str) != Some("system"))?;
+    let end_index = list.iter().rposition(|item| !matches!(item.get("role").and_then(Value::as_str), Some("system" | "developer")))?;
     let end = &list[end_index];
     let transcript_of = |item: &'a Value| item.get("meta").and_then(|m| m.get("transcript"));
     let completion = transcript_of(end).and_then(|t| t.get("completion"));

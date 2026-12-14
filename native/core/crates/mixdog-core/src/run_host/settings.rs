@@ -92,6 +92,9 @@ pub struct SettingsSources {
     pub first_auto_effort: Option<Arc<super::auto_effort::TurnAutoEffort>>,
     /// Whether a route's model sees images (`pdfReadModes`); `None` takes every model as one that does.
     pub vision: Option<Arc<dyn mixdog_agent::env::ModelVision>>,
+    /// What the catalog states for a route's persistent effort (`CatalogService::persistent_facts`), read at each request
+    /// of a Lead turn; `None` gives no turn the persistent harness.
+    pub persistent: Option<mixdog_agent::persistent::FactsOf>,
 }
 
 /// The turn the settings are for.
@@ -266,6 +269,7 @@ mod tests {
             auto_effort: Arc::new(Auto),
             first_auto_effort: None,
             vision: None,
+            persistent: None,
         }
     }
 
