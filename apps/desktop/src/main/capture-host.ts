@@ -8,7 +8,7 @@ export const CAPTURE_SETTINGS_VALUES = {
   getHeartbeatSettings: { heartbeat: false, intervalMinutes: 60 },
   getReactionSettings: { reactions: true },
   getSessionTitleSettings: { aiSessionTitles: false },
-  getCacheWarmingSettings: { enabled: false },
+  getCacheWarmingSettings: { enabled: false, level: 'balanced', maxHours: 12 },
   getRecapSettings: { enabled: true },
 } as const;
 
@@ -35,6 +35,8 @@ export function captureAgentConfig(
     reactions: values.getReactionSettings.reactions,
     aiSessionTitles: values.getSessionTitleSettings.aiSessionTitles,
     promptCacheWarming: values.getCacheWarmingSettings.enabled,
+    promptCacheWarmingLevel: values.getCacheWarmingSettings.level,
+    promptCacheWarmingMaxHours: values.getCacheWarmingSettings.maxHours,
     recap: { enabled: values.getRecapSettings.enabled },
     developer: { allowAllActions: true },
     onboarding: {

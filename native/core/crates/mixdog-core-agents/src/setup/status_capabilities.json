@@ -58,6 +58,8 @@
     "schedule_quota_resume": "sessionId",
     "cancel_quota_resume": "sessionId",
     "set_cache_warming_enabled": "enabled",
+    "set_cache_warming_level": "level",
+    "set_cache_warming_max_hours": "hours",
     "read_agent_settings": "agent",
     "read_project_connectors": "projectPath",
     "set_agent_permission": "agent actionKind permissionMode",

@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
-use super::plan::{CacheStrategy, Gap, LEAD_MS, Plan, PlanInput, Prices, TurnKind, entry_lapsed, plan_cache_warm, warm_delay_ms, warm_rewrote};
+use super::plan::{CacheStrategy, Gap, LEAD_MS, Plan, PlanInput, Prices, TurnKind, WarmPolicy, entry_lapsed, plan_cache_warm, warm_delay_ms, warm_rewrote};
 use super::stores::{GapStore, Touch, TouchStore};
 use super::stream::{WarmFailure, WarmUsage};
 use crate::accounts::ACCOUNT_PROVIDERS;
@@ -164,6 +164,10 @@ pub trait WarmDeps: Send + Sync {
     async fn enabled(&self) -> bool;
     /// The setting, read once and synchronously when nothing has set it yet.
     fn read_config_enabled(&self) -> bool;
+    /// The warming level and idle cap, read at a refresh point (config).
+    async fn policy(&self) -> WarmPolicy {
+        WarmPolicy::default()
+    }
     fn turn_in_flight(&self, session_id: &str) -> bool;
     /// `lastSentMainRequest(sessionId)`: the request the session's next turn rebuilds.
     async fn last_sent_request(&self, session_id: &str) -> Result<Option<Arc<dyn WarmRequest>>, String>;
@@ -713,7 +717,8 @@ impl Warmer {
         let last_call_at = self.gaps.open_at(session_id);
         let gaps: Vec<Gap> = self.gaps.gaps(session_id);
         let prices = self.deps.prices(chain.request.as_ref(), ttl_ms, prompt_tokens).await?;
-        Ok(plan_cache_warm(&PlanInput { now: at, touch_at, ttl_ms, last_call_at, gaps: &gaps, prompt_tokens, prices, latency_ms }))
+        let policy = self.deps.policy().await;
+        Ok(plan_cache_warm(&PlanInput { now: at, touch_at, ttl_ms, last_call_at, gaps: &gaps, prompt_tokens, prices, latency_ms, policy }))
     }
 
     /// The account a warm of `chain` goes to: the roster account that holds the entry, or none for

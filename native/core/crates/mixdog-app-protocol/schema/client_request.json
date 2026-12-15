@@ -2517,6 +2517,53 @@
       ],
       "type": "object"
     },
+    "ConfigSetCacheWarmingLevelParams": {
+      "additionalProperties": false,
+      "description": "Params of `config/setCacheWarmingLevel`.",
+      "properties": {
+        "level": {
+          "type": "string"
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "level",
+        "opId"
+      ],
+      "type": "object"
+    },
+    "ConfigSetCacheWarmingMaxHoursParams": {
+      "additionalProperties": false,
+      "description": "Params of `config/setCacheWarmingMaxHours`.",
+      "properties": {
+        "hours": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "hours",
+        "opId"
+      ],
+      "type": "object"
+    },
     "ConfigSetCompactionSettingsParams": {
       "additionalProperties": false,
       "description": "Params of `config/setCompactionSettings`.",
@@ -19354,6 +19401,52 @@
         },
         "params": {
           "$ref": "#/definitions/ConfigSetCacheWarmingEnabledParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Today's session configure action `setCacheWarmingLevel`.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "config/setCacheWarmingLevel"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ConfigSetCacheWarmingLevelParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Today's session configure action `setCacheWarmingMaxHours`.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "config/setCacheWarmingMaxHours"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ConfigSetCacheWarmingMaxHoursParams"
         }
       },
       "required": [

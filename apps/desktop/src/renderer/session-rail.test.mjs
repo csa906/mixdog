@@ -1617,6 +1617,7 @@ test("pressing a category's head folds and unfolds it, its chevron and aria-expa
 test("Info's usage row opens usage; a bot's home thread or a room reads its routines, and a room shows no model", async (t) => {
   const { InfoSection } = await import('./session-rail-info.tsx');
   const opened = [];
+  const settings = [];
   const noop = () => {};
   const element = (sessionId, extra = {}) =>
     React.createElement(InfoSection, {
@@ -1648,7 +1649,7 @@ test("Info's usage row opens usage; a bot's home thread or a room reads its rout
         tuningDisabled: false,
         invokeResult: async (action) => action(),
         applySnapshot: noop,
-        onOpenSettings: noop,
+        onOpenSettings: (section) => settings.push(section),
       },
       sessionChoices: [],
       onFlash: noop,
@@ -1680,8 +1681,16 @@ test("Info's usage row opens usage; a bot's home thread or a room reads its rout
   assert.equal(cache(), null, 'no row for a session with no cache');
   await act(async () => root.render(element(LEAD, { cacheExpiresAt: Date.now() + 2 * 3_600_000 + 30_000 })));
   assert.equal(cache().textContent, 'Prompt cache: 2h left');
+  assert.equal(cache().tagName, 'BUTTON', 'reachable by Tab');
+  await act(async () => cache().click());
   await act(async () => root.render(element(LEAD, { cacheExpiresAt: Date.now() - 1_000 })));
   assert.equal(cache().textContent, 'Prompt cache expired', 'an expired cache says so');
+  await act(async () => cache().click());
+  assert.deepEqual(
+    settings,
+    ['cache-warming', 'cache-warming'],
+    'running or expired, the row opens the cache warming settings'
+  );
 
   await act(async () => root.render(element('sess_home_helper')));
   assert.notEqual(document.querySelector('[data-category="info"] .session-rail-usage').tagName, 'BUTTON');

@@ -723,6 +723,8 @@ pub static INVENTORY: &[(InventoryList, &str, Target)] = &[
     (InventoryList::Actions, "setAutoClear", Target::Method("config/setAutoClear")),
     (InventoryList::Actions, "setAutoUpdate", Target::Method("config/setAutoUpdate")),
     (InventoryList::Actions, "setCacheWarmingEnabled", Target::Method("config/setCacheWarmingEnabled")),
+    (InventoryList::Actions, "setCacheWarmingLevel", Target::Method("config/setCacheWarmingLevel")),
+    (InventoryList::Actions, "setCacheWarmingMaxHours", Target::Method("config/setCacheWarmingMaxHours")),
     (InventoryList::Actions, "setCompactionSettings", Target::Method("config/setCompactionSettings")),
     (InventoryList::Actions, "setCwd", Target::Method("thread/setCwd")),
     (InventoryList::Actions, "setDeveloperOption", Target::Method("config/setDeveloperOption")),

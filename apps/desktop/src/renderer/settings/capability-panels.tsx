@@ -2,6 +2,14 @@ import { Fragment, type ReactNode } from 'react';
 import { ErrorNotice } from '../ErrorNotice';
 
 import type { DesktopApi } from '../../shared/contract';
+import {
+  CACHE_WARMING_LEVELS,
+  CACHE_WARMING_MAX_HOURS_CHOICES,
+  normalizeCacheWarmingLevel,
+  normalizeCacheWarmingMaxHours,
+  type CacheWarmingLevel,
+  type CacheWarmingMaxHours,
+} from '../../shared/cache-warming';
 import { PANE_SPLIT_SHORTCUT, WORKSPACE_SHORTCUT_SPECS, type WorkspaceShortcutGroup } from '../app-workspace-shortcuts';
 import { requestOpenDoctor } from '../command-surface-doctor-event';
 import { t } from '../i18n';
@@ -389,9 +397,31 @@ function autoClearSource(autoClear: ReturnType<typeof record>): string {
   return t('{{value0}} default', { value0: String(autoClear.provider || 'default') });
 }
 
-function CacheWarmingGroup({ enabled, busy, run }: { enabled: boolean; busy: boolean; run: PanelContext['run'] }) {
+const CACHE_WARMING_LEVEL_LABELS: Record<CacheWarmingLevel, () => string> = {
+  conservative: () => t('Warming strength: Conservative'),
+  balanced: () => t('Warming strength: Balanced'),
+  aggressive: () => t('Warming strength: Aggressive'),
+};
+const CACHE_WARMING_MAX_HOURS_LABELS: Record<CacheWarmingMaxHours, () => string> = {
+  2: () => t('2 hours'),
+  4: () => t('4 hours'),
+  8: () => t('8 hours'),
+  12: () => t('12 hours'),
+};
+
+function CacheWarmingGroup({
+  settings,
+  busy,
+  run,
+}: {
+  settings: ReturnType<typeof record>;
+  busy: boolean;
+  run: PanelContext['run'];
+}) {
+  const enabled = settings.enabled === true;
   return (
     <Group
+      anchor="cache-warming"
       title={t('Anthropic cache warming')}
       description={t('Keeps Claude’s prompt cache warm when worthwhile; adds minor usage.')}
     >
@@ -402,6 +432,27 @@ function CacheWarmingGroup({ enabled, busy, run }: { enabled: boolean; busy: boo
         checked={enabled}
         disabled={busy}
         onChange={(on) => void run('setCacheWarmingEnabled', [on])}
+      />
+      <SelectRow
+        title={t('Warming strength')}
+        showDescription
+        description={t('Aggressive keeps the cache warm more often and adds more usage.')}
+        value={normalizeCacheWarmingLevel(settings.level)}
+        disabled={busy || !enabled}
+        options={CACHE_WARMING_LEVELS.map((level) => ({ value: level, label: CACHE_WARMING_LEVEL_LABELS[level]() }))}
+        onChange={(value) => void run('setCacheWarmingLevel', [value])}
+      />
+      <SelectRow
+        title={t('Maximum keep time')}
+        showDescription
+        description={t('The longest the cache of an idle chat is kept warm; longer adds more usage.')}
+        value={String(normalizeCacheWarmingMaxHours(settings.maxHours))}
+        disabled={busy || !enabled}
+        options={CACHE_WARMING_MAX_HOURS_CHOICES.map((hours) => ({
+          value: String(hours),
+          label: CACHE_WARMING_MAX_HOURS_LABELS[hours](),
+        }))}
+        onChange={(value) => void run('setCacheWarmingMaxHours', [Number(value)])}
       />
     </Group>
   );
@@ -461,7 +512,7 @@ function ContextPanel({ data, pending, run }: PanelContext) {
           onChange={(summaryMode) => void run('setCompactionSettings', [{ summaryMode }])}
         />
       </Group>
-      <CacheWarmingGroup enabled={cacheWarming.enabled === true} busy={busy} run={run} />
+      <CacheWarmingGroup settings={cacheWarming} busy={busy} run={run} />
       <Group
         title={t('Idle session cleanup')}
         description={t('Auto-clears idle sessions; set per-provider times below.')}

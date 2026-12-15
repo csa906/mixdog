@@ -78,6 +78,8 @@
           "schedule_quota_resume",
           "cancel_quota_resume",
           "set_cache_warming_enabled",
+          "set_cache_warming_level",
+          "set_cache_warming_max_hours",
           "read_agent_settings",
           "read_project_connectors",
           "set_agent_permission",
@@ -473,6 +475,25 @@
           240
         ],
         "description": "Heartbeat interval in minutes."
+      },
+      "level": {
+        "type": "string",
+        "enum": [
+          "conservative",
+          "balanced",
+          "aggressive"
+        ],
+        "description": "Prompt-cache warming level."
+      },
+      "hours": {
+        "type": "integer",
+        "enum": [
+          2,
+          4,
+          8,
+          12
+        ],
+        "description": "Prompt-cache warming limit in hours."
       },
       "query": {
         "type": "string",

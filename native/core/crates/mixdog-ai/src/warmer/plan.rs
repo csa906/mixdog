@@ -189,6 +189,55 @@ pub struct PlanInput<'a> {
     pub prompt_tokens: f64,
     pub prices: Prices,
     pub latency_ms: Option<f64>,
+    pub policy: WarmPolicy,
+}
+
+/// How readily a warm is judged to pay: the factor on its expected saving.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum WarmLevel {
+    Conservative,
+    #[default]
+    Balanced,
+    Aggressive,
+}
+
+impl WarmLevel {
+    pub fn saving_factor(self) -> f64 {
+        match self {
+            Self::Conservative => 0.5,
+            Self::Balanced => 1.0,
+            Self::Aggressive => 2.0,
+        }
+    }
+}
+
+/// The user's warming policy: the level and the longest idle stretch warms may cover.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct WarmPolicy {
+    pub level: WarmLevel,
+    pub max_idle_ms: f64,
+}
+
+impl Default for WarmPolicy {
+    fn default() -> Self {
+        Self { level: WarmLevel::Balanced, max_idle_ms: IDLE_RETURN_WINDOW_MS }
+    }
+}
+
+/// Config `promptCacheWarmingLevel` and `promptCacheWarmingMaxHours`; an absent or unknown value is its default.
+pub fn warm_policy(config: Option<&Value>) -> WarmPolicy {
+    let defaults = WarmPolicy::default();
+    let level = match config.and_then(|c| c.get("promptCacheWarmingLevel")).and_then(Value::as_str) {
+        Some("conservative") => WarmLevel::Conservative,
+        Some("balanced") => WarmLevel::Balanced,
+        Some("aggressive") => WarmLevel::Aggressive,
+        _ => defaults.level,
+    };
+    let max_idle_ms = match config.and_then(|c| c.get("promptCacheWarmingMaxHours")).and_then(Value::as_f64) {
+        Some(hours) if [2.0, 4.0, 8.0, 12.0].contains(&hours) => hours * 60.0 * 60_000.0,
+        _ => defaults.max_idle_ms,
+    };
+    WarmPolicy { level, max_idle_ms }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -203,11 +252,12 @@ pub enum Plan {
 
 /// `planCacheWarm`: whether a warm sent at `now` pays off for the session.
 pub fn plan_cache_warm(input: &PlanInput<'_>) -> Plan {
-    let PlanInput { now, touch_at, ttl_ms, last_call_at, gaps, prompt_tokens, prices, latency_ms } = input;
+    let PlanInput { now, touch_at, ttl_ms, last_call_at, gaps, prompt_tokens, prices, latency_ms, policy } = input;
     if last_call_at.is_nan() || *last_call_at <= 0.0 {
         return Plan::Stop("last real call unknown");
     }
-    if (touch_at + ttl_ms).partial_cmp(&(last_call_at + IDLE_RETURN_WINDOW_MS)) != Some(std::cmp::Ordering::Less) {
+    let max_idle_ms = policy.max_idle_ms.min(IDLE_RETURN_WINDOW_MS);
+    if (touch_at + ttl_ms).partial_cmp(&(last_call_at + max_idle_ms)) != Some(std::cmp::Ordering::Less) {
         return Plan::Stop("idle time reaches the learned window");
     }
     if entry_lapsed(*touch_at, *ttl_ms, *now, *latency_ms) {
@@ -222,9 +272,10 @@ pub fn plan_cache_warm(input: &PlanInput<'_>) -> Plan {
         return Plan::Stop("no idle history this long");
     }
     let mut j = 1.0;
-    while elapsed + j * interval <= IDLE_RETURN_WINDOW_MS {
+    let factor = policy.level.saving_factor();
+    while elapsed + j * interval <= max_idle_ms {
         let p = session_return_chance(gaps, elapsed, j * interval).p;
-        if p * economics.miss_cost > j * economics.warm_cost {
+        if factor * p * economics.miss_cost > j * economics.warm_cost {
             return Plan::Warm { warms: j, p };
         }
         j += 1.0;

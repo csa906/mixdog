@@ -34,6 +34,10 @@ export const DESKTOP_CAPABILITIES = [
   'getCacheWarmingSettings',
   // setCacheWarmingEnabled(enabled): prompt-cache warming on or off.
   'setCacheWarmingEnabled',
+  // setCacheWarmingLevel(level): how eagerly warming keeps the cache, one of a fixed set.
+  'setCacheWarmingLevel',
+  // setCacheWarmingMaxHours(hours): the longest a cache is kept warm, one of a fixed set.
+  'setCacheWarmingMaxHours',
   'getHeartbeatSettings',
   'setHeartbeatEnabled',
   // setHeartbeatInterval(minutes): minutes between Mixy's heartbeat checks, one of a fixed set.

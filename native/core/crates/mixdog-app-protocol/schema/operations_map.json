@@ -5376,6 +5376,22 @@
     },
     {
       "list": "actions",
+      "name": "setCacheWarmingLevel",
+      "target": {
+        "kind": "method",
+        "target": "config/setCacheWarmingLevel"
+      }
+    },
+    {
+      "list": "actions",
+      "name": "setCacheWarmingMaxHours",
+      "target": {
+        "kind": "method",
+        "target": "config/setCacheWarmingMaxHours"
+      }
+    },
+    {
+      "list": "actions",
       "name": "setCompactionSettings",
       "target": {
         "kind": "method",

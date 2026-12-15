@@ -452,7 +452,9 @@ export function InfoSection({
       {sessionChoices.map((choice) => (
         <ChoiceRow key={choice.id} choice={choice} />
       ))}
-      {typeof cacheExpiresAt === 'number' && cacheExpiresAt > 0 && <RailCacheRow expiresAt={cacheExpiresAt} />}
+      {typeof cacheExpiresAt === 'number' && cacheExpiresAt > 0 && (
+        <RailCacheRow expiresAt={cacheExpiresAt} onOpen={() => model.onOpenSettings('cache-warming')} />
+      )}
       {routines ? (
         <div className="session-rail-row session-rail-usage" title={t('Routines')}>
           <CalendarClock size={14} className="session-rail-ic" aria-hidden="true" />
@@ -473,23 +475,24 @@ export function InfoSection({
   );
 }
 
-/** Info's prompt-cache row: the countdown the session's sidebar row shows, and that the cache has expired once it has.
- *  Only this row re-renders each second. */
-function RailCacheRow({ expiresAt }: { expiresAt: number }) {
+/** Info's prompt-cache row: the countdown the session's sidebar row shows, and that the cache has expired once it has;
+ *  a press opens the cache warming settings. Only this row re-renders each second. */
+function RailCacheRow({ expiresAt, onOpen }: { expiresAt: number; onOpen(): void }) {
   const remaining = useCacheRemaining(expiresAt);
-  if (!remaining) {
-    return (
-      <div className="session-rail-row session-rail-cache" data-expired="true" title={t('Prompt cache expired')}>
-        <TimerOff size={14} className="session-rail-ic" aria-hidden="true" />
-        <span className="session-rail-cut">{t('Prompt cache expired')}</span>
-      </div>
-    );
-  }
+  const Icon = remaining ? Timer : TimerOff;
   return (
-    <div className="session-rail-row session-rail-cache" title={t('Prompt cache time left')}>
-      <Timer size={14} className="session-rail-ic" aria-hidden="true" />
-      <span className="session-rail-cut">{t('Prompt cache: {{remaining}} left', { remaining })}</span>
-    </div>
+    <button
+      type="button"
+      className="session-rail-row session-rail-cache"
+      data-expired={remaining ? undefined : 'true'}
+      title={t('Open cache warming settings')}
+      onClick={onOpen}
+    >
+      <Icon size={14} className="session-rail-ic" aria-hidden="true" />
+      <span className="session-rail-cut">
+        {remaining ? t('Prompt cache: {{remaining}} left', { remaining }) : t('Prompt cache expired')}
+      </span>
+    </button>
   );
 }
 

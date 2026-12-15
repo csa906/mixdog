@@ -105,8 +105,10 @@ impl StatusReader for ConfigStatus {
                 let mut out = fields(&self.get("config/getCompactionSettings", json!({})).await?);
                 out.extend(fields(&self.get("config/getSessionTitleSettings", json!({})).await?));
                 let warming = self.get("config/getCacheWarmingSettings", json!({})).await?;
-                if let Some(enabled) = warming.get("enabled") {
-                    out.insert("promptCacheWarming".into(), enabled.clone());
+                for (key, field) in [("promptCacheWarming", "enabled"), ("promptCacheWarmingLevel", "level"), ("promptCacheWarmingMaxHours", "maxHours")] {
+                    if let Some(value) = warming.get(field) {
+                        out.insert(key.into(), value.clone());
+                    }
                 }
                 Ok(Value::Object(out))
             }

@@ -258,6 +258,8 @@ export const SettingsView = memo(function SettingsView({
   const priorFocus = useRef<HTMLElement | null>(null);
   const lastListCategoryRef = useRef<SettingsCategory | null>(null);
   const pendingPhoneFocusRef = useRef<'page' | 'list' | null>(null);
+  // The section this opening was asked for, until the group it names inside its page is brought into view.
+  const revealRef = useRef<SettingsSection | null>(null);
   const openCategory = useCallback(
     (next: SettingsCategory) => {
       const resolved = settingsCategoryForSurface(next, remoteSettings, hostOpenAccess);
@@ -287,8 +289,10 @@ export const SettingsView = memo(function SettingsView({
     if (!open) {
       lastListCategoryRef.current = null;
       pendingPhoneFocusRef.current = null;
+      revealRef.current = null;
       return;
     }
+    revealRef.current = initialSection;
     setCategory(surfaceCategory(startCategory()));
     setListShown(!initialSection);
     setPageFromList(false);
@@ -313,6 +317,14 @@ export const SettingsView = memo(function SettingsView({
   useLayoutEffect(() => {
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
   }, [category]);
+  // After the resets above, once the page a reopening lands on is drawn: no deps, the ref makes it once per opening.
+  useEffect(() => {
+    const section = revealRef.current;
+    const group = section && bodyRef.current?.querySelector(`[data-settings-anchor="${section}"]`);
+    if (!group) return;
+    revealRef.current = null;
+    group.scrollIntoView?.({ block: 'start' });
+  });
 
   const restoreFocus = () => {
     if (priorFocus.current?.isConnected) priorFocus.current.focus();

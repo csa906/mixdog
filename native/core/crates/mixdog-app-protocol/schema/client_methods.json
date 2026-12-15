@@ -3004,6 +3004,53 @@
       ],
       "type": "object"
     },
+    "ConfigSetCacheWarmingLevelParams": {
+      "additionalProperties": false,
+      "description": "Params of `config/setCacheWarmingLevel`.",
+      "properties": {
+        "level": {
+          "type": "string"
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "level",
+        "opId"
+      ],
+      "type": "object"
+    },
+    "ConfigSetCacheWarmingMaxHoursParams": {
+      "additionalProperties": false,
+      "description": "Params of `config/setCacheWarmingMaxHours`.",
+      "properties": {
+        "hours": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "hours",
+        "opId"
+      ],
+      "type": "object"
+    },
     "ConfigSetCompactionSettingsParams": {
       "additionalProperties": false,
       "description": "Params of `config/setCompactionSettings`.",
@@ -26717,6 +26764,18 @@
     "config/setCacheWarmingEnabled": {
       "params": {
         "$ref": "#/definitions/ConfigSetCacheWarmingEnabledParams"
+      },
+      "result": true
+    },
+    "config/setCacheWarmingLevel": {
+      "params": {
+        "$ref": "#/definitions/ConfigSetCacheWarmingLevelParams"
+      },
+      "result": true
+    },
+    "config/setCacheWarmingMaxHours": {
+      "params": {
+        "$ref": "#/definitions/ConfigSetCacheWarmingMaxHoursParams"
       },
       "result": true
     },

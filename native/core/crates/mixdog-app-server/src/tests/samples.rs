@@ -8,6 +8,8 @@ use serde_json::json;
 const VALID: &[(&str, &str, &str)] = &[
     ("instructions/setInstructionFiles", "", r#"{"mode":"all"}"#),
     ("config/setHeartbeatInterval", "", r#"{"minutes":30}"#),
+    ("config/setCacheWarmingLevel", "", r#"{"level":"aggressive"}"#),
+    ("config/setCacheWarmingMaxHours", "", r#"{"hours":4}"#),
     ("config/setAutoEffortBase", "", r#"{"level":"low"}"#),
     ("config/setEffortJudge", "", r#"{"model":"local"}"#),
     ("config/setKeylessSearchKey", "", r#"{"engine":"tavily"}"#),

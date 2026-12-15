@@ -28,11 +28,12 @@ function api() {
   };
 }
 
-async function renderSettings(t, { remote, ssh = false, initialSection = null }) {
+async function renderSettings(t, { remote, ssh = false, initialSection = null, prepare }) {
   const { root, document, window } = installTestDom(t, {
     rootId: 'root',
     expose: ['HTMLElement', 'Node', 'Element', 'KeyboardEvent', 'MutationObserver'],
   });
+  prepare?.(window);
   if (remote) {
     window.mixdogRemoteServer = 'relay';
     window.mixdogRemoteWindow = { hostId: 'a', hostName: 'Home PC' };
@@ -109,6 +110,21 @@ test('main PC settings: one nav in four headed sections, no badge, display setti
     document.body.textContent.includes('Choose how many controls appear in the composer.'),
     'the composer style shows its description'
   );
+});
+
+test('settings opened on cache warming show Context with that group brought into view', async (t) => {
+  const revealed = [];
+  const document = await renderSettings(t, {
+    remote: false,
+    initialSection: 'cache-warming',
+    prepare(window) {
+      window.Element.prototype.scrollIntoView = function scrollIntoView() {
+        revealed.push(this.querySelector('h3')?.textContent);
+      };
+    },
+  });
+  assert.equal(document.querySelector('#mixdog-settings-title').textContent, 'Context');
+  assert.deepEqual(revealed, ['Anthropic cache warming']);
 });
 
 test('SSH settings hide Notifications and redirect a direct request to General', async (t) => {

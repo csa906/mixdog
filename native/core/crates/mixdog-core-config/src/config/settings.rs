@@ -73,6 +73,10 @@ pub struct Settings {
 
 const HEARTBEAT_INTERVAL_CHOICES: [i64; 4] = [30, 60, 120, 240];
 const DEFAULT_HEARTBEAT_INTERVAL_MINUTES: i64 = 60;
+const CACHE_WARMING_LEVELS: [&str; 3] = ["conservative", "balanced", "aggressive"];
+pub(super) const DEFAULT_CACHE_WARMING_LEVEL: &str = "balanced";
+const CACHE_WARMING_MAX_HOURS_CHOICES: [i64; 4] = [2, 4, 8, 12];
+pub(super) const DEFAULT_CACHE_WARMING_MAX_HOURS: i64 = 12;
 const MAX_BOT_ORDER_IDS: usize = 500;
 const STARTER_GUIDE_STEPS: [&str; 5] = ["provider", "project", "workflow", "extensions", "remote"];
 const OAUTH_RISK_WARNING: &str = "Using this provider through OAuth carries a high risk of penalties such as account restrictions.";
@@ -168,7 +172,35 @@ impl Settings {
     }
 
     pub fn cache_warming(&self) -> Value {
-        json!({ "enabled": self.config.agent().get("promptCacheWarming") == Some(&Value::Bool(true)) })
+        let agent = self.config.agent();
+        json!({
+            "enabled": agent.get("promptCacheWarming") == Some(&Value::Bool(true)),
+            "level": cache_warming_level(agent.get("promptCacheWarmingLevel")),
+            "maxHours": cache_warming_max_hours(agent.get("promptCacheWarmingMaxHours")),
+        })
+    }
+
+    pub async fn set_cache_warming_level(&self, level: &Value) -> Result<Value, ToolModulesError> {
+        let choice = level.as_str().filter(|l| CACHE_WARMING_LEVELS.contains(l)).ok_or_else(|| {
+            failed(format!("cache warming level must be one of {}", CACHE_WARMING_LEVELS.join(", ")))
+        })?;
+        let before = self.config.agent();
+        let mut after = before.clone();
+        after.insert("promptCacheWarmingLevel".into(), Value::from(choice));
+        self.save(&before, &after).await?;
+        Ok(self.cache_warming())
+    }
+
+    pub async fn set_cache_warming_max_hours(&self, hours: &Value) -> Result<Value, ToolModulesError> {
+        let choice = hours.as_f64().filter(|h| CACHE_WARMING_MAX_HOURS_CHOICES.iter().any(|c| *c as f64 == *h)).ok_or_else(|| {
+            let list: Vec<String> = CACHE_WARMING_MAX_HOURS_CHOICES.iter().map(i64::to_string).collect();
+            failed(format!("cache warming max hours must be one of {} hours", list.join(", ")))
+        })?;
+        let before = self.config.agent();
+        let mut after = before.clone();
+        after.insert("promptCacheWarmingMaxHours".into(), Value::from(choice as i64));
+        self.save(&before, &after).await?;
+        Ok(self.cache_warming())
     }
 
     pub async fn set_cache_warming_enabled(&self, enabled: &Value) -> Result<Value, ToolModulesError> {
@@ -500,6 +532,17 @@ fn heartbeat_minutes(value: Option<&Value>) -> i64 {
         .and_then(Value::as_f64)
         .filter(|m| HEARTBEAT_INTERVAL_CHOICES.iter().any(|c| *c as f64 == *m))
         .map_or(DEFAULT_HEARTBEAT_INTERVAL_MINUTES, |m| m as i64)
+}
+
+pub(super) fn cache_warming_level(value: Option<&Value>) -> &'static str {
+    value.and_then(Value::as_str).and_then(|l| CACHE_WARMING_LEVELS.iter().copied().find(|c| *c == l)).unwrap_or(DEFAULT_CACHE_WARMING_LEVEL)
+}
+
+pub(super) fn cache_warming_max_hours(value: Option<&Value>) -> i64 {
+    value
+        .and_then(Value::as_f64)
+        .filter(|h| CACHE_WARMING_MAX_HOURS_CHOICES.iter().any(|c| *c as f64 == *h))
+        .map_or(DEFAULT_CACHE_WARMING_MAX_HOURS, |h| h as i64)
 }
 
 fn is_bot_order_id(id: &Value) -> bool {

@@ -671,6 +671,8 @@
   "setAutoClear",
   "setAutoUpdate",
   "setCacheWarmingEnabled",
+  "setCacheWarmingLevel",
+  "setCacheWarmingMaxHours",
   "setCompactionSettings",
   "setCwd",
   "setDeveloperOption",

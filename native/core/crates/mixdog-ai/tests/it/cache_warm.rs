@@ -12,12 +12,15 @@ use mixdog_ai::warmer::plan::Plan;
 use mixdog_ai::warmer::plan::PlanInput;
 use mixdog_ai::warmer::plan::Prices;
 use mixdog_ai::warmer::plan::TurnKind;
+use mixdog_ai::warmer::plan::WarmLevel;
+use mixdog_ai::warmer::plan::WarmPolicy;
 use mixdog_ai::warmer::plan::entry_lapsed;
 use mixdog_ai::warmer::plan::plan_cache_warm;
 use mixdog_ai::warmer::plan::session_return_chance;
 use mixdog_ai::warmer::plan::turn_kind;
 use mixdog_ai::warmer::plan::warm_delay_ms;
 use mixdog_ai::warmer::plan::warm_economics;
+use mixdog_ai::warmer::plan::warm_policy;
 use mixdog_ai::warmer::plan::warm_rewrote;
 use mixdog_ai::warmer::plan::warming_enabled;
 use mixdog_ai::warmer::plan::wilson_lower_bound;
@@ -135,6 +138,7 @@ fn plan_of(gaps: &[Gap], edit: impl FnOnce(&mut PlanInput<'_>)) -> Plan {
         prompt_tokens: 1_000_000.0,
         prices: Prices { read: Some(1.0), write: Some(10.0), output: Some(5.0) },
         latency_ms: None,
+        policy: WarmPolicy::default(),
     };
     edit(&mut input);
     plan_cache_warm(&input)
@@ -173,6 +177,96 @@ fn a_warm_is_refused_with_its_reason() {
         Plan::Stop("warms cost more than the expected miss")
     );
     assert_eq!(plan_of(&vec![gap(400_000.0, true); 30], |_| {}), Plan::Stop("warms cost more than the expected miss"), "censored gaps never returned");
+}
+
+const HOUR: f64 = 3_600_000.0;
+
+fn policy(level: WarmLevel, max_idle_ms: f64) -> WarmPolicy {
+    WarmPolicy { level, max_idle_ms }
+}
+
+/// `returns` of 30 idle gaps longer than this idle ended in a return within the first warm's reach; the rest never did.
+fn history(returns: usize) -> Vec<Gap> {
+    let mut gaps = vec![gap(400_000.0, false); returns];
+    gaps.resize(30, gap(12.0 * HOUR, true));
+    gaps
+}
+
+#[test]
+fn the_level_scales_the_expected_saving_a_warm_is_weighed_against() {
+    let (miss, warm) = (9.0 * 1_000_000.0, 1_000_000.0 + 5.0);
+    let at_level = |gaps: &[Gap], level| plan_of(gaps, |i| i.policy = policy(level, 12.0 * HOUR));
+
+    let p = wilson_lower_bound(5.0, 30.0);
+    assert!(2.0 * p * miss > warm && p * miss <= warm, "a history only an aggressive level warms for: p = {p}");
+    let gaps = history(5);
+    assert_eq!(at_level(&gaps, WarmLevel::Aggressive), Plan::Warm { warms: 1.0, p });
+    assert_eq!(at_level(&gaps, WarmLevel::Balanced), Plan::Stop("warms cost more than the expected miss"));
+
+    let p = wilson_lower_bound(8.0, 30.0);
+    assert!(p * miss > warm && 0.5 * p * miss <= warm, "a history a balanced level warms for and a conservative one does not: p = {p}");
+    let gaps = history(8);
+    assert_eq!(at_level(&gaps, WarmLevel::Balanced), Plan::Warm { warms: 1.0, p });
+    assert_eq!(plan_of(&gaps, |_| {}), Plan::Warm { warms: 1.0, p }, "balanced is the default");
+    assert_eq!(at_level(&gaps, WarmLevel::Conservative), Plan::Stop("warms cost more than the expected miss"));
+}
+
+#[test]
+fn a_lower_idle_cap_stops_warms_the_twelve_hour_default_allows() {
+    // Returns come 3 h into the idle: 44 warms of 4 min each from an idle of 4 min reach them.
+    let gaps = vec![gap(3.0 * HOUR, false); 30];
+    let cheap = |i: &mut PlanInput<'_>| i.prices = Prices { read: Some(0.01), write: Some(10.0), output: Some(5.0) };
+    let p = wilson_lower_bound(30.0, 30.0);
+    assert_eq!(plan_of(&gaps, cheap), Plan::Warm { warms: 44.0, p });
+    let capped = |hours: f64| {
+        plan_of(&gaps, |i| {
+            cheap(i);
+            i.policy = policy(WarmLevel::Balanced, hours * HOUR);
+        })
+    };
+    assert_eq!(capped(4.0), Plan::Warm { warms: 44.0, p });
+    assert_eq!(capped(2.0), Plan::Stop("warms cost more than the expected miss"), "the warms a 3 h return needs pass the 2 h cap");
+    assert_eq!(
+        plan_of(&gaps, |i| {
+            i.touch_at = 1_000.0 + 12.0 * HOUR;
+            i.policy = policy(WarmLevel::Balanced, 24.0 * HOUR);
+        }),
+        Plan::Stop("idle time reaches the learned window"),
+        "never beyond the learned 12 h"
+    );
+
+    // An entry already living past the cap is not warmed.
+    let late = vec![gap(2.0 * HOUR + 400_000.0, false); 30];
+    let later = |i: &mut PlanInput<'_>| {
+        i.touch_at = 1_000.0 + 2.0 * HOUR;
+        i.now = i.touch_at + 240_000.0;
+    };
+    assert_eq!(plan_of(&late, later), Plan::Warm { warms: 1.0, p });
+    assert_eq!(
+        plan_of(&late, |i| {
+            later(i);
+            i.policy = policy(WarmLevel::Balanced, 2.0 * HOUR);
+        }),
+        Plan::Stop("idle time reaches the learned window")
+    );
+}
+
+#[test]
+fn the_warming_policy_falls_back_to_balanced_and_twelve_hours_on_absent_or_unknown_values() {
+    let default = policy(WarmLevel::Balanced, 12.0 * HOUR);
+    assert_eq!(WarmPolicy::default(), default);
+    assert_eq!(warm_policy(None), default);
+    assert_eq!(warm_policy(Some(&json!({}))), default);
+    assert_eq!(warm_policy(Some(&json!({"promptCacheWarmingLevel": "high", "promptCacheWarmingMaxHours": 3}))), default);
+    assert_eq!(warm_policy(Some(&json!({"promptCacheWarmingLevel": "Aggressive", "promptCacheWarmingMaxHours": "4"}))), default);
+    assert_eq!(warm_policy(Some(&json!({"promptCacheWarmingLevel": 2, "promptCacheWarmingMaxHours": 24}))), default);
+    assert_eq!(warm_policy(Some(&json!({"promptCacheWarmingLevel": null, "promptCacheWarmingMaxHours": null}))), default);
+    for (level, want) in [("conservative", WarmLevel::Conservative), ("balanced", WarmLevel::Balanced), ("aggressive", WarmLevel::Aggressive)] {
+        assert_eq!(warm_policy(Some(&json!({"promptCacheWarmingLevel": level}))), policy(want, 12.0 * HOUR), "{level}");
+    }
+    for hours in [2, 4, 8, 12] {
+        assert_eq!(warm_policy(Some(&json!({"promptCacheWarmingMaxHours": hours}))), policy(WarmLevel::Balanced, f64::from(hours) * HOUR), "{hours}");
+    }
 }
 
 #[test]

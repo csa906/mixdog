@@ -100,6 +100,8 @@ change timing, or diagnosing MCP, plugin, or built-in failures.
 - `continue_in_model` — Switch a session whose last turn stopped on a usage limit onto another model (`sessionId`, `route`)
 - `schedule_quota_resume`, `cancel_quota_resume` — Resend a usage-limit-stopped turn of a session at its reset time, or drop that pending resume
 - `set_cache_warming_enabled` — Prompt-cache warming on/off (`status compaction` `promptCacheWarming`)
+- `set_cache_warming_level` — How readily warming keeps a cache warm: `level` conservative, balanced (default) or aggressive (`status compaction` `promptCacheWarmingLevel`)
+- `set_cache_warming_max_hours` — The longest a conversation's cache is kept warm: `hours` 2, 4, 8 or 12 (default) (`status compaction` `promptCacheWarmingMaxHours`)
 - `read_agent_settings` — Read an agent's action permissions, connector switches and always-allowed tools
 - `read_project_connectors` — Read a Project's connector switches
 - `set_agent_permission` — An agent's action permission (block/ask per action kind)
@@ -474,6 +476,9 @@ markers are read with `status desktop`.
 - `set_cache_warming_enabled` covers Anthropic models only (their cache
   expires): it warms a conversation's cache only once its own return times show
   it pays, and adds a small usage charge, so say that when offering it.
+  `set_cache_warming_level` moves that bar: `aggressive` also warms when the
+  expected saving covers only half the warm's cost, so it adds more usage;
+  `conservative` asks for twice the cost.
 - A Project removal unregisters it only.
 - Inspect schedules/webhooks before editing. `overwrite:true` updates an
   existing named entry and preserves omitted fields; a new schedule needs

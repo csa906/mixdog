@@ -33,6 +33,7 @@ const BOOLEAN_SECOND: &[&str] = &[
     "config/setDeveloperOption",
 ];
 const HEARTBEAT_INTERVAL_CHOICES: &[f64] = &[30.0, 60.0, 120.0, 240.0];
+const CACHE_WARMING_MAX_HOURS_CHOICES: &[f64] = &[2.0, 4.0, 8.0, 12.0];
 const TOGGLEABLE_BUILTIN_TOOLS: &[&str] = &["git", "office", "localProvider", "tidy", "autoEffort", "visualize", "media", "acpAgents"];
 const INSTALLABLE_BUILTIN_FEATURES: &[&str] = &["git", "memory", "office", "localProvider", "tidy", "autoEffort", "acpAgents"];
 
@@ -87,6 +88,13 @@ pub fn check(method: &str, params: Option<&Value>) -> Option<Result<(), ErrorDat
         "thread/getSessionUsage" => session_usage(&p),
         "usage/getUsageRequests" => usage_requests(&p),
         "config/setHeartbeatInterval" => heartbeat_interval(&p),
+        "config/setCacheWarmingLevel" => one_of(
+            &p,
+            "level",
+            &["conservative", "balanced", "aggressive"],
+            "setCacheWarmingLevel requires conservative, balanced, or aggressive.",
+        ),
+        "config/setCacheWarmingMaxHours" => cache_warming_max_hours(&p),
         "instructions/setInstructionFiles" => {
             one_of(&p, "mode", &["all", "agents", "claude", "off"], "setInstructionFiles requires all, agents, claude, or off.")
         }
@@ -209,6 +217,15 @@ fn heartbeat_interval(p: &Fields) -> Result<(), ErrorData> {
     }
     let choices: Vec<String> = HEARTBEAT_INTERVAL_CHOICES.iter().map(|choice| choice.to_string()).collect();
     Err(invalid("/minutes", format!("setHeartbeatInterval requires {} minutes.", choices.join(", "))))
+}
+
+fn cache_warming_max_hours(p: &Fields) -> Result<(), ErrorData> {
+    let listed = p.get("hours").and_then(Value::as_f64).is_some_and(|hours| CACHE_WARMING_MAX_HOURS_CHOICES.contains(&hours));
+    if listed {
+        return Ok(());
+    }
+    let choices: Vec<String> = CACHE_WARMING_MAX_HOURS_CHOICES.iter().map(|choice| choice.to_string()).collect();
+    Err(invalid("/hours", format!("setCacheWarmingMaxHours requires {} hours.", choices.join(", "))))
 }
 
 fn builtin_tool(p: &Fields, method: &str) -> Result<(), ErrorData> {

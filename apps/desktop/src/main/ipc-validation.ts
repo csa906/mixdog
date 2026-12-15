@@ -101,6 +101,12 @@ import {
 } from '../shared/desktop-pet';
 import { HEARTBEAT_INTERVAL_CHOICES } from '../shared/core-src/runtime/shared/heartbeat-interval.mjs';
 import {
+  CACHE_WARMING_LEVELS,
+  CACHE_WARMING_MAX_HOURS_CHOICES,
+  type CacheWarmingLevel,
+  type CacheWarmingMaxHours,
+} from '../shared/cache-warming';
+import {
   MAX_PROMPT_LENGTH,
   optionalPlainRecord,
   requireAllowedKeys,
@@ -473,6 +479,8 @@ export const CAPABILITY_ARITY = {
   setAiSessionTitles: [1, 1],
   getCacheWarmingSettings: [0, 0],
   setCacheWarmingEnabled: [1, 1],
+  setCacheWarmingLevel: [1, 1],
+  setCacheWarmingMaxHours: [1, 1],
   getHeartbeatSettings: [0, 0],
   setHeartbeatEnabled: [1, 1],
   setHeartbeatInterval: [1, 1],
@@ -1560,6 +1568,15 @@ function validateSettingCapabilityArgs(capability: DesktopCapability, args: read
   }
   if (capability === 'setHeartbeatInterval' && !HEARTBEAT_INTERVAL_CHOICES.includes(args[0] as number)) {
     throw new TypeError(`setHeartbeatInterval requires ${HEARTBEAT_INTERVAL_CHOICES.join(', ')} minutes.`);
+  }
+  if (capability === 'setCacheWarmingLevel' && !CACHE_WARMING_LEVELS.includes(args[0] as CacheWarmingLevel)) {
+    throw new TypeError(`setCacheWarmingLevel requires ${orList(new Set(CACHE_WARMING_LEVELS))}.`);
+  }
+  if (
+    capability === 'setCacheWarmingMaxHours' &&
+    !CACHE_WARMING_MAX_HOURS_CHOICES.includes(args[0] as CacheWarmingMaxHours)
+  ) {
+    throw new TypeError(`setCacheWarmingMaxHours requires ${CACHE_WARMING_MAX_HOURS_CHOICES.join(', ')} hours.`);
   }
   if (capability === 'setInstructionFiles' && !['all', 'agents', 'claude', 'off'].includes(args[0] as string)) {
     throw new TypeError('setInstructionFiles requires all, agents, claude, or off.');

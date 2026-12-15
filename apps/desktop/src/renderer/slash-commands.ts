@@ -4,6 +4,7 @@ export type SettingsSection =
   | 'profile'
   | 'autoclear'
   | 'autocompact'
+  | 'cache-warming'
   | 'output-style'
   | 'theme'
   | 'workflow'

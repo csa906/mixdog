@@ -163,6 +163,27 @@ async fn prompt_cache_warming_is_stored_once_the_settings_are_wired() {
 }
 
 #[tokio::test]
+async fn the_cache_warming_level_and_limit_are_one_of_the_offered_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, config, _) = human_service(dir.path(), false).await;
+    let service = service.with_settings(Settings::new(config.clone(), Arc::new(NoEffects), Arc::new(|_| None)));
+    let error = settings_call(&service, &json!({ "action": "set_cache_warming_level", "level": "max" })).await.unwrap_err();
+    assert_eq!(error, "cache warming level must be one of conservative, balanced, aggressive");
+    let error = settings_call(&service, &json!({ "action": "set_cache_warming_max_hours", "hours": 24 })).await.unwrap_err();
+    assert_eq!(error, "cache warming max hours must be one of 2, 4, 8, 12 hours");
+    assert!(config.agent().get("promptCacheWarmingLevel").is_none(), "a refused level is not stored");
+    assert!(config.agent().get("promptCacheWarmingMaxHours").is_none(), "a refused limit is not stored");
+
+    let level = settings_call(&service, &json!({ "action": "set_cache_warming_level", "level": "conservative" })).await.unwrap();
+    assert_eq!(level["promptCacheWarmingLevel"], "conservative");
+    assert_eq!(level["appliesTo"], "the next prompt-cache warm of every session; no restart required");
+    assert_eq!(config.agent()["promptCacheWarmingLevel"], "conservative");
+    let hours = settings_call(&service, &json!({ "action": "set_cache_warming_max_hours", "hours": 8 })).await.unwrap();
+    assert_eq!(hours["promptCacheWarmingMaxHours"], 8);
+    assert_eq!(config.agent()["promptCacheWarmingMaxHours"], 8);
+}
+
+#[tokio::test]
 async fn the_bot_order_keeps_trimmed_distinct_ids_in_order_and_refuses_anything_else_whole() {
     let dir = tempfile::tempdir().unwrap();
     let (service, config, _) = human_service(dir.path(), false).await;

@@ -164,6 +164,8 @@ export const ACTION_NAMESPACES = Object.freeze({
     'setAutoClear',
     'setAutoUpdate',
     'setCacheWarmingEnabled',
+    'setCacheWarmingLevel',
+    'setCacheWarmingMaxHours',
     'setCompactionSettings',
     'setDeveloperOption',
     'setProfile',

@@ -15,7 +15,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::chain::{TimerHandle, WarmDeps, WarmRequest, WarmTarget, WarmTimers};
-use super::plan::{Prices, TTL_1H_MS, warming_enabled};
+use super::plan::{Prices, TTL_1H_MS, WarmPolicy, warm_policy, warming_enabled};
 use super::stores::{Log, Now};
 use super::stream::{WarmFailure, WarmUsage};
 use crate::catalog::UsageArgs;
@@ -135,6 +135,10 @@ impl WarmDeps for ProcessWarmDeps {
 
     fn read_config_enabled(&self) -> bool {
         warming_enabled(Some(&self.config.load()))
+    }
+
+    async fn policy(&self) -> WarmPolicy {
+        warm_policy(Some(&self.config.load()))
     }
 
     fn turn_in_flight(&self, session_id: &str) -> bool {

@@ -273,6 +273,8 @@ diverge('capability_settings', 'wording', [
   'config/setRecapEnabled|absent',
   'config/setAiSessionTitles|absent',
   'config/setCacheWarmingEnabled|absent',
+  'config/setCacheWarmingLevel|absent',
+  'config/setCacheWarmingMaxHours|absent',
   'config/setHeartbeatEnabled|absent',
   'config/setReactionsEnabled|absent',
   'config/setWebSearchEnabled|absent',

@@ -329,6 +329,14 @@ pub fn stored_form(config: &Doc) -> Doc {
     if config.get("promptCacheWarming") == Some(&Value::Bool(true)) {
         next.insert("promptCacheWarming".into(), Value::Bool(true));
     }
+    let level = super::settings::cache_warming_level(config.get("promptCacheWarmingLevel"));
+    if level != super::settings::DEFAULT_CACHE_WARMING_LEVEL {
+        next.insert("promptCacheWarmingLevel".into(), Value::from(level));
+    }
+    let hours = super::settings::cache_warming_max_hours(config.get("promptCacheWarmingMaxHours"));
+    if hours != super::settings::DEFAULT_CACHE_WARMING_MAX_HOURS {
+        next.insert("promptCacheWarmingMaxHours".into(), Value::from(hours));
+    }
     if let Some(order) = config.get("botOrder").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
         next.insert("botOrder".into(), order.clone());
     }

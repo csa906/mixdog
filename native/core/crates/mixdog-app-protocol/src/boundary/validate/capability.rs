@@ -111,6 +111,8 @@ const CAPABILITIES: &[(&str, &str, &[&str])] = &[
     ("config/setAutoUpdate", "setAutoUpdate", &["enabled"]),
     ("config/setBuiltinToolEnabled", "setBuiltinToolEnabled", &["name", "enabled"]),
     ("config/setCacheWarmingEnabled", "setCacheWarmingEnabled", &["enabled"]),
+    ("config/setCacheWarmingLevel", "setCacheWarmingLevel", &["level"]),
+    ("config/setCacheWarmingMaxHours", "setCacheWarmingMaxHours", &["hours"]),
     ("config/setCompactionSettings", "setCompactionSettings", &[]),
     ("config/setDeveloperOption", "setDeveloperOption", &["id", "enabled"]),
     ("config/setEffortJudge", "setEffortJudge", &["model"]),

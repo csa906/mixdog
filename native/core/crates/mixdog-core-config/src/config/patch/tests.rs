@@ -35,15 +35,18 @@ fn the_stored_form_drops_defaults_and_credentials() {
     let effective = doc(&json!({
         "providers": { "openai": { "apiKey": "sk", "enabled": true, "baseURL": "", "extra": 1 }, "p2": { "credentialProbeUnavailable": true, "enabled": false } },
         "reactions": true, "heartbeat": false, "heartbeatIntervalMinutes": 60, "aiSessionTitles": true,
+        "promptCacheWarmingLevel": "balanced", "promptCacheWarmingMaxHours": 12,
         "recap": { "enabled": true }, "modules": { "git": { "enabled": true }, "office": { "enabled": false }, "autoEffort": { "enabled": true } },
         "orchestrationMode": "balanced", "workflow": { "active": "default" },
         "agents": { "worker": { "provider": "x" } }, "disabledAgents": ["worker", "advisor", "reviewer", "custom"],
     }));
     let stored = stored_form(&effective);
     assert_eq!(stored["providers"], json!({ "openai": { "enabled": true, "extra": 1 } }));
-    for key in ["reactions", "heartbeat", "heartbeatIntervalMinutes", "aiSessionTitles", "orchestrationMode", "workflow"] {
+    for key in ["reactions", "heartbeat", "heartbeatIntervalMinutes", "aiSessionTitles", "promptCacheWarmingLevel", "promptCacheWarmingMaxHours", "orchestrationMode", "workflow"] {
         assert!(stored.get(key).is_none(), "{key}");
     }
+    let warming = stored_form(&doc(&json!({ "promptCacheWarmingLevel": "conservative", "promptCacheWarmingMaxHours": 2 })));
+    assert_eq!((&warming["promptCacheWarmingLevel"], &warming["promptCacheWarmingMaxHours"]), (&json!("conservative"), &json!(2)));
     assert!(stored.get("recap").is_none(), "an all-default section is stored as nothing");
     assert_eq!(
         stored["modules"],

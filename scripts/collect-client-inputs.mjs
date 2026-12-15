@@ -237,6 +237,8 @@ const OVERRIDE_ARGS = {
 const SAMPLE_ARGS = {
   setInstructionFiles: { mode: 'all' },
   setHeartbeatInterval: { minutes: 30 },
+  setCacheWarmingLevel: { level: 'aggressive' },
+  setCacheWarmingMaxHours: { hours: 4 },
   setAutoEffortBase: { level: 'medium' },
   setEffortJudge: { model: 'jev-1.14.0', apiKey: 'tsk-sample' },
   setKeylessSearchKey: { engine: 'tavily', apiKey: 'tvly-sample' },

@@ -55,7 +55,9 @@ An attached Desktop may navigate and return `opened:true`.
   use, with imports and the auto sign-in, save-chat-logins and HID switches.
   Passwords and authenticator keys are entered only here.
 - Settings → Context: Let AI rename sessions, auto-compact (also on model
-  change, summary model), auto-clear and Anthropic cache warming.
+  change, summary model), auto-clear and Anthropic cache warming (on/off,
+  level, maximum hours; `set_cache_warming_enabled`, `set_cache_warming_level`,
+  `set_cache_warming_max_hours`).
 - Settings → Model management: "Show in /model" and favorites per model.
 - Settings → Output style: output style selection, plus the desktop-only
   "Expand tool activity" choice (collapsed / commands and edits / everything),

@@ -16,6 +16,8 @@ use mixdog_ai::warmer::chain::WarmRequest;
 use mixdog_ai::warmer::chain::WarmTarget;
 use mixdog_ai::warmer::chain::WarmTimers;
 use mixdog_ai::warmer::plan::CacheStrategy;
+use mixdog_ai::warmer::plan::WarmLevel;
+use mixdog_ai::warmer::plan::WarmPolicy;
 use mixdog_ai::warmer::process::ProcessWarmDeps;
 use mixdog_ai::warmer::process::TokioTimers;
 use mixdog_ai::warmer::process::WarmConfig;
@@ -189,6 +191,14 @@ fn prompt_cache_warming_is_on_only_when_the_setting_is_exactly_true() {
     ] {
         assert_eq!(deps(config.clone(), false, 0.0, None).read_config_enabled(), want, "{config}");
     }
+}
+
+#[tokio::test]
+async fn the_warming_level_and_idle_cap_come_from_the_config() {
+    let set = deps(json!({ "promptCacheWarmingLevel": "aggressive", "promptCacheWarmingMaxHours": 4 }), false, 0.0, None).policy().await;
+    assert_eq!(set, WarmPolicy { level: WarmLevel::Aggressive, max_idle_ms: 4.0 * ONE_HOUR });
+    let unset = deps(json!({}), false, 0.0, None).policy().await;
+    assert_eq!(unset, WarmPolicy { level: WarmLevel::Balanced, max_idle_ms: 12.0 * ONE_HOUR });
 }
 
 #[tokio::test]

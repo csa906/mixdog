@@ -78,10 +78,16 @@ async fn compaction_joins_the_session_titles_and_names_the_cache_warming_switch(
     let table = Table::of(json!({
         "config/getCompactionSettings": { "autoCompact": true },
         "config/getSessionTitleSettings": { "aiSessionTitles": false },
-        "config/getCacheWarmingSettings": { "enabled": true, "everyMinutes": 4 },
+        "config/getCacheWarmingSettings": { "enabled": true, "level": "aggressive", "maxHours": 4, "everyMinutes": 4 },
     }));
     let shown = read(&table, "compaction", config_reader).await;
-    assert_eq!(shown, json!({ "domain": "compaction", "autoCompact": true, "aiSessionTitles": false, "promptCacheWarming": true }));
+    assert_eq!(
+        shown,
+        json!({
+            "domain": "compaction", "autoCompact": true, "aiSessionTitles": false,
+            "promptCacheWarming": true, "promptCacheWarmingLevel": "aggressive", "promptCacheWarmingMaxHours": 4,
+        })
+    );
     let bare = Table::of(json!({ "config/getCompactionSettings": {}, "config/getSessionTitleSettings": {}, "config/getCacheWarmingSettings": {} }));
     assert_eq!(read(&bare, "compaction", config_reader).await, json!({ "domain": "compaction" }), "no switch is reported when none is stored");
 }

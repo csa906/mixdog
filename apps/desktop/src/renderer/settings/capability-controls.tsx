@@ -20,6 +20,7 @@ export function Group({
   description,
   actions,
   className,
+  anchor,
   children,
 }: {
   title?: string;
@@ -28,10 +29,12 @@ export function Group({
   actions?: ReactNode;
   /** Added to `settings-group`. */
   className?: string;
+  /** The settings section that names this group: Settings opened on it brings the group into view. */
+  anchor?: string;
   children: ReactNode;
 }) {
   return (
-    <section className={className ? `settings-group ${className}` : 'settings-group'}>
+    <section className={className ? `settings-group ${className}` : 'settings-group'} data-settings-anchor={anchor}>
       {(title || description) && (
         <header>
           {actions ? (

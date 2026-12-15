@@ -175,7 +175,7 @@ const OPEN_TARGETS: [(&str, &str); 21] = [
     ("connection", "Desktop only: Settings → Connection"),
 ];
 
-const NATIVE: [&str; 19] = [
+const NATIVE: [&str; 21] = [
     "open",
     "status",
     "set_memory_enabled",
@@ -188,6 +188,8 @@ const NATIVE: [&str; 19] = [
     "set_worktree_settings",
     "set_bot_order",
     "set_cache_warming_enabled",
+    "set_cache_warming_level",
+    "set_cache_warming_max_hours",
     "set_output_style",
     "set_desktop_settings",
     "set_appearance",
@@ -213,7 +215,9 @@ fn applies_to(action: &str) -> &'static str {
         "continue_in_model" => "that session now; its stopped turn is not resent",
         "schedule_quota_resume" => "that session's stopped turn, resent at the provider's reset time",
         "cancel_quota_resume" => "that session: its pending resume is dropped; the turn stays stopped",
-        "set_cache_warming_enabled" => "the next prompt-cache warm of every session; no restart required",
+        "set_cache_warming_enabled" | "set_cache_warming_level" | "set_cache_warming_max_hours" => {
+            "the next prompt-cache warm of every session; no restart required"
+        }
         "set_agent_permission" => "that agent's next action of the kind, in every session",
         "set_agent_connector" => "that agent's next connector tool call, in every session",
         "set_agent_connector_tool" => "that agent's next call of the tool, in every session",
@@ -484,7 +488,7 @@ impl SetupService {
         self
     }
 
-    /// Serves the config-backed roster actions (`set_bot_order`, `set_cache_warming_enabled`).
+    /// Serves the config-backed roster actions (`set_bot_order`, `set_cache_warming_*`).
     pub fn with_settings(mut self, settings: Settings) -> Self {
         self.settings = Some(settings);
         self
@@ -620,6 +624,16 @@ impl SetupService {
                 let settings = self.settings()?;
                 let view = settings.set_cache_warming_enabled(args.get("enabled").unwrap_or(&Value::Null)).await.map_err(from_modules)?;
                 Ok(serde_json::json!({ "promptCacheWarming": view["enabled"] }))
+            }
+            "set_cache_warming_level" => {
+                let settings = self.settings()?;
+                let view = settings.set_cache_warming_level(args.get("level").unwrap_or(&Value::Null)).await.map_err(from_modules)?;
+                Ok(serde_json::json!({ "promptCacheWarmingLevel": view["level"] }))
+            }
+            "set_cache_warming_max_hours" => {
+                let settings = self.settings()?;
+                let view = settings.set_cache_warming_max_hours(args.get("hours").unwrap_or(&Value::Null)).await.map_err(from_modules)?;
+                Ok(serde_json::json!({ "promptCacheWarmingMaxHours": view["maxHours"] }))
             }
             "set_output_style" => {
                 let styles = self

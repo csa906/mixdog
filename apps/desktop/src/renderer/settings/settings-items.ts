@@ -42,6 +42,13 @@ export const SETTINGS_ITEMS = [
     description: 'Idle auto-clear is off. Press Enter for options.',
     kind: 'toggle',
   },
+  // Desktop-only: the session panel's prompt-cache row opens Context on this group.
+  {
+    value: 'cache-warming',
+    label: 'Anthropic cache warming',
+    description: 'Keeps Claude’s prompt cache warm when worthwhile; adds minor usage.',
+    kind: 'open',
+  },
   { value: 'providers', label: 'Providers', description: 'Auth, API keys, OAuth, local.', kind: 'open' },
   {
     value: 'model-management',
@@ -172,7 +179,7 @@ export const SETTINGS_CATEGORIES = [
     value: 'context',
     label: 'Context',
     group: 'AI behavior',
-    items: ['autocompact', 'autoclear'],
+    items: ['autocompact', 'autoclear', 'cache-warming'],
   },
   // How sessions work: web search, instruction files, Auto reasoning.
   {

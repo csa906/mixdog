@@ -75,3 +75,25 @@ async fn cache_warming_tells_the_warmer() {
     assert!(s.set_cache_warming_enabled(&json!("on")).await.is_err());
     assert_eq!(*effects.0.lock().unwrap(), vec![json!(["cacheWarming", true]), json!(["cacheWarming", false])]);
 }
+
+#[tokio::test]
+async fn cache_warming_level_and_max_hours_round_trip_and_reject_other_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _) = settings(&dir, &json!({ "promptCacheWarmingLevel": "wild", "promptCacheWarmingMaxHours": 3 }), None).await;
+    assert_eq!(s.cache_warming(), json!({ "enabled": false, "level": "balanced", "maxHours": 12 }), "invalid stored values read as the defaults");
+    assert_eq!(s.set_cache_warming_level(&json!("aggressive")).await.unwrap()["level"], "aggressive");
+    assert_eq!(s.set_cache_warming_max_hours(&json!(4)).await.unwrap()["maxHours"], 4);
+    assert_eq!(s.cache_warming(), json!({ "enabled": false, "level": "aggressive", "maxHours": 4 }));
+    for bad in [json!("Aggressive"), json!(""), json!(1), Value::Null] {
+        assert!(s.set_cache_warming_level(&bad).await.is_err(), "{bad}");
+    }
+    for bad in [json!(3), json!("4"), json!(24), Value::Null] {
+        assert!(s.set_cache_warming_max_hours(&bad).await.is_err(), "{bad}");
+    }
+    assert_eq!(s.cache_warming()["level"], "aggressive", "a rejected value changes nothing");
+    s.set_cache_warming_level(&json!("balanced")).await.unwrap();
+    s.set_cache_warming_max_hours(&json!(12)).await.unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(dir.path().join("mixdog-config.json")).unwrap()).unwrap();
+    assert!(saved["agent"].get("promptCacheWarmingLevel").is_none(), "{saved}");
+    assert!(saved["agent"].get("promptCacheWarmingMaxHours").is_none(), "{saved}");
+}

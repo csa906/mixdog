@@ -243,6 +243,8 @@ export const SESSION_CONFIGURE_ACTIONS = Object.freeze([
   'setAutoClear',
   'setAutoUpdate',
   'setCacheWarmingEnabled',
+  'setCacheWarmingLevel',
+  'setCacheWarmingMaxHours',
   'setCompactionSettings',
   'setCwd',
   'setDeveloperOption',

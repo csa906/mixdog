@@ -175,6 +175,8 @@ pub const ACTION_NAMESPACES: &[(&str, &[&str])] = &[
             "setAutoClear",
             "setAutoUpdate",
             "setCacheWarmingEnabled",
+            "setCacheWarmingLevel",
+            "setCacheWarmingMaxHours",
             "setCompactionSettings",
             "setDeveloperOption",
             "setProfile",

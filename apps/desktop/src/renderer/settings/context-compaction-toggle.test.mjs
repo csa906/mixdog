@@ -129,6 +129,71 @@ test('cache warming: one switch, off by default, with the learning note; saves o
   }
 });
 
+const combo = (label) => document.querySelector(`button[role="combobox"][aria-label="${label}"]`);
+const comboValue = (label) => combo(label).querySelector('.mx-select-value').textContent;
+
+test('cache warming strength and keep time: Balanced / 12 hours by default, locked while warming is off', async () => {
+  for (const cacheWarming of [{}, { enabled: false, level: 'aggressive', maxHours: 4 }]) {
+    const view = await renderContext({}, async () => ({}), { cacheWarming });
+    try {
+      assert.equal(combo('Warming strength').disabled, true);
+      assert.equal(combo('Maximum keep time').disabled, true);
+      if (!cacheWarming.level) {
+        assert.equal(comboValue('Warming strength'), 'Balanced');
+        assert.equal(comboValue('Maximum keep time'), '12 hours');
+      }
+    } finally {
+      await view.cleanup();
+    }
+  }
+  const view = await renderContext({}, async () => ({}), {
+    cacheWarming: { enabled: true, level: 'max', maxHours: 24 },
+  });
+  try {
+    assert.equal(comboValue('Warming strength'), 'Balanced', 'an unknown level shows the default');
+    assert.equal(comboValue('Maximum keep time'), '12 hours', 'an unknown keep time shows the default');
+  } finally {
+    await view.cleanup();
+  }
+});
+
+test('cache warming strength and keep time show the stored choice and save the picked one', async () => {
+  const calls = [];
+  const view = await renderContext(
+    {},
+    async (capability, args) => {
+      calls.push([capability, args]);
+      return {};
+    },
+    { cacheWarming: { enabled: true, level: 'conservative', maxHours: 4 } }
+  );
+  try {
+    assert.equal(comboValue('Warming strength'), 'Conservative');
+    assert.equal(comboValue('Maximum keep time'), '4 hours');
+    assert.match(document.body.textContent, /Aggressive keeps the cache warm more often and adds more usage\./);
+    await act(async () => combo('Warming strength').click());
+    let options = [...document.querySelectorAll('[role="option"]')];
+    assert.deepEqual(
+      options.map((option) => option.textContent),
+      ['Conservative', 'Balanced', 'Aggressive']
+    );
+    await act(async () => options[2].click());
+    await act(async () => combo('Maximum keep time').click());
+    options = [...document.querySelectorAll('[role="option"]')];
+    assert.deepEqual(
+      options.map((option) => option.textContent),
+      ['2 hours', '4 hours', '8 hours', '12 hours']
+    );
+    await act(async () => options[2].click());
+    assert.deepEqual(calls, [
+      ['setCacheWarmingLevel', ['aggressive']],
+      ['setCacheWarmingMaxHours', [8]],
+    ]);
+  } finally {
+    await view.cleanup();
+  }
+});
+
 test('compaction summary select shows each saved mode', async () => {
   for (const [summaryMode, label] of [
     ['smart', 'Smart'],

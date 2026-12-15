@@ -98,6 +98,8 @@ export const METHOD_ARGS = Object.freeze({
   'config/setAutoUpdate': { thread: true, args: ["enabled"] },
   'config/setBuiltinToolEnabled': { thread: true, args: ["name","enabled"] },
   'config/setCacheWarmingEnabled': { thread: true, args: ["enabled"] },
+  'config/setCacheWarmingLevel': { thread: true, args: ["level"] },
+  'config/setCacheWarmingMaxHours': { thread: true, args: ["hours"] },
   'config/setCompactionSettings': { thread: true, args: ["input"] },
   'config/setDeveloperOption': { thread: true, args: ["id","enabled"] },
   'config/setEffortJudge': { thread: true, args: ["model","apiKey"] },

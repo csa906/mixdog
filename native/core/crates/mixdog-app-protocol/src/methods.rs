@@ -1630,6 +1630,24 @@ crate::client_request_definitions! {
         mutation: op(Config),
         origins: [Local, Ssh, Relay],
     },
+    /// Today's session configure action `setCacheWarmingLevel`.
+    ConfigSetCacheWarmingLevel => "config/setCacheWarmingLevel" {
+        params: ConfigSetCacheWarmingLevelParams,
+        result: JsonValue,
+        scope: thread_or_global(thread_id, "config"),
+        class: C2,
+        mutation: op(Config),
+        origins: [Local, Ssh, Relay],
+    },
+    /// Today's session configure action `setCacheWarmingMaxHours`.
+    ConfigSetCacheWarmingMaxHours => "config/setCacheWarmingMaxHours" {
+        params: ConfigSetCacheWarmingMaxHoursParams,
+        result: JsonValue,
+        scope: thread_or_global(thread_id, "config"),
+        class: C2,
+        mutation: op(Config),
+        origins: [Local, Ssh, Relay],
+    },
     /// Today's session configure action `setRecapEnabled`.
     ConfigSetRecapEnabled => "config/setRecapEnabled" {
         params: ConfigSetRecapEnabledParams,
