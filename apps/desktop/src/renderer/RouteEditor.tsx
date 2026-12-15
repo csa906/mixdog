@@ -1,6 +1,7 @@
-import { type ReactNode, useId } from 'react';
+import { type ReactNode, useId, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import type { DesktopModelOption } from '../shared/contract';
+import { getFontSettings, subscribeFontSettings } from './appearance/font-settings';
 import { displayEffortLabel, formatAutoEffortLabel } from './auto-effort-store';
 import { t } from './i18n';
 import { ModelCatalog } from './model-catalog';
@@ -15,9 +16,11 @@ import type { ModelPickerStyle } from './model-picker-style-preference';
 import {
   ROUTE_PANEL_PADDING,
   ROUTE_SHEET_ROW_HEIGHT,
-  ROUTE_SLIDER_HEAD_HEIGHT,
+  ROUTE_PANEL_WIDTH,
+  ROUTE_SLIDER_PANEL_WIDTH,
   ROUTE_SLIDER_TRACK_HEIGHT,
   routePanelStyle,
+  routeSliderHeadHeight,
   routeSheetRows,
   type RouteSheetPane,
 } from './route-editor-logic';
@@ -125,6 +128,7 @@ function routeSheetContent({
   modelParameters,
   autoEffort,
   slider,
+  uiScale,
 }: Pick<
   RouteEditorProps,
   | 'provider'
@@ -140,6 +144,7 @@ function routeSheetContent({
   modelParameterOptions: NonNullable<RouteEditorProps['modelParameterOptions']>;
   modelParameters: Record<string, string>;
   slider: boolean;
+  uiScale: number;
 }) {
   const selectedEffort = effortOptions.find((option) => option.value === effort);
   // `autoEffort` is only passed for a capable model.
@@ -176,7 +181,7 @@ function routeSheetContent({
   // The slider head stands in for the model, effort and speed rows; the rest follow a separator.
   const headedRows = rows.filter((id) => id !== 'model' && id !== 'effort' && id !== 'speed').length;
   const rowsHeight = slider
-    ? ROUTE_SLIDER_HEAD_HEIGHT +
+    ? Math.ceil(routeSliderHeadHeight(uiScale)) +
       (effortOptions.length ? ROUTE_SLIDER_TRACK_HEIGHT : 0) +
       (headedRows || daybreakRow ? ROUTE_SEPARATOR_HEIGHT : 0) +
       (headedRows + (daybreakRow ? 1 : 0)) * ROUTE_SHEET_ROW_HEIGHT
@@ -247,6 +252,12 @@ export function RouteEditor({
   pickerStyle = 'list',
 }: RouteEditorProps) {
   const slider = pickerStyle === 'slider';
+  // The head's text lines follow Settings → Theme → UI size, and the sheet is sized ahead of its content.
+  const uiScale = useSyncExternalStore(
+    subscribeFontSettings,
+    () => getFontSettings().uiScale,
+    () => 1
+  );
   const surfaceActive = useSurfaceActive();
   const sheetId = useId().replace(/:/g, '');
   const {
@@ -273,6 +284,7 @@ export function RouteEditor({
     modelParameters,
     autoEffort,
     slider,
+    uiScale,
   });
   const sheetHeight =
     routeRowsHeight +
@@ -284,6 +296,7 @@ export function RouteEditor({
     placement,
     align,
     sheetHeight,
+    minWidth: slider ? ROUTE_SLIDER_PANEL_WIDTH : ROUTE_PANEL_WIDTH,
     effortCount: effortOptions.length + (autoEffort && !autoEffort.unavailable ? 1 : 0),
     surfaceActive,
     onOpenSheet,

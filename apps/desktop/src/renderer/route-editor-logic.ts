@@ -4,10 +4,14 @@ export type RouteSheetPane = 'model' | 'effort' | 'context' | 'speed' | `paramet
 
 export const ROUTE_PANEL_PADDING = 4;
 export const ROUTE_SHEET_ROW_HEIGHT = 36;
-/** The slider style's head (.route-slider-head: 4px inset over 44px buttons)
- *  and its effort track (.route-slider: 6 + 28 + 4). */
-export const ROUTE_SLIDER_HEAD_HEIGHT = 48;
-export const ROUTE_SLIDER_TRACK_HEIGHT = 38;
+/** The slider style's effort track (.route-slider: 8 + 36 + 4) and its sheet's least width. */
+export const ROUTE_SLIDER_TRACK_HEIGHT = 48;
+export const ROUTE_SLIDER_PANEL_WIDTH = 288;
+/** The slider style's head (.route-slider-head): a 4px inset over buttons whose two text lines (22 + 16) grow
+ *  with the UI size setting inside 8px paddings. */
+export function routeSliderHeadHeight(uiScale: number): number {
+  return 4 + 16 + 38 * uiScale;
+}
 /** What the sheet's arrow keys rove through: its rows, and the slider head's controls. */
 export const ROUTE_SHEET_ITEMS = '.route-sheet-row:not(:disabled), .route-slider-item:not(:disabled):not([aria-disabled="true"])';
 

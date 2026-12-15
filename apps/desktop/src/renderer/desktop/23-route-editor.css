@@ -368,11 +368,12 @@
 }
 /* Slider style (RouteSliderHead): the speed bolt and the model button over
    the effort in force, then the effort track. Their heights are
-   ROUTE_SLIDER_HEAD_HEIGHT and ROUTE_SLIDER_TRACK_HEIGHT (route-editor-logic.ts). */
+   routeSliderHeadHeight and ROUTE_SLIDER_TRACK_HEIGHT (route-editor-logic.ts):
+   the buttons hold two text lines that grow with the UI size setting. */
 .route-slider-head {
   flex: 0 0 auto;
   display: grid;
-  grid-template-columns: 40px minmax(0, 1fr);
+  grid-template-columns: 48px minmax(0, 1fr);
   gap: 4px;
   padding: 4px 4px 0;
 }
@@ -381,7 +382,8 @@
 }
 .route-slider-speed,
 .route-slider-model {
-  height: 44px;
+  box-sizing: border-box;
+  min-height: calc(var(--mx-line-emphasis) + var(--mx-line-meta) + 16px);
   min-width: 0;
   border: 0;
   border-radius: var(--mx-radius-lg);
@@ -395,13 +397,16 @@
   place-items: center;
   padding: 0;
 }
+.route-slider-speed > svg {
+  width: 18px;
+  height: 18px;
+}
 .route-slider-model {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  overflow: hidden;
-  padding: 4px 10px;
+  padding: 8px 12px;
 }
 .route-slider-speed:hover:not(:disabled),
 .route-slider-model:hover,
@@ -416,12 +421,17 @@
   outline: 2px solid var(--mx-text-accent);
   outline-offset: 1px;
 }
+/* Neither line gives height to the other: a shrunk line would draw over its neighbour. */
+.route-slider-level,
+.route-slider-model-name {
+  flex: none;
+}
 .route-slider-level {
   max-width: 100%;
   overflow: hidden;
-  font-size: var(--mx-font-emphasis);
+  font-size: var(--mx-font-panel-title);
   font-weight: var(--mx-weight-semibold);
-  line-height: var(--mx-line-ui);
+  line-height: var(--mx-line-emphasis);
   text-overflow: ellipsis;
   white-space: nowrap;
   transition: color var(--mx-motion-slow) var(--mx-ease-standard);
@@ -432,8 +442,8 @@
   align-items: center;
   gap: 2px;
   color: var(--mx-text-muted);
-  font-size: var(--mx-font-micro);
-  line-height: var(--mx-line-micro);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
   white-space: nowrap;
 }
 /* Without effort levels the model name is the button's only line. */
@@ -451,12 +461,12 @@
   flex: 0 0 auto;
 }
 .route-slider {
-  --route-slider-size: 28px;
-  --route-slider-thumb: 24px;
+  --route-slider-size: 36px;
+  --route-slider-thumb: 30px;
   position: relative;
   flex: 0 0 var(--route-slider-size);
   height: var(--route-slider-size);
-  margin: 6px 4px 4px;
+  margin: 8px 4px 4px;
   border-radius: var(--mx-radius-pill);
   background: var(--mx-bg-layer-1);
   cursor: pointer;
@@ -490,9 +500,9 @@
   position: absolute;
   top: 50%;
   left: 50%;
-  width: 4px;
-  height: 4px;
-  margin: -2px;
+  width: 5px;
+  height: 5px;
+  margin: -2.5px;
   border-radius: 50%;
   background: var(--mx-text-muted);
   opacity: 0.7;
@@ -532,7 +542,7 @@ html[data-mixdog-mobile-tabs] [data-phone-sheet] .route-slider-head:not([data-sp
   grid-template-columns: minmax(0, 1fr);
 }
 html[data-mixdog-mobile-tabs] [data-phone-sheet] :is(.route-slider-speed, .route-slider-model) {
-  height: 52px;
+  min-height: max(52px, calc(var(--mx-line-emphasis) + var(--mx-line-meta) + 16px));
 }
 html[data-mixdog-mobile-tabs] [data-phone-sheet] .route-slider {
   --route-slider-size: 44px;

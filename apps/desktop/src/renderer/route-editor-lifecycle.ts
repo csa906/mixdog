@@ -21,10 +21,13 @@ export function useRouteSheet({
   placement,
   align,
   sheetHeight,
+  minWidth,
   effortCount,
   surfaceActive,
   onOpenSheet,
 }: {
+  /** The least width of a sheet that opens on its pill (useRouteLayout). */
+  minWidth: number;
   dropdown: boolean;
   /** The trigger is a session panel row: the sheet stands on its edges (useRouteLayout). */
   rowWide?: boolean;
@@ -105,6 +108,7 @@ export function useRouteSheet({
     labelWidth,
     effortCount,
     sheetHeight,
+    minWidth,
     placement,
     align,
     pane,
