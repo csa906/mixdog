@@ -164,12 +164,12 @@ export function RouteSelectionCheck() {
 /** Roving focus inside a menu surface; the caller names the container and the
  *  row selector, so sheet rows and pane options share one grammar. */
 export function moveRouteFocus(
-  event: ReactKeyboardEvent<HTMLButtonElement>,
+  event: ReactKeyboardEvent<HTMLElement>,
   container: HTMLElement | null,
   selector: string
 ): boolean {
   if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return false;
-  const buttons = Array.from(container?.querySelectorAll<HTMLButtonElement>(selector) || []);
+  const buttons = Array.from(container?.querySelectorAll<HTMLElement>(selector) || []);
   if (!buttons.length) return false;
   event.preventDefault();
   event.stopPropagation();
@@ -185,6 +185,20 @@ export function moveRouteFocus(
 /** The Auto effort switch below the effort row; null hides it (feature not
  *  installed or the model cannot change effort per turn). */
 export type RouteAutoEffort = { enabled: boolean; pending: boolean; unavailable?: boolean } | null;
+
+/** Auto picked among the effort choices: written only while the route's Auto is off. */
+export function chooseRouteAutoEffort(autoEffort: RouteAutoEffort, onChangeAutoEffort?: (enabled: boolean) => void) {
+  if (autoEffort && !autoEffort.enabled) onChangeAutoEffort?.(true);
+}
+
+/** A level picked among the effort choices: written unless it already is the explicit level in force. */
+export function chooseRouteEffort(
+  value: string,
+  route: { effort: string; effortExplicit: boolean; autoEffort: RouteAutoEffort },
+  onChangeEffort: (value: string) => void
+) {
+  if (value !== route.effort || !route.effortExplicit || route.autoEffort?.enabled) onChangeEffort(value);
+}
 
 export function routeEffortPane({
   effort,
@@ -231,9 +245,7 @@ export function routeEffortPane({
           data-effort-option="auto"
           aria-checked={autoEffortOn}
           disabled={tuningDisabled || autoEffort.pending}
-          onClick={() => {
-            if (!autoEffort.enabled) onChangeAutoEffort?.(true);
-          }}
+          onClick={() => chooseRouteAutoEffort(autoEffort, onChangeAutoEffort)}
           onKeyDown={onOptionKeyDown}
         >
           {autoEffortOn ? inked(turnEffort, formatAutoEffortLabel(turnEffort)) : <span>Auto</span>}
@@ -250,9 +262,7 @@ export function routeEffortPane({
             role="menuitemradio"
             aria-checked={selected}
             disabled={tuningDisabled}
-            onClick={() => {
-              if (option.value !== effort || !effortExplicit || autoEffort?.enabled) onChangeEffort(option.value);
-            }}
+            onClick={() => chooseRouteEffort(option.value, { effort, effortExplicit, autoEffort }, onChangeEffort)}
             onKeyDown={onOptionKeyDown}
           >
             {inked(option.value, option.label)}

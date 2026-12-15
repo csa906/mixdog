@@ -3,7 +3,7 @@ import { useMobileBack } from './mobile-back';
 import { OPEN_MODEL_PICKER_EVENT } from './model-picker-event';
 import { usePhoneSheet } from './phone-sheet';
 import { useRouteFlyoutFit, useRouteLayout } from './route-editor-layout';
-import type { RoutePanelBox, RouteSheetPane } from './route-editor-logic';
+import { ROUTE_SHEET_ITEMS, type RoutePanelBox, type RouteSheetPane } from './route-editor-logic';
 import { currentViewport, ROUTE_CLOSE_DURATION } from './route-editor-panes';
 
 type RouteSheetRefs = {
@@ -139,7 +139,7 @@ export function useRouteSheet({
     setOpen(true);
     if (focusRow) {
       window.setTimeout(() => {
-        const buttons = sheet.current?.querySelectorAll<HTMLButtonElement>('.route-sheet-row:not(:disabled)');
+        const buttons = sheet.current?.querySelectorAll<HTMLElement>(ROUTE_SHEET_ITEMS);
         buttons?.[focusRow === 'first' ? 0 : Math.max(0, buttons.length - 1)]?.focus({ preventScroll: true });
       }, 0);
     }

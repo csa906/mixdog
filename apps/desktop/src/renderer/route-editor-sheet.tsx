@@ -8,7 +8,7 @@ import type { RouteSpeed } from './model-route-utils';
 import { PhoneSheetHead } from './phone-sheet';
 import { DAYBREAK_PARAMETER_ID, effortInkLevel, formatContextWindow, ModelRouteLabel } from './provider-display';
 import { RouteDaybreakToggle } from './route-editor-auto-effort';
-import { type RoutePanelBox, type RouteSheetPane, routePanelStyle } from './route-editor-logic';
+import { ROUTE_SHEET_ITEMS, type RoutePanelBox, type RouteSheetPane, routePanelStyle } from './route-editor-logic';
 import {
   modelParameterLabel,
   modelParameterValueLabel,
@@ -49,7 +49,7 @@ export function RouteRow({
       disabled={disabled}
       {...opener}
       onKeyDown={(event) => {
-        if (moveRouteFocus(event, sheet.current, '.route-sheet-row:not(:disabled)')) return;
+        if (moveRouteFocus(event, sheet.current, ROUTE_SHEET_ITEMS)) return;
         opener.onKeyDown(event);
       }}
     >
@@ -236,8 +236,11 @@ export function RouteSheetRows({
   tuningDisabled,
   sessionChoices,
   plainItem,
+  head,
   onChangeModelParameter,
 }: {
+  /** The slider style's head (RouteSliderHead): it takes the Model, Reasoning effort and Speed rows' place. */
+  head?: ReactNode;
   row(id: RouteSheetPane, label: string, value: ReactNode, disabled?: boolean): ReactNode;
   /** A row without a pane among the pane rows (useSubmenu `item`). */
   plainItem: SubmenuItemProps;
@@ -265,10 +268,13 @@ export function RouteSheetRows({
   ) : (
     effortLabel || t('Reasoning effort')
   );
+  const headedRows = Boolean(head) && (rows.includes('context') || parameterRows.length > 0 || daybreakRow);
   return (
     <div className="route-sheet-rows" key="rows">
-      {row('model', t('Model'), triggerModel)}
-      {rows.includes('effort') && row('effort', t('Reasoning effort'), effortValue, tuningDisabled)}
+      {head}
+      {headedRows && <hr className="route-sheet-separator" />}
+      {!head && row('model', t('Model'), triggerModel)}
+      {!head && rows.includes('effort') && row('effort', t('Reasoning effort'), effortValue, tuningDisabled)}
       {rows.includes('context') &&
         row('context', t('Context'), formatContextWindow(contextTokens).replace(/ Context$/, ''), tuningDisabled)}
       {parameterRows.map((parameter) =>
@@ -279,7 +285,8 @@ export function RouteSheetRows({
           tuningDisabled
         )
       )}
-      {rows.includes('speed') &&
+      {!head &&
+        rows.includes('speed') &&
         row('speed', t('Speed'), <span className={routeSpeedClassName(speed)}>{speedLabel}</span>, tuningDisabled)}
       {daybreakRow && (
         <RouteDaybreakToggle

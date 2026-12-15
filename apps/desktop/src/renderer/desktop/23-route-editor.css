@@ -366,6 +366,179 @@
   color: var(--mx-text-muted);
   font-size: var(--mx-font-minor);
 }
+/* Slider style (RouteSliderHead): the speed bolt and the model button over
+   the effort in force, then the effort track. Their heights are
+   ROUTE_SLIDER_HEAD_HEIGHT and ROUTE_SLIDER_TRACK_HEIGHT (route-editor-logic.ts). */
+.route-slider-head {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  gap: 4px;
+  padding: 4px 4px 0;
+}
+.route-slider-head:not([data-speed]) {
+  grid-template-columns: minmax(0, 1fr);
+}
+.route-slider-speed,
+.route-slider-model {
+  height: 44px;
+  min-width: 0;
+  border: 0;
+  border-radius: var(--mx-radius-lg);
+  color: var(--mx-text-muted);
+  background: var(--mx-bg-layer-1);
+  font: inherit;
+  cursor: pointer;
+}
+.route-slider-speed {
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
+.route-slider-model {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 4px 10px;
+}
+.route-slider-speed:hover:not(:disabled),
+.route-slider-model:hover,
+.route-slider-head > [aria-expanded="true"] {
+  background: var(--mx-bg-layer-2);
+}
+.route-slider-speed:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: default;
+}
+.route-slider-item:focus-visible {
+  outline: 2px solid var(--mx-text-accent);
+  outline-offset: 1px;
+}
+.route-slider-level {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: var(--mx-font-emphasis);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-ui);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: color var(--mx-motion-slow) var(--mx-ease-standard);
+}
+.route-slider-model-name {
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-micro);
+  line-height: var(--mx-line-micro);
+  white-space: nowrap;
+}
+/* Without effort levels the model name is the button's only line. */
+.route-slider-model-name:only-child {
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+}
+.route-slider-model-name > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.route-slider-model-name > svg {
+  flex: 0 0 auto;
+}
+.route-slider {
+  --route-slider-size: 28px;
+  --route-slider-thumb: 24px;
+  position: relative;
+  flex: 0 0 var(--route-slider-size);
+  height: var(--route-slider-size);
+  margin: 6px 4px 4px;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-bg-layer-1);
+  cursor: pointer;
+  touch-action: none;
+}
+.route-slider[aria-disabled="true"] {
+  opacity: var(--mx-op-disabled);
+  cursor: default;
+}
+/* The fill wears the level's ink through .model-route-label-effort. */
+.route-slider-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: calc(var(--route-slider-size) + var(--route-slider-p) * (100% - var(--route-slider-size)));
+  border-radius: inherit;
+  background: currentColor;
+  transition:
+    width var(--mx-motion-slow) var(--mx-ease-emphasized),
+    color var(--mx-motion-slow) var(--mx-ease-standard);
+}
+.route-slider-dot {
+  position: absolute;
+  top: 0;
+  left: calc(var(--route-slider-size) / 2 + var(--route-slider-at) * (100% - var(--route-slider-size)));
+  width: var(--route-slider-size);
+  height: var(--route-slider-size);
+  margin-left: calc(var(--route-slider-size) / -2);
+}
+.route-slider-dot::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  margin: -2px;
+  border-radius: 50%;
+  background: var(--mx-text-muted);
+  opacity: 0.7;
+}
+.route-slider-dot[data-on]::after {
+  background: var(--mx-bg-base);
+  opacity: 0.55;
+}
+.route-slider-thumb {
+  position: absolute;
+  top: calc((var(--route-slider-size) - var(--route-slider-thumb)) / 2);
+  left: calc(var(--route-slider-size) / 2 + var(--route-slider-p) * (100% - var(--route-slider-size)));
+  box-sizing: border-box;
+  width: var(--route-slider-thumb);
+  height: var(--route-slider-thumb);
+  margin-left: calc(var(--route-slider-thumb) / -2);
+  border: var(--mx-hairline) solid var(--mx-switch-thumb-border);
+  border-radius: 50%;
+  background: var(--mx-grey-50);
+  box-shadow: var(--mx-switch-thumb-shadow);
+  pointer-events: none;
+  transition: left var(--mx-motion-slow) var(--mx-ease-emphasized);
+}
+@media (prefers-reduced-motion: reduce) {
+  .route-slider-level,
+  .route-slider-fill,
+  .route-slider-thumb {
+    transition: none;
+  }
+}
+/* The phone's bottom sheet: finger-sized head, track and thumb. */
+html[data-mixdog-mobile-tabs] [data-phone-sheet] .route-slider-head {
+  grid-template-columns: 52px minmax(0, 1fr);
+  padding: 4px 12px 0;
+}
+html[data-mixdog-mobile-tabs] [data-phone-sheet] .route-slider-head:not([data-speed]) {
+  grid-template-columns: minmax(0, 1fr);
+}
+html[data-mixdog-mobile-tabs] [data-phone-sheet] :is(.route-slider-speed, .route-slider-model) {
+  height: 52px;
+}
+html[data-mixdog-mobile-tabs] [data-phone-sheet] .route-slider {
+  --route-slider-size: 44px;
+  --route-slider-thumb: 36px;
+  margin: 8px 12px 4px;
+}
 /* Context pane: value header with inline default/reset, 10%-snap slider. */
 .route-context-head {
   display: flex;

@@ -55,6 +55,24 @@ test('composer style: hover previews a style, a press applies it', async () => {
   setComposerStyle('basic');
 });
 
+test('model picker: the list is the default, and a press saves the slider on this device', async (t) => {
+  const { getModelPickerStyle, setModelPickerStyle } = await import('../model-picker-style-preference.ts');
+  t.after(() => setModelPickerStyle('list'));
+  window.localStorage.clear();
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  await act(async () => root.render(React.createElement(ComposerStyleGroup, { pending: null })));
+  const button = (value) => host.querySelector(`.skin-seg button[data-value="${value}"]`);
+  assert.equal(button('list').getAttribute('aria-pressed'), 'true');
+
+  await act(async () => button('slider').click());
+  assert.equal(button('slider').getAttribute('aria-pressed'), 'true');
+  assert.equal(getModelPickerStyle(), 'slider');
+  assert.equal(window.localStorage.getItem('mixdog.desktop.model-picker-style.v1'), 'slider');
+  await act(async () => root.unmount());
+});
+
 // Hovering Simple used to shrink the preview, moving the style control out from
 // under the pointer: hover cleared, the preview grew back, and it looped.
 test('composer style: the room the preview takes does not depend on the previewed style', async () => {

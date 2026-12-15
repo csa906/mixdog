@@ -9,6 +9,7 @@ import {
   type ComposerStyle,
 } from '../composer-style-preference';
 import { readoutVariants, usageReadoutParts } from '../composer-usage-readout';
+import { setModelPickerStyle, useModelPickerStyle, type ModelPickerStyle } from '../model-picker-style-preference';
 import { t } from '../i18n';
 import { Group } from './capability-controls';
 import type { PanelContext } from './capability-data';
@@ -146,6 +147,7 @@ function ComposerStylePreview({ style }: { style: ComposerStyle }) {
 export function ComposerStyleGroup({ pending }: Pick<PanelContext, 'pending'>) {
   const style = useSyncExternalStore<ComposerStyle>(subscribeComposerStyle, getComposerStyle, () => 'detail');
   const [hover, setHover] = useState<ComposerStyle | null>(null);
+  const pickerStyle = useModelPickerStyle();
   return (
     <Group title={t('Composer')}>
       <ComposerStylePreview style={hover ?? style} />
@@ -166,6 +168,24 @@ export function ComposerStyleGroup({ pending }: Pick<PanelContext, 'pending'>) {
             ]}
             onChange={setComposerStyle}
             onPreview={setHover}
+          />
+        </div>
+      </div>
+      <div className="mixdog-settings__row">
+        <div className="mixdog-settings__copy">
+          <span className="mixdog-settings__row-title">{t('Model picker')}</span>
+          <span className="mixdog-settings__row-desc">{t('Choose the panel the model button opens.')}</span>
+        </div>
+        <div className="settings-row-control">
+          <Segmented<ModelPickerStyle>
+            label={t('Model picker')}
+            value={pickerStyle}
+            disabled={Boolean(pending)}
+            options={[
+              { value: 'list', label: t('List') },
+              { value: 'slider', label: t('Slider') },
+            ]}
+            onChange={setModelPickerStyle}
           />
         </div>
       </div>

@@ -29,6 +29,7 @@ import {
   speedRouteFields,
 } from './model-route-utils';
 import { RouteEditor } from './RouteEditor';
+import { useModelPickerStyle } from './model-picker-style-preference';
 import type { RouteSessionChoice } from './route-editor-panes';
 import { routedExactContextTokens } from './route-editor-context';
 import {
@@ -592,6 +593,7 @@ export const ModelSelector = memo(function ModelSelector({
     catalogRefreshing,
     loadCatalog,
   } = useProviderModelCatalog();
+  const pickerStyle = useModelPickerStyle();
   const { selection, begin, settle } = useModelSelection(sessionId || '', {
     provider: sourceProvider,
     model: sourceModel,
@@ -939,6 +941,8 @@ export const ModelSelector = memo(function ModelSelector({
         align={sheetAlign}
         placement={sheetPlacement}
         triggerRowLabel={triggerRowLabel}
+        // The preference is the composer's; the session panel's Model row keeps the list.
+        pickerStyle={triggerRowLabel ? 'list' : pickerStyle}
       />
     </div>
   );

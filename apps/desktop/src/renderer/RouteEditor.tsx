@@ -11,15 +11,19 @@ import { useSurfaceActive } from './surface-activity';
 import { useRouteDismissal, useRouteFontWarmup } from './route-editor-effects';
 import { useRoutePaneNavigation, useRouteSheet } from './route-editor-lifecycle';
 import { useRoutePaneContent } from './route-editor-pane-content';
+import type { ModelPickerStyle } from './model-picker-style-preference';
 import {
   ROUTE_PANEL_PADDING,
   ROUTE_SHEET_ROW_HEIGHT,
+  ROUTE_SLIDER_HEAD_HEIGHT,
+  ROUTE_SLIDER_TRACK_HEIGHT,
   routePanelStyle,
   routeSheetRows,
   type RouteSheetPane,
 } from './route-editor-logic';
 import type { RouteAutoEffort, RouteSessionChoice } from './route-editor-panes';
 import { RouteRow, RouteSheetRows, RouteTrigger, routeMorphStyle } from './route-editor-sheet';
+import { RouteSliderHead } from './route-editor-slider';
 import { useSubmenu } from './submenu';
 
 // The rule between the model rows and the conversation's own settings.
@@ -100,6 +104,10 @@ interface RouteEditorProps {
   sessionChoices?: RouteSessionChoice[];
   /** The trigger is the session panel's row of this name (RouteTrigger). */
   triggerRowLabel?: string;
+  /** `slider`: a head with the speed bolt, the model button and an effort
+   *  slider stands in for the Model, Reasoning effort and Speed rows. Only an
+   *  owner that follows the model picker style preference passes it. */
+  pickerStyle?: ModelPickerStyle;
 }
 
 /** What the sheet shows for the current route: its labels, its rows and the
@@ -116,6 +124,7 @@ function routeSheetContent({
   modelParameterOptions,
   modelParameters,
   autoEffort,
+  slider,
 }: Pick<
   RouteEditorProps,
   | 'provider'
@@ -130,6 +139,7 @@ function routeSheetContent({
 > & {
   modelParameterOptions: NonNullable<RouteEditorProps['modelParameterOptions']>;
   modelParameters: Record<string, string>;
+  slider: boolean;
 }) {
   const selectedEffort = effortOptions.find((option) => option.value === effort);
   // `autoEffort` is only passed for a capable model.
@@ -163,7 +173,15 @@ function routeSheetContent({
     fastVisible,
     parameterIds: parameterRows.map((parameter) => parameter.id),
   });
-  const sheetHeight = (rows.length + (daybreakRow ? 1 : 0)) * ROUTE_SHEET_ROW_HEIGHT + ROUTE_PANEL_PADDING * 2;
+  // The slider head stands in for the model, effort and speed rows; the rest follow a separator.
+  const headedRows = rows.filter((id) => id !== 'model' && id !== 'effort' && id !== 'speed').length;
+  const rowsHeight = slider
+    ? ROUTE_SLIDER_HEAD_HEIGHT +
+      (effortOptions.length ? ROUTE_SLIDER_TRACK_HEIGHT : 0) +
+      (headedRows || daybreakRow ? ROUTE_SEPARATOR_HEIGHT : 0) +
+      (headedRows + (daybreakRow ? 1 : 0)) * ROUTE_SHEET_ROW_HEIGHT
+    : (rows.length + (daybreakRow ? 1 : 0)) * ROUTE_SHEET_ROW_HEIGHT;
+  const sheetHeight = rowsHeight + ROUTE_PANEL_PADDING * 2;
   return {
     autoEffortOn,
     effortLabel,
@@ -226,7 +244,9 @@ export function RouteEditor({
   dropdown = false,
   sessionChoices = [],
   triggerRowLabel,
+  pickerStyle = 'list',
 }: RouteEditorProps) {
+  const slider = pickerStyle === 'slider';
   const surfaceActive = useSurfaceActive();
   const sheetId = useId().replace(/:/g, '');
   const {
@@ -252,6 +272,7 @@ export function RouteEditor({
     modelParameterOptions,
     modelParameters,
     autoEffort,
+    slider,
   });
   const sheetHeight =
     routeRowsHeight +
@@ -441,6 +462,32 @@ export function RouteEditor({
                 tuningDisabled={tuningDisabled}
                 sessionChoices={sessionChoices}
                 plainItem={submenu.item()}
+                head={
+                  slider && (
+                    <RouteSliderHead
+                      submenu={submenu}
+                      plainItem={submenu.item()}
+                      rowButtons={rowButtons}
+                      sheet={sheet}
+                      triggerModel={triggerModel}
+                      effort={effort}
+                      effortExplicit={effortExplicit}
+                      turnEffort={turnEffort}
+                      effortLabel={effortLabel}
+                      effortOptions={effortOptions}
+                      autoEffort={autoEffort}
+                      autoEffortOn={autoEffortOn}
+                      speed={speed}
+                      fastVisible={fastVisible}
+                      fastAvailable={fastAvailable}
+                      ultrafastAvailable={ultrafastAvailable}
+                      tuningDisabled={tuningDisabled}
+                      onChangeEffort={onChangeEffort}
+                      onChangeAutoEffort={onChangeAutoEffort}
+                      onChangeSpeed={onChangeSpeed}
+                    />
+                  )
+                }
                 onChangeModelParameter={onChangeModelParameter}
               />
             )}

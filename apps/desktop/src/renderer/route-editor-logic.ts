@@ -4,6 +4,12 @@ export type RouteSheetPane = 'model' | 'effort' | 'context' | 'speed' | `paramet
 
 export const ROUTE_PANEL_PADDING = 4;
 export const ROUTE_SHEET_ROW_HEIGHT = 36;
+/** The slider style's head (.route-slider-head: 4px inset over 44px buttons)
+ *  and its effort track (.route-slider: 6 + 28 + 4). */
+export const ROUTE_SLIDER_HEAD_HEIGHT = 48;
+export const ROUTE_SLIDER_TRACK_HEIGHT = 38;
+/** What the sheet's arrow keys rove through: its rows, and the slider head's controls. */
+export const ROUTE_SHEET_ITEMS = '.route-sheet-row:not(:disabled), .route-slider-item:not(:disabled):not([aria-disabled="true"])';
 
 const ROUTE_PANEL_EDGE = ANCHORED_PANEL_EDGE;
 const ROUTE_PANEL_GAP = ANCHORED_PANEL_GAP;
