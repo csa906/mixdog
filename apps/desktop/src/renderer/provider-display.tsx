@@ -361,7 +361,7 @@ export function routeDaybreakBlue(
   return !options || options.some((parameter) => parameter.id === DAYBREAK_PARAMETER_ID);
 }
 
-const EFFORT_INK_LEVELS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+const EFFORT_INK_LEVELS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
 
 /** The effort level whose colour its name wears on a model label; none for "None" and an unknown level. */
 export function effortInkLevel(effort: string | null | undefined): string | undefined {

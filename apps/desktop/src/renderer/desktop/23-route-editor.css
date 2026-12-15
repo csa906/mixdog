@@ -35,7 +35,7 @@
 .model-route-label-effort {
   color: var(--mx-text-muted);
 }
-/* The ink warms as the level rises; Ultra stands apart from the ramp. */
+/* The ink warms as the level rises; Ultra and Persistent stand apart from the ramp. */
 .model-route-label-effort[data-effort-level="minimal"] {
   color: color-mix(in srgb, var(--mx-text-accent) 50%, var(--mx-text-muted));
 }
@@ -56,6 +56,9 @@
 }
 .model-route-label-effort[data-effort-level="ultra"] {
   color: var(--mx-merged);
+}
+.model-route-label-effort[data-effort-level="persistent"] {
+  color: color-mix(in srgb, var(--mx-merged) 50%, var(--mx-danger));
 }
 .model-route-label-fast {
   color: var(--mx-text-accent);
