@@ -36,7 +36,7 @@ test('the effort sheet of a model without Auto lists only the levels and keeps t
   const html = pane({ enabled: false, pending: false, unavailable: true });
   assert.doesNotMatch(html, /data-effort-option="auto/);
   assert.doesNotMatch(html, /not available/);
-  assert.match(html, /aria-checked="true"[^>]*>\s*<span>Low/);
+  assert.match(html, /aria-checked="true"[^>]*>\s*<span[^>]*>Low/);
 });
 
 test('a capable model offers a live Auto choice and no unavailable note', () => {

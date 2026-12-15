@@ -6,7 +6,7 @@ import type { DesktopModelOption } from '../shared/contract';
 import { t, tExisting } from './i18n';
 import { wrappedNavigationIndex } from './list-navigation';
 import { ROUTE_SPEED_NAMES, type RouteSpeed } from './model-route-utils';
-import { formatContextWindow } from './provider-display';
+import { effortInkLevel, formatContextWindow } from './provider-display';
 import { paneBounds } from './anchored-panel';
 import { ROUTE_SHEET_ROW_HEIGHT, type RouteSheetPane } from './route-editor-logic';
 
@@ -211,6 +211,15 @@ export function routeEffortPane({
   onChangeAutoEffort?(enabled: boolean): void;
   onOptionKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>): void;
 }): ReactNode {
+  // A level without an ink keeps the option's own text colour.
+  const inked = (level: string, label: string) => {
+    const inkLevel = effortInkLevel(level);
+    return (
+      <span className={inkLevel ? 'model-route-label-effort' : undefined} data-effort-level={inkLevel}>
+        {label}
+      </span>
+    );
+  };
   return (
     <>
       {autoEffort && !autoEffort.unavailable && (
@@ -227,7 +236,7 @@ export function routeEffortPane({
           }}
           onKeyDown={onOptionKeyDown}
         >
-          <span>{autoEffortOn ? formatAutoEffortLabel(turnEffort) : 'Auto'}</span>
+          {autoEffortOn ? inked(turnEffort, formatAutoEffortLabel(turnEffort)) : <span>Auto</span>}
           {autoEffortOn && <RouteSelectionCheck />}
         </button>
       )}
@@ -246,7 +255,7 @@ export function routeEffortPane({
             }}
             onKeyDown={onOptionKeyDown}
           >
-            <span>{option.label}</span>
+            {inked(option.value, option.label)}
             {selected && <RouteSelectionCheck />}
           </button>
         );
