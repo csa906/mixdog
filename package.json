@@ -82,6 +82,7 @@
     "deploy:local": "npm run update:dev:fast --prefix apps/desktop",
     "deploy:vps": "pwsh -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/deploy-remote.ps1",
     "deploy:fast": "pwsh -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/deploy-remote.ps1 -FastDirect",
+    "deploy:own-relay": "pwsh -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/deploy-own-relay.ps1",
     "release:patch": "node scripts/release-dispatch.mjs patch",
     "release:minor": "node scripts/release-dispatch.mjs minor",
     "release:major": "node scripts/release-dispatch.mjs major",
