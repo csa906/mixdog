@@ -35,6 +35,28 @@
 .model-route-label-effort {
   color: var(--mx-text-muted);
 }
+/* The ink warms as the level rises; Ultra stands apart from the ramp. */
+.model-route-label-effort[data-effort-level="minimal"] {
+  color: color-mix(in srgb, var(--mx-text-accent) 50%, var(--mx-text-muted));
+}
+.model-route-label-effort[data-effort-level="low"] {
+  color: color-mix(in srgb, var(--mx-text-accent) 50%, var(--mx-success));
+}
+.model-route-label-effort[data-effort-level="medium"] {
+  color: var(--mx-success);
+}
+.model-route-label-effort[data-effort-level="high"] {
+  color: color-mix(in srgb, var(--mx-success) 50%, var(--mx-warning));
+}
+.model-route-label-effort[data-effort-level="xhigh"] {
+  color: color-mix(in srgb, var(--mx-success) 25%, var(--mx-warning));
+}
+.model-route-label-effort[data-effort-level="max"] {
+  color: var(--mx-warning);
+}
+.model-route-label-effort[data-effort-level="ultra"] {
+  color: var(--mx-merged);
+}
 .model-route-label-fast {
   color: var(--mx-text-accent);
 }

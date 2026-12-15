@@ -69,7 +69,9 @@ function RouteSample() {
 function ModelSample() {
   return (
     <span className="csp-model">
-      {t('Model')} <span className="csp-effort">High</span>
+      {t('Model')} <span className="csp-effort model-route-label-effort" data-effort-level="high">
+        High
+      </span>
       <svg viewBox="0 0 16 16" width="8" height="8" aria-hidden="true">
         <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
       </svg>

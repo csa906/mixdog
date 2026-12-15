@@ -361,6 +361,16 @@ export function routeDaybreakBlue(
   return !options || options.some((parameter) => parameter.id === DAYBREAK_PARAMETER_ID);
 }
 
+const EFFORT_INK_LEVELS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+
+/** The effort level whose colour its name wears on a model label; none for "None" and an unknown level. */
+export function effortInkLevel(effort: string | null | undefined): string | undefined {
+  const level = String(effort || '')
+    .trim()
+    .toLowerCase();
+  return EFFORT_INK_LEVELS.has(level) ? level : undefined;
+}
+
 export function ModelRouteLabel({
   model,
   effort = '',
@@ -377,7 +387,8 @@ export function ModelRouteLabel({
   /** How the route signs in ("OpenAI API", "OpenAI OAuth"), shown beside the model; route chain rows only. */
   provider?: string;
   effort?: string | null | undefined;
-  /** Effort Auto resolved for the active/last turn on this route. */
+  /** Effort Auto resolved for the active/last turn on this route; a caller whose `effortLabel` is Auto's own passes
+   *  it with no `effort`. */
   turnEffort?: string | null | undefined;
   fast?: boolean;
   /** The fast route runs the Ultrafast service tier: shown as an orange "Ultrafast". */
@@ -394,6 +405,8 @@ export function ModelRouteLabel({
   const parts = autoShown
     ? modelRouteDisplayParts(model, '', fast, formatAutoEffortLabel(turnEffort))
     : modelRouteDisplayParts(model, effort, fast, effortLabel);
+  // Auto wears the level it resolved for the turn, never the saved one.
+  const inkLevel = effortInkLevel(autoShown ? turnEffort : effort || turnEffort);
   return (
     <span className="model-route-label">
       {parts.model && <span className="model-route-label-model">{parts.model}</span>}
@@ -406,7 +419,9 @@ export function ModelRouteLabel({
       {parts.effort && (
         <>
           {(parts.model || blue) && ' '}
-          <span className="model-route-label-effort">{parts.effort}</span>
+          <span className="model-route-label-effort" data-effort-level={inkLevel}>
+            {parts.effort}
+          </span>
         </>
       )}
       {parts.fast && (

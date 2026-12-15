@@ -223,11 +223,11 @@ html[data-mixdog-mobile-tabs] .session-sidebar-panels .schedules-page > .sidebar
   .schedules-pane
   .utilities-row-copy
   > small
-  :is(.model-route-label-model, .model-route-label-effort),
+  :is(.model-route-label-model, .model-route-label-effort:not([data-effort-level])),
 :is(.utility-dock .agent-activity-page, .composer-island-jobs)
   .schedules-row-copy
   small
-  :is(.model-route-label-model, .model-route-label-effort) {
+  :is(.model-route-label-model, .model-route-label-effort:not([data-effort-level])) {
   color: inherit;
 }
 .session-sidebar-panels .schedules-row[draggable="true"] {

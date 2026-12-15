@@ -391,6 +391,7 @@ export function RouteEditor({
         triggerModel={triggerModel}
         triggerProvider={triggerProvider}
         effort={autoEffortOn ? '' : effort}
+        turnEffort={autoEffortOn ? turnEffort : ''}
         fast={fast}
         ultra={speed === 'ultrafast'}
         blue={daybreakOn}
@@ -429,6 +430,7 @@ export function RouteEditor({
                 rows={rows}
                 triggerModel={triggerModel}
                 effortLabel={effortLabel}
+                effortLevel={autoEffortOn ? turnEffort : effort}
                 contextTokens={contextTokens}
                 parameterRows={parameterRows}
                 modelParameters={modelParameters}

@@ -6,7 +6,7 @@ import { commitImmediateOverlay, useImmediateOverlayClickGuard } from './immedia
 import { usePhoneSurfaceMarked } from './mobile-surface';
 import type { RouteSpeed } from './model-route-utils';
 import { PhoneSheetHead } from './phone-sheet';
-import { DAYBREAK_PARAMETER_ID, formatContextWindow, ModelRouteLabel } from './provider-display';
+import { DAYBREAK_PARAMETER_ID, effortInkLevel, formatContextWindow, ModelRouteLabel } from './provider-display';
 import { RouteDaybreakToggle } from './route-editor-auto-effort';
 import { type RoutePanelBox, type RouteSheetPane, routePanelStyle } from './route-editor-logic';
 import {
@@ -70,6 +70,7 @@ export function RouteTrigger({
   triggerModel,
   triggerProvider = '',
   effort,
+  turnEffort = '',
   fast,
   ultra,
   blue,
@@ -89,6 +90,8 @@ export function RouteTrigger({
   /** ModelRouteLabel `provider`; set by route chain rows only. */
   triggerProvider?: string;
   effort: string;
+  /** ModelRouteLabel `turnEffort`; set while `effortLabel` is Auto's. */
+  turnEffort?: string;
   fast: boolean;
   ultra: boolean;
   blue: boolean;
@@ -134,6 +137,7 @@ export function RouteTrigger({
           model={triggerModel}
           provider={triggerProvider}
           effort={effort}
+          turnEffort={turnEffort}
           fast={fast}
           ultra={ultra}
           blue={blue}
@@ -221,6 +225,7 @@ export function RouteSheetRows({
   rows,
   triggerModel,
   effortLabel,
+  effortLevel = '',
   contextTokens,
   parameterRows,
   modelParameters,
@@ -239,6 +244,8 @@ export function RouteSheetRows({
   rows: RouteSheetPane[];
   triggerModel: string;
   effortLabel: string;
+  /** The level `effortLabel` names (Auto's: the one it resolved), for its ink. */
+  effortLevel?: string;
   contextTokens: number;
   parameterRows: NonNullable<DesktopModelOption['modelParameterOptions']>;
   modelParameters: Record<string, string>;
@@ -250,11 +257,18 @@ export function RouteSheetRows({
   sessionChoices: RouteSessionChoice[];
   onChangeModelParameter?(id: string, value: string): void;
 }) {
+  const inkLevel = effortLabel ? effortInkLevel(effortLevel) : undefined;
+  const effortValue = inkLevel ? (
+    <span className="model-route-label-effort" data-effort-level={inkLevel}>
+      {effortLabel}
+    </span>
+  ) : (
+    effortLabel || t('Reasoning effort')
+  );
   return (
     <div className="route-sheet-rows" key="rows">
       {row('model', t('Model'), triggerModel)}
-      {rows.includes('effort') &&
-        row('effort', t('Reasoning effort'), effortLabel || t('Reasoning effort'), tuningDisabled)}
+      {rows.includes('effort') && row('effort', t('Reasoning effort'), effortValue, tuningDisabled)}
       {rows.includes('context') &&
         row('context', t('Context'), formatContextWindow(contextTokens).replace(/ Context$/, ''), tuningDisabled)}
       {parameterRows.map((parameter) =>
