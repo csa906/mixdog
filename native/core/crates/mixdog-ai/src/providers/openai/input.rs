@@ -606,11 +606,7 @@ pub fn lower_from(messages: &[Message], opts: &LowerOptions, extras: &LowerExtra
             pending = message.tool_calls.iter().map(|call| call.id.as_str()).filter(|id| !id.is_empty()).collect();
             continue;
         }
-        let role = match message.role {
-            Role::Assistant => "assistant",
-            Role::Developer => "developer",
-            _ => "user",
-        };
+        let role = if assistant { "assistant" } else { "user" };
         lowering.out.push(wire_message(opts.codex_parity, role, content, message.phase.filter(|_| opts.phase)));
     }
     close(&mut lowering, pending);

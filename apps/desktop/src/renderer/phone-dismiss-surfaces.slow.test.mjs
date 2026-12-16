@@ -3,7 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
+import { build } from './test-support/cached-build.mjs';
 import puppeteer from 'puppeteer-core';
 
 // Set MIXDOG_QA_DIR to keep the screenshots.
@@ -161,7 +161,7 @@ test('settings and confirm dialogs close by control and by an outside tap on a p
       }
     });
     const label = `${viewport.width}x${viewport.height}`;
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await page.waitForSelector('#open-onboarding');
     assert.deepEqual(errors, [], `renderer booted: ${label}`);
 
     for (const surface of SURFACES) {

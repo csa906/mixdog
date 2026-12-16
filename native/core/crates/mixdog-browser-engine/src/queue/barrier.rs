@@ -41,11 +41,10 @@ pub(crate) async fn race<A: Future, B: Future>(left: A, right: B) -> Either<A::O
 
 #[derive(Default)]
 struct Inner {
-    next_id: u64,
     /// The tail of the writes on a key: what a later command waits for.
     chains: HashMap<String, Vec<CancellationToken>>,
     /// Reads in flight per key, which a write must outlast.
-    reads: HashMap<String, Vec<(u64, CancellationToken)>>,
+    reads: HashMap<String, Vec<CancellationToken>>,
 }
 
 fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
@@ -62,7 +61,7 @@ impl Inner {
             }
         }
         if let Some(reads) = self.reads.get_mut(key) {
-            reads.retain(|(_, token)| !token.is_cancelled());
+            reads.retain(|token| !token.is_cancelled());
             if reads.is_empty() {
                 self.reads.remove(key);
             }
@@ -101,13 +100,11 @@ impl Ledger {
         inner.sweep(key);
         let mut barrier = inner.chains.get(key).cloned().unwrap_or_default();
         if !read_only {
-            barrier.extend(inner.reads.get(key).into_iter().flatten().map(|(_, token)| token.clone()));
+            barrier.extend(inner.reads.get(key).into_iter().flatten().cloned());
         }
         let done = CancellationToken::new();
         if read_only {
-            inner.next_id += 1;
-            let id = inner.next_id;
-            inner.reads.entry(key.to_string()).or_default().push((id, done.clone()));
+            inner.reads.entry(key.to_string()).or_default().push(done.clone());
         } else {
             let mut tail = barrier.clone();
             tail.push(done.clone());
@@ -127,14 +124,19 @@ impl Ledger {
 impl Admission {
     /// Resolves when everything ahead is done (`waitForBarrier`); `Err` when `cancel` fires first, which is checked first.
     pub async fn wait(&self, cancel: &CancelView) -> Result<(), BarrierCancelled> {
-        let ahead = async {
-            for token in &self.barrier {
-                token.cancelled().await;
-            }
-        };
-        match race(cancel.cancelled(), ahead).await {
+        match race(cancel.cancelled(), self.ahead()).await {
             Either::Left(()) => Err(BarrierCancelled),
             Either::Right(()) => Ok(()),
+        }
+    }
+
+    /// Resolves when everything ahead is done; it does not borrow the place, so the place may be given back meanwhile.
+    pub(crate) fn ahead(&self) -> impl Future<Output = ()> + Send + use<> {
+        let barrier = self.barrier.clone();
+        async move {
+            for token in &barrier {
+                token.cancelled().await;
+            }
         }
     }
 }

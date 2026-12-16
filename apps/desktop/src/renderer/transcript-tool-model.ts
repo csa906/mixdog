@@ -8,7 +8,7 @@ import {
   patchLineCounts,
   type PatchDigest,
 } from './renderer-logic.mjs';
-import { asRecord, oneLine } from './text-format';
+import { asRecord, formatElapsed, oneLine } from './text-format';
 import {
   toolFileEntries,
   toolFileSection,
@@ -30,8 +30,10 @@ import {
 } from './transcript-tool-core';
 import {
   extractToolOutputBody,
-  isCompletePatch,
+  gitPatchOutput,
+  isGitShellCommand,
   outputFactsOf as sharedOutputFactsOf,
+  shellExitHead,
   shellFailureOutput,
   type DeferredText,
   type ToolOutputFacts,
@@ -227,6 +229,7 @@ const rendererFactsFormatters: ToolOutputFactsFormatters = {
   formatNonString: (value) => toolActivityFieldValue('output', value),
   formatBackgroundFailure: toolActivityBackgroundFailureHint,
   formatTaskList: toolActivityLocalizeTaskList,
+  formatElapsed,
 };
 
 /** The facts of the row's own output alone, preserving active-locale formatting
@@ -245,7 +248,7 @@ export function toolOutputFacts(wireItem: TranscriptItem, nowMs = Date.now()): T
   const locale = uiFormatLocale();
   const cached = outputFactsCache.get(wireItem);
   if (cached && cached.locale === locale && (stable || cached.nowMs === nowMs)) return cached.facts;
-  const facts = { ...outputFactsOf(wireItem, nowMs), ...carriedOutputFacts(wireItem) } as ToolOutputFacts;
+  const facts = { ...outputFactsOf(wireItem, nowMs), ...carriedOutputFacts(wireItem, formatElapsed) } as ToolOutputFacts;
   outputFactsCache.set(wireItem, { nowMs, locale, facts });
   return facts;
 }
@@ -439,6 +442,16 @@ function presentationSubject(
   );
 }
 
+/** The new text of an `edit` by lines (`edits: [{lines|before|after, text}]`), which names lines instead of old text. */
+function lineEditText(args: Record<string, unknown>): string {
+  if (!Array.isArray(args.edits)) return '';
+  return args.edits
+    .map((edit) => (edit && typeof edit === 'object' ? (edit as Record<string, unknown>).text : undefined))
+    .filter((text): text is string => typeof text === 'string' && text.trim() !== '')
+    .join('\n')
+    .trim();
+}
+
 /** The texts an edit or write shows when the call carries no diff. A written
  *  file that already has a diff shows the diff alone: the preview would
  *  repeat every line of it. */
@@ -453,7 +466,9 @@ function presentationEditTexts(
   const beforeText =
     !diffPatch && normalizedName === 'edit' ? toolActivityFirstText(args, 'old_string', 'oldString', 'old_str') : '';
   const afterText =
-    !diffPatch && normalizedName === 'edit' ? toolActivityFirstText(args, 'new_string', 'newString', 'new_str') : '';
+    !diffPatch && normalizedName === 'edit'
+      ? toolActivityFirstText(args, 'new_string', 'newString', 'new_str') || lineEditText(args)
+      : '';
   const replacementLanguage = beforeText || afterText ? toolActivityCodeLanguage(targetPath) : '';
   return { previewText, beforeText, afterText, replacementLanguage };
 }
@@ -467,10 +482,8 @@ function presentationRawOutput(
   normalizedName: string,
   args: Record<string, unknown>
 ) {
-  const rawOutputText = presentationOutputText(
-    normalizedName,
-    item.result ?? displayedResultBodyText ?? item.rawResult
-  );
+  const rawOutput = item.result ?? displayedResultBodyText ?? item.rawResult;
+  const rawOutputText = presentationOutputText(normalizedName, rawOutput);
   // A restored completion notice keeps only its `<result>` guidance as the
   // result; the envelope itself rides in rawResult.
   const restoredNotice = args.type === 'result';
@@ -479,7 +492,7 @@ function presentationRawOutput(
   const backgroundTask: PresentationBackgroundTask =
     toolActivityBackgroundTask(rawOutputText, taskWait) ??
     (restoredNotice ? toolActivityBackgroundTask(String(item.rawResult ?? '')) : null);
-  return { rawOutputText, backgroundTask, restoredNotice, taskWait };
+  return { rawOutput, rawOutputText, backgroundTask, restoredNotice, taskWait };
 }
 
 /** The row's tone: the call's own outcome (`toolCallOutcome`, as its group
@@ -726,8 +739,8 @@ type ShownOutputFacts = Pick<ToolOutputFacts, 'errorSummary' | 'line' | 'staged'
 const NO_SHOWN_OUTPUT: ShownOutputFacts = { errorSummary: '', line: '', staged: false };
 
 /** A command's output without its exit marker (a failing code becomes the
- *  note) or the shell's empty placeholder; `git diff` output moves into the
- *  diff card. */
+ *  note) or the shell's empty placeholder; a git run's patch output moves
+ *  into the diff card. */
 function presentationCommandOutput(input: {
   normalizedName: string;
   command: string;
@@ -735,24 +748,28 @@ function presentationCommandOutput(input: {
   outputText: string;
   outputNote: string;
   diffPatch: string;
+  /** The call's result before any trimming, which a patch is read from. */
+  rawOutput: unknown;
 }): { outputText: string; outputNote: string; diffPatch: string } {
-  const { normalizedName, command, tone, diffPatch } = input;
+  const { normalizedName, command, tone, diffPatch, rawOutput } = input;
   let { outputText, outputNote } = input;
-  // A clean exit is the default; only a failing code is worth a line, as a quiet note.
+  // A clean exit is the default; only a failing code is worth a line, as a
+  // quiet note. A difference or conflict the shell reported is no failure.
   if (command && normalizedName !== 'git') {
-    const exit = /^\[exit(?: code)?:\s*(-?\d+)\]\n*/.exec(outputText);
+    const exit = shellExitHead(outputText);
     if (exit) {
-      outputText = outputText.slice(exit[0].length);
-      if (Number(exit[1]) !== 0) outputNote = t('Exit code {{code}}', { code: exit[1] });
+      outputText = outputText.slice(exit.text.length);
+      if (exit.code !== 0 && !exit.reported) outputNote = t('Exit code {{code}}', { code: exit.code });
     }
     // A clean run that printed nothing shows its command alone; the shell's
     // "(no output)" placeholder is not something the command said.
     if (tone === 'neutral' && /^\((?:no|no new) output\)$/.test(outputText.trim())) outputText = '';
   }
-  // `git diff` output is a patch: it renders as the diff card, not as text.
-  if (normalizedName === 'git' && command && !diffPatch && isCompletePatch(outputText)) {
-    return { outputText: '', outputNote, diffPatch: outputText };
-  }
+  // `git diff` output is a patch: it renders as the diff card, not as text;
+  // the commit headers `git show` prints around it stay text.
+  const patch =
+    command && !diffPatch && outputText ? gitPatchOutput(normalizedName, command, rawOutput) : null;
+  if (patch) return { outputText: patch.header, outputNote, diffPatch: patch.patch };
   return { outputText, outputNote, diffPatch };
 }
 
@@ -963,7 +980,7 @@ export function desktopToolActivityItemPresentation(
   const callDiffPresence = callDiffPatch || (callDigest ? 'digest' : '');
   const editTexts = presentationEditTexts(originalName, normalizedName, args, callDiffPresence, targetPath);
   const { previewText, beforeText, afterText } = editTexts;
-  const { rawOutputText, backgroundTask, restoredNotice, taskWait } = presentationRawOutput(
+  const { rawOutput, rawOutputText, backgroundTask, restoredNotice, taskWait } = presentationRawOutput(
     item,
     model.displayedResultBodyText,
     normalizedName,
@@ -1017,6 +1034,7 @@ export function desktopToolActivityItemPresentation(
     outputText: outcome.outputText,
     outputNote: body.outputNote,
     diffPatch: callDiffPatch,
+    rawOutput,
   });
   // An imported call has no result to show: say so, and count the calls it stands for.
   const outputNote = item.imported === true ? t('Results were not imported') : commandNote;
@@ -1033,16 +1051,20 @@ export function desktopToolActivityItemPresentation(
   // A phone's copy of a long edit holds the diff's digest, not its text; the
   // counts, verb and path read from the digest are what the text would give.
   const digest = diffPatch ? null : callDigest;
-  // A git command's patch output turns into the diff card; on a phone's cut
+  // A git run's patch output turns into the diff card; on a phone's cut
   // copy the counts are the whole patch's.
-  const gitPatchOutput = normalizedName === 'git' && Boolean(command) && !callDiffPatch;
+  const gitPatchCounts =
+    Boolean(command) && !callDiffPatch && (normalizedName === 'git' || isGitShellCommand(normalizedName, command));
   // The lines the call's diff adds and removes; a failed call claims none.
   let diffCounts: DesktopToolActivityItemPresentation['diffCounts'] = null;
   if (tone === 'neutral' && !model.pending) {
     if (diffPatch) diffCounts = patchLineCounts(diffPatch);
-    else diffCounts = digest?.counts ?? (gitPatchOutput ? facts.patchCounts : null);
+    else diffCounts = digest?.counts ?? (gitPatchCounts ? facts.patchCounts : null);
   }
-  const callVerb = desktopToolActivityRowVerb(name, item.args, Boolean(facts.described));
+  const callVerb =
+    model.pending && category === 'Patch' && item.inputStreaming === true
+      ? t('Preparing edits')
+      : desktopToolActivityRowVerb(name, item.args, Boolean(facts.described), model.pending && item.inputReadyAt != null);
   // A result that arrived after its call was closed is shown as its own item that names the call.
   const lateResult = typeof asRecord(wireItem.args)?.resultOf === 'string';
   const hasDetails = Boolean(

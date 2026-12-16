@@ -266,9 +266,7 @@ impl StoreDispose {
 
     /// Ensures disposal has started and waits for it to finish within `wait_timeout`.
     fn finish(&mut self, rx: &Receiver<LoopEvent>, wait_timeout: Duration) {
-        if self.state == DisposeState::Idle {
-            self.start();
-        }
+        self.start();
         if self.state == DisposeState::Done {
             return;
         }
@@ -764,7 +762,7 @@ fn run_session(
     let (columns, rows) = terminal_size().unwrap_or((80, 24));
     let cwd =
         options.cwd.clone().filter(|cwd| !cwd.is_empty()).unwrap_or_else(|| std::env::current_dir().map(|dir| dir.display().to_string()).unwrap_or_default());
-    let version = env!("CARGO_PKG_VERSION");
+    let version = mixdog_rt::app_version();
     // The splash keeps the seconds between the alternate screen and the first frame from being a blank void; the first frame
     // overprints it in place.
     let windows_like = windows_like_terminal(|name| std::env::var(name).ok());

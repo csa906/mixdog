@@ -4,9 +4,7 @@ import { type JobRow, shellFinishedOk, type ShellStopState } from './background-
 import { CONNECTION_REATTACHED_EVENT } from './desktop-connection';
 import { t } from './i18n';
 import { ShellRowButton } from './shell-job-controls';
-import { copyTextToClipboard } from './text-format';
-import { formatWorkElapsed } from './transcript-primitives';
-import { uiTimeUnit } from './ui-format';
+import { copyTextToClipboard, formatCompactElapsed } from './text-format';
 
 const POLL_WAIT_MS = 2_000;
 const FAST_EMPTY_BACKOFF_MS = 50;
@@ -71,39 +69,26 @@ export function appendViewerText(
 ): ViewerTextState {
   const base = reset ? EMPTY_VIEWER_TEXT : state;
   const normalized = chunk.includes('\r\n') ? chunk.replaceAll('\r\n', '\n') : chunk;
-  if (!normalized) {
-    return reset ? EMPTY_VIEWER_TEXT : state;
-  }
+  if (!normalized) return base;
 
   let text = base.text;
   let byteLen = base.byteLen;
   let newlines = base.newlines;
+  const append = (segment: string) => {
+    text += segment;
+    byteLen += utf8ByteLength(segment);
+    newlines += countNewlines(segment);
+  };
 
-  if (!normalized.includes('\r')) {
-    text += normalized;
-    byteLen += utf8ByteLength(normalized);
-    newlines += countNewlines(normalized);
-  } else {
-    const segments = normalized.split('\r');
-    const first = segments[0];
-    if (first) {
-      text += first;
-      byteLen += utf8ByteLength(first);
-      newlines += countNewlines(first);
+  const [first, ...overwrites] = normalized.split('\r');
+  if (first) append(first);
+  for (const next of overwrites) {
+    const keepLen = text.lastIndexOf('\n') + 1;
+    if (keepLen < text.length) {
+      byteLen -= utf8ByteLength(text.slice(keepLen));
+      text = text.slice(0, keepLen);
     }
-    for (let i = 1; i < segments.length; i += 1) {
-      const keepLen = text.lastIndexOf('\n') + 1;
-      if (keepLen < text.length) {
-        byteLen -= utf8ByteLength(text.slice(keepLen));
-        text = text.slice(0, keepLen);
-      }
-      const next = segments[i];
-      if (next) {
-        text += next;
-        byteLen += utf8ByteLength(next);
-        newlines += countNewlines(next);
-      }
-    }
+    if (next) append(next);
   }
 
   if (byteLen > capBytes && capBytes > 0) {
@@ -355,8 +340,7 @@ export function ShellJobOutputView({
   }, [text]);
 
   const isRunning = running && !row.finished;
-  const zero = uiTimeUnit(0, 'second');
-  const elapsed = row.startedAt > 0 ? formatWorkElapsed(clock - row.startedAt) || zero : zero;
+  const elapsed = formatCompactElapsed(row.startedAt > 0 ? clock - row.startedAt : 0);
   const effectiveRow: JobRow = {
     ...row,
     finished: !isRunning,

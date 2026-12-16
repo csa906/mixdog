@@ -8,6 +8,64 @@ Modifiche rilevanti, dalla più recente. La pipeline di deploy rifiuta di rilasc
 
 - **Ragionamento automatico su Antigravity** — Aggiunto Auto allo sforzo di ragionamento dei modelli Antigravity che funzionano a più livelli, così ogni messaggio viene eseguito al livello scelto per esso.
 
+## v1.5.6 - 2026-12-16
+
+Questa versione aggiunge il supporto multi-account per Antigravity ACP, introduce la modalità GPT-6.3 Persistent e rende più agevole navigare nelle conversazioni lunghe.
+
+### Nuove funzionalità
+
+- **Account Antigravity ACP** — Aggiunti più account Google, il monitoraggio dell'utilizzo per account e due modalità di cambio automatico: «Cambia al limite» e «Più margine prima» (#512).
+- **Selezione dell'account** — Aggiunti la selezione dell'account per modello e i limiti di utilizzo per account. Quando un account fissato o selezionato manualmente raggiunge il limite, il lavoro si ferma lì invece di cambiare account.
+- **Modalità GPT-6.3 Persistent** — Aggiunti il livello di ragionamento ∞ e `/persistent` per l'API OpenAI e i modelli idonei dell'abbonamento ChatGPT (#563).
+- **Fallback automatico** — Aggiunto il passaggio automatico a un modello di fallback quando un agente ACP raggiunge la propria quota a metà attività. Anche le nuove sessioni usano il fallback fino al ripristino della quota (#510).
+- **Gestione modelli** — Aggiunti preferiti e controlli di visibilità per i modelli ACP, oltre a quattro livelli di ragionamento per DeepSeek (#545, #532, thanks @Lahai-Roi).
+- **Selezione del modello dell'agente** — Aggiunta la possibilità di indicare un modello in chat affinché l'agente continui a usarlo finché non ne chiedi un altro.
+- **Ricerca nelle conversazioni e orari** — Aggiunto `Ctrl+F` (`Cmd+F` su macOS) per cercare nei messaggi caricati, insieme agli orari dei messaggi e ai pulsanti «Copia» su desktop e telefoni (#532, #546, #560, thanks @Lahai-Roi).
+- **Menu di invio** — Aggiunti «Inserisci ora» ed «Esegui dopo questa attività» tenendo premuto o facendo clic con il tasto destro su Invia durante una risposta.
+- **Temi colore** — Aggiunti 15 temi per modalità chiara e scura, oltre all'impostazione `reply-bold` per il colore del testo in grassetto nelle risposte (#561).
+- **Link di sessione** — Aggiunto Copia › Link della sessione per aprire le conversazioni da altre app tramite `mixdog://session/<id>`, inclusa l'AppImage per Linux (#519).
+- **Elementi visivi dei sotto-agenti** — Aggiunte schede nella conversazione principale per riaprire gli elementi visivi creati dai sotto-agenti.
+- **Dettatura** — Aggiunti un vocabolario per nomi e termini specialistici, una forma d'onda sul pulsante Invia e un pulsante separato «Scarta registrazione» (#551).
+- **Impostazioni via chat** — Aggiunti controlli in chat per notifiche, vocabolario di dettatura, vista iniziale, schede di sessione, suggerimenti per il messaggio successivo, scrollback del terminale e pulizia automatica.
+- **Gestione attività** — Aggiunti pianificazioni cron personalizzate, pulizia automatica di comandi e agenti terminati e un'opzione per eseguire le skill solo su richiesta esplicita (#530, #547, #335, #534).
+- **Generazione di media** — Aggiunti i controlli di upscaling per Dreamina CLI 1.5.2 e la generazione di immagini con sfondo trasparente tramite l'API Nano Banana 3.
+
+### Modifiche
+
+- Modificati gli agenti affinché usino Explore per le indagini ampie e leggano solo il contesto ancora mancante. Le ricerche estese mostrano ora un campione per file con i relativi numeri di riga.
+- Rese più concise le istruzioni degli agenti, attivata la modifica basata sui numeri di riga sui modelli supportati ed estesa la cache dei prompt Claude di un'ora ai sotto-agenti.
+- Modificati gli agenti affinché eseguano Git e `gh` dalla shell e gestiscano i worktree con `worktree`. Accedi a GitHub sul tuo PC con `gh auth login`.
+- Modificata la corrispondenza degli strumenti negli hook: sostituisci `git` e `github` con `shell` o `worktree`. Disattivare Git nelle impostazioni non blocca i comandi Git o `gh` eseguiti nella shell.
+- Regolati avvio e cambio sessione affinché le conversazioni si aprano prima e le chat lunghe e le viste inattive consumino meno memoria.
+- Regolata a 15px la dimensione predefinita del testo nelle risposte e nel campo di input. Le risposte in streaming e le schede degli strumenti mantengono la posizione di lettura mentre crescono e mostrano il conteggio strumenti in tempo reale.
+- Modificato il pannello laterale per separare l'elenco dei file dai singoli diff e chiedere conferma prima di aprire file in app esterne.
+- Modificata la visualizzazione della velocità di output e separato l'utilizzo dei riepiloghi da quello della chat. `/doctor` ora controlla il modello e l'account correnti e segnala i controlli che non ha potuto eseguire.
+- Modificati la generazione dei titoli di sessione e i controlli pianificati di Maintainer affinché passino al modello di fallback configurato quando il modello principale raggiunge la quota.
+- Modificata la selezione media «Auto» affinché riutilizzi l'ultimo generatore usato per ciascun tipo di media, salvo che uno sia fissato. Se la rimozione dello sfondo fallisce, ricevi comunque l'immagine generata insieme al motivo.
+- Regolati i trasferimenti su telefono per inviare i file più velocemente e riprendere i download e la riproduzione multimediale interrotti dopo la riconnessione.
+
+### Correzioni di bug
+
+- Risolto il problema per cui Annulla eliminava i file dopo una ridenominazione solo di maiuscole/minuscole in cartelle non sensibili alle maiuscole. Ora Annulla lascia il file intatto e ne spiega il motivo.
+- Risolto il problema per cui le riprese pianificate manualmente non partivano con la ripresa automatica disattivata. Risolto anche il problema dei controlli su telefono che pianificavano, annullavano o proseguivano su un altro modello nella chat sbagliata.
+- Risolto il problema per cui memoria e ricerca restavano non disponibili dopo un arresto imprevisto del loro database.
+- Risolto il problema per cui l'analisi del codice non teneva conto delle modifiche non salvate nell'editor attivo dopo la riconnessione.
+- Risolti blocchi dell'app, cambi sessione bloccati e schede che mostravano la conversazione precedente mentre erano in esecuzione più agenti (#564).
+- Risolti spazi vuoti e perdita della posizione durante lo scorrimento rapido di chat lunghe. Risolto anche il campo di input che si ridimensionava in loop fino al crash dell'app (#536).
+- Risolto il problema dei messaggi in coda nascosti dietro il campo di input e dei conteggi strumenti esistenti che sparivano all'arrivo di nuove chiamate.
+- Risolto il problema degli agenti che continuavano a lavorare, annullavano domande o rispondevano due volte mentre attendevano la tua risposta o approvazione (#535).
+- Risolto il problema delle risposte che apparivano completate mentre gli agenti in background erano ancora attivi. Risolto anche il rifiuto da parte dei bot delle tue istruzioni dirette durante i passaggi di consegne (#553).
+- Risolto il problema dei sotto-agenti che inviavano rapporti duplicati e perdevano le immagini allegate ai messaggi inviati durante una risposta.
+- Risolto il problema dei nuovi tentativi di Claude che bloccavano gli agenti dopo la compattazione. Risolto anche il fallimento della compattazione invece del cambio modello quando il modello di riepilogo raggiungeva la quota (#550).
+- Risolta la perdita dei limiti di contesto personalizzati dopo un cambio modello. Risolto anche il blocco di altri modelli indipendenti sullo stesso account dovuto alla quota di un singolo modello (#562, #548).
+- Risolto il problema per cui Antigravity perdeva i livelli di ragionamento salvati, mostrava modelli obsoleti dopo un cambio account e falliva l'installazione su Windows (#566).
+- Risolto il problema per cui Antigravity azzerava la visualizzazione dell'utilizzo del contesto durante le chiamate agli strumenti e ometteva i messaggi recenti nel riassumere conversazioni lunghe.
+- Risolto il problema per cui `gpt-6.3-astra` non accettava immagini con un abbonamento ChatGPT (#559).
+- Risolti gli errori degli script Windows nei percorsi con spazi, il mancato avvio di `npm` nella configurazione dei worktree e i terminali aperti con dimensioni errate (#565).
+- Risolto il problema dei lavori Dreamina in attesa infinita dietro richieste precedenti. Dopo un riavvio, Mixdog ora verifica i risultati dei lavori già pagati.
+- Risolto il problema delle azioni del browser che fallivano dopo un cambio di pagina o usavano una vista obsoleta di una finestra di Chrome coperta. Risolto anche il cambio inatteso o la schermata vuota delle schede Visualize dopo una riconnessione (#531, #533, #554).
+- Risolte le connessioni lente da telefono e l'interruzione della condivisione schermo del PC prima della comparsa del video. Risolti anche controlli sovrapposti, elenchi di Studio tagliati e miniature GIF e WebP mancanti (#557, #556, #552).
+
 ## v1.5.5 - 2026-12-09
 
 Questa versione aggiunge la revisione di Goal in chat, rende più stabile lo scorrimento della trascrizione e risolve i problemi con le schede domanda in attesa e la rimozione dei worktree condivisi.

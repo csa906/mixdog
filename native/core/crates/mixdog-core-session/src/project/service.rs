@@ -443,9 +443,7 @@ impl ProjectService {
     }
 }
 
-fn now_ms() -> i64 {
-    mixdog_rt::wall_clock!().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
-}
+use mixdog_rt::time::wall_now_ms as now_ms;
 
 #[async_trait]
 impl DomainService for ProjectService {
@@ -468,6 +466,16 @@ impl DomainService for ProjectService {
     }
 
     async fn call(&self, req: CoreRequest) -> Result<Reply, CoreError> {
+        self.worktrees.scm().serving(self.answer(req)).await
+    }
+
+    fn notify(&self, _: Method, _: Value, _: ConnectionId) -> Admit {
+        Admit::Accepted
+    }
+}
+
+impl ProjectService {
+    async fn answer(&self, req: CoreRequest) -> Result<Reply, CoreError> {
         let method = req.method.as_str();
         if READS.contains(&method) {
             return self.read(&req).await.map(Reply::Value);
@@ -481,9 +489,5 @@ impl DomainService for ProjectService {
             return done;
         }
         Err(wrong_method(DOMAIN, method))
-    }
-
-    fn notify(&self, _: Method, _: Value, _: ConnectionId) -> Admit {
-        Admit::Accepted
     }
 }

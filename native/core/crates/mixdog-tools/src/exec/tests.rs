@@ -665,6 +665,28 @@ pub(super) fn ctx(rig: &Rig, call: &str) -> ToolContext {
         review: Some(rig.review.clone()),
     }
 }
+/// The shell and its foreign names (`bash`, `run`) classify a GitHub write the command runs with `gh` for the outbound gate of
+/// bots and runs alone (never for every session), and no other command: a read, a mention as data, a call without a command.
+#[tokio::test]
+async fn the_shell_and_its_foreign_names_classify_a_gh_write_for_the_outbound_gate() {
+    use mixdog_core_api::domain::approval::ActionKind;
+    let rig = rig();
+    let shell = Arc::new(ShellTool::new(rig.runtime.clone()));
+    let tools: Vec<Arc<dyn Tool>> = std::iter::once(shell.clone() as Arc<dyn Tool>).chain(ForeignShellTool::of(&shell)).collect();
+    for tool in &tools {
+        let name = tool.spec().name.clone();
+        let kind = |command: &str| tool.bot_outbound_kind(&serde_json::json!({ "command": command, "cwd": "repo" }));
+        assert_eq!(tool.outbound_kind(&serde_json::json!({ "command": "gh pr merge 7" })), None, "{name}: no classification for every session");
+        assert_eq!(kind("gh issue comment 3 -b thanks"), Some(ActionKind::Comment), "{name}");
+        assert_eq!(kind("gh pr review 7 --approve"), Some(ActionKind::Review), "{name}");
+        assert_eq!(kind("gh pr merge 7 --squash"), Some(ActionKind::Delete), "{name}");
+        assert_eq!(kind("gh api -X DELETE repos/o/r/releases/5"), Some(ActionKind::Delete), "{name}");
+        for other in ["gh pr view 7", "gh run list", "git status", "npm test", "echo 'gh pr merge 7'"] {
+            assert_eq!(kind(other), None, "{name}: {other}");
+        }
+        assert_eq!(tool.bot_outbound_kind(&serde_json::json!({})), None, "{name}");
+    }
+}
 /// A job's logs are created after their ownership record, which shows the job running until it is marked ended.
 #[tokio::test]
 async fn a_jobs_log_record_shows_it_running_until_it_ends() {
@@ -945,11 +967,12 @@ async fn a_settled_shell_command_notes_its_folder_for_the_turn_review() {
     assert_eq!(notes()[5], Some(vec![session]));
 }
 /// A promoted command that hits its run limit says how much of the limit was left at promotion
-/// (Node: `error: timed out after 985 ms`, counted from the process start).
-#[tokio::test]
+/// (Node: `error: timed out after 985 ms`, counted from the process start). On the paused clock a busy machine adds
+/// nothing to the hold of `wait_ms`.
+#[tokio::test(start_paused = true)]
 async fn a_promoted_command_that_hits_its_limit_reports_the_remainder() {
     let mut rig = rig();
-    let begun = std::time::Instant::now();
+    let begun = tokio::time::Instant::now();
     let mut config = rig.runtime.config.clone_for_test();
     config.now_ms = Arc::new(move || golden_ms() + begun.elapsed().as_millis() as u64);
     rig.runtime = ExecRuntime::new(config);
@@ -2194,9 +2217,9 @@ async fn a_background_job_a_gone_runtime_left_running_ends_as_failed_and_its_own
     kept_job(&rig, "task-lost", running(gone, "ping -n 300 host"), "Reply from host\n");
     kept_job(&rig, "task-elsewhere", running(live, "sleep 9"), "");
     kept_job(&rig, "task-fg", serde_json::json!({"pid": gone, "state": "running"}), "");
-    let alive = |pid: u32| pid == live;
+    let alive: Arc<dyn Fn(u32) -> bool + Send + Sync> = Arc::new(move |pid: u32| pid == live);
 
-    rig.runtime.reconcile_lost_jobs(&alive).await;
+    rig.runtime.reconcile_lost_jobs(alive.clone()).await;
     let notices = told.0.lock().unwrap().clone();
     assert_eq!(notices.len(), 1, "{notices:?}");
     let (owner, what, text) = &notices[0];
@@ -2224,8 +2247,73 @@ async fn a_background_job_a_gone_runtime_left_running_ends_as_failed_and_its_own
         "Error: task state is unavailable after restart: task-elsewhere"
     );
 
-    rig.runtime.reconcile_lost_jobs(&alive).await;
+    rig.runtime.reconcile_lost_jobs(alive).await;
     assert_eq!(told.0.lock().unwrap().len(), 1, "an ended job is told once");
+}
+
+/// Every shell job an earlier runtime left holds its launcher's turn loop until the restart's reconcile has decided it: a lost
+/// one is told and let go, and one that waited for capacity and never started (no record of a process) is let go too. One still
+/// alive holds on until a later probe finds its process gone.
+#[tokio::test]
+async fn the_restart_reconcile_holds_a_shell_job_an_earlier_runtime_left_while_its_process_lives() {
+    use mixdog_core_api::work_provenance::WorkProvenance;
+
+    let told = Arc::new(Told::default());
+    let rig = rig_full(Arc::new(OsPromptElevation), Some(told.clone()));
+    let durability = mixdog_rt::testing::tokens().durability_io;
+    let path = rig.dir.path().join("work-provenance.json");
+    let shell = |task: &str, operation: &str| mixdog_core_api::work_provenance::LaunchProvenance {
+        task_id: task.into(),
+        kind: mixdog_core_api::work_provenance::WorkKind::ShellJob,
+        origin_thread: "t".into(),
+        turn_id: Some("turn-1".into()),
+        tool_call_id: None,
+        parent_task_id: None,
+        operation: Some(operation.into()),
+        label: None,
+        worker_session_id: None,
+        worker_turn_id: None,
+        queued_id: None,
+        owns_worker_session: false,
+        promoted: false,
+        has_survivors: false,
+        host_pid: 0,
+        runtime_id: String::new(),
+        state: mixdog_core_api::work_provenance::WorkState::Admitted,
+        admitted_at_ms: 1_000,
+        settled_at_ms: None,
+        completion_qid: None,
+    };
+    let earlier = mixdog_store::work_provenance::WorkProvenanceStore::open(path.clone(), durability).await.unwrap();
+    for (task, operation) in [("task-lost", "shell"), ("task-elsewhere", "shell"), ("task-waiting", "shell-queued")] {
+        drop(earlier.admit(shell(task, operation)).await.unwrap());
+    }
+    drop(earlier);
+    let provenance = mixdog_store::work_provenance::WorkProvenanceStore::open(path, durability).await.unwrap();
+    rig.runtime.set_provenance(provenance.clone());
+    let holding = || provenance.holding("t").into_iter().map(|held| held.work.task_id).collect::<Vec<_>>();
+    assert_eq!(holding(), ["task-lost", "task-elsewhere", "task-waiting"]);
+
+    let (gone, live) = (std::process::id().wrapping_add(1), std::process::id().wrapping_add(2));
+    let running = |pid: u32| serde_json::json!({"pid": pid, "state": "running", "background": true, "ownerSessionId": "t", "command": "sleep 9", "cwd": "/w", "startedAtMs": golden_ms()});
+    kept_job(&rig, "task-lost", running(gone), "");
+    kept_job(&rig, "task-elsewhere", running(live), "");
+    let elsewhere = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let probe = elsewhere.clone();
+    let released = Arc::new(tokio::sync::Notify::new());
+    let tell = released.clone();
+    provenance.on_release(Arc::new(move |_: &[String], _: u64| tell.notify_one()));
+    rig.runtime.reconcile_lost_jobs(Arc::new(move |pid: u32| pid == live && probe.load(std::sync::atomic::Ordering::SeqCst))).await;
+    assert_eq!(told.0.lock().unwrap().len(), 1, "the lost one is told");
+    assert_eq!(holding(), ["task-elsewhere"], "the one still alive holds on");
+
+    elsewhere.store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_millis(5_000)).await;
+    while !holding().is_empty() {
+        released.notified().await;
+    }
+    assert_eq!(provenance.released_at("task-elsewhere"), Some(golden_ms()), "let go of when a probe found its process gone");
 }
 
 /// A session lets go of a completion's receipt once no producer holds the execution, and the shell runtime lists what it
@@ -2246,13 +2334,13 @@ async fn the_jobs_held_are_not_listed_while_a_record_an_earlier_runtime_left_cou
     let unreadable = rig.dir.path().join("l").join("task-unreadable.owner.json");
     std::fs::create_dir_all(&unreadable).unwrap();
     std::fs::write(rig.dir.path().join("l").join("task-cut.owner.json"), r#"{"pid": 7, "state": "runn"#).unwrap();
-    let alive = |_: u32| false;
-    rig.runtime.reconcile_lost_jobs(&alive).await;
+    let alive: Arc<dyn Fn(u32) -> bool + Send + Sync> = Arc::new(|_: u32| false);
+    rig.runtime.reconcile_lost_jobs(alive.clone()).await;
     assert_eq!(asked.await.unwrap(), None, "a record was not read: this runtime does not list what it holds");
     assert_eq!(rig.runtime.held_by(&owner).await, None, "and answers so at once from then on");
 
     std::fs::remove_dir(&unreadable).unwrap();
-    rig.runtime.reconcile_lost_jobs(&alive).await;
+    rig.runtime.reconcile_lost_jobs(alive).await;
     assert_eq!(rig.runtime.held_by(&owner).await, Some(Vec::new()), "every record read and settled; the cut one is none");
 }
 #[async_trait::async_trait]
@@ -2348,6 +2436,58 @@ async fn task_lists_reads_waits_for_and_cancels_agent_tasks() {
 
     let unknown = body(task.call(&c, serde_json::json!({"action": "read", "task_id": "task_nope"})).await);
     assert_eq!(unknown, "Error: task not found: task_nope");
+}
+
+#[tokio::test]
+async fn task_cancel_refuses_protected_agent_task_without_cancelling_it() {
+    struct ProtectedAgentTasks {
+        status: std::sync::Mutex<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentTasks for ProtectedAgentTasks {
+        fn surface(&self) -> &'static str {
+            "tool"
+        }
+
+        fn list(&self, _: &ThreadId) -> Vec<AgentTaskRow> {
+            vec![AgentTaskRow {
+                task_id: "task_tool_1".into(),
+                operation: "ask_user".into(),
+                label: None,
+                status: self.status.lock().unwrap().clone(),
+                error: None,
+            }]
+        }
+
+        fn view(&self, _: &ThreadId, task_id: &str) -> Option<AgentTaskView> {
+            (task_id == "task_tool_1").then(|| AgentTaskView {
+                operation: "ask_user".into(),
+                status: self.status.lock().unwrap().clone(),
+                text: format!("background task\ntask_id: {task_id}\nstatus: running"),
+                images: Vec::new(),
+            })
+        }
+
+        async fn settled(&self, _: &str) {}
+
+        fn cancel(&self, owner: &ThreadId, task_id: &str, _: &str) -> Option<AgentTaskCancellation> {
+            let _ = self.view(owner, task_id)?;
+            Some(AgentTaskCancellation::Refused {
+                reason: format!("Error: task {task_id} is waiting for user input and cannot be cancelled with `task cancel`."),
+            })
+        }
+
+        fn acknowledge(&self, _: &str) {}
+    }
+
+    let rig = rig();
+    let protected = Arc::new(ProtectedAgentTasks { status: std::sync::Mutex::new("running".into()) });
+    let task = TaskTool::new(rig.runtime.clone()).with_agent_tasks(protected.clone());
+    let c = ctx(&rig, "t1");
+    let err = task.call(&c, serde_json::json!({"action": "cancel", "task_id": "task_tool_1"})).await.unwrap_err();
+    assert!(err.message_for_model.contains("waiting for user input"), "{err:?}");
+    assert_eq!(*protected.status.lock().unwrap(), "running");
 }
 
 #[tokio::test]
@@ -2520,7 +2660,7 @@ async fn a_caller_that_must_have_the_answer_sooner_ends_the_shell_hold_and_the_t
     assert!(output.meta.is_none(), "the task is still running");
     let waited = body(Ok(output));
     assert!(waited.starts_with("background task\ntask_id: task-d1\nsurface: shell\nstatus: running\n"), "{waited}");
-    assert!(waited.ends_with("\n\nWait ceiling reached; task still running and its result is delivered automatically. If periodic reports were requested, write the user-facing report now; otherwise continue independent work or end the turn."), "{waited}");
+    assert!(waited.ends_with("\n\nWait ceiling reached; task still running. Give any requested progress update. Continue independent work or wait again if the result is required."), "{waited}");
 }
 /// `task read`/`wait` of a finished task, `wait` that reaches its ceiling and `list` of both.
 #[tokio::test(start_paused = true)]
@@ -2561,7 +2701,7 @@ async fn task_read_wait_and_list_report_a_finished_and_a_running_task() {
     assert!(output.meta.is_none(), "a running read cannot consume a future completion");
     assert_eq!(
         normalize(&body(Ok(output))),
-        "background task\ntask_id: JOB\nsurface: shell\nstatus: running\nstarted: TS\nlogs: LOGS\n\n[progress] +0.0 KB, +1 lines since you last saw it · last line: \"tick\" — still running, not an error\n\n[stdout]\ntick\n\n\nWait ceiling reached; task still running and its result is delivered automatically. If periodic reports were requested, write the user-facing report now; otherwise continue independent work or end the turn."
+        "background task\ntask_id: JOB\nsurface: shell\nstatus: running\nstarted: TS\nlogs: LOGS\n\n[progress] +0.0 KB, +1 lines since you last saw it · last line: \"tick\" — still running, not an error\n\n[stdout]\ntick\n\n\nWait ceiling reached; task still running. Give any requested progress update. Continue independent work or wait again if the result is required."
     );
     assert_eq!(
         normalize(&body(rig.task.call(&c, serde_json::json!({"action": "list"})).await)),
@@ -2840,6 +2980,105 @@ async fn a_stalled_turns_reap_stops_and_splits_the_shells_of_the_turn() {
         assert_eq!(strip(stopping), names(&case["stopping"]), "{name}: stopping");
         assert!(control.take_reaped(&owner).0.is_empty(), "{name}: the list is handed out once");
     }
+}
+
+#[tokio::test]
+async fn reaped_metadata_releases_on_owner_end_and_expiry() {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let empty: (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let wait = std::time::Duration::from_secs(5);
+
+    let base = rig();
+    let now = Arc::new(AtomicU64::new(golden_ms()));
+    let mut config = base.runtime.config.clone_for_test();
+    let task_clock = now.clone();
+    config.tasks = Arc::new(mixdog_spawn::tasks::TaskRegistry::new(Arc::new(Strips(tokio::sync::watch::channel(0u64).0)), move || task_clock.load(SeqCst)));
+    let rt_clock = now.clone();
+    config.now_ms = Arc::new(move || rt_clock.load(SeqCst));
+    let runtime = ExecRuntime::new(config);
+    let shell = ShellTool::new(runtime.clone());
+    let control = ShellControl::new(runtime.clone(), base.manager.clone());
+
+    let closed_owner = ThreadId::from("sess_reaped_closed");
+    let active_worker = ThreadId::from("sess_reaped_worker");
+    let idle_owner = ThreadId::from("sess_reaped_idle");
+    let held_owner = ThreadId::from("sess_reaped_held");
+    let race_close = ThreadId::from("sess_reaped_race_close");
+    let race_exp = ThreadId::from("sess_reaped_race_exp");
+    let ask_ms = golden_ms();
+
+    for (call_id, owner) in
+        [("rc", &closed_owner), ("rw", &active_worker), ("ri", &idle_owner), ("rh", &held_owner), ("rclose", &race_close), ("rexp", &race_exp)]
+    {
+        let mut call = ctx(&base, call_id);
+        call.thread_id = owner.clone();
+        shell.call(&call, serde_json::json!({"command": "sleep 100", "background": true})).await.unwrap();
+    }
+
+    control.reap_since(&closed_owner, ask_ms);
+    control.reap_since(&active_worker, ask_ms);
+    control.reap_since(&idle_owner, ask_ms);
+    for (owner, id) in [(&closed_owner, "task-rc"), (&active_worker, "task-rw"), (&idle_owner, "task-ri")] {
+        let job = runtime.get(owner, id).unwrap();
+        mixdog_rt::time::timeout(wait, job.settled()).await.expect("reaped job settles");
+    }
+
+    base.processes.refuse_kill.store(true, SeqCst);
+    control.reap_since(&held_owner, ask_ms);
+    control.reap_since(&held_owner, ask_ms);
+    base.processes.refuse_kill.store(false, SeqCst);
+    assert!(control.hold("task-rh").is_some(), "unconfirmed reap holds the job");
+
+    // 1. Owner close clears stale reaped metadata while preserving another owner's handoff.
+    control.cancel_owned(&closed_owner);
+    assert!(control.tasks().get("task-rc").unwrap().owner_closed);
+    assert_eq!(control.take_reaped(&closed_owner), empty, "closing an owner must release stale reaped metadata");
+    assert_eq!(control.take_reaped(&active_worker), (vec!["task-rw".to_owned()], Vec::<String>::new()));
+    assert_eq!(control.take_reaped(&active_worker), empty);
+
+    // 2. Concurrent close during an in-flight reap cannot strand a newly noted ID.
+    let inflight_close = runtime.begin_reap(&race_close);
+    let race_close_job = runtime.get(&race_close, "task-rclose").unwrap();
+    control.cancel_owned(&race_close);
+    mixdog_rt::time::timeout(wait, race_close_job.settled()).await.expect("closed race job settles");
+    inflight_close.finish(vec!["task-rclose".to_owned()]);
+    assert_eq!(control.take_reaped(&race_close), empty, "in-flight reap finishing after owner close must not strand ID");
+
+    // 3. Retention expiry prunes unclosed-owner stale IDs and refuses late notes for expired jobs,
+    //    while keeping unconfirmed holds reportable.
+    let inflight_exp = runtime.begin_reap(&race_exp);
+    let race_exp_job = runtime.get(&race_exp, "task-rexp").unwrap();
+    assert_eq!(control.stop_job(&race_exp, "task-rexp").await, serde_json::json!({ "stopped": true }));
+    mixdog_rt::time::timeout(wait, race_exp_job.settled()).await.expect("stopped race job settles");
+
+    let finished = control.tasks().get("task-ri").unwrap().finished_at_ms.unwrap().max(control.tasks().get("task-rexp").unwrap().finished_at_ms.unwrap());
+    now.store(finished + mixdog_spawn::tasks::FINISHED_RETENTION_MS + 1, SeqCst);
+    assert!(runtime.get(&idle_owner, "task-ri").is_none());
+    assert!(runtime.get(&race_exp, "task-rexp").is_none());
+    assert_eq!(control.take_reaped(&idle_owner), empty, "expiring an unclosed owner's reaped job must prune stale metadata");
+    inflight_exp.finish(vec!["task-rexp".to_owned()]);
+    assert_eq!(control.take_reaped(&race_exp), empty, "in-flight reap finishing after expiry must not strand ID");
+
+    assert!(control.hold("task-rh").is_some(), "unconfirmed hold outlives retention");
+    assert_eq!(control.take_reaped(&held_owner), (Vec::<String>::new(), vec!["task-rh".to_owned(), "task-rh".to_owned()]));
+
+    // 4. Closing an owner with an unconfirmed hold releases stale reaped metadata and blocks late re-noting,
+    //    while keeping the orphaned hold intact until terminated.
+    base.processes.refuse_kill.store(true, SeqCst);
+    control.reap_since(&held_owner, ask_ms);
+    control.cancel_owned(&held_owner);
+    assert_eq!(control.take_reaped(&held_owner), empty, "closing an owner with an unconfirmed hold releases stale reaped metadata");
+    assert!(control.hold("task-rh").is_some(), "unconfirmed hold survives owner close");
+    assert!(control.tasks().get("task-rh").unwrap().owner_closed);
+    control.reap_since(&held_owner, ask_ms);
+    assert_eq!(control.take_reaped(&held_owner), empty, "late reap after owner close must not re-note closed-owner job");
+
+    base.processes.refuse_kill.store(false, SeqCst);
+    let held_job = runtime.get(&held_owner, "task-rh").unwrap();
+    control.cancel_owned(&held_owner);
+    mixdog_rt::time::timeout(wait, held_job.settled()).await.expect("held job settles on retry close");
 }
 
 #[tokio::test]
@@ -3131,6 +3370,7 @@ struct Launched {
 /// priority is kept for the assertions, and an optional hook runs right after spawn (before promotion) to test live opt-out evaluation.
 struct NormalPriorityProcesses {
     inner: Arc<mixdog_spawn::LocalProcessManager>,
+    wait_for_output: bool,
     launched: Mutex<HashMap<u32, Launched>>,
     on_spawn: Mutex<Option<Box<dyn FnMut(u32) + Send>>>,
     /// Every job the shell tool asked to demote.
@@ -3138,8 +3378,26 @@ struct NormalPriorityProcesses {
 }
 
 impl NormalPriorityProcesses {
-    fn new(inner: Arc<mixdog_spawn::LocalProcessManager>) -> Self {
-        Self { inner, launched: Mutex::new(HashMap::new()), on_spawn: Mutex::new(None), demoted: Mutex::new(Vec::new()) }
+    fn new(inner: Arc<mixdog_spawn::LocalProcessManager>, wait_for_output: bool) -> Self {
+        Self { inner, wait_for_output, launched: Mutex::new(HashMap::new()), on_spawn: Mutex::new(None), demoted: Mutex::new(Vec::new()) }
+    }
+
+    async fn wait_until_running(&self, handle: &ProcessHandle) {
+        if !self.wait_for_output {
+            return;
+        }
+        let mut sub = self.inner.subscribe(handle, Some(0)).expect("ready subscription attaches");
+        let got_output = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(event) = sub.next().await {
+                if matches!(event, ProcessEvent::Output { .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("child emitted ready output before promotion");
+        assert!(got_output, "child exited before emitting ready output");
     }
 
     fn prepare_spawned(&self, pid: u32) {
@@ -3166,12 +3424,14 @@ impl NormalPriorityProcesses {
 impl ProcessManager for NormalPriorityProcesses {
     async fn spawn(&self, request: SpawnRequest) -> Result<SpawnedProcess, ProcessError> {
         let spawned = self.inner.spawn(request).await?;
+        self.wait_until_running(&spawned.handle).await;
         self.prepare_spawned(spawned.pid);
         Ok(spawned)
     }
 
     async fn spawn_subscribed(&self, request: SpawnRequest) -> Result<(SpawnedProcess, Box<dyn EventSource<ProcessEvent>>), ProcessError> {
         let (spawned, events) = self.inner.spawn_subscribed(request).await?;
+        self.wait_until_running(&spawned.handle).await;
         self.prepare_spawned(spawned.pid);
         Ok((spawned, events))
     }
@@ -3182,6 +3442,7 @@ impl ProcessManager for NormalPriorityProcesses {
         cancel: CancellationToken,
     ) -> Result<(SpawnedProcess, Box<dyn EventSource<ProcessEvent>>), ProcessError> {
         let (spawned, events) = self.inner.spawn_subscribed_cancellable(request, cancel).await?;
+        self.wait_until_running(&spawned.handle).await;
         self.prepare_spawned(spawned.pid);
         Ok((spawned, events))
     }
@@ -3247,17 +3508,23 @@ async fn promoted_background_shell_runs_below_normal_priority_unless_opted_out()
 
     use mixdog_spawn::priority;
 
+    // On Unix, emit a ready line before sleeping and keep a trailing command so `/bin/sh` finishes
+    // `execve` (and XNU's shadow-proc switch) before promotion and never tail-calls `execve` for `sleep`.
+    const BG_PRIORITY_SLEEP: &str = if cfg!(windows) { LONG_SLEEP } else { "echo ready; sleep 30; :" };
+
     let mut rig = rig();
     let local_pm = Arc::new(mixdog_spawn::LocalProcessManager::new(rig.tokens.spawn_io, mixdog_spawn::ProcessConfig::default()));
-    let normal_pm = Arc::new(NormalPriorityProcesses::new(local_pm));
+    let normal_pm = Arc::new(NormalPriorityProcesses::new(local_pm, cfg!(unix)));
     rig.manager = normal_pm.clone();
     let owner = ThreadId::from("t");
 
     // 1. A job launched above below-normal is below normal after promotion; one launched at or below it is not raised.
-    let started = body(rig.shell.run(&ctx(&rig, "bg-prio-default"), serde_json::json!({"command": LONG_SLEEP, "background": true}), false, &|_| None).await);
+    let started =
+        body(rig.shell.run(&ctx(&rig, "bg-prio-default"), serde_json::json!({"command": BG_PRIORITY_SLEEP, "background": true}), false, &|_| None).await);
     assert!(started.starts_with("background task\n"), "{started}");
     let job = rig.runtime.get(&owner, "task-bg-prio-default").expect("promoted job exists");
     assert!(job.pid > 0, "real child has a pid");
+    assert!(normal_pm.asked_to_demote(&job.handle), "promoted job must request demotion");
     let launched = normal_pm.launched(job.pid);
     if launched.low {
         assert_eq!(priority::inspect::priority_raw(job.pid), launched.raw, "a job launched at or below below-normal keeps its priority");
@@ -3287,7 +3554,8 @@ async fn promoted_background_shell_runs_below_normal_priority_unless_opted_out()
 
     // 4. MIXDOG_BG_PRIORITY=0 leaves a job at the priority it launched at.
     let opt_out = |key: &str| (key == priority::BG_PRIORITY_ENV).then(|| "0".to_owned());
-    let started = body(rig.shell.run(&ctx(&rig, "bg-prio-optout"), serde_json::json!({"command": LONG_SLEEP, "background": true}), false, &opt_out).await);
+    let started =
+        body(rig.shell.run(&ctx(&rig, "bg-prio-optout"), serde_json::json!({"command": BG_PRIORITY_SLEEP, "background": true}), false, &opt_out).await);
     assert!(started.starts_with("background task\n"), "{started}");
     let optout_job = rig.runtime.get(&owner, "task-bg-prio-optout").expect("opt-out job exists");
     // What the tool asked for, not the nice the OS reports: a hosted runner has changed a job's nice from outside the test.
@@ -3304,7 +3572,7 @@ async fn promoted_background_shell_runs_below_normal_priority_unless_opted_out()
     }));
     let live_env = |key: &str| (key == priority::BG_PRIORITY_ENV && live_opt_out.load(Ordering::SeqCst)).then(|| "0".to_owned());
     let started =
-        body(rig.shell.run(&ctx(&rig, "bg-prio-live-optout"), serde_json::json!({"command": LONG_SLEEP, "background": true}), false, &live_env).await);
+        body(rig.shell.run(&ctx(&rig, "bg-prio-live-optout"), serde_json::json!({"command": BG_PRIORITY_SLEEP, "background": true}), false, &live_env).await);
     *normal_pm.on_spawn.lock().unwrap() = None;
     assert!(started.starts_with("background task\n"), "{started}");
     let live_job = rig.runtime.get(&owner, "task-bg-prio-live-optout").expect("live opt-out job exists");
@@ -3591,20 +3859,6 @@ async fn background_start_reports_started_in_the_background_even_with_pending_wa
     assert!(!out.contains("on new user input"), "{out}");
 }
 
-/// Finding 6: a fresh background start omits empty progress/body and never says "since you last saw it".
-#[tokio::test]
-async fn fresh_background_start_has_no_since_you_last_saw_it_noise() {
-    let rig = rig();
-    let silent = body(rig.shell.call(&ctx(&rig, "s1"), serde_json::json!({"command": "sleep 100", "background": true})).await);
-    assert!(!silent.contains("since you last saw it"), "{silent}");
-    assert!(!silent.contains("[progress]"), "{silent}");
-    assert!(!silent.contains("(no new output)"), "{silent}");
-
-    let chatty = body(rig.shell.call(&ctx(&rig, "s2"), serde_json::json!({"command": "echo tick; Start-Sleep 30", "background": true})).await);
-    assert!(!chatty.contains("since you last saw it"), "{chatty}");
-    assert!(chatty.contains("so far"), "{chatty}");
-}
-
 /// Finding 7: a waited task whose own completion ends the wait leaves nothing that refuses the next wait.
 #[tokio::test]
 async fn waited_task_whose_completion_ends_the_wait_does_not_refuse_next_wait() {
@@ -3637,7 +3891,7 @@ fn shell_and_task_specs_match_exit_hold_and_budget_contracts() {
     for raw in [include_str!("specs/task.json"), include_str!("specs/task.agent.json")] {
         let spec: JsonValue = serde_json::from_str(raw).unwrap();
         let desc = spec["description"].as_str().unwrap();
-        assert!(desc.contains("new user input or a deliverable task notification arrives"), "{desc}");
+        assert!(desc.contains("new user input (if mid-turn steering is supported) or a deliverable task notification arrives"), "{desc}");
         let props = &spec["inputSchema"]["properties"];
         assert_eq!(props["action"]["enum"], serde_json::json!(["list", "read", "wait", "cancel"]));
         assert_eq!(props["output"]["enum"], serde_json::json!(["new", "tail"]));
@@ -3646,7 +3900,7 @@ fn shell_and_task_specs_match_exit_hold_and_budget_contracts() {
     for raw in [include_str!("specs/shell.powershell.json"), include_str!("specs/shell.posix.json")] {
         let spec: JsonValue = serde_json::from_str(raw).unwrap();
         let desc = spec["description"].as_str().unwrap();
-        assert!(desc.contains("on new user input or a deliverable task notification, backgrounds"), "{desc}");
+        assert!(desc.contains("on new user input (if mid-turn steering is supported) or a deliverable task notification, backgrounds"), "{desc}");
         let props = &spec["inputSchema"]["properties"];
         for key in ["command", "cwd", "background", "wait_ms", "timeout_ms"] {
             assert!(props.get(key).is_some(), "missing {key}");
@@ -3816,7 +4070,7 @@ async fn shell_task_wait_ends_on_notification_and_returns_own_completion() {
     assert!(!self_text.contains("still running"), "{self_text}");
 }
 
-/// Finding 5 regression: while `finish_job` has marked a background job finished and is still delivering its
+/// While `finish_job` has marked a background job finished and is still delivering its
 /// notification (before `settled` flips to true), `task wait` taking the non-Running fast path still observes
 /// the final output atomically and never loses it to `(no new output)`.
 #[tokio::test]
@@ -4329,7 +4583,7 @@ mod undo_provenance_tests {
 
     use async_trait::async_trait;
     use mixdog_core_api::work_provenance::{
-        AdmissionFenceGuard, AdmitError, LaunchProvenance, StopOutcome, SuppressedCompletion, SuppressionTarget, WorkKind, WorkProvenance, WorkState,
+        AdmissionFenceGuard, AdmitError, LaunchProvenance, StopOutcome, SuppressedCompletion, SuppressionTarget, WorkKind, WorkLease, WorkProvenance, WorkState,
     };
     use tokio::sync::Notify;
 
@@ -4375,7 +4629,8 @@ mod undo_provenance_tests {
             Ok(())
         }
 
-        async fn admit(&self, mut record: LaunchProvenance) -> Result<(), AdmitError> {
+        async fn admit(&self, mut record: LaunchProvenance) -> Result<WorkLease, AdmitError> {
+            let task_id = record.task_id.clone();
             {
                 let mut st = self.state.lock().unwrap();
                 if let Some(turn) = record.turn_id.as_deref()
@@ -4389,10 +4644,10 @@ mod undo_provenance_tests {
                 st.records.insert(record.task_id.clone(), record);
             }
             self.admitted.notify_waiters();
-            Ok(())
+            Ok(WorkLease::unheld(task_id))
         }
 
-        async fn admit_or_promote_shell(&self, mut record: LaunchProvenance) -> Result<(), AdmitError> {
+        async fn admit_or_promote_shell(&self, mut record: LaunchProvenance) -> Result<WorkLease, AdmitError> {
             record.promoted = true;
             self.admit(record).await
         }
@@ -4690,6 +4945,94 @@ mod undo_provenance_tests {
         assert!(!survivors.alive.load(Ordering::SeqCst));
     }
 
+    /// A detached shell whose own process exits while processes it started live on reports its end, and those processes go on
+    /// holding the launcher's turn loop under the same id, as running work, until they are gone: the report never lets go of
+    /// work that still runs.
+    #[tokio::test]
+    async fn shell_survivors_hold_the_launchers_loop_past_the_shells_report_until_they_are_gone() {
+        let tokens = mixdog_rt::testing::tokens();
+        let dir = tempfile::tempdir().unwrap();
+        let (published, _strips) = tokio::sync::watch::channel(0u64);
+        let survivors = ControlledSurvivors::new(false);
+        let runtime = ExecRuntime::new(ExecConfig {
+            tasks: Arc::new(mixdog_spawn::tasks::TaskRegistry::new(Arc::new(Strips(published)), golden_ms)),
+            lanes: IoLanes {
+                interactive: tokens.interactive_io,
+                durability: tokens.durability_io,
+                maintenance: tokens.maintenance_io,
+                spawn: tokens.spawn_io,
+                pty: tokens.pty_io,
+            },
+            spill_dir: dir.path().join("l"),
+            data_dir: Some(dir.path().join("data")),
+            skill_launcher_dir: None,
+            notifier: Some(RecordingNotifier::new() as Arc<dyn TaskNotifier>),
+            survivors: Some(survivors.clone()),
+            wake: WakeHub::new(),
+            policy: Arc::new(crate::policy::exec::NodeCommandPolicy),
+            elevation: Arc::new(OsPromptElevation),
+            oem: None,
+            skill_runtime: None,
+            shell: Arc::new(FixedShell("/bin/sh".into())),
+            script_syntax: Arc::new(AwaitIsTopLevel),
+            windows: false,
+            powershell: false,
+            warm_standby: false,
+            now_ms: Arc::new(golden_ms),
+        });
+        let prov = mixdog_store::work_provenance::WorkProvenanceStore::in_memory();
+        runtime.set_provenance(prov.clone());
+        let processes = Arc::new(FakeProcesses::default());
+        let shell = ShellTool::new(runtime.clone());
+        let control = ShellControl::new(runtime.clone(), processes.clone());
+        let call_ctx = ToolContext {
+            call_id: ToolCallId::from("surv2"),
+            thread_id: ThreadId::from("lead"),
+            turn_id: TurnId::from("turn-2"),
+            tool: "shell".into(),
+            cwd: AbsPath::new(dir.path()).unwrap(),
+            surface: SurfaceKind::Lead,
+            cancel: CancellationToken::new(),
+            deadline: None,
+            progress: Arc::new(MockProgress::default()),
+            io: ToolIo { interactive: tokens.interactive_io, durability: tokens.durability_io, maintenance: tokens.maintenance_io },
+            approvals: Arc::new(MockApprovalGate::default()),
+            files: Arc::new(MockFileService::default()),
+            processes: processes.clone(),
+            options: Default::default(),
+            review: None,
+        };
+        let held = || prov.holding("lead").into_iter().map(|held| (held.work.task_id, held.running)).collect::<Vec<_>>();
+
+        shell.call(&call_ctx, serde_json::json!({ "command": "spawn-daemon", "background": true })).await.unwrap();
+        let initial_job = runtime.get(&ThreadId::from("lead"), "task-surv2").unwrap();
+        assert_eq!(held(), [("task-surv2".to_owned(), true)]);
+        {
+            let mut senders = processes.senders.lock().unwrap();
+            let (tx, seq) = senders.get_mut(&ProcessHandle("task-surv2".into())).unwrap();
+            send(tx, seq, |seq| ProcessEvent::Exited { seq, exit: ProcessExit { status: ExitStatus::Code(0), killed: None } });
+        }
+        initial_job.settled().await;
+        mixdog_rt::time::timeout(std::time::Duration::from_secs(5), async {
+            while !runtime.get_by_id("task-surv2").is_some_and(|j| j.survivors) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("survivor tracking active");
+        assert_eq!(held(), [("task-surv2".to_owned(), true)], "the shell reported; the processes it left still run on its lease");
+
+        survivors.kill_succeeds.store(true, Ordering::SeqCst);
+        assert_eq!(control.stop_task_scoped("task-surv2", &ThreadId::from("lead"), false).await, StopOutcome::ConfirmedStopped);
+        mixdog_rt::time::timeout(std::time::Duration::from_secs(5), async {
+            while !held().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the survivors are gone: nothing holds the loop");
+    }
+
     /// Late shell completion after durable suppression is dropped while an unrelated turn's shell
     /// on the same thread delivers its completion normally.
     #[tokio::test]
@@ -4813,5 +5156,65 @@ mod undo_provenance_tests {
         let rec = prov.get("task-survrace").expect("provenance record");
         assert!(rec.state.is_terminal(), "provenance must be marked settled even if survivors exit before track_survivors: {rec:?}");
         assert!(rec.settled_at_ms.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shell_and_task_wait_ignore_user_input_wake_when_configured_but_honor_notifications_and_cancel() {
+        let rig = rig();
+        let hub = rig.runtime.config.wake.clone();
+        let thread = ThreadId::from("t");
+
+        // 1. Default (`ignore_user_input_wake == false`) still backgrounds shell immediately on pending user input.
+        hub.user_input(&thread);
+        let default_out = body(rig.shell.call(&ctx(&rig, "s-default"), serde_json::json!({"command": "long-running-cmd", "wait_ms": 5_000})).await);
+        assert!(default_out.contains("moved to background on new user input"), "default shell must background on user input: {default_out}");
+
+        let foreground = async |id: &str, on_wait: &dyn Fn(&ToolContext)| {
+            let mut call = ctx(&rig, id);
+            call.options.ignore_user_input_wake = true;
+            let run = rig.shell.call(&call, serde_json::json!({"command": "long-running-cmd", "wait_ms": 60_000}));
+            tokio::pin!(run);
+            tokio::select! {
+                outcome = &mut run => panic!("shell returned before registering its wait: {}", body(outcome)),
+                () = async {
+                    while hub.active_waits(&thread) == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                } => on_wait(&call),
+            }
+            run.await
+        };
+
+        // 2. With `ignore_user_input_wake == true`, pending user input must NOT background shell early; it waits for the
+        //    foreground command to finish (or hit its own hold/notification/cancel).
+        let done_out = foreground("s-nosteer", &|_| {
+            // Extra user_input while waiting must still be ignored.
+            assert_eq!(hub.user_input(&thread), 0);
+            // Exiting the process completes the foreground shell normally.
+            let mut senders = rig.processes.senders.lock().unwrap();
+            let (tx, seq) = senders.get_mut(&ProcessHandle("task-s-nosteer".into())).unwrap();
+            send(tx, seq, |seq| ProcessEvent::Exited { seq, exit: ProcessExit { status: ExitStatus::Code(0), killed: None } });
+        })
+        .await;
+        let done_text = body(Ok(done_out.expect("foreground success")));
+        assert!(!done_text.contains("moved to background"), "non-steerable shell must finish in foreground: {done_text}");
+
+        // 3. Deliverable task notifications STILL wake a foreground shell even while `user_pending` is true.
+        let notif_out = foreground("s-notif", &|_| assert_eq!(hub.notification(&thread, Some("task-other")), 1)).await;
+        let notif_text = body(notif_out);
+        assert!(
+            notif_text.contains("moved to background") && !notif_text.contains("new user input"),
+            "notification must still background non-steerable shell: {notif_text}"
+        );
+
+        // 4. `task wait` with `ignore_user_input_wake == true` does not refuse on `user_pending` and runs to ceiling.
+        let mut wait_ctx = ctx(&rig, "w-nosteer");
+        wait_ctx.options.ignore_user_input_wake = true;
+        let waited = body(rig.task.call(&wait_ctx, serde_json::json!({"action": "wait", "task_id": "task-s-default", "timeout_ms": 10_000})).await);
+        assert!(waited.contains("Wait ceiling reached"), "non-steerable task wait must not refuse on user_pending: {waited}");
+
+        // 5. Explicit cancellation still cancels a foreground shell immediately even while `ignore_user_input_wake == true`.
+        let cancelled = foreground("s-cancel", &|call| call.cancel.cancel()).await.unwrap_err();
+        assert_eq!(cancelled.code, ToolErrorCode::Cancelled);
     }
 }

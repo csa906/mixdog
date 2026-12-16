@@ -1,4 +1,3 @@
-import { backgroundTaskFailureStatusParts } from '../err-text.mjs';
 import { agentTerminalDetail, agentTerminalFailureInfo, isAgentTool } from './agent-surface.mjs';
 import { backgroundTaskElapsed, backgroundTaskFailureInfo, isBackgroundTaskTool } from './background-task.mjs';
 import { shellDisplayStatus } from './shell-surface.mjs';
@@ -9,7 +8,7 @@ import {
   shellResultElapsed,
 } from './terminal-status.mjs';
 import { mediaTerminalStatus } from './media-result.mjs';
-import { gitTerminalStatus } from './git-result.mjs';
+import { gitResultTerminalStatus } from './git-result.mjs';
 import { isUserControlCancellation } from '../tool-status.mjs';
 
 // Tools whose result opens with a task/bridge envelope that reports the call's status.
@@ -34,13 +33,13 @@ function shellFragments(base, display, isShellSurface) {
       isError,
       result: display.displayedResultText,
     }),
-    shellElapsed: shellResultElapsed(display.displayedResultText) || elapsed,
+    shellElapsed: shellResultElapsed(display.displayedResultText, base.formatElapsed) || elapsed,
   };
 }
 
 function backgroundElapsedFor(base, display, normalizedName, parsedArgs) {
-  if (display.backgroundMeta) return backgroundTaskElapsed(display.backgroundMeta, base.elapsed);
-  if (isBackgroundTaskTool(normalizedName)) return backgroundTaskElapsed(parsedArgs, base.elapsed);
+  if (display.backgroundMeta) return backgroundTaskElapsed(display.backgroundMeta, base.elapsed, base.formatElapsed);
+  if (isBackgroundTaskTool(normalizedName)) return backgroundTaskElapsed(parsedArgs, base.elapsed, base.formatElapsed);
   return '';
 }
 
@@ -53,13 +52,8 @@ function headerFailures(base, display, normalizedName, parsedArgs, isOutcomeUnkn
   const backgroundMetadataHeaderFailureInfo =
     backgroundMetadataFailureInfo && !display.hasDisplayResult ? backgroundMetadataFailureInfo : null;
   const agentHeaderFailureInfo =
-    !pending &&
-    !isOutcomeUnknown &&
-    isAgentTool(normalizedName) &&
-    isError &&
-    parsedArgs?.error &&
-    !display.hasDisplayResult
-      ? backgroundTaskFailureStatusParts(parsedArgs?.status, parsedArgs?.error, { surface: 'agent' })
+    !pending && !isOutcomeUnknown && isAgentTool(normalizedName) && !display.hasDisplayResult
+      ? agentTerminalFailureInfo(parsedArgs?.status, isError, parsedArgs?.error)
       : null;
   return {
     backgroundMetadataHeaderFailure: backgroundMetadataHeaderFailureInfo?.label ?? '',
@@ -80,15 +74,14 @@ export function deriveCardStatus(base, { normalizedName, parsedArgs, isShellSurf
     parsedArgs,
     isOutcomeUnknown
   );
-  const agentCompletionFailureInfo =
-    !pending && !isOutcomeUnknown && isAgentTool(normalizedName) && !agentHeaderFailure
-      ? agentTerminalFailureInfo(parsedArgs?.status, isError, parsedArgs?.error)
-      : null;
-  const agentCompletionDetail =
-    !pending && !isOutcomeUnknown && isAgentTool(normalizedName) && !agentHeaderFailure
-      ? agentTerminalDetail(parsedArgs?.status, isError, elapsed, parsedArgs?.error)
-      : '';
-  const gitStatus = normalizedName === 'git' ? gitTerminalStatus(display.displayedResultText) : '';
+  const agentCompletion = !pending && !isOutcomeUnknown && isAgentTool(normalizedName) && !agentHeaderFailure;
+  const agentCompletionFailureInfo = agentCompletion
+    ? agentTerminalFailureInfo(parsedArgs?.status, isError, parsedArgs?.error)
+    : null;
+  const agentCompletionDetail = agentCompletion
+    ? agentTerminalDetail(parsedArgs?.status, isError, elapsed, parsedArgs?.error)
+    : '';
+  const gitStatus = gitResultTerminalStatus(normalizedName, display.displayedResultText);
   const callFailed = !pending && !isOutcomeUnknown && (isError || failedCount > 0);
   // A reported "completed" never outranks a failed call; every other
   // reported outcome (cancelled, denied, failed) still describes the call.

@@ -98,6 +98,46 @@ test('"Open in tab" moves the panel session to a tab', async (t) => {
   assert.equal(shell.surfaces.agentSessionPanels.has('lead'), false);
 });
 
+test('the agent session header is one row: its chip, then ⋯ holding Open in tab, and close; no external open', async (t) => {
+  const { dom } = installTestDom(null, {
+    jsdom: { url: 'https://mixdog.test/' },
+    expose: ['navigator', 'HTMLElement', 'Node', 'Event', 'MutationObserver'],
+  });
+  window.mixdogDesktop = {};
+  const { AgentSessionPanel } = await import('../AgentSessionPanel.tsx');
+  const opened = [];
+  const root = createRoot(dom.window.document.getElementById('root'));
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+  await act(async () =>
+    root.render(
+      React.createElement(AgentSessionPanel, {
+        target: { sessionId: 'sub-row', title: 'Worker' },
+        active: true,
+        renderConversation: () => null,
+        onOpenAsTab: () => opened.push('tab'),
+        onClose() {},
+      })
+    )
+  );
+  const doc = dom.window.document;
+  assert.equal(doc.querySelectorAll('.dock-header-row').length, 1);
+  assert.equal(doc.querySelector('.dock-header-chip').textContent, 'Worker');
+  assert.deepEqual(
+    [...doc.querySelectorAll('.dock-header-controls > button, .dock-header-menu-host > button')].map((button) =>
+      button.getAttribute('aria-label')
+    ),
+    ['More actions', 'Close panel']
+  );
+  await act(async () => doc.querySelector('.dock-header-more').click());
+  const item = [...doc.querySelectorAll('.dock-header-menu button')].find(
+    (entry) => entry.textContent === 'Open in tab'
+  );
+  await act(async () => item.click());
+  assert.deepEqual(opened, ['tab']);
+});
+
 test('a session already open in a pane is revealed there, never mounted in the panel', async (t) => {
   const { shell } = await mountShell(t, [
     { id: 'leaf-1', tabs: ['lead'], active: 'lead' },
@@ -229,7 +269,7 @@ test('an ended sub-agent keeps its final transcript across a host chat switch, u
   assert.equal(shell.surfaces.heldAgentLanes.has('sub-a'), false, 'released with its panel target');
 });
 
-test('a sub-agent the dock covers and shows again is presented anew: its transcript is not painted until its rows hold their boxes', async (t) => {
+test('a sub-agent the dock covers and shows again is drawn at once from the rows it holds: no commit of its return hides them', async (t) => {
   const frames = new Map();
   let frameId = 0;
   const { dom, restore } = installTestDom(null, {
@@ -246,7 +286,6 @@ test('a sub-agent the dock covers and shows again is presented anew: its transcr
   });
   const { document } = dom.window;
   const { AgentSessionPanel } = await import('../AgentSessionPanel.tsx');
-  const { usePanePresentation } = await import('../pane-presentation.ts');
   const { useTranscriptReveal } = await import('../use-transcript-reveal.ts');
   // The sub-agent's viewport at its end, its one row in view as layout reads it back.
   const viewport = { current: document.getElementById('viewport') };
@@ -259,11 +298,10 @@ test('a sub-agent the dock covers and shows again is presented anew: its transcr
     width: 600,
   });
   const painted = [];
-  // The conversation's timeline (use-conversation-timeline.ts): revealed per visit of its pane presentation.
+  // The conversation's timeline (use-conversation-timeline.ts): revealed once for its list.
   function Transcript() {
     const revealed = useTranscriptReveal({
       identity: 'sub',
-      visit: usePanePresentation().visit,
       enabled: true,
       draft: false,
       viewport,
@@ -302,14 +340,16 @@ test('a sub-agent the dock covers and shows again is presented anew: its transcr
   frame();
   frame();
   assert.equal(painted.at(-1), true, 'entered: its rows are shown');
-  // A browser or terminal in front of it, or the dock folded: the conversation stays mounted, its rows let go.
+  // A browser or terminal in front of it, or the dock folded: the conversation stays mounted, its rows kept.
   render(false);
   painted.length = 0;
   render(true);
-  assert.equal(painted[0], false, 'the commit that shows it again paints no rows still taking their boxes');
   frame();
   frame();
-  assert.equal(painted.at(-1), true, 'shown once they hold them');
+  assert.ok(
+    painted.length > 0 && painted.every(Boolean),
+    `its rows are shown in every commit of the return (${painted})`
+  );
 });
 
 /** The real PaneConversation of sub-agent `sub` in the side panel, over the real lane store; frames, lane delivery and

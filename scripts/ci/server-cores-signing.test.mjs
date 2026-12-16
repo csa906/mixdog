@@ -72,14 +72,21 @@ test('a release packages the macOS server bundles only as signed by the Develope
   const signerUploads = signer.steps.findIndex((step) => nameOf(step.with?.name, inputs) === darwinSignedArtifact);
   assert.ok(signs >= 0 && signs < signerUploads, 'the uploaded darwin bundles are the signed ones');
   const takes = signer.steps.find((step) => step.uses?.startsWith('actions/download-artifact@'));
-  assert.deepEqual(producersOf(takes.with.name, inputs), ['server-cores']);
+  assert.equal(takes.with.pattern, 'server-cores-darwin-unsigned-{arm64,x64}');
+  assert.equal(takes.with['merge-multiple'], true);
+  assert.equal(takes.with['digest-mismatch'], 'error');
   assert.ok([signer.needs].flat().includes('server-cores'));
-  const darwinUpload = build.jobs['server-cores'].steps.find(
-    (step) => step.uses?.startsWith('actions/upload-artifact@') && nameOf(step.with?.name, inputs) === takes.with.name
+  const darwinUploads = ['arm64', 'x64'].map((arch) => {
+    const name = `server-cores-darwin-unsigned-${arch}`;
+    assert.deepEqual(producersOf(name, inputs), ['server-cores']);
+    return build.jobs['server-cores'].steps.find((step) => step.with?.name === name);
+  });
+  assert.deepEqual(
+    darwinUploads.flatMap((step) => step.with.path.trim().split(/\r?\n/)).sort(),
+    ['mixdog-server-darwin-arm64.tgz', 'mixdog-server-darwin-x64.tgz', 'servers.json'].map(
+      (file) => `apps/desktop/.runtime/server-cores/${file}`
+    )
   );
-  assert.match(darwinUpload.with.path, /servers\.json/);
-  assert.match(darwinUpload.with.path, /mixdog-server-darwin-\*\.tgz/);
-  assert.doesNotMatch(darwinUpload.with.path, /linux/, 'Linux bundles must not go through sign-darwin');
   const linuxUpload = build.jobs['server-cores'].steps.find(
     (step) => step.uses?.startsWith('actions/upload-artifact@') && nameOf(step.with?.name, inputs) === linuxArtifact
   );
@@ -88,7 +95,7 @@ test('a release packages the macOS server bundles only as signed by the Develope
   const finalUpload = assemble.steps[assembleUploads];
   for (const [label, step] of [
     ['server-cores-linux', linuxUpload],
-    ['server-cores-darwin-unsigned', darwinUpload],
+    ...darwinUploads.map((step) => [step.with.name, step]),
     ['server-cores-darwin-signed', darwinSignedUpload],
   ]) {
     assert.equal(
@@ -156,10 +163,13 @@ test('a release uploads the signed set’s bundles to its draft after checking t
   for (const name of ['desktop-windows', 'desktop-darwin-arm64', 'desktop-darwin-x64', 'desktop-linux-x64', 'desktop-linux-arm64'])
     assert.ok([release.jobs[name].needs].flat().includes('server-cores'), name);
 
-  const publish = release.jobs.publish;
-  assert.ok([publish.needs].flat().includes('server-bundle-assets'));
-  for (const command of ['verify-desktop', 'publish-desktop']) {
-    const step = publish.steps.find((candidate) => (candidate.run ?? '').includes(`release-assets.mjs ${command}`));
+  // seal-release verifies the draft before the refs move, publish verifies it again as it makes it public
+  for (const [job, command] of [
+    ['seal-release', 'verify-desktop'],
+    ['publish', 'publish-desktop'],
+  ]) {
+    assert.ok([release.jobs[job].needs].flat().includes('server-bundle-assets'), job);
+    const step = release.jobs[job].steps.find((candidate) => (candidate.run ?? '').includes(`release-assets.mjs ${command}`));
     assert.equal(step.env.SERVER_BUNDLES_MANIFEST, '${{ needs.server-bundle-assets.outputs.manifest }}', command);
   }
 });

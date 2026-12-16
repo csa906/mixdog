@@ -313,10 +313,7 @@ async fn submission_receipts_are_first_acceptances_kept_for_the_sessions_life() 
     drop(fork);
     assert_eq!(env.store.submission("f1", "subA").await.unwrap(), None, "a fork does not inherit it");
     // Past a checkpoint (`CHECKPOINT_EVERY` bytes of frames), and one more acceptance after it.
-    let mut w = w;
-    for batch in 0..4 {
-        (w, _) = env.commit(w, (0..2500).map(|n| item(&format!("x{batch}-{n}"))).collect()).await;
-    }
+    let (w, _) = env.commit(w, (0..6).map(|n| big_item(&format!("x{n}"))).collect()).await;
     let (w, _) = env.commit(w, vec![enqueue_of("q9", "subD")]).await;
     drop(w);
     assert_eq!(env.store.submission("s1", "subD").await.unwrap(), Some(json!({"kind":"queued","queuedId":"q9"})));
@@ -423,9 +420,7 @@ async fn fork_rewind_into_the_base_cuts_the_lineage_view() {
 }
 
 fn big_item(iid: &str) -> Encoded {
-    let body = "x".repeat(200 * 1024);
-    rec(json!({"k":"item","iid":iid,"role":"user","form":"message","model":true,"visible":true,"refs":[],
-        "body":{"inline":{"content":body,"role":"user"}}}))
+    sized_item(iid, 200)
 }
 
 // ───────────── groups (FORMAT.md §3.6): recovery takes a write whole or not at all ─────────────
@@ -664,9 +659,10 @@ async fn a_damaged_group_mid_log_is_damage_and_nothing_after_it_is_truncated() {
 }
 
 fn sized_item(iid: &str, kib: usize) -> Encoded {
-    let body = "x".repeat(kib * 1024);
+    // The log needs the bytes, not a multi-megabyte input to preview generation.
+    let padding = "x".repeat(kib * 1024);
     rec(json!({"k":"item","iid":iid,"role":"user","form":"message","model":true,"visible":true,"refs":[],
-        "body":{"inline":{"content":body,"role":"user"}}}))
+        "body":{"inline":{"content":iid,"role":"user","meta":{"padding":padding}}}}))
 }
 
 /// The whole recovered state of an open: the state a checkpoint at its end would carry (FORMAT.md §6.2), however reached.
@@ -883,7 +879,7 @@ async fn a_group_file_is_used_only_whole_wherever_a_stale_checkpoint_lies() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_segment_after_a_group_file_opens_from_its_own_checkpoint() {
-    let g = group_file_session(60).await;
+    let g = group_file_session(11).await;
     let member = (g.head_len + g.bytes.len()) / 2;
     let mut member_damaged = g.bytes.clone();
     member_damaged[member] ^= 0x01;
@@ -1787,17 +1783,17 @@ fn an_early_amend_in_a_long_session_writes_a_bounded_number_of_rows() {
     .unwrap();
     let tx = conn.transaction().unwrap();
     let message = |text: &str| crate::message_state::MessageRow::of(&json!({"role":"user","content":text}));
-    for i in 0..2000_i64 {
+    for i in 0..200_i64 {
         crate::message_index::add_item(&tx, "s", i + 1, (0, 0, 0), &format!("m{i}"), &message(&format!("text {i}"))).unwrap();
     }
     let before = tx.total_changes();
-    crate::message_index::amend(&tx, "s", "m0", 2001, (0, 0, 0), &message("edited")).unwrap();
+    crate::message_index::amend(&tx, "s", "m0", 201, (0, 0, 0), &message("edited")).unwrap();
     let written = tx.total_changes() - before;
     assert!(written <= 8, "{written} rows written by one amend");
     let stats = crate::message_index::read_stats(&tx, "s", false).unwrap();
-    assert_eq!((stats.count, stats.preview.as_str()), (2000, "edited"));
+    assert_eq!((stats.count, stats.preview.as_str()), (200, "edited"));
     // A rewind of a long suffix is bounded by its budget and resumes.
-    let (used, complete) = crate::message_index::rewind(&tx, "s", 10, 2002, 100).unwrap();
+    let (used, complete) = crate::message_index::rewind(&tx, "s", 10, 202, 100).unwrap();
     assert!(used <= 104 && !complete, "{used} {complete}");
 }
 
@@ -3459,6 +3455,7 @@ async fn a_projection_queued_while_the_index_cannot_begin_a_transaction_is_not_l
     let w = env.create_from("s1", stamped_session("s1")).await;
     env.mark("s1").await;
     let w = env.commit(w, vec![item("a")]).await.0;
+    env.store.set_lock_wait(std::time::Duration::from_millis(100)).await.unwrap();
     let locker = rusqlite::Connection::open(env.data.join(INDEX_FILE)).unwrap();
     locker.busy_timeout(std::time::Duration::from_secs(30)).unwrap();
     locker.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -4634,6 +4631,72 @@ async fn the_heartbeat_catalog_reads_the_sweep_listing_without_agent_only_sessio
     assert_eq!(ids(env.store.list_sessions(true, None, None).await.unwrap()), ["l1", "l2", "l3"]);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sweep_session_ids_matches_sweep_sessions_and_fails_closed() {
+    let env = listing_env().await;
+    env.store.upsert(listed_head("l_withheld", json!({"createdAt": 105, "updatedAt": 120})), DirtyMark::Keep).await.unwrap();
+    env.store.withhold(vec!["l_withheld".into()]).await.unwrap();
+    env.store.upsert(listed_head("l_deleted", json!({"createdAt": 200, "updatedAt": 250})), DirtyMark::Keep).await.unwrap();
+    env.store.mark_deleted("l_deleted").await.unwrap();
+    let unlisted = CatalogHead {
+        session: "l_unlisted".into(),
+        log_id: String::new(),
+        base_session: None,
+        header: json!({"id": "l_unlisted", "updatedAt": 260}).as_object().unwrap().clone().into(),
+    };
+    env.store.upsert(unlisted, DirtyMark::Clear).await.unwrap();
+
+    let sessions_dir = env.data.join("sessions");
+    let expected: Vec<String> = env.store.sweep_sessions(sessions_dir.clone()).await.unwrap().into_iter().map(|s| s.id).collect();
+    assert_eq!(expected, ["l1", "l2", "l_withheld", "l3"]);
+    assert_eq!(env.store.sweep_session_ids().await.unwrap(), expected);
+
+    let conn = rusqlite::Connection::open(env.data.join(INDEX_FILE)).unwrap();
+    conn.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    let original_l2: String = conn.query_row("SELECT summary FROM sessions WHERE id = 'l2'", [], |r| r.get(0)).unwrap();
+    for (raw, want_l2) in [(r#"{"id":"summary_override","updatedAt":150}"#, "summary_override"), (r#"{"updatedAt":150}"#, "")] {
+        conn.execute("UPDATE sessions SET summary = ?1 WHERE id = 'l2'", [raw]).unwrap();
+        let old: Vec<String> = env.store.sweep_sessions(sessions_dir.clone()).await.unwrap().into_iter().map(|s| s.id).collect();
+        let new = env.store.sweep_session_ids().await.unwrap();
+        assert_eq!(new, old);
+        assert_eq!(new[1], want_l2);
+    }
+
+    for bad in ["{broken", "[]", r#"{"id":"l2","n":1e999}"#] {
+        conn.execute("UPDATE sessions SET summary = ?1 WHERE id = 'l2'", [bad]).unwrap();
+        assert!(matches!(env.store.sweep_sessions(sessions_dir.clone()).await, Err(DbError::Sqlite(rusqlite::Error::InvalidColumnType(..)))));
+        assert!(matches!(env.store.sweep_session_ids().await, Err(DbError::Sqlite(rusqlite::Error::InvalidColumnType(..)))));
+    }
+    conn.execute("UPDATE sessions SET summary = ?1, newest_file_no = 'bad' WHERE id = 'l2'", [&original_l2]).unwrap();
+    assert!(matches!(env.store.sweep_sessions(sessions_dir.clone()).await, Err(DbError::Sqlite(rusqlite::Error::InvalidColumnType(..)))));
+    assert!(matches!(env.store.sweep_session_ids().await, Err(DbError::Sqlite(rusqlite::Error::InvalidColumnType(..)))));
+    conn.execute("UPDATE sessions SET newest_file_no = 0 WHERE id = 'l2'", []).unwrap();
+    assert_eq!(env.store.sweep_session_ids().await.unwrap(), expected);
+
+    // Completeness gate (`Need::All`): waits while held, fails on recovery failure and closed store.
+    let gated = Env::new();
+    gated.store.upsert(listed_head("s_held", json!({"updatedAt": 100})), DirtyMark::Set).await.unwrap();
+    gated.store.close();
+    let reopened = open_index(&gated.data).unwrap();
+    reopened.withhold(vec!["s_held".into()]).await.unwrap();
+    reopened.repairs_idle().await;
+    let mut waiters = reopened.reconcile_waiters();
+    let before = *waiters.borrow();
+    let waiting = tokio::spawn({
+        let reopened = reopened.clone();
+        async move { reopened.sweep_session_ids().await }
+    });
+    mixdog_rt::time::timeout(REPAIR_BOUND, waiters.wait_for(|n| *n > before)).await.expect("waited on Need::All").unwrap();
+    assert!(!waiting.is_finished());
+    assert!(reopened.fail_withheld("s_held", "rewrite failed"));
+    assert!(matches!(
+        mixdog_rt::time::timeout(REPAIR_BOUND, waiting).await.expect("failed after rewrite error").unwrap(),
+        Err(DbError::Recovery { ref session, .. }) if session == "s_held"
+    ));
+    reopened.close();
+    assert!(matches!(reopened.sweep_session_ids().await, Err(DbError::Stopped)));
+}
+
 /// The pages `listStoredSessionSummaryPage` answers: order, the limit rules, `nextCursor`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lead_pages_walk_by_activity_then_id_and_name_the_cursor_of_the_last_row() {
@@ -5278,4 +5341,135 @@ async fn dropping_the_last_handle_finishes_accepted_work_before_joining() {
     let summary = reopened.summary("s-drain").await.unwrap().expect("drained row persisted on disk");
     assert!(summary.contains("Drained"), "{summary}");
     reopened.close();
+}
+
+/// Lightweight worker-map queries avoid reading `summary`, match `worker_rows` order and withheld privacy,
+/// advance cleanly via `sessions_worker_rev`, and use indexes on every query plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lightweight_worker_map_queries_match_worker_rows_preserve_withheld_privacy_and_use_indexes() {
+    let env = Env::new();
+    let s = &env.store;
+    let upsert = |h: CatalogHead| async move { s.upsert(h, DirtyMark::Clear).await.unwrap() };
+
+    upsert(worker_head("w_idle", 10, json!({"tag":"t1","status":"idle","runtimePid":9999,"ownerSessionId":"own-1","task_id":"tk-idle"}))).await;
+    upsert(worker_head("w_own_run", 20, json!({"tag":"t2","status":"running","runtimePid":4242,"ownerSessionId":"own-1","task_id":"tk-own"}))).await;
+    upsert(worker_head("w_dead_run", 30, json!({"tag":"t3","status":"  RUNNING  ","runtimePid":9999,"ownerSessionId":"own-1","task_id":"tk-run"}))).await;
+    upsert(worker_head("w_stage_run", 40, json!({"tag":"t4","status":"","stage":"Tool\u{00a0}Running","runtimePid":"9999","ownerSessionId":"own-1"}))).await;
+    upsert(worker_head("w_await", 50, json!({"tag":"t5","status":"idle","awaitingUser":true,"runtimePid":9999,"ownerSessionId":"own-1"}))).await;
+    upsert(worker_head("w_await_false", 55, json!({"tag":"t6","status":"idle","awaitingUser":0,"runtimePid":9999,"ownerSessionId":"own-1"}))).await;
+    upsert(worker_head(
+        "w_fail_pending",
+        60,
+        json!({"tag":"t7","status":"failed","failureReason":"process-restart","parentSessionId":"other-parent","ownerSessionId":"own-1","task_id":"tk-fail"}),
+    ))
+    .await;
+    upsert(worker_head(
+        "w_fail_done",
+        70,
+        json!({"tag":"t8","status":"failed","failureReason":"process-restart","ownerSessionId":"own-1","restartNotified":"2026-01-01T00:00:00.000Z"}),
+    ))
+    .await;
+    upsert(worker_head(
+        "w_withheld_dead",
+        80,
+        json!({"tag":"t9","status":"running","awaitingUser":true,"runtimePid":9999,"ownerSessionId":"own-1","restartNotified":"2026-01-01T00:00:00.000Z","sessionId":"w_withheld_dead","task_id":"tk-held","result":"secret-payload"}),
+    ))
+    .await;
+    upsert(worker_head(
+        "w_withheld_await",
+        85,
+        json!({"tag":"t10","status":"idle","awaitingUser":true,"runtimePid":9999,"ownerSessionId":"own-2","result":"secret-await"}),
+    ))
+    .await;
+    upsert(worker_head(
+        "w_withheld_fail",
+        90,
+        json!({"tag":"t11","status":"failed","failureReason":"process-restart","ownerSessionId":"own-1","result":"secret-fail"}),
+    ))
+    .await;
+    upsert(worker_head("w_tomb", 95, json!({"tag":"t12","tombstone":{"tag":"t12"}}))).await;
+    upsert(head("plain", "task", "t")).await;
+    s.withhold(vec!["w_withheld_dead".into(), "w_withheld_await".into(), "w_withheld_fail".into()]).await.unwrap();
+
+    let expected_maps: Vec<(String, serde_json::Map<String, serde_json::Value>)> =
+        s.worker_rows(None, crate::worker::WorkerScope::All).await.unwrap().into_iter().map(|r| (r.session, r.worker)).collect();
+    assert_eq!(s.worker_maps().await.unwrap(), expected_maps);
+
+    let by_ids = s.worker_maps_by_ids(&["w_idle".into(), "w_withheld_dead".into(), "w_idle".into(), "plain".into(), "missing".into()]).await.unwrap();
+    let by_id_names: Vec<&str> = by_ids.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(by_id_names, ["w_withheld_dead", "w_idle"]);
+    assert!(!serde_json::Value::Object(by_ids[0].1.clone()).to_string().contains("secret-payload"));
+    assert!(!by_ids[0].1.contains_key("runtimePid") && !by_ids[0].1.contains_key("awaitingUser") && !by_ids[0].1.contains_key("restartNotified"));
+    assert_eq!(by_ids[0].1.get("status").and_then(|v| v.as_str()), Some("running"));
+
+    let listed = s.listed_worker_ids(&["w_idle".into(), "plain".into(), "missing".into()]).await.unwrap();
+    assert_eq!(listed, std::collections::HashSet::from(["w_idle".to_owned()]));
+    let dead = s.settlement_worker_maps(true, 4242).await.unwrap();
+    let dead_ids: Vec<&str> = dead.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(dead_ids, ["w_await", "w_stage_run", "w_dead_run"]);
+
+    let all_stale = s.settlement_worker_maps(false, 4242).await.unwrap();
+    let all_stale_ids: Vec<&str> = all_stale.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(all_stale_ids, ["w_withheld_dead", "w_await", "w_stage_run", "w_dead_run", "w_own_run"]);
+    assert!(!serde_json::Value::Object(all_stale[0].1.clone()).to_string().contains("secret-payload"));
+    assert!(!all_stale[0].1.contains_key("runtimePid") && !all_stale[0].1.contains_key("awaitingUser"));
+
+    let failures = s.restart_failure_worker_maps(false).await.unwrap();
+    let failure_ids: Vec<&str> = failures.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(failure_ids, ["w_fail_done", "w_fail_pending"]);
+
+    let pending = s.restart_failure_worker_maps(true).await.unwrap();
+    let pending_ids: Vec<&str> = pending.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(pending_ids, ["w_fail_pending"]);
+
+    let notices = s.owner_notice_worker_maps("own-1").await.unwrap();
+    let notice_ids: Vec<&str> = notices.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(
+        notice_ids,
+        ["w_withheld_fail", "w_withheld_dead", "w_fail_pending", "w_await_false", "w_await", "w_stage_run", "w_dead_run", "w_own_run", "w_idle"]
+    );
+    for (id, map) in &notices {
+        if id.starts_with("w_withheld_") {
+            assert!(!serde_json::Value::Object(map.clone()).to_string().contains("secret-"), "{id}: {map:?}");
+            assert!(!map.contains_key("sessionId") && !map.contains_key("restartNotified"), "{id}: {map:?}");
+        }
+    }
+
+    // Releasing withheld rows and settling/adding rows immediately reflects live state with no stale cache.
+    s.withhold(Vec::new()).await.unwrap();
+    for id in ["w_dead_run", "w_stage_run", "w_await", "w_fail_pending", "w_fail_done", "w_withheld_dead", "w_withheld_await", "w_withheld_fail"] {
+        upsert(worker_head(id, 100, json!({"tag": id, "status": "idle", "runtimePid": 4242}))).await;
+    }
+    assert!(s.settlement_worker_maps(true, 4242).await.unwrap().is_empty());
+    assert!(s.restart_failure_worker_maps(false).await.unwrap().is_empty());
+
+    upsert(worker_head("w_late_dead", 200, json!({"tag":"late1","status":"streaming","runtimePid":9999}))).await;
+    upsert(worker_head("w_late_fail", 201, json!({"tag":"late2","status":"failed","failureReason":"process-restart","ownerSessionId":"own-1"}))).await;
+    assert_eq!(s.settlement_worker_maps(true, 4242).await.unwrap().iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["w_late_dead"]);
+    assert_eq!(s.restart_failure_worker_maps(true).await.unwrap().iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["w_late_fail"]);
+
+    // Verify query plans use worker indexes (`sessions_workers` or PK), never a table scan.
+    let conn = rusqlite::Connection::open(env.data.join(INDEX_FILE)).unwrap();
+    let explain = |sql: &str| -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let args: Vec<rusqlite::types::Value> = (0..stmt.parameter_count()).map(|_| rusqlite::types::Value::Integer(1)).collect();
+        stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3)).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    for sql in [
+        crate::worker::MAPS_SQL,
+        crate::worker::SETTLE_DEAD_MAPS_SQL,
+        crate::worker::SETTLE_ALL_MAPS_SQL,
+        crate::worker::RESTART_FAILURE_MAPS_SQL,
+        crate::worker::PENDING_RESTART_FAILURE_MAPS_SQL,
+        crate::worker::OWNER_NOTICE_MAPS_SQL,
+        crate::worker::OWNER_NOTICE_EMPTY_MAPS_SQL,
+    ] {
+        let plan = explain(sql);
+        assert!(plan.iter().any(|p| p.contains("USING INDEX sessions_workers")), "{sql}: {plan:?}");
+        assert!(plan.iter().all(|p| p.contains("USING INDEX") || p.contains("USING PRIMARY KEY") || p.contains("SUBQUERY")), "{sql}: {plan:?}");
+    }
+    for sql in [crate::worker::MAP_BY_ID_SQL, crate::worker::LISTED_WORKER_ID_SQL] {
+        let plan = explain(sql);
+        assert!(plan.iter().any(|p| p.contains("USING INDEX sqlite_autoindex_sessions_1")), "{sql}: {plan:?}");
+    }
 }

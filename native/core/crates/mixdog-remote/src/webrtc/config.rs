@@ -10,12 +10,12 @@ pub const TRANSPORT_CONTROL_CHANNEL_LABEL: &str = "mixdog-transport-control";
 /// Phone → desktop live-view input channel (text messages).
 pub const INPUT_CHANNEL_LABEL: &str = "mixdog-input";
 /// A carrier drain to this many buffered bytes is reported as `Buffered`.
-pub const BUFFER_LOW_BYTES: u32 = 1024 * 1024;
+pub const BUFFER_LOW_BYTES: u32 = crate::transport::consts::BUFFER_LOW_BYTES as u32;
 /// Messages that arrive before `Open` are held up to this many bytes; the receiver repairs
 /// anything beyond it.
-pub const BUFFER_HIGH_BYTES: usize = 8 * 1024 * 1024;
+pub const BUFFER_HIGH_BYTES: usize = crate::transport::consts::BUFFER_HIGH_BYTES;
 /// Longest failure detail forwarded to the owner.
-pub const MAX_DETAIL_CHARS: usize = 200;
+pub const MAX_DETAIL_CHARS: usize = crate::transport::consts::MAX_DETAIL_CHARS;
 pub const MAX_ICE_SERVERS: usize = 16;
 pub const MAX_ICE_URLS: usize = 16;
 
@@ -64,6 +64,8 @@ pub(crate) struct PeerHooks {
     pub ice_timeouts: Option<(Option<std::time::Duration>, Option<std::time::Duration>, Option<std::time::Duration>)>,
     /// Gather relay candidates only, so a connection on one machine cannot open over a host pair.
     pub relay_only: bool,
+    /// How often an open carrier reads its pair's round trip and its SCTP counters (`None` keeps 2 s).
+    pub stats_interval: Option<std::time::Duration>,
 }
 
 impl PeerConfig {
@@ -164,6 +166,56 @@ impl CandidatePair {
     }
 }
 
+/// What the connection's SCTP association counted and its sender's congestion control holds, as last read: the desktop's
+/// side of the path, so what it sent (and sent again) toward the phone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SctpStats {
+    /// DATA chunks received from the phone.
+    pub data_received: u64,
+    /// DATA chunks sent again, by fast retransmission or after a retransmission timeout.
+    pub retransmits: u64,
+    pub fast_retransmits: u64,
+    /// Retransmission (T3-rtx) timeouts: each one dropped the congestion window to one MTU.
+    pub timeouts: u64,
+    pub cwnd: u32,
+    pub ssthresh: u32,
+    /// The phone's receive window less what is in flight.
+    pub rwnd: u32,
+    pub rto_ms: u64,
+    pub srtt_ms: u64,
+    /// Bytes written to the association and not yet sent once.
+    pub bytes_pending: usize,
+}
+
+impl SctpStats {
+    pub(crate) fn read(stats: rtc::sctp::AssociationStats, congestion: rtc::sctp::Congestion) -> Self {
+        let mut stats = stats;
+        Self {
+            data_received: stats.get_num_datas(),
+            retransmits: stats.get_num_retransmits(),
+            fast_retransmits: stats.get_num_fast_retrans(),
+            timeouts: stats.get_num_t3timeouts(),
+            cwnd: congestion.cwnd,
+            ssthresh: congestion.ssthresh,
+            rwnd: congestion.rwnd,
+            rto_ms: congestion.rto_ms,
+            srtt_ms: congestion.srtt_ms,
+            bytes_pending: congestion.bytes_pending,
+        }
+    }
+
+    /// `sctp=rtx:…,fast-rtx:…,t3:…,cwnd:…,ssthresh:…,rwnd:…,rto-ms:…,srtt-ms:…,data-in:…` as a close line names it.
+    pub fn field(stats: Option<&Self>) -> String {
+        match stats {
+            None => "sctp=-".to_owned(),
+            Some(s) => format!(
+                "sctp=rtx:{},fast-rtx:{},t3:{},cwnd:{},ssthresh:{},rwnd:{},rto-ms:{},srtt-ms:{},data-in:{}",
+                s.retransmits, s.fast_retransmits, s.timeouts, s.cwnd, s.ssthresh, s.rwnd, s.rto_ms, s.srtt_ms, s.data_received
+            ),
+        }
+    }
+}
+
 /// The DTLS certificate the transport negotiated; the owner compares it with the signalled
 /// fingerprints before it trusts a byte from the peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,6 +276,8 @@ impl std::fmt::Display for PeerFault {
     }
 }
 
+impl std::error::Error for PeerFault {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,5 +312,3 @@ mod tests {
         assert!(PeerConfig::new(vec![empty]).validate().is_err());
     }
 }
-
-impl std::error::Error for PeerFault {}

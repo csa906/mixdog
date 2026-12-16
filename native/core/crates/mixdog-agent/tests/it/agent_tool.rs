@@ -230,6 +230,10 @@ impl SendFlow for Fakes {
             { "args": prepared.args, "sessionId": prepared.session_id, "prompt": prepared.prompt, "route": prepared.route },
             { "reused": options.reused, "resumed": options.resumed },
         ]));
+        if self.0.json.get("dispatchTask") == Some(&Value::Bool(true)) {
+            let view = mixdog_tools::orch::agent::TaskView { task_id: format!("task_{}", prepared.session_id), ..Default::default() };
+            return Ok(AgentReply::Task { view, diagnostics: false });
+        }
         Ok(AgentReply::Text(format!("dispatched {}", prepared.session_id)))
     }
 }
@@ -458,8 +462,14 @@ impl Environment for Fakes {
     async fn is_directory(&self, _path: &str) -> bool {
         false
     }
-    async fn read_text(&self, path: &str) -> Result<String, String> {
-        self.0.json.get("files").and_then(|files| files.get(path)).and_then(Value::as_str).map(str::to_owned).ok_or_else(|| format!("no file {path}"))
+    async fn read_text(&self, _caller: &str, cwd: &str, path: &str) -> Result<String, String> {
+        self.0
+            .json
+            .get("files")
+            .and_then(|files| files.get(resolve_path(cwd, path).as_str()))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("no file {path}"))
     }
     fn current_dir(&self) -> String {
         "/work".into()
@@ -515,6 +525,16 @@ async fn spawn_on(world: &Arc<World>, args: Value) -> (String, Vec<Value>) {
 
 fn names(trace: &[Value], op: &str) -> bool {
     trace.iter().any(|entry| entry[0] == op)
+}
+
+/// An idle worker reused by a spawn that names a model runs on it from this turn: the reply says so, as a fresh spawn's does.
+#[tokio::test]
+async fn a_spawn_naming_a_model_on_an_idle_live_tag_says_what_it_runs_on() {
+    let live = json!({ "dispatchTask": true, "live": { "s1": { "id": "s1", "agent": "worker", "cwd": "/work", "parentSessionId": "lead1" } } });
+    let world = world_with(live, &[("w1", "s1")]);
+    let (answer, trace) = spawn_on(&world, json!({ "prompt": "again", "tag": "w1", "provider": "xai", "model": "grok" })).await;
+    assert!(names(&trace, "dispatch") && !names(&trace, "startSpawn"), "the live worker is reused");
+    assert!(answer.contains("note: runs on xai/grok"), "{answer}");
 }
 
 /// A spawn reuses an existing session only if the request fits it (same agent, same cwd where given): the live path
@@ -636,7 +656,7 @@ async fn a_send_from_a_file_to_a_dead_tag_respawns_with_the_text_it_read() {
     let world = Arc::new(World { json, prepare: Mutex::new(VecDeque::from([dead.clone(), dead])), ..World::default() });
     let (answer, trace) = spawn_on(&world, json!({ "type": "send", "tag": "w1", "file": "brief.md" })).await;
     let spawned = trace.iter().find(|entry| entry[0] == "startSpawn").unwrap_or_else(|| panic!("the tag is respawned: {answer} {trace:?}"));
-    assert_eq!(resolve_prompt(&spawned[1], "/work", &Fakes(Arc::clone(&world))).await, Ok("the brief".to_owned()), "{spawned}");
+    assert_eq!(resolve_prompt(&spawned[1], "lead1", "/work", &Fakes(Arc::clone(&world))).await, Ok("the brief".to_owned()), "{spawned}");
 }
 
 /// Closing an agent whose session was deleted cancels the jobs bound to it, as closing a live one does.
@@ -674,6 +694,7 @@ async fn isolated_spawn_never_resumes_or_reuses_shared_session_and_refuses_neste
                 worker_id: format!("iso_{idx}"),
                 worktree_root: format!("/iso/w-{idx}"),
                 effective_cwd: format!("/iso/w-{idx}"),
+                source_cwd: lead_cwd.to_owned(),
                 build_dir: format!("/iso/build-{idx}"),
                 worker_session_id: None,
                 cleanup_on_failure: true,
@@ -694,6 +715,7 @@ async fn isolated_spawn_never_resumes_or_reuses_shared_session_and_refuses_neste
                 worker_id: "iso_existing".into(),
                 worktree_root: cwd.to_owned(),
                 effective_cwd: cwd.to_owned(),
+                source_cwd: "/work".into(),
                 build_dir: "/iso/build-existing".into(),
                 worker_session_id: None,
                 cleanup_on_failure: false,
@@ -704,6 +726,7 @@ async fn isolated_spawn_never_resumes_or_reuses_shared_session_and_refuses_neste
                 worker_id: "iso_saved".into(),
                 worktree_root: "/iso/saved".into(),
                 effective_cwd: "/iso/saved".into(),
+                source_cwd: "/work".into(),
                 build_dir: "/iso/build-saved".into(),
                 worker_session_id: Some(session_id.to_owned()),
                 cleanup_on_failure: false,
@@ -813,6 +836,7 @@ async fn agent_integrate_resolves_worker_and_surfaces_apply_or_mismatch() {
                 worker_id: "iso_new".into(),
                 worktree_root: "/iso/new".into(),
                 effective_cwd: "/iso/new".into(),
+                source_cwd: "/work".into(),
                 build_dir: "/iso/build-new".into(),
                 worker_session_id: None,
                 cleanup_on_failure: true,
@@ -847,6 +871,7 @@ async fn agent_integrate_resolves_worker_and_surfaces_apply_or_mismatch() {
                 worker_id: "iso_w1".into(),
                 worktree_root: "/iso/w1".into(),
                 effective_cwd: "/iso/w1".into(),
+                source_cwd: "/work".into(),
                 build_dir: "/iso/build-w1".into(),
                 worker_session_id: Some("s_iso".into()),
                 cleanup_on_failure: false,
@@ -857,6 +882,7 @@ async fn agent_integrate_resolves_worker_and_surfaces_apply_or_mismatch() {
                 worker_id: "iso_w1".into(),
                 worktree_root: "/iso/w1".into(),
                 effective_cwd: "/iso/w1".into(),
+                source_cwd: "/work".into(),
                 build_dir: "/iso/build-w1".into(),
                 worker_session_id: Some("s_iso".into()),
                 cleanup_on_failure: false,
@@ -867,6 +893,7 @@ async fn agent_integrate_resolves_worker_and_surfaces_apply_or_mismatch() {
                 worker_id: "iso_w1".into(),
                 worktree_root: "/iso/w1".into(),
                 effective_cwd: "/iso/w1".into(),
+                source_cwd: "/work".into(),
                 build_dir: "/iso/build-w1".into(),
                 worker_session_id: Some("s_iso".into()),
                 cleanup_on_failure: false,

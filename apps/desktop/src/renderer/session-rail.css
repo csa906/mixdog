@@ -34,9 +34,7 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .pane-cell {
 }
 /* The tab strip, its end buttons with it, ends at the panel's edge
    (--session-rail-band, the panel's whole width). */
-:root:not([data-mixdog-mobile-tabs])
-  .pane-cell:has(> .session-rail:not([hidden]))
-  > .workspace-tabs-shell {
+:root:not([data-mixdog-mobile-tabs]) .pane-cell:has(> .session-rail:not([hidden])) > .workspace-tabs-shell {
   margin-right: var(--session-rail-band);
   border-top-right-radius: 0;
 }
@@ -141,8 +139,7 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .pane-cell {
    are in the rail: its hover wash never meets the panel's own edge. It is the
    left rail's heading (.sidebar-heading-toggle): the name from the rows' own
    left edge, the fold's chevron right after it, then what the category holds
-   at the head's end, on the rows' right edge in every section. A category's
-   actions stand in its foot, as the island panels' do. */
+   at the head's end, on the rows' right edge in every section. */
 .session-rail-hd {
   display: flex;
   align-items: center;
@@ -367,6 +364,9 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .pane-cell {
   opacity: var(--mx-op-disabled);
   cursor: default;
 }
+.session-rail-branch {
+  overflow-y: clip;
+}
 /* A row: one line, content from the name's line, the left rail's row wash. */
 .session-rail-row {
   position: relative;
@@ -473,12 +473,9 @@ button.session-rail-row:focus-visible {
 }
 /* A changed file: the file mark in the rows' mark column, the island's path
    (the folder gives way before the name) and its line counts at the row's end. */
-/* Marks stand with their ink on the heads' left line (the section name's
-   edge). An icon keeps about 2px of margin inside its own box, the Goal's
-   narrow flag more, so each is drawn that far left of its 16px column; the
-   text line after the column does not move. A swatch and a shell's dot stand
-   on the line by their own edge. */
+/* Centre the marks over the To-do circles without moving the text column. */
 .session-rail-row > .session-rail-ic,
+.session-rail-goal-marked > .session-rail-ic,
 .session-rail-group > .session-rail-row > svg,
 .session-rail-select .mx-select-leading,
 .session-rail .composer-island-agents .sidebar-resource-icon,
@@ -487,9 +484,6 @@ button.session-rail-row:focus-visible {
 }
 .session-rail-row > .session-rail-ic-file {
   transform: translateX(-3px);
-}
-.session-rail-goal :is(.session-rail-goal-title, .session-rail-goal-marked) > .session-rail-ic {
-  transform: translateX(-4px);
 }
 .session-rail-row > .diff-stats {
   flex: none;
@@ -733,6 +727,9 @@ button.session-rail-row:focus-visible {
   /* The row's wash reaches past the controls' box, as every row's does. */
   overflow: visible;
 }
+.session-rail-model > .route-controls > .initial-surface--control {
+  height: var(--session-rail-row);
+}
 .session-rail-model .route-editor {
   flex: 1 1 auto;
   display: block;
@@ -758,6 +755,11 @@ button.session-rail-row:focus-visible {
 }
 .session-rail-context-percent[data-tone="danger"] {
   color: var(--mx-danger);
+}
+/* Keep this session's reserved space but don't show a temporary meter or move visible actions. */
+.session-rail-sec[data-category="context"]:has(.session-rail-context[aria-busy="true"]:not([data-refreshing]))
+  > :is(.session-rail-bd, .session-rail-ft) {
+  visibility: hidden;
 }
 .session-rail-meter {
   height: 6px;
@@ -872,6 +874,14 @@ button.session-rail-row:focus-visible {
 .session-rail-goal-title {
   gap: 4px;
 }
+.session-rail-goal-title,
+.session-rail-goal-marked {
+  color: var(--mx-row-title-ink-active);
+  font-weight: var(--mx-weight-medium);
+}
+.session-rail-goal-title > .session-rail-cv {
+  margin-left: auto;
+}
 .session-rail-goal-title[data-whole] {
   height: auto;
   min-height: var(--session-rail-row);
@@ -913,18 +923,77 @@ button.session-rail-row:focus-visible {
   margin: 0 0 4px;
   overflow-wrap: anywhere;
 }
-.session-rail-goal-line {
-  height: var(--session-rail-row);
+.session-rail-goal-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 2px;
+  margin-right: 5px;
+}
+.session-rail-goal-actions .session-rail-icon {
+  width: 28px;
+  height: 28px;
+  color: var(--mx-text-soft);
+}
+.session-rail-goal-actions .session-rail-icon[data-primary] {
+  margin-right: 3px;
+  color: var(--mx-text-accent);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.session-rail-goal-actions .session-rail-icon[data-primary]:not(:disabled):hover {
+  background: color-mix(in srgb, currentColor 17%, transparent);
+}
+.session-rail-goal-divider {
+  width: 1px;
+  height: 13px;
+  margin-inline: 2px;
+  background: var(--mx-border);
+}
+.session-rail-goal-line {
+  min-height: 26px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
   color: var(--mx-text-muted);
   font-size: var(--mx-font-supporting);
   line-height: var(--mx-line-meta);
   font-variant-numeric: tabular-nums;
 }
-.session-rail-goal-line .session-rail-icon {
-  color: var(--mx-text);
+.session-rail-goal-elapsed,
+.session-rail-goal-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.session-rail-goal-elapsed {
+  white-space: nowrap;
+}
+.session-rail-goal-state {
+  position: relative;
+  color: var(--mx-text-soft);
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+.session-rail-goal-state > span {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mx-text-muted);
+}
+.session-rail-goal-line .session-rail-goal-state > * {
+  position: absolute;
+  right: calc(100% + 16px);
+  transform: translateX(50%);
+}
+.session-rail-goal-state[data-state="active"] > span {
+  background: var(--mx-text-accent);
+}
+.session-rail-goal-state:is([data-state="blocked"], [data-state="waiting"]) > span {
+  background: var(--mx-warning);
+}
+.session-rail-goal-state > svg {
+  color: var(--mx-success);
 }
 .session-rail-goal-state[data-state="blocked"] {
   color: var(--mx-warning);

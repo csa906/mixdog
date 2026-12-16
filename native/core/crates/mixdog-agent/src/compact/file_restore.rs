@@ -375,13 +375,9 @@ fn display_path_for(raw: &str, cwd: Option<&Path>) -> Option<String> {
         let base_s = path_to_slash(base);
         let base_trimmed = base_s.trim_end_matches('/');
         if !base_trimmed.is_empty() {
-            let prefix_matches = if cfg!(windows) {
-                res_s.len() > base_trimmed.len()
-                    && res_s.as_bytes().get(base_trimmed.len()) == Some(&b'/')
-                    && res_s[..base_trimmed.len()].eq_ignore_ascii_case(base_trimmed)
-            } else {
-                res_s.len() > base_trimmed.len() && res_s.as_bytes().get(base_trimmed.len()) == Some(&b'/') && &res_s[..base_trimmed.len()] == base_trimmed
-            };
+            let head_len = base_trimmed.len();
+            let prefix_matches = res_s.as_bytes().get(head_len) == Some(&b'/')
+                && if cfg!(windows) { res_s[..head_len].eq_ignore_ascii_case(base_trimmed) } else { &res_s[..head_len] == base_trimmed };
             if prefix_matches {
                 let rel = &res_s[base_trimmed.len() + 1..];
                 if !rel.is_empty() {
@@ -487,8 +483,58 @@ fn parse_batch_read_headers(result_text: &str, cwd: Option<&Path>) -> Option<Bat
     Some(BatchReadHeaders { has_failures, all_keys, ok_keys })
 }
 
+fn batch_entry_failed(headers: Option<&BatchReadHeaders>, key: &str) -> bool {
+    headers.is_some_and(|h| h.has_failures && !h.ok_keys.contains(key))
+}
+
+/// The paths a `read` call named with their line windows, and whether it was a batch read.
+fn read_targets(args: &Value) -> (Vec<(&str, Option<LineWindow>)>, bool) {
+    let base_window = line_window_from_args(args);
+    if let Some(entries) = args.get("file_path").and_then(Value::as_array) {
+        let targets = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Value::String(path) => Some((path.as_str(), base_window)),
+                Value::Object(obj) => {
+                    obj.get("file_path").or_else(|| obj.get("path")).and_then(Value::as_str).map(|path| (path, line_window_from_args(entry).or(base_window)))
+                }
+                _ => None,
+            })
+            .collect();
+        return (targets, true);
+    }
+    let single = args.get("file_path").or_else(|| args.get("path")).and_then(Value::as_str);
+    (single.map(|path| (path, base_window)).into_iter().collect(), false)
+}
+
+/// Whether a `read` path is a glob query rather than one file: a path with brace/bracket magic
+/// is a literal file when it exists on disk or the batch result names it.
+async fn is_glob_read(
+    clean_path: &str,
+    key: &str,
+    result_text: &str,
+    batch_headers: Option<&BatchReadHeaders>,
+    cwd: Option<&Path>,
+    restorer: Option<&dyn FileRestorer>,
+) -> bool {
+    if has_wildcard_glob(clean_path) {
+        return true;
+    }
+    if !has_glob_magic(clean_path) {
+        return false;
+    }
+    match batch_headers {
+        Some(_) if cwd.is_some() && restorer.is_some() => !literal_magic_path_exists(clean_path, restorer).await,
+        Some(headers) => !headers.all_keys.contains(key),
+        None => result_text.starts_with("read ") && !literal_magic_path_exists(clean_path, restorer).await,
+    }
+}
+
 /// Parses `{path}{tag} [{status}]{suffix}` emitted by `read_batch::render_text` / `render_rich`.
 fn parse_batch_entry_header(header: &str) -> Option<(&str, bool)> {
+    if let Some(path) = mixdog_tools::fs::view_header_path(header) {
+        return Some((path, true));
+    }
     for (marker, is_ok) in [(" [ok]", true), (" [error]", false), (" [absent]", false)] {
         if let Some((before, after)) = header.rsplit_once(marker) {
             let valid_suffix =
@@ -555,13 +601,36 @@ fn looks_truncated_tail_read(text: &str) -> bool {
         || text.contains("output capped")
 }
 
-/// Extracts `[lines start-end]` when a single-file read header is present on line 1.
+/// The line number of a `<n>\t<text>` read row.
+fn numbered_row(line: &str) -> Option<u64> {
+    let (number, _) = line.split_once('\t')?;
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    number.parse().ok()
+}
+
+/// The delivered lines of a single-file read: its leading `<n>\t<text>` rows (under the `[path#TAG]` line that names the
+/// view), or in a result stored before numbered rows the `[lines start-end]` header on line 1.
 fn parse_delivered_lines_header(text: &str) -> Option<LineWindow> {
-    let first = text.lines().next()?.trim();
-    let inner = first.strip_prefix("[lines ")?.split([']', ' ', ';']).next()?;
-    let (a, b) = inner.split_once('-')?;
-    let start = a.parse::<u64>().ok().filter(|&n| n > 0)?;
-    let end = b.parse::<u64>().ok().filter(|&n| n >= start)?;
+    let text = match text.split_once('\n') {
+        Some((first, rest)) if mixdog_tools::fs::is_view_header(first) => rest,
+        _ => text,
+    };
+    let (start, end) = match text.lines().next()?.trim().strip_prefix("[lines ") {
+        Some(rest) => {
+            let (a, b) = rest.split([']', ' ', ';']).next()?.split_once('-')?;
+            (a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)
+        }
+        None => {
+            let mut rows = text.lines().map_while(numbered_row);
+            let start = rows.next()?;
+            (start, rows.last().unwrap_or(start))
+        }
+    };
+    if start == 0 || end < start {
+        return None;
+    }
     Some(LineWindow { offset: Some(start), limit: Some(end.saturating_sub(start).saturating_add(1)), tail: None })
 }
 
@@ -839,31 +908,12 @@ impl FileRestoreState {
     ) {
         let (clean_path, coord_window) = parse_path_and_coordinate(raw);
         let key = canonical_path_key(&clean_path, self.cwd.as_deref());
-        let is_glob_query = if has_wildcard_glob(&clean_path) {
-            true
-        } else if has_glob_magic(&clean_path) {
-            match batch_headers {
-                Some(headers) => {
-                    if self.cwd.is_some() && restorer.is_some() {
-                        !literal_magic_path_exists(&clean_path, restorer).await
-                    } else {
-                        !headers.all_keys.contains(&key)
-                    }
-                }
-                None => result_text.starts_with("read ") && !literal_magic_path_exists(&clean_path, restorer).await,
-            }
-        } else {
-            false
-        };
-        if is_glob_query {
+        if is_glob_read(&clean_path, &key, result_text, batch_headers, self.cwd.as_deref(), restorer).await {
             let label = format!("[read] '{clean_path}'");
             self.record_query(format!("read-glob:{clean_path}"), label);
             return;
         }
-        if let Some(headers) = batch_headers
-            && headers.has_failures
-            && !headers.ok_keys.contains(&key)
-        {
+        if batch_entry_failed(batch_headers, &key) {
             return;
         }
         let window = explicit_window.or(coord_window);
@@ -871,25 +921,10 @@ impl FileRestoreState {
     }
 
     async fn record_read(&mut self, args: &Value, result_text: &str, restorer: Option<&dyn FileRestorer>) {
-        let base_window = line_window_from_args(args);
-        if let Some(arr) = args.get("file_path").and_then(Value::as_array) {
-            let batch_headers = parse_batch_read_headers(result_text, self.cwd.as_deref());
-            for entry in arr {
-                match entry {
-                    Value::String(path) => self.record_single_read(path, base_window, result_text, batch_headers.as_ref(), restorer).await,
-                    Value::Object(obj) => {
-                        if let Some(path) = obj.get("file_path").or_else(|| obj.get("path")).and_then(Value::as_str) {
-                            let w = line_window_from_args(entry).or(base_window);
-                            self.record_single_read(path, w, result_text, batch_headers.as_ref(), restorer).await;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            return;
-        }
-        if let Some(path) = args.get("file_path").or_else(|| args.get("path")).and_then(Value::as_str) {
-            self.record_single_read(path, base_window, result_text, None, restorer).await;
+        let (targets, batch) = read_targets(args);
+        let batch_headers = if batch { parse_batch_read_headers(result_text, self.cwd.as_deref()) } else { None };
+        for (path, window) in targets {
+            self.record_single_read(path, window, result_text, batch_headers.as_ref(), restorer).await;
         }
     }
 
@@ -913,6 +948,8 @@ impl FileRestoreState {
                 if matched_files.len() < MAX_GREP_FILES_PER_CALL && !matched_files.iter().any(|p| p == &path) {
                     matched_files.push(path);
                 }
+            } else if line.starts_with("# :") && line.contains(" [lines ") && line.ends_with(']') {
+                match_headers += 1;
             } else if mode == "files" {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() && !trimmed.starts_with('[') && !trimmed.starts_with('#') && !trimmed.starts_with("No matches") {
@@ -1337,25 +1374,7 @@ async fn record_tail_visible(
     let (clean, coord_window) = parse_path_and_coordinate(entry.raw);
     let Some(norm) = normalize_path(&clean) else { return };
     let key = canonical_path_key(&norm, cwd);
-    let is_glob = has_wildcard_glob(&clean)
-        || (has_glob_magic(&clean)
-            && match entry.batch_headers {
-                Some(headers) => {
-                    if cwd.is_some() && restorer.is_some() {
-                        !literal_magic_path_exists(&clean, restorer).await
-                    } else {
-                        !headers.all_keys.contains(&key)
-                    }
-                }
-                None => !entry.is_batch_arg && entry.result_text.starts_with("read ") && !literal_magic_path_exists(&clean, restorer).await,
-            });
-    if is_glob {
-        return;
-    }
-    if let Some(headers) = entry.batch_headers
-        && headers.has_failures
-        && !headers.ok_keys.contains(&key)
-    {
+    if is_glob_read(&clean, &key, entry.result_text, entry.batch_headers, cwd, restorer).await || batch_entry_failed(entry.batch_headers, &key) {
         return;
     }
     let mut win = entry.explicit_window.or(coord_window);
@@ -1404,39 +1423,12 @@ async fn tail_visible_read_windows(tail: &[AgentMessage], cwd: Option<&Path>, re
             continue;
         }
         let args = call_arguments(raw_args);
-        let base_window = line_window_from_args(&args);
-        if let Some(arr) = args.get("file_path").and_then(Value::as_array) {
-            let batch_headers = parse_batch_read_headers(&text, cwd);
-            for entry in arr {
-                match entry {
-                    Value::String(raw) => {
-                        record_tail_visible(
-                            &mut visible,
-                            TailReadEntry { raw, explicit_window: base_window, result_text: &text, is_batch_arg: true, batch_headers: batch_headers.as_ref() },
-                            cwd,
-                            restorer,
-                        )
-                        .await;
-                    }
-                    Value::Object(o) => {
-                        if let Some(raw) = o.get("file_path").or_else(|| o.get("path")).and_then(Value::as_str) {
-                            let w = line_window_from_args(entry).or(base_window);
-                            record_tail_visible(
-                                &mut visible,
-                                TailReadEntry { raw, explicit_window: w, result_text: &text, is_batch_arg: true, batch_headers: batch_headers.as_ref() },
-                                cwd,
-                                restorer,
-                            )
-                            .await;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        } else if let Some(raw) = args.get("file_path").or_else(|| args.get("path")).and_then(Value::as_str) {
+        let (targets, is_batch_arg) = read_targets(&args);
+        let batch_headers = if is_batch_arg { parse_batch_read_headers(&text, cwd) } else { None };
+        for (raw, explicit_window) in targets {
             record_tail_visible(
                 &mut visible,
-                TailReadEntry { raw, explicit_window: base_window, result_text: &text, is_batch_arg: false, batch_headers: None },
+                TailReadEntry { raw, explicit_window, result_text: &text, is_batch_arg, batch_headers: batch_headers.as_ref() },
                 cwd,
                 restorer,
             )
@@ -1481,4 +1473,20 @@ fn parse_grep_header_path(line: &str) -> Option<String> {
         return None;
     }
     normalize_path(path_part)
+}
+
+#[cfg(test)]
+mod view_header_tests {
+    #[test]
+    fn tagged_batch_success_survives_a_failed_sibling() {
+        let headers = super::parse_batch_read_headers("read 2 (1 failed)\n\n[app/[id]/a.rs#0A1B2C3D]\n1\tbody\n\nb.rs [error]\nError: missing", None).unwrap();
+        assert!(headers.ok_keys.contains(&super::canonical_path_key("app/[id]/a.rs", None)));
+        assert!(super::batch_entry_failed(Some(&headers), &super::canonical_path_key("b.rs", None)));
+    }
+
+    #[test]
+    fn rows_under_the_view_line_of_a_bracketed_path_still_name_the_window() {
+        let window = super::parse_delivered_lines_header("[app/[id]/page.tsx#0A1B2C3D]\n7\tx\n8\ty").expect("window");
+        assert_eq!((window.offset, window.limit), (Some(7), Some(2)));
+    }
 }

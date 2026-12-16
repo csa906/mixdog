@@ -15,6 +15,7 @@ import type {
   DesktopCapabilityReadResult,
   DesktopCapabilityResult,
   DesktopShellJobOutput,
+  DesktopShellStopResult,
   SessionSnapshot,
 } from '../contract';
 import type { DesktopSectionsSnapshot } from '../contract-sections';
@@ -129,9 +130,13 @@ export const DESKTOP_OVERRIDES: Readonly<Record<string, Override>> = {
       threadId
     ),
   }),
+  // /doctor judges the conversation that asked; one that names none (Settings) judges the default route, never the
+  // control thread's.
+  runDoctor: ([options], { threadId }) => ({ method: 'diagnostics/runDoctor', params: defined({ options }, threadId) }),
 };
 
-/** Where each desktop override's thread comes from (see `OVERRIDE_THREAD_SOURCE`): every one addresses the call's session. */
+/** Where each desktop override's thread comes from (see `OVERRIDE_THREAD_SOURCE`): the call's session, or for
+ *  `session-if-named` the call's session when it names one and no thread otherwise. */
 export const DESKTOP_OVERRIDE_THREAD_SOURCE: Readonly<Record<string, string>> = {
   getBotOrder: 'session',
   setBotOrder: 'session',
@@ -145,6 +150,7 @@ export const DESKTOP_OVERRIDE_THREAD_SOURCE: Readonly<Record<string, string>> = 
   getTurnChanges: 'session',
   setModel: 'session',
   clear: 'session',
+  runDoctor: 'session-if-named',
 };
 /** The core request for `capability(...args)` issued by the surface that paints `sessionId` (none = control session).
  *  An action with no Rust op is refused here, before anything is sent: `unknownMethod`. */
@@ -179,7 +185,7 @@ export interface CapabilityLane {
    *  never an error surfaced to the UI); the harness case `deleteSession-missing` records Node ok / Rust `threadNotFound`. */
   deleteSession(sessionId: string): Promise<void>;
   /** `thread/backgroundTerminals/terminate` | `release`, answered as the host did: a failed call is `{stopped|released: false, error}`. */
-  stopShellJob(sessionId: string, taskId: string): Promise<ShellJobResult>;
+  stopShellJob(sessionId: string, taskId: string): Promise<DesktopShellStopResult>;
   releaseShellJob(sessionId: string, taskId: string): Promise<{ released: boolean; error?: string }>;
   /** `thread/backgroundTerminals/output`: reads visible combined output from `offset` with optional long-poll `waitMs`. */
   readShellJobOutput(
@@ -187,7 +193,7 @@ export interface CapabilityLane {
     taskId: string,
     offset?: number,
     waitMs?: number
-  ): Promise<ShellJobOutputResult>;
+  ): Promise<DesktopShellJobOutput>;
   /** The config key `quotaAutoResume` (desktop-services.md A2/D1): read from the `config` section, written with
    *  `config/value/write`; on unless it is `false`. */
   getQuotaAutoResume(): Promise<boolean>;
@@ -201,15 +207,6 @@ export interface CapabilityLane {
   resolveToolApproval(sessionId: string, id: string, decision: Record<string, unknown>): Promise<boolean>;
 }
 
-export interface ShellJobResult {
-  stopped: boolean;
-  unconfirmed?: boolean;
-  finished?: boolean;
-  error?: string;
-}
-
-type ShellJobOutputResult = DesktopShellJobOutput;
-
 /** The capabilities that name their session as an argument and that Node answers, for a session that is not there, with
  *  `session is not the active session` (`session-api/lifecycle.mjs`, `quota-resume.mjs` `requireAddressed`); the core
  *  answers `threadNotFound`. */
@@ -221,7 +218,11 @@ const ADDRESSED_SESSION_CAPABILITIES: ReadonlySet<string> = new Set([
 
 /** Capabilities whose callers use only `value` (never a session snapshot), so
  *  reading the control thread's state afterwards would be pure wasted work. */
-export const VALUE_ONLY_CAPABILITIES: ReadonlySet<string> = new Set(['resizeImage', 'stageAttachmentOriginal']);
+export const VALUE_ONLY_CAPABILITIES: ReadonlySet<string> = new Set([
+  'resizeImage',
+  'stageAttachmentOriginal',
+  'runDoctor',
+]);
 
 const hasRpcReason = (error: unknown, ...reasons: string[]): boolean => {
   const detail = (error as { detail?: { kind?: unknown; data?: { reason?: unknown } } } | null)?.detail;
@@ -611,7 +612,9 @@ export function createCapabilityLane({ protocol }: { protocol: CapabilityProtoco
               error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
                 ? (error as { code: string }).code
                 : undefined;
-            return code ? { ok: false, error: failureMessage(error), code } : { ok: false, error: failureMessage(error) };
+            return code
+              ? { ok: false, error: failureMessage(error), code }
+              : { ok: false, error: failureMessage(error) };
           }
         })
       ),

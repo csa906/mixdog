@@ -58,7 +58,7 @@ pub struct RouteActions {
 /// The setup actions [`RouteActions`] serves.
 pub const ACTIONS: [&str; 6] = ["set_route", "set_agent_route", "reset_route_fallback", "continue_in_model", "schedule_quota_resume", "cancel_quota_resume"];
 
-const LEAF_FIELDS: [&str; 7] = ["effort", "fast", "autoEffort", "effortAuto", "modelParameters", "contextPercent", "contextTokens"];
+const LEAF_FIELDS: [&str; 8] = ["effort", "fast", "autoEffort", "effortAuto", "modelParameters", "contextPercent", "contextTokens", "account"];
 
 fn fail(message: impl Into<String>) -> PortError {
     PortError::Failed { capability: "route".into(), message: message.into() }
@@ -67,6 +67,18 @@ fn fail(message: impl Into<String>) -> PortError {
 fn require_text(args: &Value, field: &str) -> Result<String, PortError> {
     let text = clean(args.get(field));
     if text.is_empty() { Err(fail(format!("{field} is required"))) } else { Ok(text) }
+}
+
+/// The executor validates every setup call against the `setup` tool's input schema first (`validateSetupInput`): field
+/// lists, types and a value's own shape are refused with the schema's text.
+pub(super) fn validate_setup(args: &Value, schema: &Value) -> Result<(), PortError> {
+    mixdog_tools::orch::setup_input::validate(args, schema).map_err(|error| PortError::Invalid {
+        field: "setup".into(),
+        reason: match error.code {
+            ToolErrorCode::InvalidArgs { reason, .. } => reason,
+            _ => error.message_for_model,
+        },
+    })
 }
 
 /// `routeInput` of the executor: the fields a route edit may carry.
@@ -89,7 +101,7 @@ fn route_input(source: &Value) -> Obj {
     if has("modelParameters") {
         next.insert("modelParameters".into(), source["modelParameters"].clone());
     }
-    for key in ["contextPercent", "contextTokens", "disabled"] {
+    for key in ["contextPercent", "contextTokens", "disabled", "account"] {
         if has(key) {
             next.insert(key.into(), source[key].clone());
         }
@@ -251,15 +263,7 @@ impl SetupActions for RouteActions {
 
     async fn run(&self, call: &SetupCall<'_>) -> Result<Value, PortError> {
         let (thread, args) = (call.thread, call.args);
-        // The executor validates every call first; a route that is not the shape it copies
-        // (a chain that is no list, an entry that is no object) is refused with its text.
-        mixdog_tools::orch::setup_input::validate(args, &self.schema).map_err(|error| PortError::Invalid {
-            field: "setup".into(),
-            reason: match error.code {
-                ToolErrorCode::InvalidArgs { reason, .. } => reason,
-                _ => error.message_for_model,
-            },
-        })?;
+        validate_setup(args, &self.schema)?;
         match call.action {
             "set_route" => {
                 let source = args.get("route").unwrap_or(&Value::Null);

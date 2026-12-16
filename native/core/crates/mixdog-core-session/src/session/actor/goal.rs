@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// `shouldRunGoalContinuation`'s read for a Goal entry: a closeout reads the runtime's Goal, a continuation the runtime's
+/// decision (`None`: the call failed).
+async fn read_goal_check(deps: &SessionDeps, thread: &ThreadId, closeout: bool) -> Option<GoalCheck> {
+    if closeout {
+        deps.goals.goal_status(thread).await.ok().map(GoalCheck::Status)
+    } else {
+        let input = super::super::goal_lane::continuation_input(&*deps.todos, &*deps.work, thread).await;
+        deps.goals.continuation(thread, input).await.ok().map(GoalCheck::Decision)
+    }
+}
+
 impl SessionActor {
     /// Runs a Goal runtime call after every earlier one of this thread (Node awaits each in
     /// turn order); its answer comes back as a job.
@@ -250,17 +261,9 @@ impl SessionActor {
         let core_abort = self.hold_core().run(&token);
         self.goal_call(Box::pin(async move {
             let _core_abort = core_abort;
-            let check = async {
-                if closeout {
-                    deps.goals.goal_status(&thread).await.ok().map(GoalCheck::Status)
-                } else {
-                    let input = super::super::goal_lane::continuation_input(&*deps.todos, &*deps.work, &thread).await;
-                    deps.goals.continuation(&thread, input).await.ok().map(GoalCheck::Decision)
-                }
-            };
             let seen = tokio::select! {
                 () = token.cancelled() => None,
-                seen = check => seen,
+                seen = read_goal_check(&deps, &thread, closeout) => seen,
             };
             JobDone::GoalEntryChecked { entry, seen }
         }));
@@ -274,18 +277,7 @@ impl SessionActor {
         if self.deleting || self.cell.closed.load(SeqCst) {
             return;
         }
-        let run = match seen {
-            None => false,
-            Some(GoalCheck::Status(raw)) => {
-                let goal = self.publish_goal(raw);
-                super::super::goal_lane::closeout_still_due(&entry, goal.as_ref())
-            }
-            Some(GoalCheck::Decision(decision)) => {
-                self.publish_goal(decision.goal.clone());
-                super::super::goal_lane::continuation_still_due(&entry, &decision)
-            }
-        };
-        if run {
+        if self.goal_due(&entry, seen) {
             // Its prompt is runtime-synthetic, shown as no user row.
             let input = TurnInput { prompt: PromptContent::Text(completions::text(&entry)), options: None };
             let work = WorkRef { id: new_id(), ..Default::default() };
@@ -322,12 +314,7 @@ impl SessionActor {
         self.goal_call(Box::pin(async move {
             let mut seen = Vec::new();
             for (qid, entry) in entries {
-                let read = if super::super::goal_lane::is_closeout(&entry) {
-                    deps.goals.goal_status(&thread).await.ok().map(GoalCheck::Status)
-                } else {
-                    let input = super::super::goal_lane::continuation_input(&*deps.todos, &*deps.work, &thread).await;
-                    deps.goals.continuation(&thread, input).await.ok().map(GoalCheck::Decision)
-                };
+                let read = read_goal_check(&deps, &thread, super::super::goal_lane::is_closeout(&entry)).await;
                 seen.push((qid, entry, read));
             }
             JobDone::SteerGoalsChecked { turn, request, reply, checked, seen }
@@ -375,7 +362,10 @@ impl SessionActor {
         self.quota.before = Some(self.projected.sections.goal.as_ref().and_then(|goal| goal.as_object().cloned()));
         self.quota.settling += 1;
         let check = self.resume_check();
-        let (settlement, auto_resume) = (self.quota.settlement.clone(), (self.deps.quota.auto_resume)());
+        // A delegated agent's stop is reported to its Lead, which decides the retry: a resume of the agent's own would
+        // redo the work the Lead sent elsewhere.
+        let auto_resume = (self.deps.quota.auto_resume)() && !self.agent_only();
+        let settlement = self.quota.settlement.clone();
         let (jobs, turn) = (self.jobs_tx.clone(), turn.clone());
         self.quota.call(async move {
             let context = check.resume_context(auto_resume).await;
@@ -384,6 +374,11 @@ impl SessionActor {
                 let _ = jobs.send(JobDone::QuotaUnresumable(turn));
             }
         });
+    }
+
+    /// `isAgentOnlySession` of this session's header with its id.
+    pub(super) fn agent_only(&self) -> bool {
+        super::super::quota_resume_host::agent_only(&self.cell.header.load(), self.id.as_str())
     }
 
     /// `finishQuotaSettlement` once the Goal settled: the Goal the failure suspended is

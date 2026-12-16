@@ -118,7 +118,9 @@ impl AgentRegistry {
     pub fn upsert_lead_session(&self, session_id: &str, turn: LeadTurn) -> bool {
         let id = clean_str(session_id);
         let Some(session) = (!id.is_empty()).then(|| self.live.shared_header(&id)).flatten() else { return false };
-        if !mixdog_tools::policy::surface::lead_session(&session) {
+        let lower = |key: &str| clean(session.get(key)).to_lowercase();
+        let agent = lower("agent");
+        if lower("owner") == "agent" || (!agent.is_empty() && agent != "lead") {
             return false;
         }
         let now = self.now();

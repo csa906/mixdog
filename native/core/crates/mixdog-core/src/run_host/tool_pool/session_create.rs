@@ -22,6 +22,7 @@ use serde_json::json;
 
 use super::session_send::SessionSend;
 use super::session_send::check_effort;
+use crate::run_host::tool_surface::clean;
 
 /// `TITLE_LIMIT` of a task session's title.
 const TITLE_LIMIT: usize = 60;
@@ -76,14 +77,6 @@ pub trait CreateHost: Send + Sync {
     async fn request_worktree(&self, session_id: &str, input: Value) -> Result<Value, CreateFailure>;
     /// `configureSession({ sessionId, action: 'deleteSession', args: [sessionId] })`: its value.
     async fn delete_session(&self, session_id: &str) -> Result<Value, String>;
-}
-
-/// `clean(value)`: `String(value ?? '').trim()`.
-fn clean(value: Option<&Value>) -> String {
-    match value {
-        None | Some(Value::Null) => String::new(),
-        Some(value) => mixdog_js::js_trim(&mixdog_js::value_to_string(value)).to_owned(),
-    }
 }
 
 /// Where create's `worktree` option starts the task session (`taskLocation`).
@@ -191,8 +184,6 @@ fn is_visible_and_signed_in(row: &Value) -> bool {
 
 /// `routeByDisplayName(text, rows, explicitEffort)`: the route of a catalog display name, a
 /// trailing effort word read as the effort only when the whole text names no model.
-/// When multiple providers share a display name, prefer `preferred_provider` (the Lead route's
-/// provider) or the only signed-in visible provider; otherwise put those picks first in the error.
 fn route_by_display_name(text: &str, rows: &[Value], explicit_effort: bool, preferred_provider: Option<&str>) -> Result<Map<String, Value>, String> {
     let lower = |v: Option<&Value>| clean(v).to_lowercase();
     let wanted = mixdog_js::js_trim(text).to_lowercase();
@@ -228,41 +219,42 @@ fn route_by_display_name(text: &str, rows: &[Value], explicit_effort: bool, pref
             None => distinct.push(row),
         }
     }
-    let picked = if distinct.len() == 1 {
-        distinct[0]
-    } else {
-        let pref = preferred_provider.map(|p| mixdog_js::js_trim(p).to_lowercase()).filter(|p| !p.is_empty());
-        let lead_matches: Vec<&Value> = match &pref {
-            Some(p) => distinct.iter().copied().filter(|r| lower(r.get("provider")) == *p).collect(),
-            None => Vec::new(),
-        };
-        if lead_matches.len() == 1 {
-            lead_matches[0]
-        } else {
-            let visible: Vec<&Value> = distinct.iter().copied().filter(|r| is_visible_and_signed_in(r)).collect();
-            if lead_matches.is_empty() && visible.len() == 1 {
-                visible[0]
-            } else {
-                let ordered: Vec<&Value> = if !lead_matches.is_empty() {
-                    lead_matches
-                        .iter()
-                        .copied()
-                        .chain(distinct.iter().copied().filter(|r| lower(r.get("provider")) != *pref.as_deref().unwrap_or("")))
-                        .collect()
-                } else if !visible.is_empty() && visible.len() < distinct.len() {
-                    visible.iter().copied().chain(distinct.iter().copied().filter(|r| !is_visible_and_signed_in(r))).collect()
-                } else {
-                    distinct
-                };
-                return Err(format!("session: model \"{}\" is ambiguous; use provider/model: {}", mixdog_js::js_trim(text), choices(&ordered)));
-            }
-        }
-    };
+    let picked = pick_provider(distinct, preferred_provider, text)?;
     let route = Map::from_iter([("provider".to_owned(), picked.get("provider").cloned().unwrap_or(Value::Null)), ("model".to_owned(), json!(row_id(picked)))]);
     match effort {
         Some(effort) if !explicit_effort => with_effort(route, &json!(effort), rows),
         _ => Ok(route),
     }
+}
+
+/// The one of `distinct` (rows sharing a display name, one per provider and model) `text` names: the only one, else the one
+/// on `preferred_provider` (the Lead route's provider), else the only signed-in visible one; otherwise the error lists
+/// those picks first.
+fn pick_provider<'a>(distinct: Vec<&'a Value>, preferred_provider: Option<&str>, text: &str) -> Result<&'a Value, String> {
+    if distinct.len() == 1 {
+        return Ok(distinct[0]);
+    }
+    let lower = |v: Option<&Value>| clean(v).to_lowercase();
+    let pref = preferred_provider.map(|p| mixdog_js::js_trim(p).to_lowercase()).filter(|p| !p.is_empty());
+    let lead_matches: Vec<&Value> = match &pref {
+        Some(p) => distinct.iter().copied().filter(|r| lower(r.get("provider")) == *p).collect(),
+        None => Vec::new(),
+    };
+    if lead_matches.len() == 1 {
+        return Ok(lead_matches[0]);
+    }
+    let visible: Vec<&Value> = distinct.iter().copied().filter(|r| is_visible_and_signed_in(r)).collect();
+    if lead_matches.is_empty() && visible.len() == 1 {
+        return Ok(visible[0]);
+    }
+    let ordered: Vec<&Value> = if !lead_matches.is_empty() {
+        lead_matches.iter().copied().chain(distinct.iter().copied().filter(|r| lower(r.get("provider")) != *pref.as_deref().unwrap_or(""))).collect()
+    } else if !visible.is_empty() && visible.len() < distinct.len() {
+        visible.iter().copied().chain(distinct.iter().copied().filter(|r| !is_visible_and_signed_in(r))).collect()
+    } else {
+        distinct
+    };
+    Err(format!("session: model \"{}\" is ambiguous; use provider/model: {}", mixdog_js::js_trim(text), choices(&ordered)))
 }
 
 /// `parseScheduleModelRef(ref)`: a direct route object of a `provider/model[@effort][+fast][+noauto][?k=v]`
@@ -337,7 +329,11 @@ fn form_decode(text: &str) -> String {
 
 /// `modelRouteFields(slot)` as an object.
 fn route_fields(slot: &Map<String, Value>) -> Map<String, Value> {
-    model_route_fields(slot).as_object().cloned().unwrap_or_default()
+    let mut fields = model_route_fields(slot).as_object().cloned().unwrap_or_default();
+    if let Some(preset) = slot.get("id").or_else(|| slot.get("name")).and_then(Value::as_str).filter(|name| !name.is_empty()) {
+        fields.insert("routeFallbackSource".into(), json!({ "preset": preset }));
+    }
+    fields
 }
 
 /// The answer of a created task session (`createTaskSession`'s return).
@@ -363,6 +359,8 @@ fn is_unsupported_repo_fallback_failure(failure: &CreateFailure) -> bool {
     }
 }
 
+/// `requestTaskWorktree`: the new session enters its own worktree before the brief; unless
+/// `explicit`, a repository that cannot have one keeps the Project folder.
 async fn request_task_worktree_with(create: &dyn CreateHost, session_id: &str, input: Value, explicit: bool) -> Result<(), CreateFailure> {
     let failure = match create.request_worktree(session_id, input).await {
         Ok(value) if value.get("pending") == Some(&Value::Bool(false)) && value.pointer("/workspace/worktreeId").is_some_and(Value::is_string) => {
@@ -482,12 +480,6 @@ impl SessionSend {
         Ok(None)
     }
 
-    /// `requestTaskWorktree`: the new session enters its own worktree before the brief; unless
-    /// `explicit`, a repository that cannot have one keeps the Project folder.
-    async fn request_task_worktree(&self, session_id: &str, input: Value, explicit: bool) -> Result<(), CreateFailure> {
-        request_task_worktree_with(&*self.create, session_id, input, explicit).await
-    }
-
     /// `dropEmptyTaskSession`: nothing was sent after the worktree failure `error`; the empty
     /// task session is dropped so a retry starts clean.
     async fn drop_empty_task_session(&self, session_id: &str, error: String) -> String {
@@ -518,7 +510,7 @@ impl SessionSend {
         if args.get("confirm_large") == Some(&Value::Bool(true)) {
             input.insert("confirmLarge".into(), json!(true));
         }
-        if let Err(failure) = self.request_task_worktree(session_id, Value::Object(input), explicit).await {
+        if let Err(failure) = request_task_worktree_with(&*self.create, session_id, Value::Object(input), explicit).await {
             let error =
                 if failure.code.as_deref().is_some_and(|code| code.starts_with("WORKTREE_")) { task_worktree_failure(&failure) } else { failure.message };
             return Err(self.drop_empty_task_session(session_id, error).await);
@@ -705,6 +697,9 @@ impl CreateHost for DirectoryCreate {
         // A session no bot owns is a Lead session of its own: no origin, the source name of any other.
         let source_name = if origin.is_object() { format!("agent:{}{}", clean(origin.get("agentId")), task_origin_suffix(&origin)) } else { String::new() };
         let mut header = hidden_session_header(&params, &json!({ "sourceName": source_name }), now);
+        if let Some(source) = params.get("routeFallbackSource") {
+            header.insert("routeFallbackSource".into(), source.clone());
+        }
         header.insert("cwd".into(), params.get("cwd").cloned().unwrap_or(Value::Null));
         header.insert("desktopSession".into(), params.get("desktopSession").cloned().unwrap_or(Value::Null));
         if origin.is_object() {
@@ -715,6 +710,7 @@ impl CreateHost for DirectoryCreate {
         header.insert("titleSource".into(), json!("ai"));
         header.insert("titleUpdatedAt".into(), json!(now));
         let id = self.directory.create_session(header, params).await.map_err(|e| format!("{e:?}"))?;
+        self.directory.start_on_ready_route(&id).await;
         Ok(id.as_str().to_owned())
     }
 
@@ -802,6 +798,19 @@ mod tests {
 
     fn catalog() -> Vec<Value> {
         vec![json!({ "id": "gpt-5", "provider": "openai", "display": "GPT 5" }), json!({ "id": "claude-x", "provider": "anthropic", "display": "Claude X" })]
+    }
+
+    /// A named preset or the default Lead pinned to B: the task session is created on its model through B.
+    #[test]
+    fn a_task_on_a_pinned_preset_or_lead_keeps_its_account_pin() {
+        let preset = json!({ "id": "p", "name": "P", "provider": "openai-oauth", "model": "gpt-x", "tools": "full", "account": "acct-b" });
+        let route = route_fields(preset.as_object().unwrap());
+        assert_eq!((route.get("model"), route.get("account")), (Some(&json!("gpt-x")), Some(&json!("acct-b"))));
+        assert_eq!(route.get("routeFallbackSource"), Some(&json!({ "preset": "p" })));
+        let header = hidden_session_header(&Value::Object(route), &json!({ "sourceName": "" }), 1);
+        assert_eq!(header.get("account"), Some(&json!("acct-b")));
+        let unpinned = route_fields(json!({ "provider": "openai-oauth", "model": "gpt-x" }).as_object().unwrap());
+        assert_eq!(unpinned.get("account"), None);
     }
 
     #[test]

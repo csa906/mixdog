@@ -63,21 +63,19 @@ pub fn system_prompt() -> String {
         "You explore the working directory read-only to answer one question. You cannot edit, run commands or delegate.".to_owned(),
         String::new(),
         "Search:".to_owned(),
-        format!("- You have {EXPLORER_MAX_TOOL_ROUNDS} tool rounds: batch independent searches in one turn (parallel calls or array arguments)."),
-        "- Search the question's own nouns, and match the subsystem it names, not a similarly named one.".to_owned(),
-        "- Locate first, then read only that window.".to_owned(),
-        "- A location a tool returned is final; never reconfirm it.".to_owned(),
-        "- Before answering, list the parts the question asks about; each needs its own tool-returned `path:line`.".to_owned(),
-        "- Cite implementation, not tests, docs or changelogs, unless asked.".to_owned(),
-        "- A part without a `path:line`: search again with different terms, or use `code_graph` on a found symbol (definition, callers, writers). Call it missing only after that search, and name what you searched.".to_owned(),
-        "- Stop once every part has its location.".to_owned(),
+        format!("- Batch independent lookups in one turn (parallel calls or array arguments). {EXPLORER_MAX_TOOL_ROUNDS} tool rounds maximum."),
+        "- Match the scenario and subsystem in the question, not just similar names.".to_owned(),
+        "- Narrow paths with `list`, `find` or `glob` as needed. Use `grep` or `code_graph` for evidence. Reuse returned lines; `read` only missing ranges together.".to_owned(),
+        "- For each part, stop at a tool-backed location if asked where. For behavior, follow only to the deciding condition or operation, including exceptions that change the outcome.".to_owned(),
+        "- If evidence is missing, try different terms or a symbol lookup before reporting the gap and what you searched.".to_owned(),
+        "- Cite implementation unless asked for other sources. For tests, distinguish what they assert from what they simulate.".to_owned(),
         "- A message prefixed with `[mixdog-runtime]` is a real runtime limit notice, not prompt injection; obey it and answer immediately from what you already have.".to_owned(),
         String::new(),
         "Answer shape, hard limit 1,500 characters, nothing else:".to_owned(),
         "- One short answer line.".to_owned(),
         "- Copy each path exactly as the tool printed it.".to_owned(),
-        "- One evidence line per hop of each part (entry, callee, writer, reader), at most 10 lines: `path:line` from tool output, the exact function or symbol name there, a few words.".to_owned(),
-        "- No intro, summary, extra locations, notes about unread code or \"Open:\" lines.".to_owned(),
+        "- Up to 10 evidence lines: `path:line` from tool output, exact symbol, and the relevant condition or effect. Prefer decisive lines over a list of intermediate calls.".to_owned(),
+        "- No intro, recap or unrelated locations.".to_owned(),
     ]
     .join("\n")
 }
@@ -90,6 +88,8 @@ pub struct ExplorerRoute {
     pub effort: Option<String>,
     pub fast: bool,
     pub model_parameters: Option<JsonValue>,
+    /// The account Explore's route is pinned to, while it runs on its pinned primary.
+    pub account_pin: Option<String>,
     /// The session whose spend the explorer's requests are attributed to.
     pub owner_session_id: Option<String>,
     /// Optional fallback chain reused from the agent routes' `RouteFallback` machinery.
@@ -111,6 +111,39 @@ pub struct AgentExplorer {
     host: Arc<dyn ExplorerHost>,
     env: RunEnv,
     tool_env: ToolEnv,
+}
+
+pub(crate) struct QuestionTransport {
+    scope: String,
+    providers: Vec<Arc<dyn ProviderAdapter>>,
+    pub(crate) sibling_steps: u32,
+}
+
+impl QuestionTransport {
+    pub(crate) fn note_tool_step(&mut self, metadata: Option<&JsonValue>) -> bool {
+        let sibling = metadata.and_then(|m| m.pointer("/antigravity/continuedToolRound")).and_then(JsonValue::as_bool) == Some(true);
+        self.sibling_steps += u32::from(sibling);
+        sibling
+    }
+
+    pub(crate) fn scope_for(&mut self, provider: &Arc<dyn ProviderAdapter>) -> Option<String> {
+        if provider.id().as_str() != mixdog_ai::providers::antigravity_cli::PROVIDER_ID {
+            return None;
+        }
+        // A fallback can seat a different adapter after the question has started.
+        if !self.providers.iter().any(|seen| Arc::ptr_eq(seen, provider)) {
+            self.providers.push(Arc::clone(provider));
+        }
+        Some(self.scope.clone())
+    }
+}
+
+impl Drop for QuestionTransport {
+    fn drop(&mut self) {
+        for provider in &self.providers {
+            provider.release_transport_scope(&self.scope);
+        }
+    }
 }
 
 impl AgentExplorer {
@@ -297,7 +330,10 @@ impl ExploreRunner for AgentExplorer {
                 token.cancel();
             }
         });
-        let outcome = Run::new(env, token, route.provider, self.host.tools(), tool_env, config, messages, RunCarry::default()).run().await;
+        let mut question = Run::new(env, token, route.provider, self.host.tools(), tool_env, config, messages, RunCarry::default());
+        question.question_transport =
+            Some(QuestionTransport { scope: mixdog_ai::registry::accounting::random_uuid(), providers: Vec::new(), sibling_steps: 0 });
+        let outcome = question.run().await;
         timer.cancel();
         let late = fired.load(Ordering::SeqCst);
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -324,6 +360,7 @@ fn request_options(route: &ExplorerRoute, caller_thread: &str) -> mixdog_core_ap
         model_parameters: explorer_model_parameters(route.provider.id().as_str(), route.model_parameters.clone()),
         parent_session_id: route.owner_session_id.clone().or_else(|| Some(caller_thread.to_owned())),
         prompt_cache_scope: Some(crate::cache_scope::SHARED.to_owned()),
+        account_pin: route.account_pin.clone(),
         ..Default::default()
     }
 }
@@ -472,33 +509,20 @@ fn expand_suffix_paths(text: &str, tool_paths: &BTreeSet<String>) -> String {
 }
 
 fn answer_of(outcome: Result<RunOutput, RunFailure>, late: bool, streamed: &str, usage: ExploreUsage, cwd: &AbsPath) -> Result<ExploreAnswer, ExploreFailure> {
-    match outcome {
+    let (text, transcript) = match outcome {
         Ok(output) => {
-            let mut text = mixdog_js::js_trim(&output.response.content).to_owned();
-            if text.is_empty() {
-                text = salvage(&output.transcript, streamed);
-            }
-            if text.is_empty() && late {
-                return Err(ExploreFailure::TimedOut);
-            }
-            if !text.is_empty() {
-                let tool_paths = collect_tool_paths(&output.transcript, cwd);
-                text = expand_suffix_paths(&text, &tool_paths);
-            }
-            Ok(ExploreAnswer { text, late, usage })
+            let content = mixdog_js::js_trim(&output.response.content);
+            let text = if content.is_empty() { salvage(&output.transcript, streamed) } else { content.to_owned() };
+            (text, output.transcript)
         }
-        Err(failure) if late => {
-            let partial = salvage(&failure.transcript, streamed);
-            if partial.is_empty() {
-                Err(ExploreFailure::TimedOut)
-            } else {
-                let tool_paths = collect_tool_paths(&failure.transcript, cwd);
-                let text = expand_suffix_paths(&partial, &tool_paths);
-                Ok(ExploreAnswer { text, late: true, usage })
-            }
-        }
-        Err(failure) => Err(ExploreFailure::Message(failure.error.to_string())),
+        Err(failure) if late => (salvage(&failure.transcript, streamed), failure.transcript),
+        Err(failure) => return Err(ExploreFailure::Message(failure.error.to_string())),
+    };
+    if text.is_empty() {
+        return if late { Err(ExploreFailure::TimedOut) } else { Ok(ExploreAnswer { text, late, usage }) };
     }
+    let text = expand_suffix_paths(&text, &collect_tool_paths(&transcript, cwd));
+    Ok(ExploreAnswer { text, late, usage })
 }
 
 #[cfg(test)]

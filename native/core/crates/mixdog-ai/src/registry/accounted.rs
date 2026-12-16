@@ -4,8 +4,8 @@
 //! it and each send writes its ledger row.
 //!
 //! The terminal `StreamEvent::Completed` is held until the completed row is recorded, then
-//! released with `request_ms` stamped (Node's `usageDurationMs`): a consumer never sees a
-//! `Completed` without the duration the ledger measured. A stream that fails, or ends without its
+//! released with `request_ms` stamped (Node's `usageDurationMs`). Native Antigravity's multi-send
+//! prompt time belongs to its output, not the last ledger row. A stream that fails, or ends without its
 //! terminal event, records a failed row; one dropped before its end records a cancelled row with
 //! the last usage it showed.
 //!
@@ -42,6 +42,12 @@ struct AbandonedUsage {
     account: Option<String>,
 }
 
+impl Journal {
+    fn abandon(&mut self, usage: Box<Usage>, model: Option<Box<str>>, sent: &mixdog_core_api::domain::provider::SendIdentity) {
+        self.abandoned.push(AbandonedUsage { usage, model, speed: sent.dispatched_speed_tier(), account: sent.account().map(|s| s.account) });
+    }
+}
+
 tokio::task_local! {
     static ATTEMPT_USAGE: Arc<Mutex<Journal>>;
 }
@@ -51,20 +57,81 @@ pub(crate) fn carry<F: std::future::Future>(work: F) -> impl std::future::Future
     mixdog_rt::within_local(&ATTEMPT_USAGE, ATTEMPT_USAGE.try_with(Arc::clone).ok(), work)
 }
 
+/// Wall-clock interval of settled upstream prompt(s) for multi-send transports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettledWall {
+    #[cfg(test)]
+    Epoch {
+        start_ms: i64,
+        end_ms: i64,
+    },
+    Monotonic {
+        start: mixdog_rt::time::Instant,
+        end: mixdog_rt::time::Instant,
+    },
+}
+
+impl SettledWall {
+    fn resolve(self, now_ms: i64, now_inst: mixdog_rt::time::Instant) -> (i64, i64) {
+        match self {
+            #[cfg(test)]
+            Self::Epoch { start_ms, end_ms } => (start_ms, end_ms),
+            Self::Monotonic { start, end } => {
+                let ago = now_inst.saturating_duration_since(end).as_millis() as i64;
+                let span = end.saturating_duration_since(start).as_millis() as i64;
+                let wall_end = now_ms.saturating_sub(ago).max(1);
+                let wall_start = wall_end.saturating_sub(span);
+                (wall_start, wall_end)
+            }
+        }
+    }
+}
+
+/// Explicit per-step accounting disposition published by transports whose single upstream
+/// prompt can park across multiple sends before settling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepDisposition {
+    /// This send only parked tool calls on an open upstream prompt; no prompt settled.
+    ParkedOnly,
+    /// One or more upstream prompts settled on this send (`wall` is `Some` when settlement
+    /// spanned multiple sends or combined prompts; `None` keeps ordinary single-send timing).
+    Settled { wall: Option<SettledWall> },
+}
+
+/// Handle passed into a spawned provider task to publish its step disposition without relying on task-local propagation.
+#[derive(Clone)]
+pub(crate) struct StepDispositionSlot(Arc<Mutex<Journal>>);
+
+impl StepDispositionSlot {
+    pub(crate) fn set(&self, disposition: StepDisposition) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).current.disposition = Some(disposition);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self(Arc::new(Mutex::new(Journal::default())))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take(&self) -> Option<StepDisposition> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).current.disposition.take()
+    }
+}
 #[derive(Default)]
 struct Report {
     observed: Option<(Usage, Option<String>)>,
+    cancellation: Option<tokio::sync::oneshot::Receiver<Usage>>,
+    disposition: Option<StepDisposition>,
     usage: Option<Usage>,
     served: Option<String>,
     fallback: bool,
     response_id: Option<String>,
     output_at: Option<i64>,
 }
-
 impl Report {
     fn note_billing_event(&mut self, event: &StreamEvent) {
         match event {
-            StreamEvent::Usage(usage) => self.usage = Some(usage.clone()),
+            StreamEvent::Usage(usage) if !usage.is_context_only() => self.usage = Some(usage.clone()),
             StreamEvent::ServedModel(model) => self.served = Some(model.clone()),
             _ => {}
         }
@@ -88,6 +155,21 @@ impl Report {
     }
 }
 
+/// A transport that receives its final usage in the cancellation acknowledgement.
+pub(crate) fn cancellation_usage() -> Option<tokio::sync::oneshot::Sender<Usage>> {
+    ATTEMPT_USAGE
+        .try_with(|journal| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            journal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).current.cancellation = Some(rx);
+            tx
+        })
+        .ok()
+}
+
+/// Handle for a transport to declare whether a send only parked tool calls or settled an upstream prompt.
+pub(crate) fn step_disposition() -> Option<StepDispositionSlot> {
+    ATTEMPT_USAGE.try_with(|journal| StepDispositionSlot(Arc::clone(journal))).ok()
+}
 /// A cumulative provider observation that the stream has not necessarily emitted yet.
 pub(crate) fn observe_attempt_usage(usage: Usage, model: Option<String>) {
     let _ = ATTEMPT_USAGE.try_with(|journal| {
@@ -136,12 +218,7 @@ pub(crate) fn note_abandoned_usage(usage: Usage, model: Option<String>, sent: &m
             if !journal.has_sink {
                 return false;
             }
-            journal.abandoned.push(AbandonedUsage {
-                usage: Box::new(usage),
-                model: model.map(Into::into),
-                speed: sent.dispatched_speed_tier(),
-                account: sent.account().map(|s| s.account),
-            });
+            journal.abandon(Box::new(usage), model.map(Into::into), sent);
             true
         })
         .unwrap_or(false)
@@ -160,12 +237,7 @@ pub(crate) fn handoff_abandoned_usage(error: &mut ProviderError, sent: &mixdog_c
             }
             journal.current = Report::default();
             if let Some(usage) = error.partial_usage.take() {
-                journal.abandoned.push(AbandonedUsage {
-                    usage,
-                    model: error.partial_model.take(),
-                    speed: sent.dispatched_speed_tier(),
-                    account: sent.account().map(|s| s.account),
-                });
+                journal.abandon(usage, error.partial_model.take(), sent);
             }
             true
         })
@@ -352,7 +424,14 @@ impl AccountedAdapter {
         let opened =
             ATTEMPT_USAGE.scope(journal, async { if reissue { self.inner.recover_spent(request).await } else { self.inner.attempt(request).await } }).await;
         match opened {
-            Ok(stream) => Ok(Box::new(AccountedStream { inner: stream, pending, terminal: None, now: Arc::clone(&self.deps.now), wire_left: None })),
+            Ok(stream) => Ok(Box::new(AccountedStream {
+                inner: stream,
+                pending,
+                terminal: None,
+                now: Arc::clone(&self.deps.now),
+                wire_left: None,
+                prompt_timing: self.name == crate::providers::antigravity_cli::PROVIDER_ID,
+            })),
             Err(mut error) => {
                 let (accounting, report) = pending.close();
                 report.fill_failure(&mut error);
@@ -401,11 +480,11 @@ impl ProviderAdapter for AccountedAdapter {
     fn id(&self) -> &ProviderId {
         self.inner.id()
     }
-    async fn quota_eligibility(&self, model: &str) -> Option<bool> {
-        self.inner.quota_eligibility(model).await
+    async fn quota_eligibility(&self, model: &str, account_pin: Option<&str>) -> Option<bool> {
+        self.inner.quota_eligibility(model, account_pin).await
     }
-    async fn quota_exhaustion_info(&self, model: &str) -> Option<mixdog_core_api::domain::provider::QuotaExhaustionInfo> {
-        self.inner.quota_exhaustion_info(model).await
+    async fn quota_exhaustion_info(&self, model: &str, account_pin: Option<&str>) -> Option<mixdog_core_api::domain::provider::QuotaExhaustionInfo> {
+        self.inner.quota_exhaustion_info(model, account_pin).await
     }
     fn codec(&self) -> &dyn WireCodec {
         self.inner.codec()
@@ -640,6 +719,7 @@ impl PendingOpen {
 
 struct AccountedStream {
     inner: Box<dyn ModelStream>,
+    prompt_timing: bool,
     pending: PendingOpen,
     /// Dropping the waiter cannot cancel the write. Polling again returns the terminal event
     /// without polling the provider a second time.
@@ -655,7 +735,7 @@ impl AccountedStream {
         let recorded = write.await;
         let (_, mut event) = self.terminal.take()?;
         if let Some(Ok(StreamEvent::Completed { request_ms, .. })) = &mut event {
-            *request_ms = recorded.request_ms.or(*request_ms);
+            *request_ms = if self.prompt_timing { request_ms.or(recorded.request_ms) } else { recorded.request_ms.or(*request_ms) };
         }
         event
     }
@@ -680,8 +760,16 @@ impl ModelStream for AccountedStream {
                 let (accounting, report) = self.pending.close();
                 let ended = (self.now)();
                 let (partial, model) = report.partial();
+                let facts = report.usage.as_ref().or(partial).map(Facts::from);
+                let parked_only = report.disposition == Some(StepDisposition::ParkedOnly)
+                    && matches!(stop, Some(mixdog_core_api::domain::provider::StopReason::ToolUse))
+                    && facts.is_none();
+                let settled_wall = match report.disposition {
+                    Some(StepDisposition::Settled { wall: Some(wall) }) if !parked_only => Some(wall.resolve(ended, mixdog_rt::time::Instant::now())),
+                    _ => None,
+                };
                 let done = Completed {
-                    facts: report.usage.as_ref().or(partial).map(Facts::from),
+                    facts,
                     model: report.served.clone().or_else(|| model.map(str::to_owned)),
                     fallback: report.fallback,
                     response_id: report.response_id,
@@ -690,10 +778,24 @@ impl ModelStream for AccountedStream {
                     // generation-window.mjs:9).
                     generation_ms: report.output_at.map(|at| (ended - at) as f64),
                     stream_ended_at: ended,
+                    settled_wall,
                     ..Completed::default()
                 };
                 self.leave_wire();
-                let write = self.pending.write(async move { accounting.finish(Outcome::Completed(done)).await });
+                let parked = matches!(stop, Some(mixdog_core_api::domain::provider::StopReason::ToolUse)).then_some(report.cancellation).flatten();
+                let outcome = if parked_only { Outcome::Deferred(done) } else { Outcome::Completed(done) };
+                let write = self.pending.write(async move {
+                    let recorded = accounting.finish(outcome).await;
+                    if let Some(rx) = parked {
+                        // The tool must run before this prompt can settle. A normal continuation drops the sender.
+                        tokio::spawn(async move {
+                            if let Ok(usage) = rx.await {
+                                accounting.save_parked_usage(usage, report.served).await;
+                            }
+                        });
+                    }
+                    recorded
+                });
                 self.terminal = Some((write, Some(Ok(StreamEvent::Completed { stop, pricing_model, request_ms }))));
                 self.written().await
             }
@@ -748,10 +850,17 @@ mod speed_tests;
 impl Drop for PendingOpen {
     fn drop(&mut self) {
         if self.open.is_some() {
-            let (accounting, report) = self.close();
-            let (usage, model) = report.partial();
-            let outcome = Outcome::Cancelled { reported: usage.map(Facts::from), model: model.map(str::to_owned) };
-            drop(self.write(async move { accounting.finish(outcome).await }));
+            let (accounting, mut report) = self.close();
+            drop(self.write(async move {
+                if let Some(rx) = report.cancellation.take()
+                    && let Ok(usage) = rx.await
+                {
+                    report.usage = Some(usage);
+                }
+                let (usage, model) = report.partial();
+                let outcome = Outcome::Cancelled { reported: usage.map(Facts::from), model: model.map(str::to_owned) };
+                accounting.finish(outcome).await
+            }));
         }
     }
 }

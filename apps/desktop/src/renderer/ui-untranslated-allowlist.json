@@ -82,6 +82,7 @@
     "URL": "acronym",
     "Word": "product name",
     "Office": "product name",
+    "Tidy": "built-in module name",
     "Fast mode": "speed-tier name",
     "Fast On": "speed-tier name",
     "Fast Off": "speed-tier name",
@@ -130,6 +131,7 @@
     "de": {
       "Tab {{value0}}": "established software term for a tab in German UI",
       "Position": "same spelling for a position in German UI",
+      "Definition": "same spelling for a symbol's definition in German UI",
       "Ports": "same spelling for network ports in German UI",
       "Port {{port}}": "same spelling for a network port in German UI",
       "Workflow": "established software term in German UI",

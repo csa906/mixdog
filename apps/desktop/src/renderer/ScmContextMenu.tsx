@@ -44,6 +44,8 @@ export interface ScmContextMenuItem {
   /** Tooltip; on a DISABLED item this is the reason it cannot run yet. */
   title?: string;
   icon?: React.ReactNode;
+  /** Shown at the row's end (a status dot). */
+  trailing?: React.ReactNode;
   active?: boolean;
   pinned?: boolean;
   /** A separate pin control keeps the destination menu open. */
@@ -183,6 +185,7 @@ function ScmContextMenuRow({
         {item.icon ?? (item.checked && <Check size={12} aria-hidden="true" />)}
       </span>
       <span className="dock-scm-context-label">{item.label}</span>
+      {item.trailing}
       {opener && <ChevronRight size={12} aria-hidden="true" />}
     </button>
   );
@@ -211,10 +214,13 @@ export function ScmContextMenu({
   state,
   onClose,
   anchorRef,
+  returnFocusRef,
 }: {
   state: ScmContextMenuState | null;
   onClose(): void;
   anchorRef?: React.RefObject<HTMLElement | null>;
+  /** Where focus goes when the menu closes, instead of the element that held it when the menu opened. */
+  returnFocusRef?: React.RefObject<HTMLElement | null>;
 }) {
   const panel = useRef<HTMLDivElement>(null);
   const subPanel = useRef<HTMLDivElement>(null);
@@ -264,19 +270,20 @@ export function ScmContextMenu({
       event.stopPropagation();
       if (!submenu.escape()) onClose();
     };
-    const close = () => onClose();
     document.addEventListener('pointerdown', dismiss, true);
     document.addEventListener('keydown', keydown, true);
-    window.addEventListener('resize', close);
-    const stopScrollDismiss = closeOnUserScroll(close, inside);
+    window.addEventListener('resize', onClose);
+    const stopScrollDismiss = closeOnUserScroll(onClose, inside);
     return () => {
       document.removeEventListener('pointerdown', dismiss, true);
       document.removeEventListener('keydown', keydown, true);
-      window.removeEventListener('resize', close);
+      window.removeEventListener('resize', onClose);
       stopScrollDismiss();
-      if (previous?.isConnected) previous.focus?.();
+      const back = returnFocusRef?.current ?? previous;
+      // A menu closed because its surface left the screen leaves the keyboard to the surface shown now.
+      if (back?.isConnected && !back.closest('[inert]')) back.focus?.();
     };
-  }, [open, anchorRef, submenu]);
+  }, [open, anchorRef, returnFocusRef, submenu]);
 
   // ABB: hardware back closes the menu instead of leaving the PWA.
   useMobileBack(open, onClose);
@@ -290,22 +297,10 @@ export function ScmContextMenu({
   const parent = state.items.find((item) => item.id === submenuId);
   const children = parent?.children;
 
-  // Roving focus over the items of the panel (menu or submenu) the key was pressed in.
+  // Roving focus over the items of the panel (menu or submenu) the key was pressed in; Tab leaves the menu.
   const onMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    const entries = [...event.currentTarget.querySelectorAll<HTMLButtonElement>(ENABLED_MENU_ITEM_SELECTOR)];
-    if (!entries.length) return;
-    const current = Math.max(0, entries.indexOf(document.activeElement as HTMLButtonElement));
-    let next = -1;
-    if (event.key === 'ArrowDown') next = (current + 1) % entries.length;
-    else if (event.key === 'ArrowUp') next = (current - 1 + entries.length) % entries.length;
-    else if (event.key === 'Home') next = 0;
-    else if (event.key === 'End') next = entries.length - 1;
-    else if (event.key === 'Tab') {
-      onClose();
-      return;
-    } else return;
-    event.preventDefault();
-    entries[next]?.focus();
+    if (event.key !== 'Tab') return moveMenuItemFocus(event);
+    if (event.currentTarget.querySelector(ENABLED_MENU_ITEM_SELECTOR)) onClose();
   };
 
   return createPortal(

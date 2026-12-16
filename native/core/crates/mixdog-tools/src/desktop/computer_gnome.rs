@@ -3,21 +3,15 @@
 //! capture of a screen is not here: the desktop's computer host takes and encodes it (`host/computer/capture`), as does the display
 //! list (`host/computer/displays`).
 
-use std::sync::Arc;
-
-use mixdog_core_api::domain::process::ProcessManager;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 
-use super::computer_linux::Env;
 use super::computer_linux::Readiness;
 use super::computer_linux::State;
 
 /// The session id of the host's window-arrivals worker: every command starts with a read of the windows through it.
 pub const ARRIVALS_SESSION_ID: &str = "__computer_window_arrivals__";
-
-// --- diagnose ---
 
 /// A window the helper lists (`normalizeComputerWindowRecords`): its id, whether it has the focus, and the text an app target is
 /// matched against.
@@ -115,6 +109,57 @@ fn accessibility_report(target: Option<&WindowRow>, probe: Option<&Probe>) -> Ma
     report
 }
 
+/// What diagnose says of the target apart from the backend: only what the helper's probe checked of it. The probe takes no
+/// pixels, so window capture is reported as not checked; a page that is not parked says nothing about how fresh pixels are, and
+/// makes the target ready only where the probe also reached its elements.
+fn target_report(target: Option<&WindowRow>, probe: Option<&Probe>) -> Value {
+    let Some(target) = target else {
+        return json!({ "ready": null, "state": "not_checked", "reason": "no exact or foreground target was available" });
+    };
+    let (parked, interactive) = match probe {
+        Some(Ok(result)) => (result.get("content_parked").and_then(Value::as_bool), result.get("interactive") == Some(&json!(true))),
+        _ => (None, false),
+    };
+    match parked {
+        Some(true) => json!({
+            "window_id": target.id,
+            "ready": false,
+            "state": "not_ready",
+            "reason": "covered Chromium content: other windows cover this browser window completely, so the browser stopped drawing its page",
+            "page_parked": true,
+            "window_capture": "not_checked",
+            "pixels": "possibly_stale",
+            "accessibility": "reachable",
+            "page_content": "unavailable",
+            "recovery": format!("window focus with window_id={}", target.id),
+        }),
+        Some(false) if interactive => json!({
+            "window_id": target.id,
+            "ready": true,
+            "state": "ready",
+            "page_parked": false,
+            "accessibility": "reachable",
+            "window_capture": "not_checked",
+        }),
+        Some(false) => json!({
+            "window_id": target.id,
+            "ready": null,
+            "state": "not_checked",
+            "reason": "the accessibility probe returned no elements and window capture was not checked",
+            "page_parked": false,
+            "accessibility": "empty",
+            "window_capture": "not_checked",
+        }),
+        None => json!({
+            "window_id": target.id,
+            "ready": null,
+            "state": "not_checked",
+            "reason": "the target's freshness was not checked",
+            "window_capture": "not_checked",
+        }),
+    }
+}
+
 fn ocr_report(probe: &Probe) -> Map<String, Value> {
     let mut report = Map::new();
     match probe {
@@ -208,19 +253,20 @@ pub fn linux_permissions(readiness: &Readiness) -> Value {
     permissions
 }
 
-/// `diagnoseReport` (what the model reads from `diagnose`; the timings Node's canonical text drops are not here).
 pub fn diagnosis_target<'a>(windows: Option<&'a [WindowRow]>, requested: &str) -> Option<&'a WindowRow> {
     let windows = windows?;
     if requested.is_empty() { windows.iter().find(|window| window.focused) } else { windows.iter().find(|window| window.id == requested) }
 }
 
+/// `diagnoseReport` (what the model reads from `diagnose`; the timings Node's canonical text drops are not here).
 pub fn diagnose_text(diagnosis: &Diagnosis) -> String {
     let target = diagnosis_target(diagnosis.windows.as_deref(), diagnosis.requested_window_id);
     let accessibility = accessibility_report(target, diagnosis.accessibility.as_ref());
     let ocr = ocr_report(&diagnosis.ocr);
     let input = input_report(&diagnosis.input);
     let input_ready = input.get("ready") == Some(&json!(true));
-    let ready = diagnosis.windows.is_some() && (diagnosis.requested_window_id.is_empty() || target.is_some()) && input_ready;
+    let backend_ready = diagnosis.windows.is_some() && input_ready;
+    let ready = backend_ready && (diagnosis.requested_window_id.is_empty() || target.is_some());
     let mut issues: Vec<String> = Vec::new();
     if diagnosis.windows.is_none() {
         issues.push("window enumeration failed".into());
@@ -245,6 +291,11 @@ pub fn diagnose_text(diagnosis: &Diagnosis) -> String {
     if diagnosis.ocr_language.is_some_and(|language| !language.is_empty()) && ocr.get("available") != Some(&json!(true)) {
         issues.push(format!("OCR language is unavailable: {}", diagnosis.ocr_language.unwrap_or_default()));
     }
+    let target_state = target_report(target, diagnosis.accessibility.as_ref());
+    if target_state["ready"] == json!(false) {
+        let field = |key: &str| target_state[key].as_str().unwrap_or_default().to_owned();
+        issues.push(format!("target {} is not ready: {}; recovery: {}", field("window_id"), field("reason"), field("recovery")));
+    }
     let windows = diagnosis.windows.as_deref().unwrap_or(&[]);
     let focused = windows.iter().find(|window| window.focused).map(|window| json!(window.id)).unwrap_or(Value::Null);
     let input_mode = if diagnosis.observe_only { "observation_only" } else { "enabled" };
@@ -253,6 +304,8 @@ pub fn diagnose_text(diagnosis: &Diagnosis) -> String {
         "action": "diagnose",
         "platform": diagnosis.platform,
         "ready": ready,
+        "backend_ready": backend_ready,
+        "target": target_state,
         "backend": format!("{}_mixdog_computer_electron", diagnosis.platform),
         "windows": { "available": diagnosis.windows.is_some(), "count": windows.len(), "focused_window_id": focused },
         "capabilities": {
@@ -277,9 +330,4 @@ pub fn diagnose_text(diagnosis: &Diagnosis) -> String {
         }
     }
     report.to_string()
-}
-
-/// The readiness the diagnose reports: the process's one probe.
-pub async fn readiness(manager: Arc<dyn ProcessManager>, env: Env) -> Arc<Readiness> {
-    super::computer_linux::probe(manager, env).await
 }

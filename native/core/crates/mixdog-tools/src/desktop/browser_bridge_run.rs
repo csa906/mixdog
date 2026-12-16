@@ -194,8 +194,6 @@ pub struct BrowserBridgeRun {
     engine: Arc<BrowserEngine>,
     channel: Arc<dyn HostChannel>,
     secrets: Arc<dyn SecretGuard>,
-    browser_fields: Map<String, Value>,
-    devtools_fields: Map<String, Value>,
     runs: Mutex<Vec<Run>>,
     /// Told whenever a command ends: a turn's end waits on the commands of its session.
     idle: Notify,
@@ -253,17 +251,7 @@ fn turn_number(value: Option<&Value>) -> Option<u64> {
 
 impl BrowserBridgeRun {
     pub fn new(host: Arc<dyn HostCommands>, engine: Arc<BrowserEngine>, channel: Arc<dyn HostChannel>, secrets: Arc<dyn SecretGuard>) -> Self {
-        Self {
-            host,
-            engine,
-            channel,
-            secrets,
-            browser_fields: input_fields(include_str!("defs/browser.json")),
-            devtools_fields: input_fields(include_str!("defs/browser_devtools.json")),
-            runs: Mutex::default(),
-            idle: Notify::new(),
-            next_run: AtomicU64::new(1),
-        }
+        Self { host, engine, channel, secrets, runs: Mutex::default(), idle: Notify::new(), next_run: AtomicU64::new(1) }
     }
 
     fn claimant(req: &CoreRequest, method: &'static str) -> Result<(), CoreError> {
@@ -291,11 +279,12 @@ impl BrowserBridgeRun {
         let cancel = req.ctx.cancel.child_token();
         {
             let mut runs = locked(&self.runs);
-            if runs.len() >= MAX_CONCURRENT {
-                return Ok(refusal(CAPACITY_REFUSAL, 429));
-            }
             // The session the command names; one that is not valid is the command's own failure, below.
             let session = browser_session_id(command.get("session_id")).unwrap_or_default();
+            // Per session: commands waiting for a person to let go of a page never refuse another session's.
+            if runs.iter().filter(|run| run.session == session).count() >= MAX_CONCURRENT {
+                return Ok(refusal(CAPACITY_REFUSAL, 429));
+            }
             runs.push(Run { id, session, signal: params.signal_id.clone(), cancel: cancel.clone() });
         }
         let outcome = self.execute(command, id, &cancel).await;
@@ -353,9 +342,7 @@ impl BrowserBridgeRun {
         if RUNTIME_ONLY_ACTIONS.contains(&action) {
             return self.send(&thread, action, Value::Object(input), cancel).await;
         }
-        let schema = if DEVTOOLS_ACTIONS.contains(&js_trim(action)) { &self.devtools_fields } else { &self.browser_fields };
-        let validated = validate("", &Value::Object(input), schema).map_err(Fail::plain)?;
-        let mut fields = validated.input;
+        let (action, mut fields) = validated_command(input).map_err(Fail::plain)?;
         if let Some(turn) = command.get("turn_id") {
             fields.insert("turn_id".to_owned(), turn.clone());
         }
@@ -373,7 +360,7 @@ impl BrowserBridgeRun {
         if let Some(link) = command.get("mail_link") {
             fields.insert("mail_link".to_owned(), link.clone());
         }
-        self.send(&thread, &validated.action, Value::Object(fields), cancel).await
+        self.send(&thread, &action, Value::Object(fields), cancel).await
     }
 
     /// One command to the core's browser command path (a card of it is raised by the one approval path through the session's gate).
@@ -944,7 +931,12 @@ mod tests {
             rig.commands.started.take().await;
         }
         assert_eq!(run(&rig.service, json!({"action": "read"})).await, json!({"ok": false, "error": CAPACITY_REFUSAL, "status": 429}));
-        for _ in 0..MAX_CONCURRENT {
+        // Another session's command is not refused for these.
+        let service = rig.service.clone();
+        running
+            .push(tokio::spawn(async move { run_with(&service, "sig-other", json!({"action": "read", "session_id": "s2"}), CancellationToken::new()).await }));
+        rig.commands.started.take().await;
+        for _ in 0..=MAX_CONCURRENT {
             rig.commands.release.add(1);
         }
         for task in running {
@@ -954,8 +946,6 @@ mod tests {
         let huge = json!({"action": "evaluate", "script": "x".repeat(MAX_REQUEST_BYTES)});
         assert_eq!(run(&rig.service, huge).await, json!({"ok": false, "error": "invalid request: request too large", "status": 400}));
     }
-
-    // ---- BridgeApprovals ----
 
     struct Policy {
         approvals: Arc<BridgeApprovals>,

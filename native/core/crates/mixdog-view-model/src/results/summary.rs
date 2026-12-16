@@ -25,6 +25,7 @@ use serde_json::Value;
 use crate::results::git_media::git_result_error;
 use crate::results::git_media::git_result_exit_code;
 use crate::results::git_media::media_result_summary;
+use crate::results::git_media::worktree_refusal;
 use crate::tool_primitives::AGENT_SURFACE_BRIEF_MAX;
 use crate::tool_primitives::coalesce;
 use crate::tool_primitives::compact_parts;
@@ -124,7 +125,7 @@ regex!(ZERO_EMPTY, r"^\(?\s*(?:empty|none)\s*\)?$", "i");
 regex!(ZERO_NO_FOUND, r"^no\s+\S+\s+(?:found|matched)\b", "i");
 regex!(DELTA_FIELD, r"^\s*[+-]\s*\d+(?:\s*lines?)?(?:(?:\s*/\s*|\s+)[+-]\s*\d+(?:\s*lines?)?)*\s*$", "i");
 regex!(DELTA_PART, r"([+-])\s*(\d+)", "");
-regex!(UPDATE_SUMMARY, r"^(Updated|Created|Deleted|Checked)\s+(.+?)(?:\s+·\s+|$)", "i");
+regex!(UPDATE_SUMMARY, r"^(Updated|Created|Deleted|Moved|Checked)\s+(.+?)(?:\s+·\s+|$)", "i");
 regex!(FILE_COUNT, r"^(\d+)\s+Files?$", "i");
 regex!(OK_LINE, r"^\s*OK\s+(modify|add|delete|create)\s+(.+?)\s*$", "i");
 regex!(EDITED_LINE, r"^\s*(Edited|Created|Updated|Wrote):\s+(.+?)(?:\s+\(([^)]+)\))?\s*$", "i");
@@ -626,7 +627,26 @@ fn summarize_read_result(input: &ResultInput<'_>) -> Option<String> {
     if input.trimmed.starts_with("(no lines in range") {
         return Some(count_label_s(input.translate, 0.0, "line"));
     }
-    Some(count_label_s(input.translate, input.text.split('\n').count() as f64, "line"))
+    let mut previous = "";
+    let mut shown = 0;
+    for line in input.text.split('\n') {
+        if !crate::results::read_rows::is_view_header(line) || crate::results::read_rows::replaces_batch_header(input.text.starts_with("read "), previous) {
+            shown += 1;
+        }
+        previous = line;
+    }
+    Some(count_label_s(input.translate, shown as f64, "line"))
+}
+
+/// `summarizeEditResult`: an `edit` update shows its diff instead; only a delete or move reads its outcome line (`Deleted a`,
+/// `Moved a → b`).
+fn summarize_edit_result(input: &ResultInput<'_>) -> Option<String> {
+    let op = js_to_lowercase(&text_of(field(&parse_tool_args(input.args), "op")));
+    if op != "delete" && op != "move" {
+        return None;
+    }
+    let line = js_trim(input.text).split('\n').next().unwrap_or_default();
+    parse_update_summary(line).map(|_| line.to_owned())
 }
 
 fn summarize_patch_result(input: &ResultInput<'_>) -> Option<String> {
@@ -713,6 +733,14 @@ fn summarize_git_result(input: &ResultInput<'_>) -> Option<String> {
     }
     let first = input.text.split('\n').find(|line| !js_trim(line).is_empty() && !GIT_HEADER_LINE.is_match(line));
     Some(first.map_or_else(|| no_output(translate), |line| truncate_single_line(line, AGENT_SURFACE_BRIEF_MAX)))
+}
+
+/// `summarizeWorktreeResult`: a refusal says why, or what the user is asked to decide.
+fn summarize_worktree_result(input: &ResultInput<'_>) -> Option<String> {
+    match worktree_refusal(input.text) {
+        Some(refusal) if !refusal.error.is_empty() => Some(truncate_single_line(&refusal.error, AGENT_SURFACE_BRIEF_MAX)),
+        _ => summarize_git_result(input),
+    }
 }
 
 fn summarize_code_graph_result(input: &ResultInput<'_>) -> Option<String> {
@@ -896,6 +924,7 @@ fn summarizer_for(normalized: &str) -> Option<fn(&ResultInput<'_>) -> Option<Str
         "ask_user" | "handoff_user" => summarize_ask_user_result,
         "read" | "view_image" | "read_mcp_resource" => summarize_read_result,
         "apply_patch" => summarize_patch_result,
+        "edit" => summarize_edit_result,
         "grep" => summarize_grep_result,
         "media" => summarize_media_result,
         "glob" => summarize_glob_result,
@@ -903,6 +932,7 @@ fn summarizer_for(normalized: &str) -> Option<fn(&ResultInput<'_>) -> Option<Str
         "list" | "ls" => summarize_list_result,
         "shell" | "bash" | "bash_session" | "shell_command" | "job_wait" => summarize_shell_result,
         "git" => summarize_git_result,
+        "worktree" => summarize_worktree_result,
         "code_graph" => summarize_code_graph_result,
         "web_fetch" | "fetch" => summarize_fetch_result,
         "search_query" | "image_query" | "web_search" | "web_search_call" => summarize_search_result,
@@ -1024,11 +1054,6 @@ pub fn summarize_agent_surface_brief(name: &str, args: &Value, result_text: &str
     String::new()
 }
 
-/// `isMemorySurface`.
-pub fn is_memory_surface(label: &str) -> bool {
-    label == "Memory"
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1042,6 +1067,8 @@ mod tests {
     #[test]
     fn read_and_listing_counts() {
         assert_eq!(summary("read", json!({}), "a\nb\nc"), Some("3 lines".into()));
+        assert_eq!(summary("read", json!({}), "[a.txt#AB12CD34]\n1\ta\n2\tb"), Some("2 lines".into()), "the view line is no line of the file");
+        assert_eq!(summary("read", json!({}), "read 2\n\n[a.txt#AB12CD34]\n1\ta\n\n[b.txt#1234ABCD]\n1\tb"), Some("7 lines".into()));
         assert_eq!(summary("read", json!({}), "[image: image/png]"), Some("Image".into()));
         assert_eq!(summary("read", json!({}), "(no lines in range; file has 3 lines)"), Some("0 lines".into()));
         assert_eq!(summary("glob", json!({}), "a.rs\nb.rs"), Some("2 files".into()));
@@ -1056,6 +1083,18 @@ mod tests {
         assert_eq!(summary("grep", json!({ "mode": "files" }), "a.rs\nb.rs\n# skip"), Some("2 files".into()));
         assert_eq!(summary("grep", json!({}), "# a.rs\n3:x\n4-ctx\n5:y\n--"), Some("2 matches".into()));
         assert_eq!(summary("grep", json!({}), "(no matches)"), Some("0 matches".into()));
+    }
+
+    /// An `edit` delete or move reads as its outcome line, which folds into the files-changed detail; its update stays unsummarised.
+    #[test]
+    fn edit_delete_and_move_read_as_their_outcome_line() {
+        let moved = summary("edit", json!({ "file_path": "b.txt", "op": "move", "to": "c/b.txt" }), "Moved b.txt → c/b.txt");
+        assert_eq!(moved.as_deref(), Some("Moved b.txt → c/b.txt"));
+        assert_eq!(summary("edit", json!({ "file_path": "a.txt", "op": "delete" }), "Deleted a.txt").as_deref(), Some("Deleted a.txt"));
+        assert_eq!(summary("edit", json!({ "file_path": "a.txt", "old_string": "x", "new_string": "y" }), "Updated a.txt (1 replacement)"), None);
+        let parsed = parse_update_summary(&moved.unwrap()).expect("a move is an update summary");
+        assert_eq!((parsed.action.as_str(), parsed.file.as_str()), ("Moved", "b.txt → c/b.txt"));
+        assert_eq!(crate::results::aggregate_detail::format_aggregate_detail(&["Moved b.txt → c/b.txt".into(), "Deleted a.txt".into()]), "Updated 2 files");
     }
 
     #[test]
@@ -1088,6 +1127,11 @@ mod tests {
         assert_eq!(summary("task", json!({}), "(no agents or tasks)"), Some("No agents or tasks".into()));
         assert_eq!(summary("code_graph", json!({}), "found 4 callers"), Some("4 callers".into()));
         assert_eq!(summary("git", json!({}), "## main\nexit 128\nfatal"), Some("Exit 128".into()));
+        assert_eq!(summary("worktree", json!({ "action": "enter" }), "error: not the Lead"), Some("error: not the Lead".into()));
+        assert_eq!(summary("worktree", json!({ "action": "list" }), "{\"ok\":true}"), Some("Ok".into()));
+        let unmerged = r#"{"ok":false,"code":"WORKTREE_UNMERGED","error":"The worktree branch has commits that are not merged.","next":"x"}"#;
+        assert_eq!(summary("worktree", json!({ "action": "remove" }), unmerged), Some("The worktree branch has commits that are not merged.".into()));
+        assert_eq!(summary("git", json!({ "action": "worktree" }), unmerged), Some("Failed".into()), "an old git worktree row reads as it did");
         assert_eq!(summary("ask_user", json!({}), "User has answered your questions: A. You can now continue with these answers in mind."), Some("A.".into()));
         assert_eq!(summary("mystery", json!({}), "x"), None);
         assert_eq!(summary("session", json!({}), "{\"ok\":true}"), Some("Ok".into()));
@@ -1139,6 +1183,5 @@ mod tests {
             summarize_agent_surface_brief("agent", &json!({}), "status: done\n**All** good", AgentBriefOptions { is_error: false, is_response: true }),
             "All good"
         );
-        assert!(is_memory_surface("Memory"));
     }
 }

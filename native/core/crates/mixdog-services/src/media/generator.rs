@@ -24,7 +24,7 @@ use super::gemini_audio;
 use super::gemini_image;
 use super::gemini_video;
 use super::image_api;
-use super::jobs::{GeneratedMedia, GenerationRequest, MediaFailure, MediaGenerator, MediaOutput, PriceRequest, ResolvedMedia};
+use super::jobs::{DEFAULT_VIDEO_REFERENCES, GeneratedMedia, GenerationRequest, MediaFailure, MediaGenerator, MediaOutput, PriceRequest, ResolvedMedia};
 use super::lanes::{LaneError, MediaLanes};
 use super::ledger::LedgerAccounts;
 use super::probe::{FileAccountProbe, ProviderAuth};
@@ -86,7 +86,14 @@ impl StudioGenerator {
         if provider.is_empty() {
             return Ok(base);
         }
-        base.with(&self.parts.data_dir, provider, account).map_err(|message| MediaFailure { message, code: None, usage: None, resets_at: None, refusal: None })
+        base.with(&self.parts.data_dir, provider, account).map_err(|message| MediaFailure {
+            message,
+            code: None,
+            usage: None,
+            resets_at: None,
+            refusal: None,
+            wait: None,
+        })
     }
 
     fn dreamina(&self) -> Result<&Arc<Dreamina>, MediaFailure> {
@@ -116,11 +123,11 @@ fn lane_failure(error: LaneError) -> MediaFailure {
 }
 
 fn fetch_failure(error: FetchError) -> MediaFailure {
-    MediaFailure { message: error.message, code: error.code, usage: None, resets_at: None, refusal: None }
+    MediaFailure { message: error.message, code: error.code, usage: None, resets_at: None, refusal: None, wait: None }
 }
 
 fn adapter_failure(error: AdapterError) -> MediaFailure {
-    MediaFailure { message: error.message, code: error.code, usage: error.usage, resets_at: error.resets_at, refusal: error.refusal }
+    MediaFailure { message: error.message, code: error.code, usage: error.usage, resets_at: error.resets_at, refusal: error.refusal, wait: error.wait }
 }
 
 /// How many reference images the model takes: an explicit `0` stays `0`; only an omitted or
@@ -132,13 +139,8 @@ fn max_references(entry: Option<&Value>, spec: &Value, video: bool) -> usize {
     let declared = controls(entry).or_else(|| controls(Some(spec)));
     match declared.map(|n| to_number_of(Some(n))).filter(|n| !n.is_nan()) {
         Some(count) => count.max(0.0) as usize,
-        None => {
-            if video {
-                7
-            } else {
-                5
-            }
-        }
+        None if video => DEFAULT_VIDEO_REFERENCES,
+        None => 5,
     }
 }
 
@@ -152,10 +154,17 @@ impl MediaGenerator for StudioGenerator {
         // A Dreamina rework is no model of the catalog: it reworks its one source (a reference image, or a
         // video clip) into the same kind.
         if lane.trim() == DREAMINA_LANE && dreamina::is_edit(model) {
-            self.dreamina()?;
+            let dreamina = self.dreamina()?;
             let made = dreamina::edit_kind(model, kind)
                 .ok_or_else(|| MediaFailure::new(format!("Dreamina cannot rework a {kind} that way."), "MEDIA_OPTION_UNSUPPORTED"))?;
-            let (max_references, controls) = if made == "video" { (0, json!({ "maxVideoReferences": 1 })) } else { (1, json!({})) };
+            // A batch reworks as many sources as the installed CLI takes at once; a video edit names pictures, which the
+            // CLI states no limit for, as many as any video run takes without a limit of its own.
+            let sources = dreamina.rework_sources(model, made).await;
+            let (max_references, controls) = match (made, model) {
+                ("video", dreamina::EDIT_VIDEO_EDIT) => (DEFAULT_VIDEO_REFERENCES, json!({ "maxVideoReferences": 1 })),
+                ("video", _) => (0, json!({ "maxVideoReferences": sources })),
+                _ => (sources, json!({})),
+            };
             return Ok(ResolvedMedia {
                 kind: made.to_owned(),
                 lane: DREAMINA_LANE.to_owned(),
@@ -182,6 +191,21 @@ impl MediaGenerator for StudioGenerator {
         self.lanes_with_budget(None).await
     }
 
+    async fn payer(&self, lane: &str, account: &str) -> String {
+        let lane = lane.trim();
+        if lane == DREAMINA_LANE {
+            return match &self.parts.dreamina {
+                Some(dreamina) => dreamina.payer().await,
+                None => String::new(),
+            };
+        }
+        match media_lane_account_provider(lane) {
+            "" => account.to_owned(),
+            _ if !account.is_empty() => account.to_owned(),
+            provider => AccountScope::under_host(self.parts.host.clone()).account_id(provider, self.parts.selected.as_ref()).await,
+        }
+    }
+
     async fn lanes_with_budget(&self, budget: Option<Duration>) -> Value {
         if let Some(dreamina) = self.parts.dreamina.clone() {
             // Runs on past the listing, which shows the rows already known or joins this read when there are none.
@@ -195,6 +219,18 @@ impl MediaGenerator for StudioGenerator {
         let lane = resolved.lane.as_str();
         let scope = self.scope(lane, &account)?;
         let file = self.credential_file(&scope, lane).await;
+        // The job is charged to its account or to none: one taken out of the pool since does not pass to another.
+        let provider = media_lane_account_provider(lane);
+        if let Some(path) = file.as_deref().filter(|_| !provider.is_empty() && !account.is_empty() && account != "default")
+            && !self.parts.probe.credentials_kept(path).await
+        {
+            return Err(MediaFailure::new(
+                format!(
+                    "The {provider} account this job was started with is no longer connected, so it was not sent to another account. Connect it again or start the job anew."
+                ),
+                "MEDIA_LANE_UNAUTHENTICATED",
+            ));
+        }
         let refs = References::new(references, resolved.max_references);
         let model = resolved.model.as_str();
         let (http, public, parts) = (self.parts.http.as_ref(), self.parts.public.as_ref(), &self.parts);
@@ -271,6 +307,15 @@ impl MediaGenerator for StudioGenerator {
                 Ok(image_result(out))
             }
             ACP_ANTIGRAVITY_LANE => {
+                let max = super::acp_image::ACP_IMAGE_BATCH_MAX;
+                let count = match options.get("count").filter(|v| !v.is_null()) {
+                    None => 1,
+                    Some(value) => value
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|n| (1..=max).contains(n))
+                        .ok_or_else(|| MediaFailure::new(format!("count must be a whole number from 1 to {max}"), "MEDIA_OPTION_UNSUPPORTED"))?,
+                };
                 let Some(backend) = parts.acp_image.as_ref() else {
                     return Err(MediaFailure::new("Antigravity is not available in this session.", "MEDIA_LANE_UNAUTHENTICATED"));
                 };
@@ -289,12 +334,16 @@ impl MediaGenerator for StudioGenerator {
                     .map(str::trim)
                     .filter(|ar| !ar.is_empty() && !ar.eq_ignore_ascii_case("auto"))
                     .map(str::to_owned);
-                let out = backend.generate(AcpImageRequest { provider: lane.to_owned(), prompt, aspect_ratio, references: acp_refs }, &cancel).await?;
-                Ok(GeneratedMedia::single(out.bytes, out.mime, out.revised_prompt, None, out.usage))
+                // No limit of its own: a turn the agent never answers ends with the agent's session or a cancel, and the
+                // job gives up its lane slot at its slot time meanwhile.
+                let out = backend.generate(AcpImageRequest { provider: lane.to_owned(), count, prompt, aspect_ratio, references: acp_refs }, &cancel).await?;
+                let outputs = out.images.into_iter().map(|(bytes, mime)| MediaOutput::new(bytes, mime, None)).collect();
+                Ok(GeneratedMedia { outputs, revised_prompt: out.revised_prompt, usage: out.usage, credits: None, warning: None })
             }
             DREAMINA_LANE => {
                 let dreamina = self.dreamina()?;
                 let references = dreamina_references(&refs, &resolved).await?;
+                drop(refs);
                 dreamina
                     .generate(DreaminaRequest {
                         kind: &resolved.kind,
@@ -302,7 +351,7 @@ impl MediaGenerator for StudioGenerator {
                         prompt: &prompt,
                         options: &options,
                         references,
-                        clips: &clips,
+                        clips,
                         cancel: &cancel,
                         progress: progress.as_ref(),
                     })
@@ -324,7 +373,7 @@ impl MediaGenerator for StudioGenerator {
                         if let Some(lyrics) = out.lyrics {
                             output.meta.insert("lyrics".into(), json!(lyrics));
                         }
-                        Ok(GeneratedMedia { outputs: vec![output], revised_prompt: None, usage: out.usage, credits: None })
+                        Ok(GeneratedMedia { outputs: vec![output], revised_prompt: None, usage: out.usage, credits: None, warning: None })
                     }
                     _ => {
                         let (out, suggestions) =
@@ -351,6 +400,16 @@ impl MediaGenerator for StudioGenerator {
         let dreamina = self.dreamina()?;
         let references = dreamina_references(&References::new(references, resolved.max_references), &resolved).await?;
         dreamina.price((&resolved.kind, &resolved.model, &prompt), &options, references, &clips).await.map(Some)
+    }
+
+    async fn inspect(&self, request: PriceRequest) -> Result<Option<Value>, MediaFailure> {
+        if request.resolved.lane != DREAMINA_LANE || request.resolved.model != dreamina::EDIT_TRANSLATE {
+            return Ok(None);
+        }
+        let [clip] = request.clips.as_slice() else {
+            return Err(MediaFailure::new("A translation works on exactly one video.", "MEDIA_TOO_MANY_REFERENCES"));
+        };
+        self.dreamina()?.translation_languages(clip).await.map(Some)
     }
 }
 
@@ -380,7 +439,7 @@ impl StudioGenerator {
 /// Every image a GPT Image engine drew, with the usage its request reported.
 fn engine_result(out: codex_image::CodexImage) -> GeneratedMedia {
     let outputs = out.images.into_iter().map(|bytes| MediaOutput::new(bytes, out.mime.clone(), None)).collect();
-    GeneratedMedia { outputs, revised_prompt: out.revised_prompt, usage: out.usage, credits: None }
+    GeneratedMedia { outputs, revised_prompt: out.revised_prompt, usage: out.usage, credits: None, warning: None }
 }
 
 fn image_result(out: image_api::GeneratedImage) -> GeneratedMedia {
@@ -392,7 +451,7 @@ fn images_result(images: Vec<image_api::GeneratedImage>) -> GeneratedMedia {
     let revised_prompt = images.iter().find_map(|image| image.revised_prompt.clone());
     let usage = images.iter().find_map(|image| image.usage.clone());
     let outputs = images.into_iter().map(|image| MediaOutput::new(image.bytes, image.mime, None)).collect();
-    GeneratedMedia { outputs, revised_prompt, usage, credits: None }
+    GeneratedMedia { outputs, revised_prompt, usage, credits: None, warning: None }
 }
 
 /// `recordMediaUsage`'s account: `ACCOUNT_PROVIDERS.includes(lane) ? currentProviderAccountId(lane) : ''`

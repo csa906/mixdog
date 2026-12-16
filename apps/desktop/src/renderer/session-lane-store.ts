@@ -5,7 +5,6 @@ import { useCallback, useRef, useSyncExternalStore } from 'react';
 
 import type { DesktopSessionStateUpdate, DesktopStreamPosition } from '../shared/contract';
 import type { Snapshot, TranscriptItem } from './desktop-types';
-import { estimateSessionSnapshotBytes } from './app-session-snapshots';
 import { SessionLaneCache } from './session-lane-cache';
 import { enforceRendererCacheBudget, registerBudgetedCache } from './renderer-cache-budget';
 import { reportSessionReadFrame } from './session-read-diagnostics';
@@ -24,6 +23,7 @@ type SessionLaneSource = (listener: (update: DesktopSessionStateUpdate) => void)
 
 interface SessionLaneStore {
   get(sessionId: string): Snapshot | null;
+  replayOwner(sessionId: string): object | undefined;
   /** The authoritative content revision the cached lane was accepted at. */
   revision(sessionId: string): number | null;
   subscribe(sessionId: string, listener: () => void): () => void;
@@ -32,7 +32,7 @@ interface SessionLaneStore {
   start(source?: SessionLaneSource | undefined): () => void;
   /** Test/manual injection of one lane frame. */
   apply(update: DesktopSessionStateUpdate): void;
-  /** Paint a stored tail only if a real lane has not already landed. */
+  /** Paint a stored tail only if a real lane has not already landed. Keep it until the next shown set. */
   seedPreview(sessionId: string, snapshot: NonNullable<DesktopSessionStateUpdate['snapshot']>): void;
   /** The first state of a session the caller's operation created (a new task, a fork), as that operation answered it. Only a
    *  creating operation seeds: a settings reply never does. A session whose stream already delivered a state, or ended as
@@ -83,7 +83,7 @@ interface SessionLaneStore {
 
 const SESSION_LANE_CACHE_LIMIT = 64;
 const SESSION_LANE_CACHE_BYTE_LIMIT = 24 * 1024 * 1024;
-const SESSION_LANE_ESTIMATE_INTERVAL_MS = 1_000;
+const BACKGROUND_BUDGET_INTERVAL_MS = 1_000;
 const SESSION_LANE_BUDGET_IDLE_TIMEOUT_MS = 250;
 const SESSION_LANE_BUDGET_FALLBACK_MS = 32;
 let laneStoreSequence = 0;
@@ -294,10 +294,7 @@ function mergedLaneFrame(
   for (const field of LANE_SESSION_PRESENTATION_FIELDS) {
     if (merged[field] == null && prior[field] != null) merged[field] = prior[field];
   }
-  const sameRoute =
-    laneRouteText(prior, 'provider') === laneRouteText(merged, 'provider') &&
-    laneRouteText(prior, 'model') === laneRouteText(merged, 'model');
-  if (sameRoute) {
+  if (sameLaneRoute(prior, merged)) {
     for (const field of LANE_ROUTE_PRESENTATION_FIELDS) {
       if (merged[field] == null && prior[field] != null) merged[field] = prior[field];
     }
@@ -320,6 +317,13 @@ function mergedLaneFrame(
 function laneRouteText(snapshot: Snapshot | null, field: 'provider' | 'model' | 'effort'): string {
   const value = snapshot?.[field];
   return typeof value === 'string' ? value.trim() : '';
+}
+
+function sameLaneRoute(prior: Snapshot, next: Snapshot): boolean {
+  return (
+    laneRouteText(prior, 'provider') === laneRouteText(next, 'provider') &&
+    laneRouteText(prior, 'model') === laneRouteText(next, 'model')
+  );
 }
 
 /** A retention merge stays inside one session: a frame naming a different
@@ -381,12 +385,7 @@ const LANE_CONTEXT_WINDOW_FIELDS: ReadonlyArray<'contextWindow' | 'displayContex
 ];
 
 function laneFrameWithRetainedContextWindow(prior: Snapshot | null, next: Snapshot): Snapshot {
-  if (!prior || !sameLaneSession(prior, next)) return next;
-  if (
-    laneRouteText(prior, 'provider') !== laneRouteText(next, 'provider') ||
-    laneRouteText(prior, 'model') !== laneRouteText(next, 'model')
-  )
-    return next;
+  if (!prior || !sameLaneSession(prior, next) || !sameLaneRoute(prior, next)) return next;
   let merged: Snapshot | null = null;
   for (const field of LANE_CONTEXT_WINDOW_FIELDS) {
     const value = Number(next[field]) || 0;
@@ -574,72 +573,8 @@ function reportLaneDecision(
   }
 }
 
-export function createSessionLaneStore({
-  maxEntries = SESSION_LANE_CACHE_LIMIT,
-  maxBytes = SESSION_LANE_CACHE_BYTE_LIMIT,
-  decorator = sharedTranscriptSnapshotDecorator,
-  budget = false,
-}: {
-  maxEntries?: number;
-  maxBytes?: number;
-  /** Shared with the focused pipeline by default: separate decorator
-   *  instances re-issued row identities on pane focus swaps (rows remounted,
-   *  transcript jumped). */
-  decorator?: TranscriptSnapshotDecorator;
-  /** Count the lanes in the renderer cache budget (`renderer-cache-budget.ts`): the kept ones as pinned, which the other
-   *  caches make room for down to their reserve, and the others, which the budget may let go. */
-  budget?: boolean;
-} = {}): SessionLaneStore {
-  const listeners = new Map<string, Set<() => void>>();
-  /** Lanes seeded (`seedPreview`, `seedCreatedSession`) since the shown sessions were last set: the next set says whether a
-   *  pane shows them. */
-  const seeded = new Set<string>();
-  const subscribed = (sessionId: string): boolean => (listeners.get(sessionId)?.size || 0) > 0;
-  // A pane shows a session before it subscribes to its lane (its shown ids are set first), and the pane of a seeded
-  // session shows it after the seed.
-  const kept = (sessionId: string): boolean => subscribed(sessionId) || shown.has(sessionId) || seeded.has(sessionId);
-  /** Each session's shown feed position and who hears it move, and the sessions whose lane ended as gone. */
-  const positions = new Map<string, DesktopStreamPosition>();
-  const positionListeners = new Map<string, Set<() => void>>();
-  const movePosition = (sessionId: string, position: DesktopStreamPosition): void => {
-    const held = positions.get(sessionId);
-    if (held && streamPositionReached(held, position)) return;
-    positions.set(sessionId, { epoch: position.epoch, seq: position.seq, order: position.order });
-    for (const listener of [...(positionListeners.get(sessionId) ?? [])]) listener();
-  };
-  /** The position of an accepted state whose notification is still scheduled. */
-  const notifiedAt = new Map<string, DesktopStreamPosition>();
-  const ended = new Set<string>();
-  // Bounded tombstones for deleted lanes; survive pane close and idle sweeps so
-  // late in-flight previews cannot recreate a gone session.
-  const gone = new Set<string>();
-  const markGone = (sessionId: string): void => {
-    gone.delete(sessionId);
-    gone.add(sessionId);
-    if (gone.size > MAX_GONE_TOMBSTONES) {
-      const oldest = gone.values().next().value;
-      if (oldest !== undefined) gone.delete(oldest);
-    }
-  };
-  const dropLaneMetadata = (sessionId: string): void => {
-    decorator.forget?.(sessionId);
-    positions.delete(sessionId);
-    notifiedAt.delete(sessionId);
-  };
-  const pruneEnded = (): void => {
-    for (const sessionId of [...ended]) {
-      if (!kept(sessionId)) ended.delete(sessionId);
-    }
-  };
-  const snapshots = new SessionLaneCache({
-    maxEntries,
-    maxBytes,
-    subscribed,
-    kept,
-    onEvict: dropLaneMetadata,
-  });
-  const notificationKeys = new Map<string, object>();
-  let stop: (() => void) | null = null;
+/** The renderer cache budget enforced once the renderer is idle: at most one run waits at a time. */
+function createIdleBudgetEnforcement(): { schedule(): void; cancel(): void } {
   let pendingBudgetCancel: (() => void) | null = null;
   const cancelBudgetEnforcement = (): void => {
     const cancel = pendingBudgetCancel;
@@ -664,14 +599,53 @@ export function createSessionLaneStore({
     }
     pendingBudgetCancel = () => clearTimeout(timer);
   };
+  return { schedule: scheduleBudgetEnforcement, cancel: cancelBudgetEnforcement };
+}
+
+/** Each session's shown feed position and who hears it move. */
+function createStreamPositions() {
+  const positions = new Map<string, DesktopStreamPosition>();
+  const positionListeners = new Map<string, Set<() => void>>();
+  const movePosition = (sessionId: string, position: DesktopStreamPosition): void => {
+    const held = positions.get(sessionId);
+    if (held && streamPositionReached(held, position)) return;
+    positions.set(sessionId, { epoch: position.epoch, seq: position.seq, order: position.order });
+    for (const listener of [...(positionListeners.get(sessionId) ?? [])]) listener();
+  };
+  return {
+    move: movePosition,
+    reached(sessionId: string, mark: DesktopStreamPosition): boolean {
+      const shown = positions.get(sessionId);
+      return shown !== undefined && streamPositionReached(shown, mark);
+    },
+    current: (sessionId: string): DesktopStreamPosition | null => positions.get(sessionId) ?? null,
+    subscribe(sessionId: string, listener: () => void): () => void {
+      let bucket = positionListeners.get(sessionId);
+      if (!bucket) {
+        bucket = new Set();
+        positionListeners.set(sessionId, bucket);
+      }
+      bucket.add(listener);
+      return () => {
+        bucket.delete(listener);
+        if (bucket.size === 0) positionListeners.delete(sessionId);
+      };
+    },
+    forget(sessionId: string): void {
+      positions.delete(sessionId);
+    },
+    clear(): void {
+      positions.clear();
+    },
+  };
+}
+
+/** The sessions whose lane waits on a tool approval (and of those, a question), followed from the cached lanes. */
+function createApprovalMembership(snapshots: SessionLaneCache) {
   let approvals: ReadonlySet<string> = new Set();
   let questions: ReadonlySet<string> = new Set();
   const approvalListeners = new Set<() => void>();
-  let shown: ReadonlySet<string> = new Set();
-  let live: ReadonlySet<string> = new Set();
-  const setLive = (next: ReadonlySet<string>): void => {
-    if (sameStringSet(next, live)) return;
-    live = next;
+  const notifyApprovals = (): void => {
     for (const listener of [...approvalListeners]) listener();
   };
   // Membership follows the lane's own toolApproval, so it costs one check per
@@ -698,7 +672,112 @@ export function createSessionLaneStore({
     if (approvalsSame && questionsSame) return;
     if (!approvalsSame) approvals = next;
     if (!questionsSame) questions = nextQuestions;
-    for (const listener of [...approvalListeners]) listener();
+    notifyApprovals();
+  };
+  return {
+    sync: syncApprovals,
+    notify: notifyApprovals,
+    approvals: (): ReadonlySet<string> => approvals,
+    questions: (): ReadonlySet<string> => questions,
+    subscribe(listener: () => void): () => void {
+      approvalListeners.add(listener);
+      return () => {
+        approvalListeners.delete(listener);
+      };
+    },
+    clear(): void {
+      if (approvals.size > 0) {
+        approvals = new Set();
+        questions = new Set();
+        notifyApprovals();
+      }
+    },
+  };
+}
+
+export function createSessionLaneStore({
+  maxEntries = SESSION_LANE_CACHE_LIMIT,
+  maxBytes = SESSION_LANE_CACHE_BYTE_LIMIT,
+  decorator = sharedTranscriptSnapshotDecorator,
+  budget = false,
+}: {
+  maxEntries?: number;
+  maxBytes?: number;
+  /** Shared with the focused pipeline by default: separate decorator
+   *  instances re-issued row identities on pane focus swaps (rows remounted,
+   *  transcript jumped). */
+  decorator?: TranscriptSnapshotDecorator;
+  /** Count the lanes in the renderer cache budget (`renderer-cache-budget.ts`): the kept ones as pinned, which the other
+   *  caches make room for down to their reserve, and the others, which the budget may let go. */
+  budget?: boolean;
+} = {}): SessionLaneStore {
+  const listeners = new Map<string, Set<() => void>>();
+  /** Lanes seeded (`seedPreview`, `seedCreatedSession`) since the shown sessions were last set: the next set says whether a
+   *  pane shows them. */
+  const seeded = new Set<string>();
+  const subscribed = (sessionId: string): boolean => (listeners.get(sessionId)?.size || 0) > 0;
+  // A pane shows a session before it subscribes to its lane (its shown ids are set first), and the pane of a seeded
+  // session shows it after the seed.
+  const kept = (sessionId: string): boolean => subscribed(sessionId) || shown.has(sessionId) || seeded.has(sessionId);
+  /** Each session's shown feed position and who hears it move, and the sessions whose lane ended as gone. */
+  const streamPositions = createStreamPositions();
+  const movePosition = streamPositions.move;
+  /** The position of an accepted state whose notification is still scheduled. */
+  const notifiedAt = new Map<string, DesktopStreamPosition>();
+  const ended = new Set<string>();
+  // Bounded tombstones for deleted lanes; survive pane close and idle sweeps so
+  // late in-flight previews cannot recreate a gone session.
+  const gone = new Set<string>();
+  const markGone = (sessionId: string): void => {
+    gone.delete(sessionId);
+    gone.add(sessionId);
+    if (gone.size > MAX_GONE_TOMBSTONES) {
+      const oldest = gone.values().next().value;
+      if (oldest !== undefined) gone.delete(oldest);
+    }
+  };
+  /** Of a shown session whose kept window a newer read was not let replace (below): the newest generation seen. Until
+   *  the lane holds it, no frame makes the lane current. */
+  const newerSeen = new Map<string, number>();
+  const behindNewerSeen = (sessionId: string, revision: number | null): boolean => {
+    const seen = newerSeen.get(sessionId);
+    if (seen === undefined) return false;
+    if (revision !== null && revision >= seen) {
+      newerSeen.delete(sessionId);
+      return false;
+    }
+    return true;
+  };
+  const dropLaneMetadata = (sessionId: string): void => {
+    decorator.forget?.(sessionId);
+    streamPositions.forget(sessionId);
+    notifiedAt.delete(sessionId);
+    newerSeen.delete(sessionId);
+    seeded.delete(sessionId);
+  };
+  const pruneEnded = (): void => {
+    for (const sessionId of [...ended]) {
+      if (!kept(sessionId)) ended.delete(sessionId);
+    }
+  };
+  const snapshots = new SessionLaneCache({
+    maxEntries,
+    maxBytes,
+    subscribed,
+    kept,
+    onEvict: dropLaneMetadata,
+  });
+  const notificationKeys = new Map<string, object>();
+  let stop: (() => void) | null = null;
+  const { schedule: scheduleBudgetEnforcement, cancel: cancelBudgetEnforcement } = createIdleBudgetEnforcement();
+  const approvalMembership = createApprovalMembership(snapshots);
+  const { notify: notifyApprovals, sync: syncApprovals } = approvalMembership;
+  let shown: ReadonlySet<string> = new Set();
+  let live: ReadonlySet<string> = new Set();
+  const setLive = (next: ReadonlySet<string>): void => {
+    if (sameStringSet(next, live)) return;
+    live = next;
+    notifyApprovals();
   };
   const notificationKey = (sessionId: string): object => {
     let key = notificationKeys.get(sessionId);
@@ -720,6 +799,13 @@ export function createSessionLaneStore({
     }
     if (position) movePosition(sessionId, position);
   };
+  // No pane holds a state to catch up with: a deferred notification is dropped and the position shows at once.
+  const notifyNow = (sessionId: string): void => {
+    const key = notificationKeys.get(sessionId);
+    if (key) cancelLayoutFrame(key);
+    notificationKeys.delete(sessionId);
+    notify(sessionId);
+  };
   const apply = (update: DesktopSessionStateUpdate): void => {
     const sessionId = String(update?.sessionId || '');
     if (!sessionId) return;
@@ -735,7 +821,10 @@ export function createSessionLaneStore({
         if (notifiedAt.has(sessionId)) notifiedAt.set(sessionId, update.streamPosition);
         else movePosition(sessionId, update.streamPosition);
       }
-      if (shown.has(sessionId) && !live.has(sessionId)) setLive(new Set([...live, sessionId]));
+      if (shown.has(sessionId) && !live.has(sessionId) && !behindNewerSeen(sessionId, prior?.revision ?? null)) {
+        setLive(new Set([...live, sessionId]));
+        reportSessionReadFrame(update, 'applied', performance.now() - readFrameStartedAt);
+      }
       return;
     }
     if (!update.snapshot && live.has(sessionId)) setLive(new Set([...live].filter((id) => id !== sessionId)));
@@ -772,6 +861,12 @@ export function createSessionLaneStore({
       (priorSnapshot as Record<string, unknown> | null)?.transcriptPositioned === true &&
       (update.snapshot as Record<string, unknown>).transcriptPositioned !== true
     ) {
+      // The newer generation it brings is remembered: the kept window is not current until the lane reaches it.
+      const seen = provenance.contentRevision;
+      const held = prior?.revision ?? null;
+      if (seen !== undefined && held !== null && seen > held) {
+        newerSeen.set(sessionId, Math.max(seen, newerSeen.get(sessionId) ?? 0));
+      }
       reportSessionReadFrame(update, 'rejected');
       return;
     }
@@ -786,17 +881,17 @@ export function createSessionLaneStore({
       reportSessionReadFrame(update, 'rejected');
       return;
     }
-    if (prior) snapshots.delete(sessionId);
     // A genuine teardown ends the session's identity baseline and failure scope, and no answer seeds it again.
-    if (!update.snapshot && update.laneEnd === 'gone') {
-      decorator.forget?.(sessionId);
-      seeded.delete(sessionId);
-      positions.delete(sessionId);
-      notifiedAt.delete(sessionId);
-      markGone(sessionId);
-      if (!ended.has(sessionId)) {
-        ended.add(sessionId);
-        for (const listener of [...approvalListeners]) listener();
+    if (!update.snapshot) {
+      if (prior) snapshots.delete(sessionId);
+      if (update.laneEnd === 'gone') {
+        dropLaneMetadata(sessionId);
+        seeded.delete(sessionId);
+        markGone(sessionId);
+        if (!ended.has(sessionId)) {
+          ended.add(sessionId);
+          notifyApprovals();
+        }
       }
     }
     if (update.snapshot) {
@@ -880,15 +975,12 @@ export function createSessionLaneStore({
       const itemsChanged = priorSnapshot?.items !== snapshot.items;
       const streamingFrame = isStreamingSnapshot(snapshot);
       const streamingEnded = isStreamingSnapshot(priorSnapshot) && !streamingFrame;
-      const refreshEstimate =
-        !prior || viewsChanged || (!hasSubscribers && now - prior.estimatedAt >= SESSION_LANE_ESTIMATE_INTERVAL_MS);
-      const bytes = refreshEstimate ? estimateSessionSnapshotBytes(snapshot) : prior.bytes;
       const enforceBudget =
         !prior ||
         viewsChanged ||
         streamingEnded ||
         (!streamingFrame && itemsChanged) ||
-        (!hasSubscribers && refreshEstimate);
+        (!hasSubscribers && now - prior.budgetAt >= BACKGROUND_BUDGET_INTERVAL_MS);
       // What the next frame is carried on from: the list handed over, only when the rows shown from `rawOffset` on are
       // its rows one for one under their own ids. A generation's own rows are not, and neither are rows shown under
       // other ids (`decorated.items !== raw`): which rows adopt which ids is decided over the whole of both lists and
@@ -905,10 +997,10 @@ export function createSessionLaneStore({
       else if (mergedOn && under === above) anchorFields = { anchored: true };
       snapshots.set(sessionId, {
         snapshot,
-        bytes,
-        estimatedAt: refreshEstimate ? now : prior.estimatedAt,
+        budgetAt: enforceBudget ? now : prior.budgetAt,
         revision: decision.accept ? decision.revision : (prior?.revision ?? null),
         incoming: decision.accept ? new WeakRef(update.snapshot) : prior?.incoming,
+        inactiveSince: prior?.inactiveSince ?? now,
         ...rawFields,
         ...anchorFields,
       });
@@ -918,17 +1010,19 @@ export function createSessionLaneStore({
     snapshots.prune();
     const nextSnapshot = snapshots.get(sessionId)?.snapshot ?? null;
     syncApprovals(sessionId);
-    if (update.snapshot && !nextSnapshot?.transcriptPreview && shown.has(sessionId) && !live.has(sessionId)) {
+    if (
+      update.snapshot &&
+      !nextSnapshot?.transcriptPreview &&
+      shown.has(sessionId) &&
+      !live.has(sessionId) &&
+      !behindNewerSeen(sessionId, snapshots.get(sessionId)?.revision ?? null)
+    ) {
       setLive(new Set([...live, sessionId]));
     }
     reportSessionReadFrame({ ...update, snapshot: nextSnapshot }, 'applied', performance.now() - readFrameStartedAt);
     noteStreamLaneFrame(sessionId, nextSnapshot?.streamingTail);
     if (!subscribed(sessionId)) {
-      const key = notificationKeys.get(sessionId);
-      if (key) cancelLayoutFrame(key);
-      notificationKeys.delete(sessionId);
-      // No pane holds a state to catch up with: the position shows at once.
-      notify(sessionId);
+      notifyNow(sessionId);
       return;
     }
     const key = notificationKey(sessionId);
@@ -953,17 +1047,25 @@ export function createSessionLaneStore({
     });
   }
   const sweepHidden = (): void => {
-    snapshots.sweep((sessionId, snapshot) => keptOfHiddenLane(sessionId, snapshot));
+    // A lane swept while a pane held its tab is let go once no pane does.
+    snapshots.sweep(
+      (sessionId, snapshot) => keptOfHiddenLane(sessionId, snapshot),
+      (sessionId) => sessionHasTab(sessionId) === false
+    );
     pruneEnded();
     syncApprovals();
     if (budget) enforceRendererCacheBudget();
   };
   return {
     get(sessionId) {
+      return snapshots.get(sessionId)?.snapshot ?? null;
+    },
+    replayOwner(sessionId) {
       const entry = snapshots.get(sessionId);
-      if (!entry) return null;
-      snapshots.touch(sessionId);
-      return entry.snapshot;
+      const view = entry?.snapshot;
+      if (!view || view.transcriptPreview || isStreamingSnapshot(view)) return undefined;
+      if ((view.items?.length ?? 0) > HIDDEN_SESSION_ROW_BUDGET) return undefined;
+      return entry;
     },
     revision(sessionId) {
       return snapshots.get(sessionId)?.revision ?? null;
@@ -983,12 +1085,7 @@ export function createSessionLaneStore({
         bucket.delete(listener);
         if (bucket.size === 0) {
           listeners.delete(sessionId);
-          const key = notificationKeys.get(sessionId);
-          if (key) cancelLayoutFrame(key);
-          notificationKeys.delete(sessionId);
-          // The cancelled notification carried the deferred position: with no pane left to catch up, it shows at once, as in
-          // `apply` without a listener.
-          notify(sessionId);
+          notifyNow(sessionId);
           snapshots.release(sessionId);
           syncApprovals();
           // An unmounted lane that is no longer cached has nothing displayed
@@ -1001,24 +1098,30 @@ export function createSessionLaneStore({
       };
     },
     subscribedSessionIds: () => [...listeners.keys()],
-    approvalSessionIds: () => approvals,
-    questionSessionIds: () => questions,
+    approvalSessionIds: approvalMembership.approvals,
+    questionSessionIds: approvalMembership.questions,
     setShownSessionIds(sessionIds) {
+      const prevShown = shown;
+      const prevSeeded = new Set(seeded);
       shown = new Set(sessionIds);
       // Every seed is settled: one a pane shows is kept as shown, one none shows may go like any such lane.
       seeded.clear();
+      const now = Date.now();
+      for (const id of prevSeeded) {
+        if (!prevShown.has(id) && !kept(id)) snapshots.release(id, { prune: false, now, viewed: false });
+      }
+      for (const id of prevShown) {
+        if (!kept(id)) snapshots.release(id, { prune: false, now });
+      }
+      snapshots.prune();
       pruneEnded();
+      syncApprovals();
       // A newly shown session waits for its first frame; one no longer shown leaves.
       setLive(new Set([...live].filter((id) => shown.has(id))));
     },
     liveSessionIds: () => live,
     sessionEnded: (sessionId) => ended.has(sessionId) && !snapshots.get(sessionId),
-    subscribeApprovals(listener) {
-      approvalListeners.add(listener);
-      return () => {
-        approvalListeners.delete(listener);
-      };
-    },
+    subscribeApprovals: approvalMembership.subscribe,
     evictInactive() {
       snapshots.evictInactive();
       pruneEnded();
@@ -1052,32 +1155,20 @@ export function createSessionLaneStore({
     },
     apply,
     seedPreview(sessionId, snapshot) {
-      if (ended.has(sessionId) || gone.has(sessionId) || snapshots.get(sessionId)) return;
+      if (!sessionId || !snapshot || ended.has(sessionId) || gone.has(sessionId) || snapshots.get(sessionId)) return;
       seeded.add(sessionId);
       apply({ sessionId, snapshot: { ...snapshot, transcriptPreview: true }, frameSource: 'replay' });
+      if (!snapshots.get(sessionId)) seeded.delete(sessionId);
     },
     seedCreatedSession(sessionId, snapshot) {
-      if (ended.has(sessionId) || gone.has(sessionId) || snapshots.get(sessionId)) return;
+      if (!sessionId || !snapshot || ended.has(sessionId) || gone.has(sessionId) || snapshots.get(sessionId)) return;
       seeded.add(sessionId);
       apply({ sessionId, snapshot, frameSource: 'live' });
+      if (!snapshots.get(sessionId)) seeded.delete(sessionId);
     },
-    streamReached(sessionId, mark) {
-      const shown = positions.get(sessionId);
-      return shown !== undefined && streamPositionReached(shown, mark);
-    },
-    streamPosition: (sessionId) => positions.get(sessionId) ?? null,
-    subscribeStreamPosition(sessionId, listener) {
-      let bucket = positionListeners.get(sessionId);
-      if (!bucket) {
-        bucket = new Set();
-        positionListeners.set(sessionId, bucket);
-      }
-      bucket.add(listener);
-      return () => {
-        bucket.delete(listener);
-        if (bucket.size === 0) positionListeners.delete(sessionId);
-      };
-    },
+    streamReached: streamPositions.reached,
+    streamPosition: streamPositions.current,
+    subscribeStreamPosition: streamPositions.subscribe,
     sweepHidden,
     hiddenRows: () => snapshots.inactiveRows,
     stats: () => ({
@@ -1092,16 +1183,13 @@ export function createSessionLaneStore({
       notificationKeys.clear();
       snapshots.clear();
       seeded.clear();
-      positions.clear();
+      streamPositions.clear();
       notifiedAt.clear();
       ended.clear();
       gone.clear();
       decorator.clear();
-      if (approvals.size > 0) {
-        approvals = new Set();
-        questions = new Set();
-        for (const listener of [...approvalListeners]) listener();
-      }
+      approvalMembership.clear();
+      newerSeen.clear();
       setLive(new Set());
     },
   };
@@ -1136,6 +1224,43 @@ export function useSessionLaneStreamPosition(
   return useSyncExternalStore(subscribe, () => (sessionId ? store.streamPosition(sessionId) : null));
 }
 
+type SessionLaneToken = { ref: WeakRef<Snapshot> };
+
+/** Selects a derived slice or scalar from a session lane so readers never retain
+ *  obsolete full Snapshots across equal updates or while disabled. */
+export function useSessionLaneSelector<T>(
+  sessionId: string,
+  selector: (snapshot: Snapshot | null) => T,
+  store: SessionLaneStore = defaultSessionLaneStore,
+  isEqual: (left: T, right: T) => boolean = Object.is,
+  enabled = true
+): T {
+  const cached = useRef<{ sessionId: string; store: SessionLaneStore; value: T } | null>(null);
+  const subscribe = useCallback(
+    (listener: () => void) => (enabled && sessionId ? store.subscribe(sessionId, listener) : () => {}),
+    [enabled, sessionId, store]
+  );
+  const read = useCallback(() => {
+    if (cached.current && (cached.current.sessionId !== sessionId || cached.current.store !== store)) {
+      cached.current = null;
+    }
+    if (!enabled) {
+      if (cached.current) return cached.current.value;
+      const value = selector(null);
+      cached.current = { sessionId, store, value };
+      return value;
+    }
+    const next = selector(sessionId ? store.get(sessionId) : null);
+    const previous = cached.current;
+    if (previous && (Object.is(previous.value, next) || isEqual(previous.value, next))) {
+      return previous.value;
+    }
+    cached.current = { sessionId, store, value: next };
+    return next;
+  }, [enabled, isEqual, selector, sessionId, store]);
+  return useSyncExternalStore(subscribe, read, read);
+}
+
 export function useSessionLane(
   sessionId: string,
   store: SessionLaneStore = defaultSessionLaneStore,
@@ -1144,7 +1269,12 @@ export function useSessionLane(
 ): Snapshot | null {
   // Only the current selection owns its lane. React also keeps the return
   // value of getSnapshot on the alternate Fiber after a session switch.
-  const cached = useRef<{ sessionId: string; value: Snapshot | null; token: WeakRef<Snapshot> | null } | null>(null);
+  const cached = useRef<{
+    sessionId: string;
+    store: SessionLaneStore;
+    value: Snapshot | null;
+    token: SessionLaneToken | null;
+  } | null>(null);
   const subscribe = useCallback(
     (listener: () => void) => (enabled && sessionId ? store.subscribe(sessionId, listener) : () => {}),
     [enabled, sessionId, store]
@@ -1153,18 +1283,25 @@ export function useSessionLane(
     // The cache belongs to one session. A comparator scoped to a few fields
     // would otherwise call another session "equal" and keep returning (and
     // pinning) the snapshot this hook read before its id changed.
-    if (cached.current && cached.current.sessionId !== sessionId) cached.current = null;
+    if (cached.current && (cached.current.sessionId !== sessionId || cached.current.store !== store)) {
+      cached.current = null;
+    }
     if (!enabled) return cached.current?.token ?? null;
     const next = sessionId ? store.get(sessionId) : null;
     const previous = cached.current;
     if (
       previous &&
       (previous.value === next || (previous.value !== null && next !== null && isEqual(previous.value, next)))
-    )
+    ) {
+      if (previous.value !== next && next !== null) {
+        previous.value = next;
+        if (previous.token) previous.token.ref = new WeakRef(next);
+      }
       return previous.token;
-    const token = next ? new WeakRef(next) : null;
-    cached.current = { sessionId, value: next, token };
+    }
+    const token = next ? { ref: new WeakRef(next) } : null;
+    cached.current = { sessionId, store, value: next, token };
     return token;
   }, [enabled, isEqual, sessionId, store]);
-  return useSyncExternalStore(subscribe, read)?.deref() ?? null;
+  return useSyncExternalStore(subscribe, read, read)?.ref.deref() ?? null;
 }

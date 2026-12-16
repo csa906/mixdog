@@ -1,9 +1,8 @@
 // Presentational pieces of the composer: the three palettes, attachment
-// chips, the dictation overlay and the mic/send discs. State stays in the
+// chips and the mic/send discs. State stays in the
 // composer hooks; these only paint what they are handed.
-import { ArrowUp, Clock, Mic, X } from 'lucide-react';
-import type { SendWay } from './composer-send-way';
-import React, { useEffect, useRef, type CSSProperties, type MutableRefObject, type RefObject } from 'react';
+import { ArrowUp, Mic, X } from 'lucide-react';
+import React, { type CSSProperties, type RefObject, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { composerAttachmentSource } from './attachment-menu';
 import { AttachmentCard, composerCardKind, composerCardMeta } from './attachment-card';
 import { openAttachmentSource, useAttachmentContextMenu, type AttachmentOpenFile } from './attachment-context-menu';
@@ -11,13 +10,18 @@ import { CapabilityIcon } from './CapabilityIcon';
 import type { FileMatch } from '../shared/file-match';
 import type { MentionItem } from './composer-mention-rows';
 import type { SkillMentionResult } from './composer-skill-mentions';
-import type { ComposerAttachment } from './composer-support';
+import { readParkedPayload } from './composer-draft';
+import { attachmentUnread, type ComposerAttachment } from './composer-support';
 import { ComposerPalette } from './ComposerPalette';
 import { t } from './i18n';
 import { attachmentSummary, textWithoutAttachmentTokens } from './message-attachment-summary';
 import { MxIcon } from './MxIcon';
 import { ProgressSpinner } from './ProgressSpinner';
+import { TOUCH_LONG_PRESS_MS, TOUCH_SLOP_PX } from './remote-touch-gestures';
+import { isContextMenuKey, ScmContextMenu, type ScmContextMenuState } from './ScmContextMenu';
 import { type desktopComposerSlashCommands, desktopSlashCommandDescription } from './slash-commands';
+import { announceStatus } from './status-announcer';
+import { useSurfaceInteractive } from './surface-activity';
 import { holdFieldFocusOnPress } from './surface-input-focus';
 import { oneLine } from './text-format';
 import type { DictationState } from './use-composer-dictation';
@@ -342,26 +346,45 @@ export function AttachmentChips({
       {attachments.map((attachment) => {
         const editable = attachment.kind === 'text' && attachment.source === 'paste';
         const image = attachment.kind === 'image';
+        // A chip whose payload is still being read back draws the card it drew before; what needs its bytes reads them.
+        const preview = attachment.parked?.preview;
+        const unread = attachmentUnread(attachment);
+        const readBack = async (): Promise<ComposerAttachment> =>
+          unread && attachment.parked
+            ? { ...attachment, data: await readParkedPayload(attachment.parked.id) }
+            : attachment;
+        const readFailed = () =>
+          onError(t('{{name}} could not be read back. Remove it and attach it again.', { name: attachment.name }));
+        let imageUrl: string | undefined;
+        if (image) imageUrl = unread ? preview?.imageUrl : `data:${attachment.mimeType};base64,${attachment.data}`;
+        const open = () => {
+          onError('');
+          if (!unread) openAttachmentSource(composerAttachmentSource(attachment), onOpenFile);
+          else readBack().then((held) => openAttachmentSource(composerAttachmentSource(held), onOpenFile), readFailed);
+        };
         return (
           <AttachmentCard
             key={attachment.id}
             kind={composerCardKind(attachment)}
             name={attachment.name}
-            imageUrl={image ? `data:${attachment.mimeType};base64,${attachment.data}` : undefined}
-            content={image ? undefined : attachment.data}
+            imageUrl={imageUrl}
+            imageDraggable={unread ? false : undefined}
+            content={image || unread ? undefined : attachment.data}
+            code={unread ? preview?.code : undefined}
+            minimap={unread ? preview?.minimap : undefined}
+            pageUrl={preview?.pageUrl}
             contentDigest={
-              attachment.contentDigest?.of === attachment.data ? attachment.contentDigest.sha256 : undefined
+              !unread && attachment.contentDigest?.of === attachment.data ? attachment.contentDigest.sha256 : undefined
             }
-            meta={composerCardMeta(attachment)}
-            menu={menuProps(composerAttachmentSource(attachment))}
-            onOpen={
-              image
-                ? () => {
-                    onError('');
-                    openAttachmentSource(composerAttachmentSource(attachment), onOpenFile);
-                  }
-                : undefined
+            meta={unread ? preview?.meta : composerCardMeta(attachment)}
+            menu={
+              unread
+                ? menuProps(composerAttachmentSource({ ...attachment, data: ' ' }), () =>
+                    readBack().then(composerAttachmentSource)
+                  )
+                : menuProps(composerAttachmentSource(attachment))
             }
+            onOpen={image ? open : undefined}
             onEdit={editable ? () => onEdit(attachment) : undefined}
             onRemove={() => onRemove(attachment)}
           />
@@ -371,20 +394,167 @@ export function AttachmentChips({
   );
 }
 
-// The recording overlay renders m:ss over the typing surface. The placeholder
-// cannot carry this signal: it is blank once a session has content.
-function formatDictationElapsed(elapsedMs: number): string {
-  const seconds = Math.max(0, Math.floor(elapsedMs / 1_000));
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+// The mic disc alone carries the take: its glyph is the state, its frame never
+// changes, so nothing in or above the composer moves while dictating.
+export function DictationButton({
+  state,
+  error,
+  disabled,
+  onToggle,
+}: {
+  state: DictationState;
+  /** Why the last take failed; shown until the next one starts. */
+  error: string;
+  disabled: boolean;
+  onToggle: () => void;
+}) {
+  const live = state === 'recording' || state === 'preparing';
+  const failed = state === 'idle' && Boolean(error);
+  let tooltip = failed ? error : t('Dictate');
+  if (state === 'recording') tooltip = `${t('Stop and transcribe · Enter')} · ${t('Discard · Esc')}`;
+  else if (state === 'preparing') tooltip = t('Starting microphone…');
+  else if (state === 'transcribing') tooltip = t('Transcribing…');
+  const failedName = t('{{label}} failed', { label: t('Voice transcription') });
+  let label = t('Dictate with voice');
+  if (live) label = t('Stop dictation');
+  else if (state === 'transcribing') label = t('Transcribing…');
+  else if (failed) label = `${failedName} · ${label}`;
+  // The disc carries no live region of its own: a take starting, recording or transcribing is said once from the
+  // window's status region, wherever focus is. A failure is said, with its reason, by the error notice alone.
+  let announcement = '';
+  if (state === 'preparing') announcement = t('Starting microphone…');
+  else if (state === 'recording') announcement = t('Recording…');
+  else if (state === 'transcribing') announcement = t('Transcribing…');
+  const announced = useRef(announcement);
+  useEffect(() => {
+    if (announced.current === announcement) return;
+    announced.current = announcement;
+    if (announcement) announceStatus(announcement);
+  }, [announcement]);
+  let glyph = <Mic size={16} />;
+  if (state === 'transcribing') glyph = <ProgressSpinner className="composer-mic-spinner" size={16} />;
+  else if (state === 'recording') glyph = <MxIcon name="stop" size={16} />;
+  let stateClass = state === 'idle' ? '' : ` is-${state}`;
+  if (failed) stateClass = ' is-error';
+  return (
+    <button
+      type="button"
+      className={`composer-tool composer-mic${stateClass}`}
+      disabled={disabled}
+      aria-label={label}
+      aria-description={failed ? error : undefined}
+      aria-pressed={live}
+      data-tooltip={tooltip}
+      data-tooltip-side="top"
+      onClick={onToggle}
+    >
+      {glyph}
+    </button>
+  );
 }
 
-// Envelope of the level meter: one shared level, five bars, tallest in the
-// middle so the row reads as a voice instead of a progress bar.
+/** Shown only while a take runs: ends it with nothing inserted, an upload still transcribing included, so a take is
+ *  left by touch as Esc leaves it by keyboard. */
+export function DictationDiscard({ onDiscard }: { onDiscard: () => void }) {
+  return (
+    <button
+      type="button"
+      className="composer-tool composer-dictation-discard"
+      aria-label={t('Discard recording')}
+      data-tooltip={t('Discard · Esc')}
+      data-tooltip-side="top"
+      onClick={onDiscard}
+    >
+      <X size={16} aria-hidden="true" />
+    </button>
+  );
+}
+
+/** While "Run after this task" is offered, the disc's other ways: a long press that stays on the disc, a right-click,
+ *  the menu key or Shift+F10 open the menu of the two ways to send (`openMenu`, null while the draft cannot be held);
+ *  Ctrl+Enter on the disc sends that one message after the running turn at once (`sendLater`). A mouse's primary button
+ *  or a pen is held for the product's long-press time here; a touch press is told by the long-press `contextmenu`
+ *  (touch-gestures.ts, or the platform's) arriving while that touch is down on the disc. The physical release that
+ *  ends a press a long press took never activates the disc, whatever it has become or was clicked for in between
+ *  (Stop, once the draft left). */
+function useSendWayPress(ways: { openMenu: (() => void) | null; sendLater: (() => void) | null }) {
+  const press = useRef<{ id: number; touch: boolean; x: number; y: number; timer: number } | null>(null);
+  const took = useRef(false);
+  const latest = useRef(ways);
+  latest.current = ways;
+  const release = () => {
+    if (press.current?.timer) window.clearTimeout(press.current.timer);
+    press.current = null;
+  };
+  useEffect(
+    () => () => {
+      if (press.current?.timer) window.clearTimeout(press.current.timer);
+    },
+    []
+  );
+  const fire = () => {
+    release();
+    took.current = true;
+    latest.current.openMenu?.();
+  };
+  const handlers = {
+    onPointerDown: (event: React.PointerEvent<HTMLButtonElement>) => {
+      took.current = false;
+      release();
+      if (!latest.current.openMenu || !event.isPrimary || event.button !== 0) return;
+      const touch = event.pointerType === 'touch';
+      press.current = { id: event.pointerId, touch, x: event.clientX, y: event.clientY, timer: 0 };
+      if (!touch) press.current.timer = window.setTimeout(fire, TOUCH_LONG_PRESS_MS);
+    },
+    onPointerMove: (event: React.PointerEvent<HTMLButtonElement>) => {
+      const held = press.current;
+      if (held?.id === event.pointerId && Math.hypot(event.clientX - held.x, event.clientY - held.y) > TOUCH_SLOP_PX) {
+        release();
+      }
+    },
+    onPointerLeave: release,
+    onPointerUp: release,
+    onPointerCancel: release,
+    onContextMenu: (event: React.MouseEvent<HTMLButtonElement>) => {
+      const openMenu = latest.current.openMenu;
+      if (!openMenu) return;
+      event.preventDefault();
+      if (press.current?.touch) fire();
+      else openMenu();
+    },
+    onKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>) => {
+      const { openMenu, sendLater } = latest.current;
+      if (openMenu && isContextMenuKey(event)) {
+        event.preventDefault();
+        openMenu();
+        return;
+      }
+      if (!sendLater || event.key !== 'Enter' || !event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) {
+        return;
+      }
+      event.preventDefault();
+      sendLater();
+    },
+  };
+  /** A click with a pointer behind it (`detail` > 0) ends the press: the one a long press took is not an activation.
+   *  A programmatic or keyboard click in between (`detail` 0) neither is taken nor ends the hold. */
+  const takeClick = (event: React.MouseEvent<HTMLButtonElement>) => {
+    if (event.detail === 0) return false;
+    const taken = took.current;
+    took.current = false;
+    if (taken) event.preventDefault();
+    return taken;
+  };
+  return { handlers, takeClick, shortcut: ways.sendLater ? 'Control+Enter' : undefined };
+}
+
+// The wave's envelope: one shared level, five bars, tallest in the middle so
+// the glyph reads as a voice instead of a progress bar.
 const DICTATION_BAR_GAINS = [0.42, 0.72, 1, 0.78, 0.5];
 
-// The meter owns its own animation frame and writes ONLY a CSS variable, so a
-// live 60fps level never re-renders the composer around it.
-function DictationMeter({ levelRef }: { levelRef: MutableRefObject<number> }) {
+/** The send disc's glyph while a take records. It owns its animation frame and writes only a CSS variable, so a live
+ *  level never re-renders the composer around it. */
+function DictationWave({ levelRef }: { levelRef: RefObject<number> }) {
   const host = useRef<HTMLSpanElement>(null);
   useEffect(() => {
     let frame = window.requestAnimationFrame(function paint() {
@@ -394,124 +564,12 @@ function DictationMeter({ levelRef }: { levelRef: MutableRefObject<number> }) {
     return () => window.cancelAnimationFrame(frame);
   }, [levelRef]);
   return (
-    <span className="composer-dictation-meter" ref={host} aria-hidden="true">
+    <span className="send-wave" ref={host} aria-hidden="true">
       {DICTATION_BAR_GAINS.map((gain, index) => (
-        // biome-ignore lint/suspicious/noArrayIndexKey: fixed meter bars are positional and never reorder
+        // biome-ignore lint/suspicious/noArrayIndexKey: fixed wave bars are positional and never reorder
         <span key={index} style={{ '--mx-dictation-gain': gain } as CSSProperties} />
       ))}
     </span>
-  );
-}
-
-function DictationProgress() {
-  return (
-    <span className="composer-dictation-progress" aria-hidden="true">
-      {DICTATION_BAR_GAINS.map((_, index) => (
-        // biome-ignore lint/suspicious/noArrayIndexKey: fixed progress bars are positional and never reorder
-        <span key={index} />
-      ))}
-    </span>
-  );
-}
-
-function DictationCancel({ onCancel, label = t('Discard recording') }: { onCancel: () => void; label?: string }) {
-  return (
-    <button
-      type="button"
-      className="composer-dictation-cancel"
-      aria-label={label}
-      data-tooltip={t('Discard · Esc')}
-      data-tooltip-side="top"
-      onClick={onCancel}
-    >
-      <X size={14} aria-hidden="true" />
-    </button>
-  );
-}
-
-// Recording takes over the typing surface, never the footer: the stop and
-// send discs stay reachable, and the draft underneath is untouched until the
-// transcript is appended to it.
-export function DictationOverlay({
-  state,
-  levelRef,
-  elapsedMs,
-  onCancel,
-}: {
-  state: DictationState;
-  levelRef: MutableRefObject<number>;
-  elapsedMs: number;
-  onCancel: () => void;
-}) {
-  return (
-    <div className="composer-dictation-overlay" data-state={state}>
-      <div className="composer-dictation-status" data-state={state}>
-        {state === 'preparing' && (
-          <>
-            {/* No meter and no timer yet: nothing is being captured, so the
-                user waits for the bars before speaking. */}
-            <Mic className="composer-dictation-preparing" size={16} aria-hidden="true" />
-            <span className="composer-dictation-elapsed" role="status">
-              {t('Starting microphone…')}
-            </span>
-            <DictationCancel onCancel={onCancel} />
-          </>
-        )}
-        {state === 'recording' && (
-          <>
-            <DictationMeter levelRef={levelRef} />
-            {/* No live region on the timer: a polite announcement twice a second
-                would talk over everything else. The mic button's label carries
-                the state instead. */}
-            <span className="composer-dictation-elapsed">{formatDictationElapsed(elapsedMs)}</span>
-            <DictationCancel onCancel={onCancel} />
-          </>
-        )}
-        {state === 'transcribing' && (
-          <>
-            <DictationProgress />
-            <span className="composer-dictation-elapsed" role="status">
-              {t('Transcribing…')}
-            </span>
-            <DictationCancel onCancel={onCancel} label={t('Cancel')} />
-          </>
-        )}
-      </div>
-    </div>
-  );
-}
-
-// Recording swaps the glyph for the stop square: the disc alone never said
-// that pressing it ENDS the take.
-export function DictationButton({
-  state,
-  disabled,
-  onToggle,
-}: {
-  state: DictationState;
-  disabled: boolean;
-  onToggle: () => void;
-}) {
-  let tooltip = t('Dictate');
-  if (state === 'recording') tooltip = t('Stop and transcribe · Enter');
-  else if (state === 'preparing') tooltip = t('Starting microphone…');
-  else if (state === 'transcribing') tooltip = t('Transcribing…');
-  let glyph = <Mic size={16} />;
-  if (state === 'transcribing') glyph = <ProgressSpinner className="composer-mic-spinner" size={16} />;
-  else if (state === 'recording') glyph = <MxIcon name="stop" size={16} />;
-  return (
-    <button
-      type="button"
-      className={`composer-tool composer-mic ${state !== 'idle' ? `is-${state}` : ''}`.trim()}
-      disabled={disabled}
-      aria-label={state === 'recording' || state === 'preparing' ? t('Stop dictation') : t('Dictate with voice')}
-      aria-pressed={state === 'recording' || state === 'preparing'}
-      data-tooltip={tooltip}
-      data-tooltip-side="top"
-      onClick={onToggle}
-    >
-      {glyph}
-    </button>
   );
 }
 
@@ -523,14 +581,27 @@ export const SendButton = React.memo(function SendButton({
   hasConversation,
   dictationState,
   sendable,
-  way = null,
+  laterOffered = false,
+  menuOffered = true,
+  onSendLater,
+  field,
   onStop,
   onStopDictationAndSend,
+  levelRef,
 }: {
   stopOnly: boolean;
+  /** A take records: the disc stops it and sends, and its arrow becomes a wave moving with `levelRef`'s level. */
   voiceSend: boolean;
-  /** While a turn runs: the way the disc sends (into the turn, or after it), shown by its label and glyph. */
-  way?: SendWay | null;
+  levelRef?: RefObject<number>;
+  /** A turn runs and the draft can go after it: the disc sends into the turn; a long press, right-click, the menu key
+   *  or Shift+F10 open the menu of both ways, and Ctrl+Enter sends this one message after the turn (`onSendLater`). */
+  laterOffered?: boolean;
+  /** The draft can be held for the turn's end; false for input the submission runs or refuses at once (a slash
+   *  command), which then has no menu: a long press on it is an ordinary press. */
+  menuOffered?: boolean;
+  onSendLater?: () => void;
+  /** The message field: where focus goes when the menu closes. */
+  field?: RefObject<HTMLTextAreaElement | null>;
   submitting: boolean;
   transitioning: boolean;
   hasConversation: boolean;
@@ -542,37 +613,96 @@ export const SendButton = React.memo(function SendButton({
   onStop: () => void;
   onStopDictationAndSend: () => void;
 }) {
-  let onClick: (() => void) | undefined;
-  if (stopOnly) onClick = onStop;
-  else if (voiceSend) onClick = onStopDictationAndSend;
+  const later = laterOffered && onSendLater ? onSendLater : null;
+  const offersMenu = Boolean(later) && menuOffered;
+  // The menu portals to document.body, beyond the reach of the surface's `inert`: it opens, lives and acts only while
+  // its conversation is the one the user works in, so no choice in it reaches a conversation left or handing over.
+  const interactive = useSurfaceInteractive();
+  const menuReachable = offersMenu && interactive;
+  const reachable = useRef(menuReachable);
+  useLayoutEffect(() => {
+    reachable.current = menuReachable;
+  });
+  const button = useRef<HTMLButtonElement>(null);
+  const [menu, setMenu] = useState<ScmContextMenuState | null>(null);
+  useEffect(() => {
+    if (!menuReachable) setMenu(null);
+  }, [menuReachable]);
+  const choose = (way: () => void) => () => {
+    if (reachable.current) way();
+  };
+  const openMenu = () => {
+    const rect = button.current?.getBoundingClientRect();
+    setMenu({
+      label: t('Send message'),
+      x: rect?.right ?? 0,
+      y: (rect?.bottom ?? 0) + 4,
+      alignEnd: true,
+      flipY: (rect?.top ?? 0) - 4,
+      items: [
+        // The disc's own activation: whatever a tap on it does now.
+        { id: 'insert-now', label: t('Insert now'), onSelect: choose(() => button.current?.click()) },
+        { id: 'run-after', label: t('Run after this task'), onSelect: choose(() => onSendLater?.()) },
+      ],
+    });
+  };
+  const {
+    handlers: wayPress,
+    takeClick,
+    shortcut,
+  } = useSendWayPress({ openMenu: menuReachable ? openMenu : null, sendLater: later });
+  let action: (() => void) | undefined;
+  if (stopOnly) action = onStop;
+  else if (voiceSend) action = onStopDictationAndSend;
   const disabled = !stopOnly && !voiceSend && (!sendable || transitioning || dictationState !== 'idle');
   let label = t('Send message');
   if (stopOnly) label = t('Stop generation');
   else if (voiceSend) label = t('Stop dictation and send');
   else if (submitting) label = hasConversation ? t('Sending message') : t('Starting session');
-  else if (way === 'later') label = t('Run after this task');
-  else if (way === 'now') label = t('Insert now');
+  else if (later) label = t('Insert now');
+  const laterHint = offersMenu
+    ? t('Hold or press Shift+F10 for both ways to send · Ctrl+Enter runs after this task')
+    : undefined;
   let tooltip = t('Send · Enter');
   if (stopOnly) tooltip = t('Stop');
   else if (voiceSend) tooltip = t('Stop and send');
-  else if (way === 'later') tooltip = t('Run after this task · Enter');
-  else if (way === 'now') tooltip = t('Insert now · Enter');
+  else if (laterHint) tooltip = `${t('Insert now · Enter')} · ${laterHint}`;
+  else if (later) tooltip = t('Insert now · Enter');
   let glyph = <ArrowUp size={16} />;
   if (stopOnly) glyph = <MxIcon name="stop" size={16} />;
+  else if (voiceSend && levelRef) glyph = <DictationWave levelRef={levelRef} />;
   else if (submitting) glyph = <ProgressSpinner className="composer-mic-spinner" size={16} />;
-  else if (way === 'later') glyph = <Clock size={16} />;
   return (
-    <button
-      type={stopOnly || voiceSend ? 'button' : 'submit'}
-      className={`send-button${stopOnly ? ' stop' : ''}`}
-      onClick={onClick}
-      onMouseDown={holdFieldFocusOnPress}
-      disabled={disabled}
-      aria-label={label}
-      data-tooltip={tooltip}
-      data-tooltip-side="top"
-    >
-      {glyph}
-    </button>
+    <>
+      <button
+        ref={button}
+        type={stopOnly || voiceSend ? 'button' : 'submit'}
+        className={`send-button${stopOnly ? ' stop' : ''}`}
+        onClick={(event) => {
+          if (takeClick(event)) return;
+          action?.();
+        }}
+        onMouseDown={holdFieldFocusOnPress}
+        disabled={disabled}
+        aria-label={label}
+        aria-description={laterHint}
+        aria-keyshortcuts={shortcut}
+        aria-haspopup={offersMenu ? 'menu' : undefined}
+        aria-expanded={offersMenu ? menuReachable && menu !== null : undefined}
+        data-tooltip={tooltip}
+        data-tooltip-side="top"
+        // A touch that begins on the disc is its press or hold, never a drawer swipe (touch-gestures.ts).
+        data-no-edge-swipe=""
+        {...wayPress}
+      >
+        {glyph}
+      </button>
+      <ScmContextMenu
+        state={menuReachable ? menu : null}
+        onClose={() => setMenu(null)}
+        anchorRef={button}
+        returnFocusRef={field}
+      />
+    </>
   );
 });

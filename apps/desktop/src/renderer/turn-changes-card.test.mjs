@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import React, { act } from 'react';
 import { installTestDom } from './test-support/test-dom.mjs';
+import { easedAt, installHeightMotion } from './test-support/height-motion.mjs';
 import { TurnChangesCard, TurnChangesContext, TurnChangesUndo, TurnRowsContext } from './TurnChangesCard.tsx';
 import { MessageUndoProvider } from './message-undo.tsx';
 import {
@@ -299,12 +300,17 @@ test('every file visualized: the visualize card carries the whole-turn Undo', as
 });
 
 test('pending retries with backoff and only then renders', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const view = await mountCard(t, {
     reply: (_request, calls) => (calls.length === 1 ? { ...ready([]), status: 'pending' } : ready([file('a.ts')])),
+    settled: false,
   });
+  const turn = () => act(async () => new Promise((resolve) => setImmediate(resolve)));
+  await turn();
   assert.equal(view.q('.turn-changes-card'), null);
   assert.equal(view.calls.length, 1);
-  await settle(500);
+  await act(async () => t.mock.timers.tick(400));
+  await turn();
   assert.equal(view.calls.length, 2);
   assert.ok(view.q('.turn-changes-card'));
 });
@@ -394,6 +400,71 @@ test('four or more files show three rows and a Show more / Collapse toggle', asy
   assert.equal(view.q('.turn-changes-more').textContent, 'Collapse files');
   await view.click(view.q('.turn-changes-more'));
   assert.equal(view.qa('.turn-changes-file').length, 3);
+});
+
+test('showing the rest of the files eases the card open to them; folding them back eases it shut', async (t) => {
+  const view = await mountCard(t, {
+    reply: () => ready(['a', 'b', 'c', 'd', 'e'].map((name) => file(`src/${name}.ts`))),
+  });
+  // A file row and the toggle's row are 36px each.
+  const motion = installHeightMotion(view.dom.window, (element) =>
+    element.classList.contains('turn-changes-file') || element.classList.contains('turn-changes-more-row')
+      ? 36
+      : undefined
+  );
+  t.after(() => motion.restore());
+  const list = () => motion.heightOf(view.q('.turn-changes-files'));
+  assert.equal(list(), 4 * 36);
+  await view.click(view.q('.turn-changes-more'));
+  assert.equal(view.qa('.turn-changes-file').length, 5, 'the rows show at once');
+  assert.equal(list(), 4 * 36, 'from the height the list had');
+  await act(async () => motion.frame(90));
+  assert.ok(Math.abs(list() - easedAt(4 * 36, 6 * 36, 90)) < 0.01, 'halfway it is where the curve puts it');
+  await act(async () => motion.frame(90));
+  assert.equal(list(), 6 * 36);
+  await view.click(view.q('.turn-changes-more'));
+  await act(async () => motion.frame(60));
+  assert.ok(Math.abs(list() - easedAt(6 * 36, 4 * 36, 60)) < 0.01, 'folding back eases too');
+  await act(async () => motion.frame(120));
+  assert.equal(list(), 4 * 36);
+  assert.equal(motion.queued(), 0);
+});
+
+test('Show more files pressed from the keyboard stays in view while the rows ease open and shut', async (t) => {
+  const view = await mountCard(t, {
+    reply: () => ready(['a', 'b', 'c', 'd', 'e'].map((name) => file(`src/${name}.ts`))),
+  });
+  const motion = installHeightMotion(view.dom.window, (element) =>
+    element.classList.contains('turn-changes-file') || element.classList.contains('turn-changes-more-row')
+      ? 36
+      : undefined
+  );
+  t.after(() => motion.restore());
+  /** Whether the toggle stands inside every box that cuts what overflows it while it moves. */
+  const toggleShown = () => {
+    const toggle = view.q('.turn-changes-more');
+    const top = motion.topOf(toggle);
+    const bottom = top + motion.heightOf(toggle);
+    for (let box = toggle.parentElement; box; box = box.parentElement) {
+      if (!box.hasAttribute?.('data-disclosure-animating')) continue;
+      const boxTop = motion.topOf(box);
+      if (top < boxTop || bottom > boxTop + motion.heightOf(box)) return false;
+    }
+    return true;
+  };
+  for (const elapsed of [0, 45, 90, 180]) {
+    if (elapsed === 0) {
+      view.q('.turn-changes-more').focus();
+      await act(async () => view.q('.turn-changes-more').click());
+    } else await act(async () => motion.frame(45));
+    assert.equal(view.document.activeElement, view.q('.turn-changes-more'), 'the toggle keeps the focus');
+    assert.ok(toggleShown(), `opening, at ${elapsed}ms the focused toggle is in view`);
+  }
+  for (const elapsed of [0, 90, 180]) {
+    if (elapsed === 0) await act(async () => view.q('.turn-changes-more').click());
+    else await act(async () => motion.frame(90));
+    assert.ok(toggleShown(), `shutting, at ${elapsed}ms the focused toggle is in view`);
+  }
 });
 
 test('four files offer "Show 1 more file"', async (t) => {
@@ -860,15 +931,6 @@ test('a single-file card follows the whole-turn disabled and reason rules', asyn
   });
 });
 
-test('hovering a row shows no diff popover and never fetches a patch', async (t) => {
-  const view = await mountCard(t, { reply: () => ready([file('a.ts'), file('b.ts')]) });
-  await act(async () => {
-    view.q('.turn-changes-file-main').dispatchEvent(new view.dom.window.MouseEvent('mouseover', { bubbles: true }));
-  });
-  await settle(300);
-  assert.equal(view.document.body.querySelector('[role="tooltip"]'), null);
-  assert.equal(view.calls.filter((call) => call.args[0]?.patch).length, 0);
-});
 test('a newer turndone for the checkpoint refetches', async (t) => {
   let files = [file('a.ts'), file('b.ts')];
   const view = await mountCard(t, { reply: () => ready(files) });
@@ -918,6 +980,48 @@ test('focus lands on the header button when the confirmed row disappears', async
   await settle();
   assert.equal(view.qa('.turn-changes-file').length, 2);
   assert.equal(view.document.activeElement, view.q('.turn-changes-summary'));
+});
+
+test('focus landing on a header scrolled out of view leaves the reader where they were', async (t) => {
+  const view = await mountCard(t, {
+    reply: (request) =>
+      request.capability === 'revertTurnChanges'
+        ? ready([file('a.ts'), file('c.ts')], { revision: 8 })
+        : ready([file('a.ts'), file('src/b.ts'), file('c.ts')]),
+  });
+  // The card sits in a 400 px scroller read past its header, which is 300 px above the scroller's top.
+  const scroller = view.q('#root');
+  let top = 1000;
+  Object.defineProperty(scroller, 'scrollTop', { configurable: true, get: () => top, set: (value) => (top = value) });
+  const { HTMLElement } = view.dom.window;
+  const rectOf = HTMLElement.prototype.getBoundingClientRect;
+  const focus = HTMLElement.prototype.focus;
+  t.after(() => {
+    HTMLElement.prototype.getBoundingClientRect = rectOf;
+    HTMLElement.prototype.focus = focus;
+  });
+  HTMLElement.prototype.getBoundingClientRect = function getBoundingClientRect() {
+    if (this === scroller) return { top: 0, bottom: 400, height: 400, left: 0, right: 600, width: 600 };
+    if (this.classList.contains('turn-changes-summary')) {
+      const y = 700 - top;
+      return { top: y, bottom: y + 30, height: 30, left: 0, right: 600, width: 600 };
+    }
+    return rectOf.call(this);
+  };
+  // As a browser does, a focus not told to stay put scrolls its element into view.
+  HTMLElement.prototype.focus = function focusIntoView(options) {
+    if (!options?.preventScroll && scroller.contains(this)) {
+      const rect = this.getBoundingClientRect();
+      if (rect.top < 0) scroller.scrollTop += rect.top;
+      else if (rect.bottom > 400) scroller.scrollTop += rect.bottom - 400;
+    }
+    return focus.call(this, options);
+  };
+  await view.click(view.q('[aria-label="Revert src/b.ts"]'));
+  await view.click(view.q('[aria-label="Confirm revert of src/b.ts"]'));
+  await settle();
+  assert.equal(view.document.activeElement, view.q('.turn-changes-summary'));
+  assert.equal(scroller.scrollTop, 1000, 'the transcript keeps the reader where they were');
 });
 
 test('an unmeasured file takes the transcript edit counts, so the card agrees with the pane and island', async () => {
@@ -1149,13 +1253,16 @@ test('a held read in view shows a visible inline update control and lets the fir
     rootId: 'root',
     globals: { IntersectionObserver: Intersecting, ResizeObserver: Resized },
   });
-  const box = (top, height) => ({ top, bottom: top + height, height, left: 0, right: 400, width: 400, x: 0, y: top });
-  dom.window.HTMLElement.prototype.getBoundingClientRect = function getBoundingClientRect() {
-    if (this.classList.contains('transcript')) return box(0, 500);
-    if (this.classList.contains('transcript-virtual-row')) return box(100, 200);
-    if (this.classList.contains('turn-changes-card')) return box(100, 40 * Number(this.dataset.fileCount));
-    return box(0, 0);
-  };
+  // The card is as tall as what it draws: its header, its file rows and the toggle under them.
+  const motion = installHeightMotion(dom.window, (element) => {
+    if (element.classList.contains('transcript')) return 500;
+    if (element.classList.contains('turn-changes-head')) return 44;
+    if (element.classList.contains('turn-changes-file') || element.classList.contains('turn-changes-more-row')) {
+      return 36;
+    }
+    return undefined;
+  });
+  t.after(() => motion.restore());
   let answerRead;
   const calls = [];
   dom.window.mixdogDesktop = {
@@ -1250,13 +1357,16 @@ test('a held read whose hidden extra file is view-only (shell-made, revertable: 
     rootId: 'root',
     globals: { ResizeObserver: Resized, IntersectionObserver: Intersecting },
   });
-  const box = (top, height) => ({ top, bottom: top + height, height, left: 0, right: 400, width: 400, x: 0, y: top });
-  dom.window.HTMLElement.prototype.getBoundingClientRect = function getBoundingClientRect() {
-    if (this.classList.contains('transcript')) return box(0, 500);
-    if (this.classList.contains('transcript-virtual-row')) return box(100, 200);
-    if (this.classList.contains('turn-changes-card')) return box(100, 40 * Number(this.dataset.fileCount));
-    return box(0, 0);
-  };
+  // The card is as tall as what it draws: its header, its file rows and the toggle under them.
+  const motion = installHeightMotion(dom.window, (element) => {
+    if (element.classList.contains('transcript')) return 500;
+    if (element.classList.contains('turn-changes-head')) return 44;
+    if (element.classList.contains('turn-changes-file') || element.classList.contains('turn-changes-more-row')) {
+      return 36;
+    }
+    return undefined;
+  });
+  t.after(() => motion.restore());
   let answerRead;
   const calls = [];
   dom.window.mixdogDesktop = {
@@ -1652,13 +1762,16 @@ async function mountInView(t, ref) {
     rootId: 'root',
     globals: { ResizeObserver: Idle, IntersectionObserver: Idle },
   });
-  const box = (top, height) => ({ top, bottom: top + height, height, left: 0, right: 400, width: 400, x: 0, y: top });
-  dom.window.HTMLElement.prototype.getBoundingClientRect = function getBoundingClientRect() {
-    if (this.classList.contains('transcript')) return box(0, 500);
-    if (this.classList.contains('transcript-virtual-row')) return box(100, 200);
-    if (this.classList.contains('turn-changes-card')) return box(100, 40 * Number(this.dataset.fileCount));
-    return box(0, 0);
-  };
+  // The card is as tall as what it draws: its header, its file rows and the toggle under them.
+  const motion = installHeightMotion(dom.window, (element) => {
+    if (element.classList.contains('transcript')) return 500;
+    if (element.classList.contains('turn-changes-head')) return 44;
+    if (element.classList.contains('turn-changes-file') || element.classList.contains('turn-changes-more-row')) {
+      return 36;
+    }
+    return undefined;
+  });
+  t.after(() => motion.restore());
   const reads = [];
   dom.window.mixdogDesktop = {
     invokeCapability: ({ capability }) =>

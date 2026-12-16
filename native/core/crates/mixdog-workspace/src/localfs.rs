@@ -165,11 +165,11 @@ struct InProcess;
 #[cfg(any(test, feature = "test-support"))]
 impl Searches for InProcess {
     fn walk(&self, request: WalkRequest) -> Box<dyn EventSource<Result<DirEntry, FsError>>> {
-        Box::new(walk_stream(&request))
+        Box::new(walk_stream::<DirEntry>(&request))
     }
 
     fn walk_stamped(&self, request: WalkRequest) -> Box<dyn EventSource<Result<WalkEntry, FsError>>> {
-        Box::new(walk_stamped_stream(&request))
+        Box::new(walk_stream::<WalkEntry>(&request))
     }
 
     fn search(&self, request: SearchRequest, summary: bool) -> Box<dyn EventSource<Result<SearchMatch, FsError>>> {
@@ -403,7 +403,7 @@ fn checked_name(target: &Path, version: StatVersion) -> bool {
 
 fn checked_handle(target: &Path, file: &File, expected: StatVersion) -> bool {
     // Only supported hosts can prove the location of the held handle.
-    crate::ident::handle_path(file).is_ok_and(|path| names_equal(path.as_os_str(), target.as_os_str()))
+    handle_path(file).is_ok_and(|path| names_equal(path.as_os_str(), target.as_os_str()))
         && handle_stat_with_version(file).is_ok_and(|(meta, seen)| regular_leaf(&meta) && seen == expected)
         && checked_name(target, expected)
 }
@@ -499,19 +499,32 @@ fn temp_name(target: &Path) -> PathBuf {
     target.with_file_name(format!("{name}.mixdog-tmp-{}", &id[..8]))
 }
 
-/// Mode of the temp file: the existing target's, else 0o644 (Node).
-fn create_temp(tmp: &Path, existing: Option<&fs::Metadata>) -> io::Result<File> {
+/// Mode of the temp file: `mode` when given, else the existing target's, else 0o644 (Node). A given mode is the file's
+/// from its creation: the umask can only take bits away, and the open handle gets the exact mode before any byte.
+fn create_temp(tmp: &Path, existing: Option<&fs::Metadata>, mode: Option<u32>) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(existing.map_or(0o644, |m| m.mode() & 0o777));
+        options.mode(mode.map_or_else(|| existing.map_or(0o644, |m| m.mode() & 0o777), |mode| mode & 0o7777));
     }
     #[cfg(not(unix))]
     let _ = existing;
-    options.open(tmp)
+    let file = options.open(tmp)?;
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(mode & 0o7777)) {
+            drop(file);
+            let _ = fs::remove_file(tmp);
+            return Err(e);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    Ok(file)
 }
 
 /// Removes an empty `wx` placeholder; another writer's content is never deleted (Node). An error means an empty
@@ -730,6 +743,105 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 
 fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
+}
+
+/// The service's rename. Without `overwrite` it never replaces `to`, and a move it cannot make that way (another volume,
+/// a filesystem or system without an exclusive rename) fails before anything moves.
+#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
+fn rename_path(f: &Path, t: &Path, overwrite: bool) -> Result<(), FsError> {
+    if !exists(f) {
+        return Err(plain(FsErrorKind::NotFound, f));
+    }
+    if !overwrite {
+        if exists(t) {
+            return Err(plain(FsErrorKind::AlreadyExists, t));
+        }
+        return rename_no_replace(f, t).map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => io_error(&e, t),
+            _ if crosses_devices(&e) => plain(FsErrorKind::NoExclusiveMove { other_volume: true }, f),
+            _ if no_exclusive_rename(&e) => plain(FsErrorKind::NoExclusiveMove { other_volume: false }, f),
+            _ => io_error(&e, f),
+        });
+    }
+    match fs::rename(f, t) {
+        Ok(()) => Ok(()),
+        Err(e) if crosses_devices(&e) => copy_tree(f, t).and_then(|()| remove_any(f)).map_err(|e| io_error(&e, f)),
+        Err(e) => Err(io_error(&e, f)),
+    }
+}
+
+/// A test's stand-in for the system's exclusive rename: the next one on the test's thread answers as it says.
+#[cfg(test)]
+mod rename_seam {
+    use std::cell::RefCell;
+    use std::io;
+    use std::path::Path;
+
+    type Answer = Box<dyn FnOnce(&Path, &Path) -> io::Result<()>>;
+
+    thread_local! {
+        static ANSWER: RefCell<Option<Answer>> = RefCell::new(None);
+    }
+
+    pub(super) fn set(answer: impl FnOnce(&Path, &Path) -> io::Result<()> + 'static) {
+        ANSWER.with(|slot| *slot.borrow_mut() = Some(Box::new(answer)));
+    }
+
+    pub(super) fn take() -> Option<Answer> {
+        ANSWER.with(|slot| slot.borrow_mut().take())
+    }
+}
+
+/// A rename that fails with `AlreadyExists` when `to` exists, the check and the rename being one step. Where the system
+/// or the filesystem has no such rename it fails, and nothing moves.
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(answer) = rename_seam::take() {
+        return answer(from, to);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (from, to) = (wide(from), wide(to));
+        // Without MOVEFILE_REPLACE_EXISTING an existing `to` fails the move.
+        // SAFETY: both buffers are NUL-terminated wide strings that outlive the call.
+        if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput));
+        let (f, t) = (c_path(from)?, c_path(to)?);
+        // A filesystem without an exclusive rename answers EINVAL (Linux) or ENOTSUP (macOS).
+        // SAFETY (both calls): `f` and `t` are NUL-terminated C strings that outlive the call.
+        #[cfg(target_os = "linux")]
+        let renamed = unsafe { libc::renameat2(libc::AT_FDCWD, f.as_ptr(), libc::AT_FDCWD, t.as_ptr(), libc::RENAME_NOREPLACE) };
+        #[cfg(target_os = "macos")]
+        let renamed = unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) };
+        if renamed == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+    #[cfg(not(any(windows, all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+    {
+        let _ = (from, to);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "this system has no rename that never replaces"))
+    }
+}
+
+/// How [`rename_no_replace`] answers where the system or the filesystem has no rename that refuses to replace.
+fn no_exclusive_rename(error: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if error.raw_os_error() == Some(libc::ENOTSUP) {
+        return true;
+    }
+    error.kind() == io::ErrorKind::Unsupported
 }
 
 /// `EXDEV` / `ERROR_NOT_SAME_DEVICE`.
@@ -1009,16 +1121,67 @@ impl Write for Printed {
     }
 }
 
-/// The text of each line the printer wrote for a match (`N:` and the line), read as Node's server reads its printer's
-/// output (`output_lines`, matching.rs:180-186: decoded lossily, split with `str::lines`) and its client reads a line
-/// (the text after the line number's `:`).
-fn printed_lines(bytes: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(bytes).lines().map(|line| line.split_once(':').map_or(line, |(_, text)| text).to_owned()).collect()
+/// Match before the printer clips long lines. A source line remains one paging unit even with several matches.
+fn matched_parts<M: Matcher>(searcher: &Searcher, matcher: &M, found: &SinkMatch<'_>) -> io::Result<Vec<(u64, u64, String)>> {
+    let range = found.bytes_range_in_buffer();
+    let buffer = found.buffer();
+    let end = if searcher.multi_line_with_matcher(matcher) { buffer.len() } else { range.end - usize::from(found.bytes().ends_with(b"\n")) };
+    let mut rows = Vec::<(u64, u64, String)>::new();
+    let mut line = found.line_number().unwrap_or(0);
+    let mut start = range.start;
+    let mut cursor = start;
+    matcher
+        .find_iter_at(&buffer[..end], range.start, |m| {
+            if m.start() >= range.end {
+                return false;
+            }
+            if m.is_empty() {
+                return true;
+            }
+            for gap in buffer[cursor..m.start()].split_inclusive(|byte| *byte == b'\n') {
+                cursor += gap.len();
+                if gap.ends_with(b"\n") {
+                    line += 1;
+                    start = cursor;
+                }
+            }
+            for part in buffer[cursor..m.end().min(range.end)].split_inclusive(|byte| *byte == b'\n') {
+                let text = part.strip_suffix(b"\n").unwrap_or(part);
+                if !text.is_empty() {
+                    if rows.last().is_none_or(|row| row.0 != line) {
+                        rows.push((line, (cursor - start) as u64 + 1, String::new()));
+                    }
+                    let row = &mut rows.last_mut().expect("the current row").2;
+                    if row.len() <= MAX_COLUMNS as usize {
+                        if !row.is_empty() {
+                            row.push('\t');
+                        }
+                        let room = (MAX_COLUMNS as usize).saturating_sub(row.len());
+                        let clipped = &text[..text.len().min(room)];
+                        let complete = match std::str::from_utf8(clipped) {
+                            Err(error) if text.len() > room && error.error_len().is_none() => &clipped[..error.valid_up_to()],
+                            _ => clipped,
+                        };
+                        row.push_str(&String::from_utf8_lossy(complete));
+                        if text.len() > room {
+                            row.push_str(" [... omitted end of long line]");
+                        }
+                    }
+                }
+                cursor += part.len();
+                if part.ends_with(b"\n") {
+                    line += 1;
+                    start = cursor;
+                }
+            }
+            true
+        })
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(rows)
 }
 
-/// What a match adds to its file's count, as grep-printer's summary printer counts it for Node's server's `--count`
-/// (`Summary::matched`): 1 for a line searched line by line; in a multi-line search each match its lines hold, the regex
-/// seeing at most 128 bytes past them (`find_iter_at_in_context`, `MAX_LOOK_AHEAD`).
+/// Count a line once in line mode. Multiline lookarounds need the searcher's full input, but only matches
+/// starting inside the reported block belong to this count.
 fn match_count<M: Matcher>(searcher: &Searcher, matcher: &M, found: &SinkMatch<'_>, check: impl Fn() -> io::Result<()>) -> io::Result<u64> {
     check()?;
     if !searcher.multi_line_with_matcher(matcher) {
@@ -1029,7 +1192,7 @@ fn match_count<M: Matcher>(searcher: &Searcher, matcher: &M, found: &SinkMatch<'
     let mut count = 0;
     let mut cancelled = Ok(());
     matcher
-        .find_iter_at(&buffer[..buffer.len().min(range.end + 128)], range.start, |m| {
+        .find_iter_at(buffer, range.start, |m| {
             if m.start() >= range.end {
                 return false;
             }
@@ -1058,8 +1221,7 @@ struct Collect<'a, P, M> {
     path: &'a AbsPath,
     /// Where its items go, with the request's budget ([`Turn`]).
     turn: &'a mut dyn Turn,
-    /// [`SearchRequest::first_per_file`].
-    first_per_file: bool,
+    how: How,
     /// Matches queued from this file.
     sent: usize,
     /// The stream was closed under the sink.
@@ -1090,16 +1252,24 @@ impl<P: Sink<Error = io::Error>, M: Matcher> Sink for Collect<'_, P, M> {
         if *self.turn.left() == Some(0) {
             return Ok(false);
         }
-        self.printer.matched(searcher, found)?;
-        let printed = printed_lines(&self.printed.0.take());
-        let mut column = self.matcher.find(found.bytes()).ok().flatten().map_or(0, |m| m.start()) as u64 + 1;
+        let printed = if self.how.only_matching {
+            matched_parts(searcher, self.matcher, found)?
+        } else {
+            self.printer.matched(searcher, found)?;
+            let column = self.matcher.find(found.bytes()).ok().flatten().map_or(0, |m| m.start()) as u64 + 1;
+            let first = found.line_number().unwrap_or(0);
+            (first..)
+                .zip(String::from_utf8_lossy(&self.printed.0.take()).lines())
+                .map(|(line, row)| (line, if line == first { column } else { 1 }, row.split_once(':').map_or(row, |(_, text)| text).to_owned()))
+                .collect()
+        };
         let mut count = match_count(searcher, self.matcher, found, || Ok(()))?;
-        for (line, text) in (found.line_number().unwrap_or(0)..).zip(printed) {
+        for (line, column, text) in printed {
             if !self.turn.emit(SearchMatch { path: self.path.clone(), line, column, text, count }) {
                 self.closed = true;
                 return Ok(false);
             }
-            (column, count) = (1, 0);
+            count = 0;
             self.sent += 1;
             let left = self.turn.left();
             if let Some(left) = left.as_mut() {
@@ -1109,7 +1279,7 @@ impl<P: Sink<Error = io::Error>, M: Matcher> Sink for Collect<'_, P, M> {
                 break;
             }
         }
-        Ok(*self.turn.left() != Some(0) && !self.first_per_file)
+        Ok(*self.turn.left() != Some(0) && !self.how.first_per_file)
     }
 }
 
@@ -1433,7 +1603,7 @@ impl Control {
     /// Takes a place and `weight` bytes of the queue, waiting while it holds [`QUEUE`] items or the bytes would take it
     /// past [`QUEUE_BYTES`] (an item larger than that waits for an empty queue); `false` once the stream is stopped.
     fn reserve(&self, weight: usize) -> bool {
-        let mut queued = self.queued.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut queued = locked(&self.queued);
         loop {
             if self.stopped() {
                 return false;
@@ -1453,7 +1623,7 @@ impl Control {
 
     /// The consumer took an item of `weight` bytes off the queue.
     fn taken(&self, weight: usize) {
-        let mut queued = self.queued.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut queued = locked(&self.queued);
         // A stream that is one error ([`one_item`]) queued it without reserving it.
         queued.items = queued.items.saturating_sub(1);
         queued.bytes = queued.bytes.saturating_sub(weight);
@@ -1651,8 +1821,7 @@ struct Linked<'a> {
 struct Scan {
     searcher: Searcher,
     left: Option<usize>,
-    first_per_file: bool,
-    summary: bool,
+    how: How,
     link: Arc<IoLink>,
     /// How it reads on several threads once the tree proves large; `None`: never.
     parallel: Option<Parallel>,
@@ -2294,6 +2463,38 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
+    /// A move without `overwrite` whose exclusive rename answers `answer`, after another writer created the destination
+    /// in that same moment: the move fails, the source keeps its bytes and the other writer's destination stays.
+    fn assert_refused_move_keeps_both(answer: io::Error, other_volume: bool) {
+        let (_dir, root) = root();
+        let (from, to) = (root.as_path().join("a.txt"), root.as_path().join("b.txt"));
+        fs::write(&from, b"mine").unwrap();
+        let racer = to.clone();
+        rename_seam::set(move |_, _| {
+            fs::write(&racer, b"theirs").unwrap();
+            Err(answer)
+        });
+        assert_eq!(rename_path(&from, &to, false).unwrap_err().kind, FsErrorKind::NoExclusiveMove { other_volume });
+        assert_eq!(fs::read(&from).unwrap(), b"mine");
+        assert_eq!(fs::read(&to).unwrap(), b"theirs");
+        assert_eq!(fs::read_dir(root.as_path()).unwrap().count(), 2);
+    }
+
+    /// Defect caught: a move that must not replace its destination fell back to copy-then-unlink across volumes, which
+    /// overwrote a destination created meanwhile and removed the source.
+    #[test]
+    fn a_no_replace_move_across_volumes_moves_nothing_and_keeps_a_destination_created_meanwhile() {
+        assert_refused_move_keeps_both(io::Error::from_raw_os_error(if cfg!(windows) { 17 } else { 18 }), true);
+    }
+
+    /// Defect caught: on a filesystem without an exclusive rename the move fell back to a rename that replaces, which
+    /// destroyed a destination created meanwhile.
+    #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+    #[test]
+    fn a_no_replace_move_on_a_filesystem_without_an_exclusive_rename_moves_nothing() {
+        assert_refused_move_keeps_both(io::Error::from_raw_os_error(if cfg!(target_os = "linux") { libc::EINVAL } else { libc::ENOTSUP }), false);
+    }
+
     fn tmp_suffix_is_eight_hex(tmp_name: &str, target_name: &str) -> bool {
         tmp_name
             .strip_prefix(target_name)
@@ -2372,6 +2573,7 @@ mod tests {
             binary_as_text: false,
             limit: None,
             first_per_file: false,
+            only_matching: false,
             deadline,
             class: SearchClass::Interactive,
         }
@@ -2783,7 +2985,7 @@ mod tests {
         assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), marks) }, 0);
         let locks = Arc::new(PathLocks::default());
         let request = WriteRequest { path: AbsPath::new(&target).unwrap(), content: b"new".to_vec(), precondition: WritePrecondition::Unconditional };
-        write_resolved(&locks, &resolve_write(&target).unwrap(), &request, None).unwrap();
+        write_resolved(&locks, &resolve_write(&target).unwrap(), &request, None, None).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"new");
         assert_eq!(fs::metadata(&target).unwrap().file_attributes() & marks, marks);
     }
@@ -2968,7 +3170,7 @@ mod tests {
                 content: b"must not be written".to_vec(),
                 precondition: WritePrecondition::FileEquals { stat, bytes: bytes.to_vec() },
             };
-            let error = write_resolved(&Arc::new(PathLocks::default()), &resolve_write(&path).unwrap(), &request, None).unwrap_err();
+            let error = write_resolved(&Arc::new(PathLocks::default()), &resolve_write(&path).unwrap(), &request, None, None).unwrap_err();
             assert!(matches!(error.kind, FsErrorKind::PreconditionFailed { .. }), "{error:?}");
             assert_eq!(fs::read(&path).unwrap().as_slice(), bytes);
         }
@@ -3039,7 +3241,7 @@ mod tests {
         remove_dir_link(link.as_path());
         make_dir_link(link.as_path(), b.as_path());
         let locks = Arc::new(PathLocks::default());
-        write_resolved(&locks, &resolved, &request, None).unwrap();
+        write_resolved(&locks, &resolved, &request, None, None).unwrap();
         assert_eq!(fs::read(a.join("f.txt").as_path()).unwrap(), b"payload", "the write must land where the path resolved");
         assert!(!b.join("f.txt").as_path().exists(), "the retargeted link redirected the write");
         assert!(fs::read_dir(b.as_path()).unwrap().next().is_none());
@@ -3112,6 +3314,7 @@ mod tests {
             binary_as_text: false,
             limit: None,
             first_per_file: false,
+            only_matching: false,
             deadline: None,
             class: SearchClass::Interactive,
         };
@@ -3173,6 +3376,7 @@ mod tests {
                 binary_as_text: false,
                 limit: None,
                 first_per_file: false,
+                only_matching: false,
                 deadline: None,
                 class: SearchClass::Interactive,
             };
@@ -3207,6 +3411,7 @@ mod tests {
             binary_as_text: false,
             limit: None,
             first_per_file: false,
+            only_matching: false,
             deadline: None,
             class: SearchClass::Interactive,
         };
@@ -3270,6 +3475,7 @@ mod tests {
             binary_as_text: false,
             limit: None,
             first_per_file: false,
+            only_matching: false,
             deadline: None,
             class: SearchClass::Interactive,
         };
@@ -3317,6 +3523,20 @@ mod tests {
         let lookahead = SearchRequest { pattern: "needle(?= in)".into(), pcre2: true, ..base };
         assert_eq!(run(SearchRequest { binary_as_text: true, ..lookahead.clone() }).await, vec![("bin.dat".into(), 1, "\u{0}\u{1} needle in".into(), 1)]);
         assert_eq!(run(lookahead).await, vec![("bin.dat".into(), 0, String::new(), 0)]);
+    }
+
+    #[tokio::test]
+    async fn a_long_multiline_lookahead_keeps_the_match_and_its_count() {
+        let (_dir, root) = root();
+        let fs = LocalFileService::new();
+        let l = lanes();
+        std::fs::write(root.join("a.txt").as_path(), format!("tag tag\n{}end\n", "x".repeat(200))).unwrap();
+        let request = SearchRequest { pattern: r"tag(?=[\s\S]*end)".into(), regex: true, multiline: true, pcre2: true, ..needle_request(&root, None) };
+        let mut parts = fs.search_text(l.maintenance, SearchRequest { only_matching: true, ..request.clone() });
+        let mut summary = fs.search_summary(l.maintenance, request);
+        let row = parts.next().await.transpose().unwrap();
+        let count = summary.next().await.transpose().unwrap().map(|row| row.count);
+        assert_eq!((row.as_ref().map(|row| row.text.as_str()), count), (Some("tag\ttag"), Some(2)));
     }
 
     #[tokio::test]
@@ -5384,11 +5604,17 @@ fn fsync_wanted() -> bool {
 }
 /// One single-file write at its resolved path.
 #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
-fn write_resolved(locks: &Arc<PathLocks>, resolved: &Resolved, request: &WriteRequest, cancel: Option<&CancellationToken>) -> Result<FileStat, FsError> {
+fn write_resolved(
+    locks: &Arc<PathLocks>,
+    resolved: &Resolved,
+    request: &WriteRequest,
+    cancel: Option<&CancellationToken>,
+    mode: Option<u32>,
+) -> Result<FileStat, FsError> {
     let _held = locks.acquire([resolved.key.clone()]);
     let target = resolved.path.as_path();
     let expect = evaluate(target, &request.precondition)?;
-    atomic_write(target, &request.content, &expect, cancel)?;
+    atomic_write_with_mode(target, &request.content, &expect, cancel, mode)?;
     stat_path(target)
 }
 /// The multi-file write: every precondition first, then the files one by one; a failure, or a cancel seen before a
@@ -5444,6 +5670,11 @@ fn write_batch_resolved(locks: &Arc<PathLocks>, requests: &[WriteRequest], cance
 /// Node: `atomicWrite`. The caller holds the write lock of `target`.
 #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
 fn atomic_write(target: &Path, content: &[u8], expect: &Expect, cancel: Option<&CancellationToken>) -> Result<(), FsError> {
+    atomic_write_with_mode(target, content, expect, cancel, None)
+}
+/// [`atomic_write`] of a file that has `mode` from its creation.
+#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
+fn atomic_write_with_mode(target: &Path, content: &[u8], expect: &Expect, cancel: Option<&CancellationToken>, mode: Option<u32>) -> Result<(), FsError> {
     let existing = match expect {
         Expect::EditVersion { version, original } => {
             if !checked_handle(target, original, *version) {
@@ -5455,13 +5686,22 @@ fn atomic_write(target: &Path, content: &[u8], expect: &Expect, cancel: Option<&
     };
     let tmp = temp_name(target);
     let fsync = fsync_wanted();
-    write_temp(target, &tmp, content, existing.as_ref(), fsync)?;
+    write_temp(target, &tmp, content, existing.as_ref(), mode, fsync)?;
     #[cfg(windows)]
     if let Some(meta) = &existing {
         // The target's attributes (hidden, system, read-only) go to the temp file, as the patch
         // engine's `atomic_write_replace` keeps them; a read-only target then fails the rename
         // below exactly as it does for Node.
         let _ = fs::set_permissions(&tmp, meta.permissions());
+    }
+    // Windows keeps only the read-only attribute of a mode.
+    #[cfg(windows)]
+    if let Some(mode) = mode
+        && let Ok(meta) = fs::metadata(&tmp)
+    {
+        let mut perms = meta.permissions();
+        perms.set_readonly(mode & 0o222 == 0);
+        let _ = fs::set_permissions(&tmp, perms);
     }
     if matches!(expect, Expect::Absent) {
         // assertExclusiveCreate: the placeholder claims the name.
@@ -5473,10 +5713,10 @@ fn atomic_write(target: &Path, content: &[u8], expect: &Expect, cancel: Option<&
     publish_temp(target, &tmp, expect, cancel, fsync)
 }
 #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
-fn write_temp(target: &Path, tmp: &Path, content: &[u8], existing: Option<&fs::Metadata>, fsync: bool) -> Result<(), FsError> {
+fn write_temp(target: &Path, tmp: &Path, content: &[u8], existing: Option<&fs::Metadata>, mode: Option<u32>, fsync: bool) -> Result<(), FsError> {
     let written = (|| -> Result<(), (FsStep, io::Error)> {
         let open_step = || FsStep::Open { path: AbsPath::new(tmp).expect("a resolved target is absolute") };
-        let mut file = create_temp(tmp, existing).map_err(|e| (open_step(), e))?;
+        let mut file = create_temp(tmp, existing, mode).map_err(|e| (open_step(), e))?;
         let result =
             file.write_all(content).map_err(|e| (FsStep::Write, e)).and_then(|()| if fsync { sync(&file).map_err(|e| (FsStep::Fsync, e)) } else { Ok(()) });
         drop(file);
@@ -5647,13 +5887,19 @@ impl FileService for LocalFileService {
     #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
     async fn write(&self, lane: DurabilityIo, request: WriteRequest) -> Result<FileStat, FsError> {
         let locks = self.locks.clone();
-        on(lane, move || write_resolved(&locks, &resolve_write(request.path.as_path())?, &request, None)).await?
+        on(lane, move || write_resolved(&locks, &resolve_write(request.path.as_path())?, &request, None, None)).await?
     }
 
     #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
     async fn write_cancellable(&self, lane: DurabilityIo, request: WriteRequest, cancel: CancellationToken) -> Result<FileStat, FsError> {
         let locks = self.locks.clone();
-        on(lane, move || write_resolved(&locks, &resolve_write(request.path.as_path())?, &request, Some(&cancel))).await?
+        on(lane, move || write_resolved(&locks, &resolve_write(request.path.as_path())?, &request, Some(&cancel), None)).await?
+    }
+
+    #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
+    async fn write_with_mode(&self, lane: DurabilityIo, request: WriteRequest, mode: Option<u32>) -> Result<FileStat, FsError> {
+        let locks = self.locks.clone();
+        on(lane, move || write_resolved(&locks, &resolve_write(request.path.as_path())?, &request, None, mode)).await?
     }
 
     #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
@@ -5680,21 +5926,7 @@ impl FileService for LocalFileService {
 
     #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
     async fn rename(&self, lane: DurabilityIo, from: AbsPath, to: AbsPath, overwrite: bool) -> Result<(), FsError> {
-        on(lane, move || {
-            let (f, t) = (from.as_path(), to.as_path());
-            if !exists(f) {
-                return Err(plain(FsErrorKind::NotFound, f));
-            }
-            if !overwrite && exists(t) {
-                return Err(plain(FsErrorKind::AlreadyExists, t));
-            }
-            match fs::rename(f, t) {
-                Ok(()) => Ok(()),
-                Err(e) if crosses_devices(&e) => copy_tree(f, t).and_then(|()| remove_any(f)).map_err(|e| io_error(&e, f)),
-                Err(e) => Err(io_error(&e, f)),
-            }
-        })
-        .await?
+        on(lane, move || rename_path(from.as_path(), to.as_path(), overwrite)).await?
     }
 
     #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
@@ -5721,6 +5953,11 @@ impl FileService for LocalFileService {
             removed.map_err(|e| io_error(&e, p))
         })
         .await?
+    }
+
+    #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
+    async fn remove_empty_dir(&self, lane: DurabilityIo, path: AbsPath) -> Result<(), FsError> {
+        on(lane, move || fs::remove_dir(path.as_path()).map_err(|e| io_error(&e, path.as_path()))).await?
     }
 
     /// Run by the service's [`Searches`] ([`walk_stream`]).
@@ -5864,9 +6101,12 @@ fn open_read_nofollow_or_link(p: &Path, allow_symlink: bool) -> Result<(File, fs
     }
 }
 
-/// `request`'s walk: the walker runs on its own thread, at most [`QUEUE`] entries and [`QUEUE_BYTES`] ahead of the
-/// consumer (see [`Streamed`]).
-fn walk_stream(request: &WalkRequest) -> Streamed<DirEntry> {
+/// `request`'s walk, its entries as `T`: the walker runs on its own thread, at most [`QUEUE`] entries and [`QUEUE_BYTES`]
+/// ahead of the consumer (see [`Streamed`]).
+fn walk_stream<T: Weigh + Send + 'static>(request: &WalkRequest) -> Streamed<T>
+where
+    Walking: Produce<T>,
+{
     let root = request.root.as_path();
     let walking = match walking(request, Box::new(tree::RealDirs)) {
         Ok(walking) => Box::new(walking),
@@ -5877,20 +6117,6 @@ fn walk_stream(request: &WalkRequest) -> Streamed<DirEntry> {
     #[cfg(not(feature = "replay-controls"))]
     let full = false;
     // A find's inventory is Node's fuzzy request, a glob's (and a walk Node makes itself) a file inventory.
-    let search = if request.server == Some(SearchClass::Fuzzy) { "fuzzy" } else { "file inventory" };
-    streamed(&PRODUCERS, walking, Deadline::default(), Origin::new(request.server, root, search), full)
-}
-
-fn walk_stamped_stream(request: &WalkRequest) -> Streamed<WalkEntry> {
-    let root = request.root.as_path();
-    let walking = match walking(request, Box::new(tree::RealDirs)) {
-        Ok(walking) => Box::new(walking),
-        Err(error) => return failed(error),
-    };
-    #[cfg(feature = "replay-controls")]
-    let full = request.server.is_some() && deadline_script::queue_full(root);
-    #[cfg(not(feature = "replay-controls"))]
-    let full = false;
     let search = if request.server == Some(SearchClass::Fuzzy) { "fuzzy" } else { "file inventory" };
     streamed(&PRODUCERS, walking, Deadline::default(), Origin::new(request.server, root, search), full)
 }
@@ -5920,9 +6146,9 @@ impl Room {
 pub fn served_walk(request: &WalkRequest) -> Served<DirEntry> {
     Served(walk_stream(request))
 }
-/// `request`'s stamped walk ([`walk_stamped_stream`]), served.
+/// `request`'s stamped walk ([`walk_stream`]), served.
 pub fn served_walk_stamped(request: &WalkRequest) -> Served<WalkEntry> {
-    Served(walk_stamped_stream(request))
+    Served(walk_stream(request))
 }
 /// `request`'s text search ([`search_stream`]), served.
 pub fn served_search(request: &SearchRequest, summary: bool) -> Served<SearchMatch> {
@@ -6058,8 +6284,7 @@ fn search_with_output(
         open,
         parallel,
         left: request.limit,
-        first_per_file: request.first_per_file,
-        summary,
+        how: How { first_per_file: request.first_per_file, only_matching: request.only_matching, summary },
         volumes,
         #[cfg(feature = "count-jobs")]
         root: request.root.as_path().to_path_buf(),
@@ -6770,8 +6995,9 @@ struct Walking {
     root: PathBuf,
     include_dirs: bool,
 }
-impl Produce<WalkEntry> for Walking {
-    fn run(self: Box<Self>, out: Out<WalkEntry>, hold: Hold) {
+impl Walking {
+    /// Sends each entry below the root as `item` makes it, and each walk error in its place.
+    fn walk<T: Weigh>(self: Box<Self>, out: Out<T>, hold: Hold, item: fn(AbsPath, EntryKind, Option<std::time::SystemTime>) -> T) {
         let out = &out;
         let refused = |refusal: Option<FsErrorKind>| {
             if let Some(refusal) = refusal {
@@ -6791,15 +7017,15 @@ impl Produce<WalkEntry> for Walking {
             if out.ctl.stopped() {
                 return;
             }
-            let Some(item) = walk.next() else { return };
-            let sent = match item {
+            let Some(next) = walk.next() else { return };
+            let sent = match next {
                 Ok(entry) if entry.depth == 0 => true,
                 Ok(entry) => {
                     if entry.kind == EntryKind::Dir && !self.include_dirs {
                         continue;
                     }
                     let Some(path) = AbsPath::new(entry.path) else { continue };
-                    out.send(Ok(WalkEntry { path, kind: entry.kind, modified: entry.modified }))
+                    out.send(Ok(item(path, entry.kind, entry.modified)))
                 }
                 Err(error) => match halt_of(&error) {
                     Some(Halt::Refused(refusal)) => return refused(Some(refusal.clone())),
@@ -6813,47 +7039,14 @@ impl Produce<WalkEntry> for Walking {
         }
     }
 }
+impl Produce<WalkEntry> for Walking {
+    fn run(self: Box<Self>, out: Out<WalkEntry>, hold: Hold) {
+        self.walk(out, hold, |path, kind, modified| WalkEntry { path, kind, modified });
+    }
+}
 impl Produce<DirEntry> for Walking {
     fn run(self: Box<Self>, out: Out<DirEntry>, hold: Hold) {
-        let out = &out;
-        let refused = |refusal: Option<FsErrorKind>| {
-            if let Some(refusal) = refusal {
-                out.send(Err(FsError::new(refusal, None)));
-            }
-        };
-        let started = {
-            let mut volumes = locked(&self.volumes);
-            volumes.bind(&hold);
-            volumes.start()
-        };
-        if let Err(refusal) = started {
-            return refused(refusal);
-        }
-        let mut walk = self.walk;
-        loop {
-            if out.ctl.stopped() {
-                return;
-            }
-            let Some(item) = walk.next() else { return };
-            let sent = match item {
-                Ok(entry) if entry.depth == 0 => true,
-                Ok(entry) => {
-                    if entry.kind == EntryKind::Dir && !self.include_dirs {
-                        continue;
-                    }
-                    let Some(path) = AbsPath::new(entry.path) else { continue };
-                    out.send(Ok(DirEntry { path, kind: entry.kind }))
-                }
-                Err(error) => match halt_of(&error) {
-                    Some(Halt::Refused(refusal)) => return refused(Some(refusal.clone())),
-                    Some(_) => return,
-                    None => out.send(Err(io_error(&error, &self.root))),
-                },
-            };
-            if !sent {
-                return;
-            }
-        }
+        self.walk(out, hold, |path, kind, _| DirEntry { path, kind });
     }
 }
 /// Why a searched file's read stopped short.
@@ -7059,9 +7252,7 @@ struct Searching {
     /// Opens files on the threads it reads on besides its own once the tree proves large ([`Parallel`]).
     parallel: Option<SharedOpener>,
     left: Option<usize>,
-    /// [`SearchRequest::first_per_file`].
-    first_per_file: bool,
-    summary: bool,
+    how: How,
     /// The volumes its producer reads on, shared with its walk ([`Volumes`]).
     volumes: SharedVolumes,
     #[cfg(feature = "count-jobs")]
@@ -7078,8 +7269,7 @@ impl Produce<SearchMatch> for Searching {
             open,
             parallel,
             left,
-            first_per_file,
-            summary,
+            how,
             volumes,
             #[cfg(feature = "count-jobs")]
             root,
@@ -7100,8 +7290,7 @@ impl Produce<SearchMatch> for Searching {
         let scan = Scan {
             searcher,
             left,
-            first_per_file,
-            summary,
+            how,
             link: link.clone(),
             parallel: parallel.map(|open| Parallel { open, ticket: hold.ticket.clone(), found }),
             #[cfg(feature = "count-jobs")]
@@ -7140,8 +7329,8 @@ impl Scan {
             #[cfg(feature = "count-jobs")]
             probe::found(&root);
         };
-        let Scan { searcher, left, first_per_file, summary, link, parallel, .. } = self;
-        let how = How { first_per_file: *first_per_file, summary: *summary };
+        let Scan { searcher, left, how, link, parallel, .. } = self;
+        let how = *how;
         let link = &**link;
         let mut files = 0;
         while *left != Some(0) {
@@ -7209,6 +7398,7 @@ impl Scan {
 #[derive(Clone, Copy)]
 struct How {
     first_per_file: bool,
+    only_matching: bool,
     summary: bool,
 }
 
@@ -7254,8 +7444,7 @@ fn search_file<M: Matcher, R: Read>(
     let printed = Printed::default();
     let mut printer =
         StandardBuilder::new().heading(false).path(false).max_columns(Some(MAX_COLUMNS)).max_columns_preview(true).build_no_color(printed.clone());
-    let mut sink =
-        Collect { printer: printer.sink(matcher), printed, matcher, path, turn, first_per_file: how.first_per_file, sent: 0, closed: false, binary: false };
+    let mut sink = Collect { printer: printer.sink(matcher), printed, matcher, path, turn, how, sent: 0, closed: false, binary: false };
     let searched = searcher.search_reader(matcher, reader, &mut sink);
     *sent = sink.sent;
     if searched.is_ok() && sink.binary && !sink.closed {

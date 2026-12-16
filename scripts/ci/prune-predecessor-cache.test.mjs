@@ -23,6 +23,10 @@ test('familyOfKey groups successive versions per family without collapsing disti
   const h1 = 'a'.repeat(64);
   const h2 = 'b'.repeat(64);
   assert.equal(familyOfKey(`${PREFIX}${h1}`), familyOfKey(`${PREFIX}${h2}`));
+  for (const flavor of ['zstd', 'gzip']) {
+    const prefix = `mixdogd-dev-windows-X64-${flavor}-dev-controls-`;
+    assert.equal(familyOfKey(`${prefix}${h1}`), prefix.toLowerCase());
+  }
   assert.equal(familyOfKey(`mixdogd-dev-linux-X64-nonshipping-${h1}`), 'mixdogd-dev-linux-x64-nonshipping-');
   assert.equal(
     familyOfKey(`mixdogd-dev-linux-X64-nonshipping-${h1}`),
@@ -58,6 +62,15 @@ test('familyOfKey groups successive versions per family without collapsing disti
   assert.equal(
     familyOfKey(`native-glibc228-arm64-graph-manylinux_2_28-${h1}`),
     familyOfKey(`native-glibc228-arm64-graph-manylinux_2_28-${h2}`)
+  );
+  assert.equal(familyOfKey(`graph-cargo-Linux-X64-${h1}`), 'graph-cargo-linux-x64-');
+  assert.equal(familyOfKey(`graph-cargo-Linux-X64-${h1}`), familyOfKey(`graph-cargo-Linux-X64-${h2}`));
+  assert.equal(familyOfKey(`graph-deps-v1-linux-x64-1.99.1-${h1}`), 'graph-deps-v1-linux-x64-');
+  assert.equal(familyOfKey(`graph-deps-v1-linux-x64-1.99.1-${h1}`), familyOfKey(`graph-deps-v1-linux-x64-1.99.2-${h2}`));
+  assert.equal(familyOfKey(`graph-deps-v1-darwin-arm64-1.99.1-${h1}`), 'graph-deps-v1-darwin-arm64-');
+  assert.notEqual(
+    familyOfKey(`graph-deps-v1-linux-x64-1.99.1-${h1}`),
+    familyOfKey(`graph-deps-v1-darwin-arm64-1.99.1-${h1}`)
   );
   assert.equal(familyOfKey(`desktop-node-modules-v1-ubuntu-22.04-linux-x64-${h1}`), null);
 });

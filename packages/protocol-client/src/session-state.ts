@@ -47,13 +47,24 @@ export type DesktopSessionState = Readonly<Record<string, Json>>;
 
 /** Assistant text being streamed: the item id, the row identity the tail will take over, and the text so far, held as its
  *  completed lines (`lines`, up to and including the last newline) and the unfinished line after them (`rest`). A delta is
- *  appended to these two parts by looking only at the delta, so the reply so far is never rescanned or flattened per token. */
+ *  appended to these two parts by looking only at the delta, so the reply so far is never rescanned or flattened per token.
+ *  Its identity carries `textEpoch`, new for each live text begun (a first delta, `item/started`, a snapshot's in-progress
+ *  item) and kept by every delta after: while it stays, the text only grew, so a reader goes on from what it showed
+ *  without comparing the text with the one before. */
 interface Live {
   readonly id: string;
   readonly identity: Obj;
   readonly lines: string;
   readonly rest: string;
 }
+
+let liveTextEpochs = 0;
+
+/** A `textEpoch` no live text had before. */
+const newTextEpoch = (): number => {
+  liveTextEpochs += 1;
+  return liveTextEpochs;
+};
 
 /** `text` cut at its last newline. */
 function splitLive(text: string): { lines: string; rest: string } {
@@ -104,6 +115,8 @@ export interface SessionFold {
   /** The history resets (`thread/historyReset`: a rewind, a clear) folded since the snapshot: the window after one is another
    *  window, even when it still begins at the same item (`transcriptGeneration`). */
   readonly generation?: number;
+  /** The clears among them (`reason: 'clear'`): the conversation began again (`transcriptClears`). */
+  readonly clears?: number;
   /** A positioned subscription's window (`thread/snapshot.window`): the stored records it holds. `items` are then the rows of
    *  the run that holds the followed tail, then `loose`. */
   readonly held?: HeldWindow;
@@ -133,6 +146,15 @@ const isProvisionalToolItem = (item: Obj, method: string): boolean =>
   item.type === 'toolCall' && (method === 'item/started' || asObj(asObj(item.meta).ext).provisional === true);
 const isWithdrawnItem = (item: Obj): boolean => asObj(asObj(item.meta).ext).withdrawn === true;
 
+/** Records `rows` as the rows a notification folded `item` to. */
+function ownNotifiedRows(rows: readonly Obj[], item: Obj, method: string): void {
+  const provisional = isProvisionalToolItem(item, method);
+  for (const folded of rows) {
+    rowItems.set(folded, String(item.id));
+    if (provisional) provisionalRows.add(folded);
+  }
+}
+
 /** `held` with `item`: unchanged when the fold holds it already, or when it is re-sent archived (an archived item the fold does
  *  not hold lies above its window, older than the compaction's divider). */
 function holding(held: readonly string[], item: Obj): readonly string[] {
@@ -154,8 +176,6 @@ function boundaryItem(s: SessionFold, held: readonly string[], shown: string): n
   return item === undefined ? -1 : held.lastIndexOf(item);
 }
 
-// ───────────────────────────── a positioned window ─────────────────────────────
-
 const ownRow: RowOwner = (row, item) => void rowItems.set(row, item);
 /** `ownRow` for a record stored after its rows were shown: a row shown for it is held in place of the stored row when the
  *  two are the same row (`heldInPlace`); otherwise the stored row takes its texts (`adoptHeldText`). */
@@ -174,11 +194,6 @@ const ownShown = (shown: readonly Obj[] | undefined): RowOwner => {
   };
 };
 const itemOfRow = (row: Obj): string | undefined => rowItems.get(row);
-
-/** `loose` with `row` in the place of the row of its id, or after them all. */
-function withLoose(loose: readonly Obj[], row: Obj): Obj[] {
-  return upsert(loose, row).items;
-}
 
 /** How the rows shown are laid out: the tail run's records, and where the rows of each begin. It belongs to one row
  *  array and moves on to the array made from it (`positionedItems`), so a frame places only what it changed. */
@@ -242,10 +257,10 @@ function positionedItems(
     // The run holds the records it held: the changed stretch is placed again between the rows before and after it.
     const { starts } = layout;
     const lastFrom = starts[count]!;
+    let sameLast = prior.length - lastFrom === last.length;
+    for (let at = 0; sameLast && at < last.length; at += 1) sameLast = prior[lastFrom + at] === last[at];
     if (final < 0) {
-      let same = prior.length - lastFrom === last.length;
-      for (let at = 0; same && at < last.length; at += 1) same = prior[lastFrom + at] === last[at];
-      if (same) return { items: prior, from: prior.length };
+      if (sameLast) return { items: prior, from: prior.length };
       first = count;
     }
     const begin = starts[first]!;
@@ -266,8 +281,6 @@ function positionedItems(
     layout.positions = positions;
     layouts.set(items, layout);
     // The rows after the changed stretch are the ones held, to the end, when the rows no record shows are too.
-    let sameLast = prior.length - lastFrom === last.length;
-    for (let at = 0; sameLast && at < last.length; at += 1) sameLast = prior[lastFrom + at] === last[at];
     return {
       items,
       from: unchangedFrom(items, prior, begin, rows.length + last.length),
@@ -388,23 +401,16 @@ function applyPositioned(s: SessionFold, held: HeldWindow, n: JsonRpcNotificatio
       const [row] = rows;
       if (row === undefined || shownIn(held, item.id)) return live === s.live ? s : withLive(s, live);
       if (item.type === 'agentMessage' && n.method === 'item/started') return withLive(s, liveOf(item, row));
-      const provisional = isProvisionalToolItem(item, n.method);
-      for (const folded of rows) {
-        rowItems.set(folded, String(item.id));
-        if (provisional) provisionalRows.add(folded);
-      }
-      const fields =
-        p.roomView === undefined ? s.fields : withSection(s.fields, SECTIONS['thread/roomView/updated']!, p.roomView);
+      ownNotifiedRows(rows, item, n.method);
       let loose: readonly Obj[] = s.loose ?? [];
-      for (const folded of rows) loose = withLoose(loose, folded);
+      for (const folded of rows) loose = upsert(loose, folded).items;
+      const fields = withRoomViewField(s.fields, p.roomView);
       return { ...withHeld(s, held, loose, false, NO_POSITIONS), live, fields };
     }
     case 'thread/transcript/changed': {
       if (p.change === undefined) {
         // The feed moved on with a frame that tells other subscriptions a record's rows; what it carries beside them is ours.
-        return p.roomView === undefined
-          ? s
-          : { ...s, fields: withSection(s.fields, SECTIONS['thread/roomView/updated']!, p.roomView) };
+        return p.roomView === undefined ? s : { ...s, fields: withRoomViewField(s.fields, p.roomView) };
       }
       if (p.lineage !== held.lineage) return s;
       const changed = transcriptChanged(held, p.change, ownShown(s.loose));
@@ -440,6 +446,7 @@ function applyPositioned(s: SessionFold, held: HeldWindow, n: JsonRpcNotificatio
               ? 'held'
               : s.history,
         generation: (s.generation ?? 0) + 1,
+        ...(p.reason === 'clear' ? { clears: (s.clears ?? 0) + 1 } : {}),
       };
     }
     default:
@@ -503,8 +510,6 @@ function viewRowsOf(
   return rows;
 }
 
-// ───────────────────────────── sections ─────────────────────────────
-
 /** `fields`: an object section that owns several fields, replaced as a whole (a field the value omits is removed).
  * `field`: a section that owns one field; JSON `null` removes it. */
 type SectionDef =
@@ -528,6 +533,7 @@ const SECTIONS: Readonly<Record<string, SectionDef>> = {
       'activeToolSummary',
       'toolMode',
       'setupChanged',
+      'turnLoop',
     ],
   },
   'thread/route/updated': {
@@ -543,6 +549,7 @@ const SECTIONS: Readonly<Record<string, SectionDef>> = {
       'effort',
       'provider',
       'model',
+      'accountPin',
       'turnEffort',
       'effortOptions',
       'cwd',
@@ -627,7 +634,10 @@ function withSection(fields: Readonly<Obj>, def: SectionDef, value: Json | undef
   return next;
 }
 
-// ───────────────────────────── items → rows ─────────────────────────────
+/** `fields` with the `roomView` a notification carries beside its own payload; `fields` itself when it carries none. */
+function withRoomViewField(fields: Readonly<Obj>, roomView: Json | undefined): Readonly<Obj> {
+  return roomView === undefined ? fields : withSection(fields, SECTIONS['thread/roomView/updated']!, roomView);
+}
 
 /** `fold.items` holds one row per item; the transcript the UI reads merges runs of tool rows into aggregate cards. The merge is
  * memoized on the identity of the (never mutated) row array, so a render that changed nothing costs nothing. */
@@ -677,8 +687,6 @@ function upsert(items: readonly Obj[], row: Obj): { items: Obj[]; at: number } {
   next[at] = row;
   return { items: next, at };
 }
-
-// ───────────────────────────── the reducer ─────────────────────────────
 
 /** The queue as clients hold it, Node's projection of a queue entry (`session-state-projection.mjs:33-49`): `id`, `submittedAt`,
  * `text` and `displayText` (the same shown text), `mode`, `priority`, the sender's source fields and the images. A queued entry is
@@ -733,7 +741,7 @@ function liveOf(item: Obj, row: Obj): Live {
   const { text, ...identity } = row;
   return {
     id: String(item.id),
-    identity: { ...identity, kind: 'assistant', streaming: true },
+    identity: { ...identity, kind: 'assistant', streaming: true, textEpoch: newTextEpoch() },
     ...splitLive(typeof text === 'string' ? text : ''),
   };
 }
@@ -810,43 +818,30 @@ function* initialSteps(snapshot: Json): Generator<void, SessionFold, void> {
     }
     if (i % ITEMS_PER_STEP === ITEMS_PER_STEP - 1) yield;
   }
+  let shown: readonly Obj[] = items;
+  let window: Pick<SessionFold, 'held' | 'loose' | 'coreItems'> = { coreItems };
   if (p.window !== undefined) {
     const held = windowChanged(undefined, p.window, ownRow);
     const loose = unshown(held, items);
-    const shown = positionedItems(held, loose).items;
-    transcriptCache.set(shown, yield* mergeToolRowsSteps(shown));
-    const fold: SessionFold = {
-      sessionId: String(asObj(p.thread).id ?? ''),
-      items: shown,
-      fields: fieldsOfState(asObj(p.state)),
-      live: null,
-      structureRevision: shown.length ? 1 : 0,
-      frames: 0,
-      framedRevision: shown.length ? 1 : 0,
-      origin: {},
-      history: p.hasOlder === true ? 'older' : 'held',
-      generation: 0,
-      held,
-      loose,
-    };
-    return live ? withLive(fold, live) : fold;
+    shown = positionedItems(held, loose).items;
+    window = { held, loose };
   }
-  transcriptCache.set(items, yield* mergeToolRowsSteps(items));
+  transcriptCache.set(shown, yield* mergeToolRowsSteps(shown));
   // Node's store begins at 0 (initial-state.mjs:18) and a snapshot's rows enter it as one structure change (transcript-store.mjs:74,
   // a restore's `replaceItems`; a new task's first row is a push, frame-batched-store.mjs:37): a snapshot with rows is revision 1.
   // `origin` is a fresh object for each snapshot and is never replaced by a later step (`SessionFold.origin`).
   const fold: SessionFold = {
     sessionId: String(asObj(p.thread).id ?? ''),
-    items,
+    items: shown,
     fields: fieldsOfState(asObj(p.state)),
     live: null,
-    structureRevision: items.length ? 1 : 0,
+    structureRevision: shown.length ? 1 : 0,
     frames: 0,
-    framedRevision: items.length ? 1 : 0,
+    framedRevision: shown.length ? 1 : 0,
     origin: {},
-    coreItems,
     history: p.hasOlder === true ? 'older' : 'held',
     generation: 0,
+    ...window,
   };
   return live ? withLive(fold, live) : fold;
 }
@@ -910,15 +905,10 @@ export const sessionReducer: ThreadReducer<SessionFold> = {
         const held = coreItems === s.coreItems ? s : { ...s, coreItems };
         if (row === undefined) return live === s.live ? held : withLive(held, live);
         if (item.type === 'agentMessage' && n.method === 'item/started') return withLive(held, liveOf(item, row));
-        const provisional = isProvisionalToolItem(item, n.method);
-        for (const folded of rows) {
-          rowItems.set(folded, String(item.id));
-          if (provisional) provisionalRows.add(folded);
-        }
+        ownNotifiedRows(rows, item, n.method);
         // A room log's row and the view that landed with it are one revision: the view rides on the row's notification
         // (`roomView`), so both are folded here, before any subscriber is told.
-        const viewed =
-          p.roomView === undefined ? s.fields : withSection(s.fields, SECTIONS['thread/roomView/updated']!, p.roomView);
+        const viewed = withRoomViewField(s.fields, p.roomView);
         let upserted: readonly Obj[] = s.items;
         let from = s.items.length;
         for (const folded of [row, ...batched]) {
@@ -959,7 +949,7 @@ export const sessionReducer: ThreadReducer<SessionFold> = {
         } else {
           live = {
             id,
-            identity: { id, kind: 'assistant', streaming: true, ...(turnId ? { turnId } : {}) },
+            identity: { id, kind: 'assistant', streaming: true, ...(turnId ? { turnId } : {}), textEpoch: newTextEpoch() },
             ...splitLive(delta),
           };
         }
@@ -980,6 +970,7 @@ export const sessionReducer: ThreadReducer<SessionFold> = {
           live: null,
           history: p.hasOlder === true || above ? 'older' : 'held',
           generation: (s.generation ?? 0) + 1,
+          ...(p.reason === 'clear' ? { clears: (s.clears ?? 0) + 1 } : {}),
         };
         // A fold that names no core items (one built outside this reducer) is cut where its rows name the boundary.
         if (!held) {
@@ -1006,8 +997,6 @@ export const sessionReducer: ThreadReducer<SessionFold> = {
 
   requestBook: () => new QuestionBook(),
 };
-
-// ───────────────────────────── how requests ended ─────────────────────────────
 
 /** The id the card of `request` shows, the one its `toolApprovalResult` names. */
 function cardIdOf(request: ServerRequest): string {
@@ -1324,8 +1313,6 @@ class QuestionBook implements RequestBook<SessionFold> {
   }
 }
 
-// ───────────────────────────── projection ─────────────────────────────
-
 /** The transcript with each question of `held` answered as its record will show it: the call's row, or its member of a
  *  roll-up, carrying the result the record will carry. The same array for the same transcript and questions. */
 const heldTranscripts = new WeakMap<readonly Obj[], { held: readonly HeldQuestion[]; rows: Obj[] }>();
@@ -1482,6 +1469,7 @@ export function desktopSessionState(
   if (fold.history !== undefined) out.transcriptHistory = fold.history;
   if (fold.history === 'older') out.transcriptHasOlder = true;
   if (fold.generation !== undefined) out.transcriptGeneration = fold.generation;
+  if (fold.clears !== undefined) out.transcriptClears = fold.clears;
   const windowStart = fold.coreItems?.[0];
   if (windowStart !== undefined) out.transcriptWindowStart = windowStart;
   if (fold.held) {
@@ -1524,6 +1512,8 @@ function positionedFields(fold: SessionFold, held: HeldWindow): Obj {
     transcriptWindowVersion: held.version,
     transcriptHistory: history,
     ...(tail ? { transcriptWindowStart: tail.positions[0]! } : {}),
+    // The stored records the window holds, whatever rows they draw (a tail of waits draws none).
+    transcriptHeldRecords: held.units.size,
     transcriptViewItems: view ? shown.at(-1)! : null,
     transcriptHistoryBefore: view ? view.older !== null : false,
     transcriptHistoryAfter: view ? view.newer !== null : false,

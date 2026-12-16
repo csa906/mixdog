@@ -18,8 +18,6 @@ import type {
   DesktopPromptContent,
   DesktopSessionSummary,
   DesktopSessionStateUpdate,
-  DesktopTranscriptHistoryPage,
-  DesktopTranscriptHistoryRequest,
   DesktopSubmitOptions,
   DesktopShellJobOutput,
   DesktopShellStopResult,
@@ -39,9 +37,7 @@ export interface SessionFinalAnswer {
 }
 
 export interface DesktopService {
-  subscribe(listener: (snapshot: SessionSnapshot) => void): () => void;
   subscribeSessions(listener: (sessions: DesktopSessionSummary[]) => void): () => void;
-  getSnapshot(): SessionSnapshot;
   startProject(projectPath: string): Promise<SessionSnapshot>;
   startProjectTask(projectPath: string): Promise<SessionSnapshot>;
   startTask(): Promise<SessionSnapshot>;
@@ -66,7 +62,7 @@ export interface DesktopService {
   moveProjectEntry(projectPath: string, relPath: string, targetDirRel: string): unknown;
   copyProjectEntry(projectPath: string, relPath: string, targetDirRel: string): unknown;
   projectEntryPath(projectPath: string, relPath: string): Promise<string>;
-  codeGraphQuery(projectPath: string, mode: 'find_symbol' | 'references' | 'symbols', query: string): unknown;
+  codeGraphQuery(projectPath: string, mode: 'definition' | 'references' | 'outline', query: string): unknown;
   listSessions(): Promise<DesktopSessionSummary[]>;
   /** `signal` stops the read when aborted (rejects with the signal's reason);
    *  it is local to the caller and never travels over the service IPC. */
@@ -111,27 +107,6 @@ export interface DesktopService {
   setSessionFavorite(sessionId: string, favorite: boolean): unknown;
   setSessionProject(sessionId: string, projectPath: string): unknown;
   deleteSession(sessionId: string): unknown;
-  prefetchSession(
-    sessionId: string,
-    transcriptItemLimit?: number,
-    readTraceId?: string,
-    options?: { retry?: boolean }
-  ): Promise<boolean>;
-  /** A historical-position read outside the session's shared window. */
-  readTranscriptHistory?(
-    sessionId: string,
-    request: DesktopTranscriptHistoryRequest
-  ): Promise<DesktopTranscriptHistoryPage>;
-  /** Transport-only recovery: capture current projections after refreshing
-   * every requested lane, even when the daemon reports unchanged content. */
-  replaySessionStates?(sessionIds: string[], deliver: (updates: DesktopSessionStateUpdate[]) => void): Promise<void>;
-  /** Ask the service to forget its delta baseline for one session and re-emit a full frame. */
-  requestSessionStateResync?(sessionId: string): void;
-  /** Keep every currently visible pane attached to its external live owner. */
-  setVisibleSessions?(sessionIds: string[]): Promise<boolean>;
-  /** `legacyTranscript`: the source cannot page transcript history (an old
-   *  phone build) and keeps receiving the 512-item page. */
-  setVisibleSessionsForSource?(sourceId: string, sessionIds: string[], legacyTranscript?: boolean): Promise<boolean>;
   searchProjectFiles(
     projectIdOrWorkspaceId: string,
     query: string,
@@ -232,9 +207,6 @@ export const DESKTOP_SERVICE_METHODS = [
   'setSessionFavorite',
   'setSessionProject',
   'deleteSession',
-  'prefetchSession',
-  'readTranscriptHistory',
-  'setVisibleSessions',
   'searchProjectFiles',
   'submitNewTask',
   'inheritSession',

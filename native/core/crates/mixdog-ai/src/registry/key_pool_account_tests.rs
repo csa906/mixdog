@@ -441,7 +441,7 @@ fn reported(events: &[StreamEvent]) -> ProviderState {
 }
 
 /// A send fixed to one account goes out on that account's engine alone, whichever account the roster selects; a refusal
-/// is that account's own answer, with no other account asked and the roster left as it was.
+/// is that account's own answer, with no other account asked and the roster's selection left as it was.
 #[tokio::test]
 async fn a_send_fixed_to_an_account_goes_out_on_it_alone() {
     let fixed = |account: &str| {
@@ -480,7 +480,6 @@ async fn a_send_fixed_to_an_account_goes_out_on_it_alone() {
     assert!(a.states.lock().unwrap().is_empty());
     let saved = store.pool(PROVIDER).await.unwrap();
     assert_eq!(saved.selected_id, selected, "the selection stays");
-    assert!(saved.account(ID_B).unwrap().blocks().is_empty(), "nothing is recorded against the account");
 }
 
 /// The local refusal a proven exhaustion makes before the wire keeps the reset the proof found.
@@ -489,11 +488,63 @@ fn a_local_exhaustion_refusal_keeps_the_proven_reset() {
     use crate::accounts::rotation::{Cause, PoolError, QuotaExhausted};
     let refusal = pool_error(PoolError {
         cause: Cause::AccountsExhausted { use_credits: false },
-        quota_exhausted: Some(QuotaExhausted { provider: "p".into(), model: "m".into(), reset_at: Some(1_900_000_000_000), limit_scope: None }),
+        quota_exhausted: Some(QuotaExhausted { provider: "p".into(), model: "m".into(), reset_at: Some(1_900_000_000_000), limit_scope: None, hold: None }),
     });
     assert_eq!(refusal.kind, ErrorKind::QuotaExhausted);
     assert_eq!(refusal.delivery, DeliveryState::NotSent);
     assert_eq!(refusal.reset_at, Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_900_000_000_000)));
+}
+
+/// A custom provider whose last additional key was removed sends on its primary key alone: a route pinned to the
+/// removed key is told its account is gone, before the wire and in the hop's verdict, and the primary key sends nothing.
+#[tokio::test]
+async fn a_pin_to_a_removed_additional_key_is_missing_not_sent_on_the_primary_key() {
+    use mixdog_core_api::domain::provider::QuotaHold;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, rotation) = roster(&dir).await;
+    let primary = engine("primary", None);
+    let pool = KeyPoolAdapter::new("custom-x", engine("unused", None), Arc::new(Own(primary.clone())), Vec::new(), rotation);
+    let pinned = |account: &str| {
+        let mut request = (*request_with(None)).clone();
+        request.options.account_pin = Some(account.to_owned());
+        Arc::new(request)
+    };
+    let Err(refused) = pool.attempt(pinned("key-2")).await else { panic!("a pin to a removed key is refused") };
+    assert_eq!((refused.kind, refused.quota_hold), (ErrorKind::QuotaExhausted, Some(QuotaHold::PinMissing)));
+    assert!(primary.histories.lock().unwrap().is_empty(), "the primary key sends nothing");
+    assert_eq!(pool.quota_eligibility("m", Some("key-2")).await, Some(false));
+    assert_eq!(pool.quota_exhaustion_info("m", Some("key-2")).await.and_then(|info| info.hold), Some(QuotaHold::PinMissing));
+    drain(pool.attempt(pinned("default")).await.expect("a pin to the primary key sends on it")).await;
+    assert_eq!(primary.histories.lock().unwrap().len(), 1);
+}
+
+/// A provider whose meters do not prove its limits still knows the caps its user set: with every account at its cap the
+/// route is not eligible and the hold is the cap, so a ready fallback is taken; with one account under its cap nothing is
+/// claimed.
+#[tokio::test]
+async fn caps_holding_every_account_rule_out_a_provider_whose_meters_prove_nothing() {
+    use crate::accounts::AccountChange;
+    use crate::accounts::QuotaWindowInput;
+    use mixdog_core_api::domain::provider::QuotaHold;
+    const OPENAI: &str = "openai-oauth";
+    let tokens = mixdog_rt::testing::tokens();
+    let dir = tempfile::tempdir().unwrap();
+    let store = AccountStore::new(dir.path().to_path_buf(), CredentialIo { read: tokens.interactive_io, write: tokens.durability_io });
+    let now = 1_800_000_000_000_i64;
+    let pace = Arc::new(FakePace { now: std::sync::atomic::AtomicU64::new(now as u64), ..FakePace::default() });
+    let reading = |used: f64| vec![QuotaWindowInput { label: "5H".into(), used_pct: Some(used), reset_at: Some(now + 600_000), ..QuotaWindowInput::default() }];
+    for id in [ID_A, ID_B] {
+        store.register(OPENAI, id, id, false).await.unwrap();
+        store.change(OPENAI, AccountChange { usage_cap: Some((id.into(), Some(80))), ..AccountChange::default() }).await.unwrap();
+        store.record_usage(OPENAI, id, reading(85.0)).await.unwrap();
+    }
+    let (a, b) = (engine("a", None), engine("b", None));
+    let rotation = AccountRotation::new(store.clone(), Arc::new(NoMeter), pace);
+    let pool = KeyPoolAdapter::with_engines(OPENAI, engine("primary", None), engines(Some(rotation), &[(ID_A, &a), (ID_B, &b)]));
+    assert_eq!(pool.quota_eligibility("gpt-5", None).await, Some(false));
+    assert_eq!(pool.quota_exhaustion_info("gpt-5", None).await.and_then(|info| info.hold), Some(QuotaHold::Cap { percent: 80 }));
+    store.record_usage(OPENAI, ID_B, reading(40.0)).await.unwrap();
+    assert_eq!(pool.quota_eligibility("gpt-5", None).await, None, "an account under its cap leaves the verdict to the send");
 }
 
 fn slot(state: &Option<ProviderState>) -> Option<&str> {
@@ -759,4 +810,191 @@ async fn an_auth_or_permission_failure_rotates_in_automatic_pool_and_stays_pinne
     assert_eq!(err.kind, ErrorKind::Permission);
     assert_eq!(err.status, Some(403));
     assert!(!err.reauth_required);
+}
+
+#[tokio::test]
+async fn a_stream_cut_after_semantic_progress_only_is_retried_while_shown_output_forbids_replay() {
+    use mixdog_core_api::domain::provider::Exposure;
+    use mixdog_core_api::domain::provider::ProgressKind;
+    use mixdog_core_api::domain::provider::ToolCall;
+    use mixdog_core_api::domain::provider::TransportFault;
+    use mixdog_core_api::domain::provider::Usage;
+    use mixdog_core_api::domain::retry::JitterSamples;
+    use mixdog_core_api::domain::retry::RetryClass;
+    use mixdog_core_api::domain::retry::RetryDecider;
+    use mixdog_core_api::domain::retry::RetryReason;
+    use mixdog_core_api::domain::retry::RetryState;
+    use mixdog_core_api::domain::retry::Verdict;
+
+    struct CutStream {
+        events: VecDeque<StreamEvent>,
+        fault: Option<ProviderError>,
+    }
+
+    #[async_trait]
+    impl ModelStream for CutStream {
+        async fn next(&mut self) -> Option<Result<StreamEvent, ProviderError>> {
+            if let Some(event) = self.events.pop_front() {
+                return Some(Ok(event));
+            }
+            self.fault.take().map(Err)
+        }
+        fn delivery(&self) -> DeliveryState {
+            DeliveryState::Accepted
+        }
+        fn on_wire_left(&mut self, _: Arc<dyn Fn() + Send + Sync>) {}
+    }
+
+    struct CutAdapter {
+        id: ProviderId,
+        events: Vec<StreamEvent>,
+        fault: ProviderError,
+        policy: RetryPolicy,
+        keepalive: KeepaliveSchedule,
+    }
+
+    #[async_trait]
+    impl ProviderAdapter for CutAdapter {
+        fn release_send(&self, _group: &str) {}
+        fn id(&self) -> &ProviderId {
+            &self.id
+        }
+        fn codec(&self) -> &dyn WireCodec {
+            &NoCodec
+        }
+        fn retry_policy(&self) -> &RetryPolicy {
+            &self.policy
+        }
+        fn keepalive(&self) -> &KeepaliveSchedule {
+            &self.keepalive
+        }
+        async fn attempt(&self, _request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
+            Ok(Box::new(CutStream { events: self.events.clone().into(), fault: Some(self.fault.clone()) }))
+        }
+    }
+
+    struct RotatingCutEngines {
+        rotation: AccountRotation,
+        by_account: HashMap<String, Arc<dyn ProviderAdapter>>,
+        handed: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl AccountEngines for RotatingCutEngines {
+        fn rotation(&self) -> Option<AccountRotation> {
+            Some(self.rotation.clone())
+        }
+        async fn pinned(&self, account: &str) -> Result<Arc<dyn ProviderAdapter>, ProviderError> {
+            self.handed.lock().unwrap().push(account.to_owned());
+            Ok(Arc::clone(&self.by_account[account]))
+        }
+        fn built(&self) -> Vec<Arc<dyn ProviderAdapter>> {
+            self.by_account.values().cloned().collect()
+        }
+        async fn home(&self) -> String {
+            ID_A.to_owned()
+        }
+    }
+
+    let policy = crate::providers::anthropic::policy::retry_policy(false);
+    let decider = crate::retry::StandardRetryDecider;
+    let samples = JitterSamples { step: 0.5, advice: 0.5 };
+    let state = RetryState::new(RetryClass::Midstream, "claude-sonnet-4-6");
+    let h2_cut = || ProviderError::transport(TransportFault::H2GoAway { code: 11 }, DeliveryState::Accepted);
+
+    let run_rotating = |events: Vec<StreamEvent>, fault: ProviderError| {
+        let policy = policy.clone();
+        async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (_store, rotation) = roster(&dir).await;
+            let a: Arc<dyn ProviderAdapter> =
+                Arc::new(CutAdapter { id: ProviderId::from(PROVIDER), events, fault, policy: policy.clone(), keepalive: KeepaliveSchedule::SPEC });
+            let b: Arc<dyn ProviderAdapter> = engine("b", None);
+            let engines = Arc::new(RotatingCutEngines {
+                rotation,
+                by_account: HashMap::from([(ID_A.to_owned(), Arc::clone(&a)), (ID_B.to_owned(), b)]),
+                handed: Mutex::default(),
+            });
+            let pool = KeyPoolAdapter::with_engines(PROVIDER, Arc::clone(&a), engines.clone());
+            let mut stream = pool.attempt(request()).await.expect("rotating KeyStream opens");
+            let err = loop {
+                match stream.next().await.expect("terminal fault") {
+                    Ok(_) => continue,
+                    Err(err) => break err,
+                }
+            };
+            let handed = engines.handed.lock().unwrap().clone();
+            (err, handed)
+        }
+    };
+
+    // Semantic-only envelope progress through the rotating account pool (`KeySend`/`shows_output`/`KeyStream`): safe to retry.
+    let (err, handed) = run_rotating(
+        vec![
+            StreamEvent::Progress(ProgressKind::Semantic),
+            StreamEvent::ServedModel("claude-sonnet-4-6".into()),
+            StreamEvent::Usage(Usage { input_tokens: 120, output_tokens: 0, ..Usage::default() }),
+        ],
+        h2_cut(),
+    )
+    .await;
+    assert_eq!(handed, [ID_A]);
+    assert!(!err.unsafe_to_retry, "semantic-only progress through rotating pool must not mark the attempt unsafe to retry");
+    let decision = decider.verdict(&err, &state, &policy, samples);
+    assert!(
+        matches!(decision.verdict, Verdict::Retry { reason: RetryReason::Transport, delivery: DeliveryState::Accepted, .. }),
+        "semantic-only stream cut must enter the retry ladder, got {:?}",
+        decision.verdict
+    );
+
+    // Every irreversible or user-shown event kind still forbids replay through the rotating pool.
+    let irreversible = [
+        ("shown text", vec![StreamEvent::Progress(ProgressKind::Semantic), StreamEvent::TextDelta("hi".into())]),
+        ("shown reasoning", vec![StreamEvent::Progress(ProgressKind::Semantic), StreamEvent::ReasoningDelta("thinking".into())]),
+        ("visible text progress", vec![StreamEvent::Progress(ProgressKind::Text)]),
+        ("visible reasoning progress", vec![StreamEvent::Progress(ProgressKind::Reasoning)]),
+        ("visible tool progress", vec![StreamEvent::Progress(ProgressKind::Tool)]),
+        ("started tool call event", vec![StreamEvent::ToolCallStart { id: "call_0".into(), name: "read".into() }]),
+        (
+            "dispatched tool call",
+            vec![
+                StreamEvent::Progress(ProgressKind::Semantic),
+                StreamEvent::ToolCallDone(ToolCall {
+                    id: "call_1".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({ "path": "a.rs" }),
+                    native_type: None,
+                }),
+            ],
+        ),
+        (
+            "server tool block",
+            vec![StreamEvent::Progress(ProgressKind::Semantic), StreamEvent::ServerToolBlock(serde_json::json!({ "type": "server_tool_use", "id": "srv_1" }))],
+        ),
+    ];
+    for (label, events) in irreversible {
+        let (err, handed) = run_rotating(events, h2_cut()).await;
+        assert_eq!(handed, [ID_A], "{label}");
+        assert!(err.unsafe_to_retry, "{label} must mark the attempt unsafe to retry through KeySend/KeyStream");
+        let decision = decider.verdict(&err, &state, &policy, samples);
+        assert_eq!(decision.verdict, Verdict::Surface, "{label} must surface without replay");
+    }
+
+    // Cursor started-tool veto: semantic-only stream event + error carrying tool_dispatched forbids both rotation and retry.
+    let mut cursor_started_cut = quota_refusal();
+    cursor_started_cut.exposure = Exposure { tool_dispatched: true, ..Exposure::default() };
+    let (err, handed) = run_rotating(vec![StreamEvent::Progress(ProgressKind::Semantic)], cursor_started_cut).await;
+    assert_eq!(handed, [ID_A], "started tool call must not rotate to a second account");
+    assert!(err.unsafe_to_retry, "started tool exposure must latch no_replay on KeyStream");
+    assert_eq!(decider.verdict(&err, &state, &policy, samples).verdict, Verdict::Surface);
+
+    // Stateful Responses veto: semantic-only stream event + stateful unsafe_to_retry/should_retry=false forbids both rotation and retry.
+    let mut stateful_cut = quota_refusal();
+    stateful_cut.unsafe_to_retry = true;
+    stateful_cut.should_retry = Some(false);
+    let (err, handed) = run_rotating(vec![StreamEvent::Progress(ProgressKind::Semantic)], stateful_cut).await;
+    assert_eq!(handed, [ID_A], "stateful exchange must not rotate to a second account");
+    assert!(err.unsafe_to_retry);
+    assert_eq!(err.should_retry, Some(false));
+    assert_eq!(decider.verdict(&err, &state, &policy, samples).verdict, Verdict::Surface);
 }

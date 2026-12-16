@@ -356,7 +356,7 @@
   pointer-events: none;
 }
 html[data-mixdog-mobile-tabs] .studio-panel .studio-board-count {
-  right: 14px;
+  right: calc(14px + var(--mx-drawer-bleed));
 }
 .studio-panel .studio-board-row .session-row-copy,
 .studio-panel .studio-all-row .session-row-copy {
@@ -663,11 +663,13 @@ html[data-mixdog-mobile-tabs] .studio-tile[data-size="tiny"] .studio-tile-warnin
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 18px 8px 6px;
+  /* A tall, dark foot: over a white picture the short 55% scrim left the text unreadable. */
+  padding: 36px 10px 8px;
   border-radius: 0 0 var(--mx-radius-xl) var(--mx-radius-xl);
   color: var(--mx-grey-100);
-  background: linear-gradient(transparent, var(--mx-media-scrim));
-  font-size: var(--mx-font-micro);
+  background: linear-gradient(transparent, var(--mx-media-scrim) 45%, var(--mx-media-scrim-hover));
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-medium);
   font-variant-numeric: tabular-nums;
   opacity: 0;
   pointer-events: none;
@@ -1409,12 +1411,18 @@ html[data-mixdog-mobile-tabs] .studio-tile[data-size="tiny"] .studio-tile-warnin
   left: 0;
   padding: 2px 8px;
   border-radius: var(--mx-radius-pill);
-  color: var(--mx-grey-100);
+  color: var(--mx-danger);
   background: var(--mx-danger-bg);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--mx-danger) 45%, transparent);
   font-size: var(--mx-font-micro);
   line-height: 20px;
   white-space: nowrap;
+}
+/* Default light look: dimmed with the ghost, the danger ink falls short on its plate (4.46:1), so the label takes the
+   ink and plate the theme guard fits for them. A colour theme is fitted by that guard and a skin brings its own. */
+:root[data-mixdog-theme="light"]:not([data-mixdog-user-theme]):not([data-mixdog-skin]) .studio-drag-say {
+  --mx-danger: #b61d1c;
+  --mx-danger-bg: color-mix(in srgb, #fdeaea 70%, #fcfcfc);
 }
 .studio-tile[data-source] {
   opacity: 0.45;
@@ -1769,7 +1777,7 @@ html[data-mixdog-mobile-tabs] .studio-popover[data-phone-sheet] .studio-slider-e
   color: var(--mx-text);
   background: transparent;
   font-family: var(--mx-font-prose);
-  font-size: var(--mx-font-body);
+  font-size: var(--mx-font-reply);
   font-weight: var(--mx-weight-body);
   line-height: var(--mx-line-body);
   letter-spacing: 0;
@@ -2003,6 +2011,11 @@ html[data-mixdog-mobile-tabs] .studio-composer[data-layout="stacked"] textarea {
 }
 .studio-rail .studio-rail-value[data-tone="danger"] {
   color: var(--mx-danger);
+}
+/* Settings' default generator (studio-model-select.tsx): the provider follows the model in muted ink. */
+.studio-settings-model .studio-rail-value {
+  flex: none;
+  color: var(--mx-text-muted);
 }
 /* A row's value is its pick mark: every value ends on the panel's right line. */
 .studio-rail .session-rail-select > .mx-select-trigger > .studio-rail-value + svg {
@@ -2915,8 +2928,26 @@ html[data-mixdog-skin] .desktop-boot-cover > .desktop-loading-surface {
 }
 .studio-detail-block-tools {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 4px;
+}
+/* The head is one line at any rail width: nothing in it wraps, and where the block is too narrow for the tools'
+   words Copy and Reuse show their glyphs alone (their names stay in the tooltip and for screen readers). */
+.studio-detail-block-head {
+  gap: 8px;
+  white-space: nowrap;
+}
+.studio-detail-block--prompt {
+  container-type: inline-size;
+}
+@container (max-width: 360px) {
+  .studio-detail-block-head .studio-detail-tool-label {
+    display: none;
+  }
+  .studio-detail-block-head button:has(.studio-detail-tool-label) {
+    padding: 3px 6px;
+  }
 }
 .studio-detail-block p {
   margin: 0;

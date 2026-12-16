@@ -21,7 +21,7 @@ import {
 } from './transcript-row';
 import { transcriptRowNamespace } from './transcript-virtual-cache';
 import type { TurnChangesRef } from './turn-changes-model';
-import { visualizeCardCalls } from './visualize-card-model';
+import { visualizeCardCalls, withWorkerOpens } from './visualize-card-model';
 
 const NO_PLACES: readonly number[] = [];
 
@@ -75,18 +75,24 @@ function isNamedReplyOfEnd(end: TranscriptItem, other: TranscriptItem | null | u
   );
 }
 
+/** Whether two rows are of one turn by the first identity both name (`attemptId`, then `turnId`, then
+ *  `checkpointId`); null when they share none. */
+function sameTurnByIdentity(a: TranscriptItem, b: TranscriptItem): boolean | null {
+  const aAttempt = attemptOf(a);
+  const bAttempt = attemptOf(b);
+  if (aAttempt && bAttempt) return aAttempt === bAttempt;
+  const aTurn = turnIdOf(a);
+  const bTurn = turnIdOf(b);
+  if (aTurn && bTurn) return aTurn === bTurn;
+  const aCp = checkpointOf(a);
+  const bCp = checkpointOf(b);
+  if (aCp && bCp) return aCp === bCp;
+  return null;
+}
+
 function itemsHaveDistinctTurn(end: TranscriptItem, other: TranscriptItem | null | undefined): boolean {
   if (!other || isNamedReplyOfEnd(end, other)) return false;
-  const endAttempt = attemptOf(end);
-  const otherAttempt = attemptOf(other);
-  if (endAttempt && otherAttempt) return endAttempt !== otherAttempt;
-  const endTurn = turnIdOf(end);
-  const otherTurn = turnIdOf(other);
-  if (endTurn && otherTurn) return endTurn !== otherTurn;
-  const endCp = checkpointOf(end);
-  const otherCp = checkpointOf(other);
-  if (endCp && otherCp) return endCp !== otherCp;
-  return false;
+  return sameTurnByIdentity(end, other) === false;
 }
 
 function hasDistinctTurnAfter(
@@ -213,16 +219,7 @@ function isLiveOfEndedTurn(end: TranscriptItem | null, liveItem: TranscriptItem 
   if (end === null || !liveItem) return false;
   if (itemsHaveDistinctTurn(end, liveItem)) return false;
   if (end.finalAssistantId != null) return String(end.finalAssistantId) === String(liveItem.id);
-  const endAttempt = attemptOf(end);
-  const liveAttempt = attemptOf(liveItem);
-  if (endAttempt && liveAttempt) return endAttempt === liveAttempt;
-  const endTurn = turnIdOf(end);
-  const liveTurn = turnIdOf(liveItem);
-  if (endTurn && liveTurn) return endTurn === liveTurn;
-  const endCp = checkpointOf(end);
-  const liveCp = checkpointOf(liveItem);
-  if (endCp && liveCp) return endCp === liveCp;
-  return false;
+  return sameTurnByIdentity(end, liveItem) === true;
 }
 
 function isEndPassedByActivity(
@@ -270,41 +267,12 @@ function derivePreLifecycle(
   let knownEnds = pruneSet(prev.knownEnds, tailEnds);
   let activeEnds = pruneSet(prev.activeEnds, tailEnds);
   const shownCheckpoints = pruneSet(prev.shownCheckpoints, tailCheckpoints);
-  let knownCloned = knownEnds !== prev.knownEnds && knownEnds !== EMPTY_SET;
-  let activeCloned = activeEnds !== prev.activeEnds && activeEnds !== EMPTY_SET;
-  const addKnown = (id: unknown) => {
-    if (knownEnds.has(id)) return;
-    if (!knownCloned) {
-      knownEnds = new Set(knownEnds);
-      knownCloned = true;
-    }
-    (knownEnds as Set<unknown>).add(id);
-  };
-  const addActive = (id: unknown) => {
-    if (activeEnds.has(id)) return;
-    if (!activeCloned) {
-      activeEnds = new Set(activeEnds);
-      activeCloned = true;
-    }
-    (activeEnds as Set<unknown>).add(id);
-  };
-  const deleteActive = (id: unknown) => {
-    if (!activeEnds.has(id)) return;
-    if (!activeCloned) {
-      activeEnds = new Set(activeEnds);
-      activeCloned = true;
-    }
-    (activeEnds as Set<unknown>).delete(id);
-  };
   const rawClosing = pendingCount === 0 ? closingEnd(settledRowItems) : -1;
   if (!busy && !commandBusy) {
-    if (activeEnds.size > 0) {
-      activeEnds = EMPTY_SET;
-      activeCloned = true;
-    }
+    if (activeEnds.size > 0) activeEnds = EMPTY_SET;
     for (let index = settledRowItems.length - 1; index >= 0; index -= 1) {
       const item = settledRowItems[index];
-      if (item?.kind === 'turndone') addKnown(itemKey(item));
+      if (item?.kind === 'turndone') knownEnds = withSetItem(knownEnds, itemKey(item));
       else if (item?.kind === 'user' && !item.steered && isVisibleTranscriptItem(item)) break;
     }
     hydrated = true;
@@ -314,12 +282,12 @@ function derivePreLifecycle(
       const item = settledRowItems[index];
       if (item?.kind === 'turndone') {
         const id = itemKey(item);
-        addKnown(id);
+        knownEnds = withSetItem(knownEnds, id);
         if (
           index === rawClosing &&
           !isEndPassedByActivity(item, true, prev.idleEnd, arriving, liveItem, commandActivityStartedAt)
         ) {
-          addActive(id);
+          activeEnds = withSetItem(activeEnds, id);
         }
       } else if (item?.kind === 'user' && !item.steered && isVisibleTranscriptItem(item)) {
         break;
@@ -340,10 +308,10 @@ function derivePreLifecycle(
             commandActivityStartedAt
           ) || hasDistinctTurnAfter(settledRowItems, index, item, liveItem);
         if (!knownEnds.has(id)) {
-          addKnown(id);
-          if (!passed) addActive(id);
+          knownEnds = withSetItem(knownEnds, id);
+          if (!passed) activeEnds = withSetItem(activeEnds, id);
         } else if (passed) {
-          deleteActive(id);
+          activeEnds = withoutSetItem(activeEnds, id);
         }
       } else if (item?.kind === 'user' && !item.steered && isVisibleTranscriptItem(item)) {
         break;
@@ -547,10 +515,11 @@ export function useTranscriptRows({
 }) {
   const failedTurns = useMemo(() => new Set(failedTurnKeys || []), [failedTurnKeys]);
   const turnKeys = Array.isArray(precomputedTurnKeys) ? (precomputedTurnKeys as string[]) : null;
+  const matchedTurnKeys = turnKeys?.length === settledItems.length ? turnKeys : null;
   // The keys this pane made itself (a list the lane's own keys do not cover) are carried on from the list before.
   const ownTurnKeys = useRef<{ items: readonly TranscriptItem[]; keys: string[] } | null>(null);
   const settledTurnKeys = useMemo(() => {
-    if (turnKeys?.length === settledItems.length) return turnKeys;
+    if (matchedTurnKeys) return matchedTurnKeys;
     const held = ownTurnKeys.current;
     const keys = transcriptTurnKeys(
       settledItems,
@@ -559,9 +528,11 @@ export function useTranscriptRows({
     // What is read of the keys (the rows, each turn's first place) is carried on from the keys left in place: a turn's end
     // renames the keys of the items it holds, so only the ones taken over as they were are known to be.
     if (held) noteCarried(keys, held.keys, sharedPrefix(keys, held.keys, turnKeysTakenOver(keys)));
-    ownTurnKeys.current = { items: settledItems, keys };
     return keys;
-  }, [turnKeys, settledItems]);
+  }, [matchedTurnKeys, settledItems]);
+  useLayoutEffect(() => {
+    ownTurnKeys.current = matchedTurnKeys ? null : { items: settledItems, keys: settledTurnKeys };
+  }, [matchedTurnKeys, settledItems, settledTurnKeys]);
   // Only TRAILING items leave, so the turn keys stay aligned by index: a room's typing rows, and a turn's end written
   // before the reply it names has settled. Until that reply is among the items (while it can still arrive) the end is
   // not shown at all: every row stands as it did before the end was written, and the end lands with its reply.
@@ -710,7 +681,9 @@ export function useTranscriptRows({
     if (!showsResponseFooter(closingRow.item, closingRow.completion)) return false;
     const turn = turnOf(settledProjection.rows, closingRow.turnKey);
     if (turn?.cardOwnerRow !== closingAt) return false;
-    const carries = Boolean(closingRow.turnChanges || turn.changes) || visualizeCardCalls(turn.toolItems()).length > 0;
+    const carries =
+      Boolean(closingRow.turnChanges || turn.changes) ||
+      visualizeCardCalls(withWorkerOpens(turn.toolItems(), settledRowItems)).length > 0;
     return carries && !turnCardsRevealed(turn, closingAt, { trailingTurnRunning, trailingCheckpointShown });
   })();
   const thinking = Boolean(

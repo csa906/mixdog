@@ -11,7 +11,6 @@ import { DESKTOP_READ_CAPABILITIES } from '../../shared/contract';
 import { providerDisplayName } from '../provider-display';
 import { heldModelManagementCatalog, readModelManagementCatalog } from '../model-catalog-cache';
 import { t, uiFormatLocale } from '../i18n';
-import { uiTimeUnit } from '../ui-format';
 import { record } from '../record-utils';
 import { invokeOrHeld, readOrHeld } from '../section-capabilities';
 import type { SettingsCategory } from './settings-items';
@@ -315,15 +314,7 @@ async function readAllCapabilitySettings(
     await Promise.all(
       prepared.map(async ({ key, request }) => {
         try {
-          publish(
-            key,
-            (
-              await invokeOrHeld(api, {
-                capability: request.capability,
-                args: request.args,
-              })
-            )?.value
-          );
+          publish(key, (await invokeOrHeld(api, request))?.value);
         } catch (reason) {
           publish(key, { error: errorMessage(reason) }, false);
         }
@@ -394,15 +385,7 @@ async function readAllCapabilitySettings(
         const entry = prepared.find((candidate) => candidate.key === key);
         if (!entry) return;
         try {
-          publish(
-            key,
-            (
-              await invokeOrHeld(api, {
-                capability: entry.request.capability,
-                args: entry.request.args,
-              })
-            )?.value
-          );
+          publish(key, (await invokeOrHeld(api, entry.request))?.value);
         } catch {
           // Keep the failure visible as a loading section rather than as "none".
         }
@@ -563,23 +546,6 @@ export function providerLabel(value: unknown, fallback = t('Unknown provider')):
 export function count(value: unknown): string {
   const numeric = Number(value);
   return Number.isFinite(numeric) ? new Intl.NumberFormat(uiFormatLocale()).format(numeric) : String(value ?? '—');
-}
-
-export function formatDuration(value: unknown): string {
-  if (!Number.isFinite(Number(value))) return '';
-  const milliseconds = Math.max(0, Number(value) || 0);
-  if (milliseconds < 60_000) {
-    if (milliseconds < 1_000) return '';
-    return uiTimeUnit(Math.floor(milliseconds / 1_000), 'second');
-  }
-  const days = Math.floor(milliseconds / 86_400_000);
-  const hours = Math.floor((milliseconds % 86_400_000) / 3_600_000);
-  const minutes = Math.floor((milliseconds % 3_600_000) / 60_000);
-  const seconds = Math.floor((milliseconds % 60_000) / 1_000);
-  if (days > 0) return `${uiTimeUnit(days, 'day')} ${uiTimeUnit(hours, 'hour')} ${uiTimeUnit(minutes, 'minute')}`;
-  if (hours > 0)
-    return `${uiTimeUnit(hours, 'hour')} ${uiTimeUnit(minutes, 'minute')} ${uiTimeUnit(seconds, 'second')}`;
-  return `${uiTimeUnit(minutes, 'minute')} ${uiTimeUnit(seconds, 'second')}`;
 }
 
 export function durationTextInput(value: unknown): string {

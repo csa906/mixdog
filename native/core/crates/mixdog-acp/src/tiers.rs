@@ -86,7 +86,7 @@ fn is_offered(id: &str, quirks: &Quirks) -> bool {
 pub fn find(models: &Models, quirks: &Quirks, model: &str) -> Option<Listed> {
     grouped(models, &quirks.effort_tiers)
         .into_iter()
-        .find(|row| is_offered(&row.id, quirks) && (row.id == model || row.efforts.iter().any(|(_, id)| id == model)))
+        .find(|row| is_offered(&row.id, quirks) && (row.id == model || saved_tier(row, model).is_some()))
         .map(without_lone_tier)
 }
 
@@ -107,10 +107,9 @@ pub fn agent_model(models: &Models, tiers: &[String], model: &str, effort: Optio
 /// neither an explicit route effort nor an embedded saved tier applies.
 pub fn agent_model_for(models: &Models, tiers: &[String], model: &str, effort: Option<&str>, provider_effort: Option<&str>) -> String {
     let rows = grouped(models, tiers);
-    let Some(row) = rows.iter().find(|row| row.id == model || row.efforts.iter().any(|(_, id)| id == model)) else { return model.to_owned() };
-    let of = |effort: &str| row.efforts.iter().find(|(tier, _)| tier == effort).map(|(_, id)| id.clone());
+    let Some(row) = rows.iter().find(|row| row.id == model || saved_tier(row, model).is_some()) else { return model.to_owned() };
     let offered: Vec<&str> = row.efforts.iter().map(|(tier, _)| tier.as_str()).collect();
-    let explicit = effort.and_then(|level| of(level).map(|_| level));
+    let explicit = effort.filter(|level| offered.contains(level));
     let meta = serde_json::json!({ "id": row.id, "reasoningLevels": offered });
     let resolved = mixdog_ai::effort::resolve_route_effort(&mixdog_ai::effort::EffortResolveInput {
         provider: "acp",
@@ -121,7 +120,8 @@ pub fn agent_model_for(models: &Models, tiers: &[String], model: &str, effort: O
         model_meta: Some(&meta),
         ..mixdog_ai::effort::EffortResolveInput::default()
     });
-    resolved.as_deref().and_then(of).unwrap_or_else(|| model.to_owned())
+    let Some(level) = resolved else { return model.to_owned() };
+    row.efforts.iter().find(|(tier, _)| tier == &level).map_or(model, |(_, id)| id.as_str()).to_owned()
 }
 
 #[cfg(test)]
@@ -141,7 +141,7 @@ mod tests {
     }
 
     fn quirks(id: &str) -> Quirks {
-        crate::preset::builtin().into_iter().find(|preset| preset.id == id).expect("the preset").quirks
+        crate::preset::test_presets().into_iter().find(|preset| preset.id == id).expect("the preset").quirks
     }
 
     /// What `agy` 1.5.15 lists, in its order (a part of it).
@@ -295,11 +295,19 @@ mod tests {
                 ("gemini-3.8-flash", vec!["low", "medium", "high"]),
             ]
         );
+        // The CLI runs the verified Gemini 4 models the official server lists as well.
         assert_eq!(
             read(&cli),
-            [("claude-opus-5-5", vec!["low", "medium", "high"]), ("claude-sonnet-5-5", vec!["low", "medium", "high"]), ("gpt-oss-120b", vec![])]
+            [
+                ("gemini-4-neon", vec!["low", "medium", "high", "xhigh"]),
+                ("gemini-4-hydrogen", vec!["low", "medium", "high", "xhigh"]),
+                ("gemini-4-carbon", vec!["low", "medium", "high"]),
+                ("claude-opus-5-5", vec!["low", "medium", "high"]),
+                ("claude-sonnet-5-5", vec!["low", "medium", "high"]),
+                ("gpt-oss-120b", vec![]),
+            ]
         );
-        assert_eq!(cli[2].name, "GPT-OSS 120B");
+        assert_eq!(cli[5].name, "GPT-OSS 120B");
     }
 
     #[test]

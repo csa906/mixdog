@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import i18n from './i18n';
-import { localizeErrorCopy } from './error-notice-copy';
+import { localizeErrorCopy, localizeErrorRecovery } from './error-notice-copy';
 
 const ko = JSON.parse(readFileSync(new URL('./locales/ko.json', import.meta.url), 'utf8'));
 i18n.addResourceBundle('ko', 'translation', ko);
@@ -23,6 +23,19 @@ test('provider-thinking and agent-watchdog timeouts are localized with their val
       localizeErrorCopy('Agent watchdog stopped the run: no model response in 481s.'),
       '481s 동안 모델 응답이 없어 실행을 중지했습니다.'
     );
+  } finally {
+    await i18n.changeLanguage('en');
+  }
+});
+
+test('a rate limit’s wait reads as the wait the provider reported, never as a countdown from now', async () => {
+  const wait = (params) => localizeErrorRecovery({ recovery: '', recoveryTemplate: 'Try again in {{wait}}.', params });
+  assert.equal(wait({ wait: '2m', waitMs: '90000' }), 'The provider asked to wait 1m 30s before retrying.');
+  assert.equal(wait({ wait: '45s', waitMs: '44500' }), 'The provider asked to wait 45s before retrying.');
+  assert.equal(wait({ wait: '2m' }), 'The provider asked to wait 2m before retrying.');
+  await i18n.changeLanguage('ko');
+  try {
+    assert.equal(wait({ wait: '2m', waitMs: '90000' }), '프로바이더가 다시 시도하기 전 1분 30초 대기를 요청했습니다.');
   } finally {
     await i18n.changeLanguage('en');
   }

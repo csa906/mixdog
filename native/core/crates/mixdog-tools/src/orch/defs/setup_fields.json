@@ -42,7 +42,7 @@
  "remove_mcp_server": "name",
  "set_mcp_enabled": "name enabled",
  "reconnect_mcp": "name?",
- "set_disabled_skills": "skills",
+ "set_disabled_skills": "skills? userOnly?",
  "set_extension_scope": "kind name projects",
  "add_plugin": "source",
  "update_plugin": "name",
@@ -90,5 +90,7 @@
  "add_hook_rule": "hookRule",
  "set_hook_rule_enabled": "ruleIndex enabled",
  "delete_hook_rule": "ruleIndex",
- "set_media_default": "kind lane model? accountId?"
+ "set_media_default": "kind lane model? accountId?",
+ "set_dictation_vocabulary": "vocabulary",
+ "set_notification_preferences": "name notifications"
 }

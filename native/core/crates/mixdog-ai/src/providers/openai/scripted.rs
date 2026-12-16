@@ -41,9 +41,20 @@ use crate::transport::ws::WsEnding;
 /// What one dial gets.
 pub enum Dialed {
     /// The upgrade completes. The server sends `frames` (text), then ends the link with `close`.
-    Socket { frames: Vec<String>, close: (u16, String) },
+    Socket {
+        frames: Vec<String>,
+        close: (u16, String),
+    },
     /// The upgrade is refused with this status and body.
-    Rejected { status: u16, body: String },
+    Rejected {
+        status: u16,
+        body: String,
+    },
+    RejectedWithHeader {
+        status: u16,
+        name: &'static str,
+        value: String,
+    },
     /// The upgrade is never answered.
     Stuck,
     /// The connection is reset before the upgrade is answered.
@@ -147,6 +158,9 @@ impl WsDial for ScriptedDial {
                 Response::builder().status(101).body(None).unwrap(),
             )),
             Dialed::Rejected { status, body } => Err(ConnectError::Rejected(Response::builder().status(status).body(Some(body.into_bytes())).unwrap())),
+            Dialed::RejectedWithHeader { status, name, value } => {
+                Err(ConnectError::Rejected(Response::builder().status(status).header(name, value).body(None).unwrap()))
+            }
         }
     }
 }
@@ -166,6 +180,45 @@ impl BodyStream for EmptyBody {
 impl HttpSend for NoHttp {
     async fn send(&self, _: WireRequest, _: crate::transport::Exchange) -> Result<HttpResponse, ProviderError> {
         Ok(HttpResponse { status: 200, headers: vec![], body: Box::new(EmptyBody) })
+    }
+}
+
+/// The HTTP/SSE side: each request gets the next scripted status and body, and its body is kept, parsed.
+#[derive(Default)]
+pub struct ScriptedHttp {
+    replies: Mutex<VecDeque<(u16, String)>>,
+    requests: Mutex<Vec<serde_json::Value>>,
+}
+
+impl ScriptedHttp {
+    pub fn with(replies: Vec<(u16, String)>) -> Arc<Self> {
+        Arc::new(Self { replies: Mutex::new(replies.into()), ..Self::default() })
+    }
+
+    /// The bodies of the requests the server saw, in order.
+    pub fn requests(&self) -> Vec<serde_json::Value> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+struct Whole(Option<bytes::Bytes>);
+
+#[async_trait]
+impl BodyStream for Whole {
+    async fn next(&mut self) -> Option<Result<bytes::Bytes, TransportFault>> {
+        self.0.take().map(Ok)
+    }
+}
+
+#[async_trait]
+impl HttpSend for ScriptedHttp {
+    async fn send(&self, wire: WireRequest, _: crate::transport::Exchange) -> Result<HttpResponse, ProviderError> {
+        if wire.method == "HEAD" {
+            return Ok(HttpResponse { status: 200, headers: vec![], body: Box::new(EmptyBody) });
+        }
+        self.requests.lock().unwrap().push(serde_json::from_slice(&wire.body).expect("a JSON request body"));
+        let (status, body) = self.replies.lock().unwrap().pop_front().expect("a scripted reply");
+        Ok(HttpResponse { status, headers: vec![], body: Box::new(Whole(Some(body.into()))) })
     }
 }
 

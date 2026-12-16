@@ -17,12 +17,15 @@ pub(super) struct TaskWaits {
     pub(super) open: HashMap<String, (Option<String>, u64)>,
     /// The ids settled before opening, in the current send only.
     pub(super) settled: std::collections::HashSet<String>,
+    /// Once the response is final, an omitted eager run can still settle but no longer owns a card.
+    batch: Option<std::collections::HashSet<String>>,
 }
 
 impl TaskWaits {
     pub(super) fn begin_send(&mut self) {
         self.generation += 1;
         self.settled.clear();
+        self.batch = None;
     }
 
     /// The task of a wait that opens now; `None` for one already open or already settled.
@@ -112,10 +115,6 @@ pub(super) struct PortObserver {
     pub(super) requests: std::sync::atomic::AtomicU32,
     /// The tool calls the current request's response streamed, `{ id, name, arguments }`.
     pub(super) streamed_calls: Mutex<Vec<Value>>,
-    /// The early notices of calls that settled while the request's batch had not started: `Some` from the request's start to
-    /// its `onToolPhaseStarted`. A streamed read can settle before the loop reaches the batch; Node installs the batch's cards
-    /// and starts the batch first, then applies the results that came early (`turn-tool-cards.mjs`).
-    pub(super) held_early: Mutex<Option<Vec<Value>>>,
     /// The batch's `task wait` calls not settled yet, by call id, with the task each waits on (`activeTaskWaitCallIds`).
     pub(super) task_waits: Mutex<TaskWaits>,
     /// Writes the run's draft (`checkpoint.schedule`) as the record above changes.
@@ -137,6 +136,7 @@ impl PortObserver {
     /// are what the turn now waits on.
     pub(super) fn open_task_waits(&self, calls: &[mixdog_core_api::domain::provider::ToolCall]) {
         let mut waits = lock(&self.task_waits);
+        waits.batch = Some(calls.iter().map(|call| call.id.clone()).collect());
         for call in calls.iter().filter(|call| mixdog_protocol::tool_visibility::is_task_wait(&call.name, Some(&call.arguments))) {
             let task = call.arguments.get("task_id").and_then(Value::as_str).map(str::to_owned);
             if let Some(task) = waits.open(&call.id, task) {
@@ -150,8 +150,7 @@ impl PortObserver {
 
     /// A call's result: a `task wait` among it is over (`refreshTaskWaitSpinner`, the task wait's release).
     /// `generation` is the send the call was issued in; `None` for a result of the send running.
-    pub(super) fn settle_task_wait(&self, call_id: &str, generation: Option<u64>) {
-        let mut waits = lock(&self.task_waits);
+    fn settle_task_wait(&self, waits: &mut TaskWaits, call_id: &str, generation: Option<u64>) {
         let generation = generation.unwrap_or(waits.generation);
         let closed = waits.settle(call_id, generation);
         #[cfg(any(test, feature = "test-support"))]
@@ -174,18 +173,18 @@ impl PortObserver {
     /// `kept`: the result is the one to keep for its call until the call's row commits; not that of a run the batch
     /// runs again (`early_result_superseded`), which settles the card and is never recovered as the call's result.
     pub(super) fn early_notice(&self, generation: Option<u64>, message: AgentMessage, kept: bool) {
+        // Serialize publication with begin_send: a later response may reuse an uncommitted call ID.
+        let mut waits = lock(&self.task_waits);
         if let Some(id) = message.tool_call_id() {
-            self.settle_task_wait(id, generation);
+            self.settle_task_wait(&mut waits, id, generation);
+            if generation.is_some_and(|issued| issued != waits.generation) || waits.batch.as_ref().is_some_and(|batch| !batch.contains(id)) {
+                return;
+            }
             self.live.early(id, mixdog_agent::compact::execution_tail::MessageRows::row(&*self.rows, &message));
         }
         // The thread's card closes now (`onToolResult`), from the row its result will be stored as.
-        let early = row_of(&message);
-        match lock(&self.held_early).as_mut() {
-            Some(held) => held.push(early),
-            None => {
-                let _ = self.out.send(Shown::EarlyResult(early));
-            }
-        }
+        let _ = self.out.send(Shown::EarlyResult(row_of(&message)));
+        drop(waits);
         if kept && !self.cancel.is_cancelled() {
             {
                 let mut observed = lock(&self.observed);
@@ -267,6 +266,12 @@ impl PortObserver {
 }
 
 impl RunObserver for PortObserver {
+    fn context_update(&self, iteration: u32, model: &str, usage: mixdog_core_api::domain::provider::Usage, sent_at_ms: i64) {
+        let delta = mixdog_agent::env::UsageDelta { model: model.into(), requested_model: model.into(), sent_at_ms, ..Default::default() };
+        let report = Shown::Usage(mixdog_core_session::session::UsageReport::from_event(iteration, usage, delta));
+        send_prepared(&self.out, &self.sink.port, report);
+    }
+
     fn local_wait(&self, phase: Option<&'static str>) {
         self.progress.local_wait(phase);
     }
@@ -309,10 +314,6 @@ impl RunObserver for PortObserver {
                 let index = self.requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 lock(&self.streamed_calls).clear();
                 lock(&self.task_waits).begin_send();
-                let stale = lock(&self.held_early).replace(Vec::new());
-                for row in stale.into_iter().flatten() {
-                    let _ = self.out.send(Shown::EarlyResult(row));
-                }
                 let _ = self.out.send(Shown::ModelRequest(index, mixdog_app_protocol::v2::thread::ModelRequestPhase::Started, None));
             }
             // A tool block opens (`onStreamItemStart`): the text before it is a finished segment.
@@ -330,6 +331,10 @@ impl RunObserver for PortObserver {
                     let _ = self.out.send(Shown::Started(item));
                 }
             }
+            // The session shows it on the call's provisional card (`call:<id>`, `provisional_tool_item`), if one is shown.
+            RunEvent::ToolCallArgsPreview { id, preview } => {
+                let _ = self.out.send(Shown::ToolArgs(ItemId::from(format!("call:{id}")), preview));
+            }
             RunEvent::ToolPhase(phase) => {
                 let index = self.requests.load(std::sync::atomic::Ordering::Relaxed).max(1);
                 let completed = matches!(phase, mixdog_agent::env::ToolPhase::Completed { .. });
@@ -341,11 +346,6 @@ impl RunObserver for PortObserver {
                         Some((iteration, u32::try_from(calls).unwrap_or(u32::MAX), elapsed_ms)),
                     ),
                 });
-                if !completed {
-                    for row in lock(&self.held_early).take().into_iter().flatten() {
-                        let _ = self.out.send(Shown::EarlyResult(row));
-                    }
-                }
                 // `onToolPhaseCompleted`: the spinner goes back to `requesting`.
                 if completed {
                     let _ = self.out.send(Shown::Call(mixdog_core_session::session::run::CallMark::ToolPhaseCompleted));
@@ -456,6 +456,8 @@ impl RunObserver for PortObserver {
             }
             // Node's syncContextDisplayFields (context-state.mjs:116): the window the status shows and the compaction trigger, once known (> 0).
             // A send that compacts nothing also records its check (`compactTelemetry(ctx, 'pre_send_check')`).
+            // The context section is the route's window choice (`runtime.contextPercent`, exact `contextTokens` only for a
+            // non-default window), never the usage reading: usage reaches clients as `thread/tokenUsage/updated`.
             RunEvent::ContextPressure { will_compact, trigger_tokens, boundary_tokens, context_window, messages, tools, reactive, .. } => {
                 let positive = |tokens: u64| i64::try_from(tokens).ok().filter(|tokens| *tokens > 0);
                 let window = context_window.and_then(positive);
@@ -472,9 +474,6 @@ impl RunObserver for PortObserver {
                     send_prepared(&self.out, &self.sink.port, check);
                 }
             }
-            // The context section is the route's window choice (`runtime.contextPercent`, exact `contextTokens` only for a
-            // non-default window), never the usage reading: usage reaches clients as `thread/tokenUsage/updated`.
-            // `applyStageChange('account-changed')`: the selection change is thread state, never a transcript item.
             // The pool's `onStageChange('reconnecting', { message })` before it retries on the next account: the
             // client's status (`applyStageChange`: the spinner's mode and verb), never a transcript notice.
             // A provider ladder's `emitProviderRetryStage` before its wait: the client's status, as Node raises it.
@@ -488,14 +487,15 @@ impl RunObserver for PortObserver {
             RunEvent::Stage(Stage::AccountSwitching { message }) => {
                 let _ = self.out.send(Shown::Stage("reconnecting".to_owned(), Some(serde_json::json!({ "message": message }))));
             }
+            // `applyStageChange('account-changed')`: the selection change is thread state, never a transcript item.
             RunEvent::Stage(Stage::AccountChanged { provider, account_id, at }) => {
                 let change = mixdog_app_protocol::v2::thread::ProviderAccountChange { provider, account_id, at };
                 let _ = self.out.send(Shown::Section(mixdog_core_ports::ports::threads::Section::ProviderAccount(change)));
             }
-            // The pass shows as the spinner's `compacting`; the next send's `requesting` or the turn's end takes it off, a skipped or failed pass included.
             RunEvent::Stage(Stage::ModelThinking) => {
                 let _ = self.out.send(Shown::Stage("model_thinking".to_owned(), None));
             }
+            // The pass shows as the spinner's `compacting`; the next send's `requesting` or the turn's end takes it off, a skipped or failed pass included.
             RunEvent::Stage(Stage::Compacting) => {
                 let _ = self.out.send(Shown::Stage("compacting".to_owned(), None));
             }
@@ -527,7 +527,7 @@ impl RunObserver for PortObserver {
                 }
                 self.open_task_waits(&calls);
             }
-            RunEvent::ToolResult { call_id, .. } => self.settle_task_wait(&call_id, None),
+            RunEvent::ToolResult { call_id, .. } => self.settle_task_wait(&mut lock(&self.task_waits), &call_id, None),
             RunEvent::EarlyResult(message) => self.early_notice(None, message, true),
             _ => {}
         }
@@ -604,6 +604,16 @@ fn parsed_tool_args_object(args: &Value) -> Option<Value> {
     }
 }
 
+/// Whether `args` hold a non-empty string at `key`.
+fn says(args: Option<&Value>, key: &str) -> bool {
+    args.and_then(|args| args.get(key)).and_then(Value::as_str).is_some_and(|text| !mixdog_js::js_trim(text).is_empty())
+}
+
+/// Whether a task call's arguments name what it does.
+fn names_task_action(args: Option<&Value>) -> bool {
+    says(args, "action") || says(args, "type")
+}
+
 fn observe_tool_call(
     streamed_calls: &mut Vec<Value>,
     streaming: &mut Segments,
@@ -640,8 +650,14 @@ fn provisional_tool_item(call: &mixdog_core_api::domain::provider::ToolCall, pro
         if mixdog_protocol::tool_visibility::is_task_wait(&bare, Some(&call.arguments)) {
             return None;
         }
+        // A task or bridge envelope whose arguments do not say what it does (a decoder's invalid-arguments stand-in), at
+        // its own level or as a bridged call's target, is never resolved into a call to show.
+        let parsed = parsed_tool_args_object(&call.arguments);
+        if (bare == "task" && !names_task_action(parsed.as_ref())) || (bare == "call_tool" && !says(parsed.as_ref(), "name")) {
+            return None;
+        }
         if bare == "call_tool"
-            && let Some(parsed) = parsed_tool_args_object(&call.arguments)
+            && let Some(parsed) = parsed
             && let Some(target) = parsed.get("name").and_then(Value::as_str).map(mixdog_js::js_trim).filter(|t| !t.is_empty())
         {
             let target_bare = normalized_bare_tool_name(target);
@@ -653,16 +669,22 @@ fn provisional_tool_item(call: &mixdog_core_api::domain::provider::ToolCall, pro
             if mixdog_protocol::tool_visibility::is_hidden_control_tool_name(&target_bare)
                 || mixdog_protocol::tool_visibility::is_skill_tool_name(&target_bare)
                 || mixdog_protocol::tool_visibility::is_task_wait(&target_bare, inner.as_ref())
+                || (target_bare == "task" && !names_task_action(inner.as_ref()))
             {
                 return None;
             }
         }
     }
     let card_id = replaces.filter(|id| !id.trim().is_empty()).unwrap_or(call_id);
+    let mut meta = ItemMeta::default();
+    if provisional_start {
+        meta.ext.insert("inputStreaming".into(), Value::Bool(true));
+    }
     Some(ThreadItem::ToolCall {
         id: ItemId::from(format!("call:{card_id}")),
         name: name.to_owned(),
-        input: if provisional_start { serde_json::json!({}) } else { call.arguments.clone() },
+        // Until the call is committed its card shows only its masked subject; the stored call carries the whole input.
+        input: if provisional_start { serde_json::json!({}) } else { mixdog_agent::tool_args_preview::subject_of_arguments(name, &call.arguments) },
         output: None,
         run: Box::new(mixdog_protocol::ToolRun {
             call_id: Some(call_id.to_owned()),
@@ -671,7 +693,7 @@ fn provisional_tool_item(call: &mixdog_core_api::domain::provider::ToolCall, pro
             live: Some(true),
             ..Default::default()
         }),
-        meta: ItemMeta::default(),
+        meta,
     })
 }
 
@@ -722,13 +744,48 @@ mod provisional_tool_tests {
         let second = provisional_tool_item(&done, false, None).expect("provisional done item");
         assert_eq!(first.id().as_str(), "call:c1");
         assert_eq!(second.id(), first.id());
-        let ThreadItem::ToolCall { input: start_in, run: start_run, .. } = first else { panic!("tool call") };
-        let ThreadItem::ToolCall { input: done_in, run: done_run, .. } = second else { panic!("tool call") };
+        let ThreadItem::ToolCall { input: start_in, run: start_run, meta: start_meta, .. } = first else { panic!("tool call") };
+        let ThreadItem::ToolCall { input: done_in, run: done_run, meta: done_meta, .. } = second else { panic!("tool call") };
+        assert_eq!(start_meta.ext.get("inputStreaming"), Some(&Value::Bool(true)));
+        assert!(!done_meta.ext.contains_key("inputStreaming"));
         assert_eq!(start_in, json!({}));
         assert_eq!(start_run.live, Some(true));
         assert_eq!(start_run.completed_count, Some(0));
         assert_eq!(done_in, json!({ "file_path": "a.rs" }));
         assert_eq!(done_run.call_id.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn a_completed_call_not_yet_committed_shows_only_its_masked_subject() {
+        let call = |name: &str, arguments: Value| ToolCall { id: "c1".into(), name: name.into(), arguments, native_type: None };
+        let input_of = |item: Option<ThreadItem>| match item.expect("a card") {
+            ThreadItem::ToolCall { input, .. } => input,
+            _ => panic!("tool call"),
+        };
+        let write = call("write", json!({ "path": "a.rs", "content": "API_KEY=s3cr3t body" }));
+        assert_eq!(input_of(provisional_tool_item(&write, false, None)), json!({ "path": "a.rs" }));
+        let shell = call("shell", json!({ "command": "curl -H X-Token:ghp_abcdefghijklmnop1234 x" }));
+        assert!(!input_of(provisional_tool_item(&shell, false, None)).to_string().contains("ghp_"));
+        assert_eq!(input_of(provisional_tool_item(&call("deploy", json!({ "token": "s3cr3t" })), false, None)), json!({}));
+    }
+
+    #[test]
+    fn a_task_or_bridge_envelope_that_names_nothing_shows_no_card() {
+        let call = |name: &str, arguments: Value| ToolCall { id: "c1".into(), name: name.into(), arguments, native_type: None };
+        let invalid = json!({ "__invalidToolArgs": true, "__rawArguments": "{\"action\":" });
+        assert!(provisional_tool_item(&call("task", invalid.clone()), false, None).is_none());
+        assert!(provisional_tool_item(&call("call_tool", invalid), false, None).is_none());
+        assert!(provisional_tool_item(&call("call_tool", json!({ "arguments": { "path": "a" } })), false, None).is_none());
+        assert!(provisional_tool_item(&call("task", json!({ "type": "status" })), false, None).is_some());
+    }
+
+    #[test]
+    fn a_bridged_task_that_names_no_action_shows_no_card() {
+        let call = |arguments: Value| ToolCall { id: "c1".into(), name: "call_tool".into(), arguments, native_type: None };
+        assert!(provisional_tool_item(&call(json!({ "name": "task", "arguments": {} })), false, None).is_none());
+        assert!(provisional_tool_item(&call(json!({ "name": "task" })), false, None).is_none());
+        assert!(provisional_tool_item(&call(json!({ "name": "mcp__mixdog__task", "arguments": "{\"action\":" })), false, None).is_none());
+        assert!(provisional_tool_item(&call(json!({ "name": "task", "arguments": "{\"action\":\"status\"}" })), false, None).is_some());
     }
 
     #[test]
@@ -806,7 +863,7 @@ mod provisional_tool_tests {
         let done_item = observe_tool_call(&mut streamed_calls, &mut streaming, &done, false, None).expect("completed null-args card");
         assert_eq!(done_item.id().as_str(), "call:c_null");
         let ThreadItem::ToolCall { input, run, .. } = done_item else { panic!("tool call") };
-        assert_eq!(input, Value::Null);
+        assert_eq!(input, json!({}));
         assert_eq!(run.call_id.as_deref(), Some("c_null"));
         assert_eq!(streamed_calls.len(), 1, "completed call with literal JSON null args must enter streamed_calls");
         assert_eq!(streamed_calls[0]["id"], "c_null");

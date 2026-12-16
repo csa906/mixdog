@@ -5,7 +5,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
+import { build } from './test-support/cached-build.mjs';
+import { pageAssets } from './test-support/page-assets.mjs';
 import puppeteer from 'puppeteer-core';
 import { launchPuppeteerBrowser } from '../../../../src/runtime/shared/browser-launch.mjs';
 
@@ -26,6 +27,7 @@ const HARNESS = `
   import { approvalQuestions } from './question-card-logic';
   import { SteerContext } from './steer-actions';
   import { pacedRevealCeiling } from './stream-reveal-hold';
+  import { TranscriptEnteringContext } from './use-transcript-text-reveal';
   import { transcriptUnsettled } from './test-support/transcript-settle.mjs';
 
   const control = { sealed: true };
@@ -108,6 +110,7 @@ const HARNESS = `
     // a card's read decides from them whether it would move rows a reader sees.
     return <SteerContext.Provider value={steer}><TurnChangesContext.Provider value={links.turnChangesSurface}>
       <TurnRowsContext.Provider value={rowsOf}><TurnCardsWithheldContext.Provider value={withheldCards}>
+      <TranscriptEnteringContext.Provider value={!revealed}>
       <section className="conversation" data-transcript-entering={revealed ? undefined : 'true'}><div className="transcript-shell">
         <div className="transcript" ref={viewport} role="log" onScroll={follow.handleScroll}
           style={revealed ? undefined : { visibility: 'hidden' }} data-following={follow.following ? 'true' : 'false'}
@@ -124,6 +127,7 @@ const HARNESS = `
           </div>
         </div>
       </div></section>
+      </TranscriptEnteringContext.Provider>
       </TurnCardsWithheldContext.Provider></TurnRowsContext.Provider>
     </TurnChangesContext.Provider></SteerContext.Provider>;
   }
@@ -142,7 +146,13 @@ const HARNESS = `
       const key = message.closest('[data-timeline-key]')?.getAttribute('data-timeline-key') ?? '';
       const text = squash(message.textContent);
       const reply = replies.get(key);
-      return { key, shown: text.length, whole: Boolean(reply) && text.includes(reply.text), ended: reply?.ended ?? true };
+      return {
+        key,
+        shown: text.length,
+        whole: Boolean(reply) && text.includes(reply.text),
+        ended: reply?.ended ?? true,
+        known: Boolean(reply),
+      };
     });
   };
   const shownNow = () => new Map(streams().map((stream) => [stream.key, stream.shown]));
@@ -154,7 +164,7 @@ const HARNESS = `
       t: performance.now(),
       // A hidden frame paints nothing the user sees.
       hidden: view.style.visibility === 'hidden',
-      unsettled: transcriptUnsettled(view, pane.content.current),
+      unsettled: view.querySelector('[data-disclosure-animating="true"]') ? 'a row is moving' : transcriptUnsettled(view, pane.content.current),
       streams: streams(),
       gap: view.scrollHeight - view.clientHeight - view.scrollTop,
       viewTop: box.top,
@@ -166,9 +176,39 @@ const HARNESS = `
         const r = node.getBoundingClientRect();
         if (r.bottom <= box.top || r.top >= box.bottom) return [];
         return [{ key: node.getAttribute('data-timeline-key'), top: r.top, height: r.height,
+          natural: node.firstElementChild.getBoundingClientRect().height,
+          easing: node.dataset.disclosureAnimating === 'true',
           tag: node.firstElementChild?.getAttribute('data-tag') || 'TurnGap',
           // A turn's end drawn as the footer of a reply.
           footer: Boolean(node.querySelector('.response-footer .turn-status, .response-footer-trailing .turn-status')),
+          // The turn's changes card is drawn on the row, and the room it takes there (its box and margins).
+          card: Boolean(node.querySelector('.turn-changes-card')),
+          cardHeight: (() => {
+            const card = node.querySelector('.turn-changes-card');
+            if (!card) return 0;
+            const style = getComputedStyle(card);
+            return card.getBoundingClientRect().height + parseFloat(style.marginTop) + parseFloat(style.marginBottom);
+          })(),
+          // A streaming reply's text, from its first line's top to its last line's bottom: the room its text takes, no box
+          // around it (null when no reply streams on the row).
+          textHeight: (() => {
+            const body = node.querySelector('.message.streaming .markdown');
+            if (!body) return null;
+            const lines = document.createRange();
+            const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+            let top = Infinity;
+            let bottom = -Infinity;
+            for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+              if (!text.data.trim()) continue;
+              lines.selectNodeContents(text);
+              for (const rect of lines.getClientRects()) {
+                if (rect.height <= 0) continue;
+                top = Math.min(top, rect.top);
+                bottom = Math.max(bottom, rect.bottom);
+              }
+            }
+            return bottom > top ? bottom - top : 0;
+          })(),
           text: (node.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 80) }];
       }),
     };
@@ -187,13 +227,15 @@ const HARNESS = `
   // step still waited for its end), and 600 frames stay inside puppeteer's 180 s protocol timeout down to 3.4 frames a
   // second.
   const SETTLE_FRAMES = 600;
-  // What still keeps 'sample' from settling: the list (transcript-settle.mjs), or a streaming reply not all shown that
-  // shows nothing past what it showed before the event ('shown', by row): its reveal is not under way yet. With 'whole'
-  // (a case's last state, which no later state's frames follow), a reply not all shown, or ended and still draining.
+  // What still keeps 'sample' from settling: the list (transcript-settle.mjs), a streaming reply not all shown that
+  // shows nothing past what it showed before the event ('shown', by row): its reveal is not under way yet, or an ended
+  // reply whose rest still flows out (bounded: use-transcript-text-reveal.ts REVEAL_END_MS): a later event meets no
+  // drain. With 'whole' (a case's last state, which no later state's frames follow), a reply not all shown, or ended and
+  // still marked streaming.
   const waits = (sample, shown, whole) => [
     sample.unsettled,
     ...sample.streams.flatMap((stream) => {
-      if (whole && !stream.whole) return ['the reveal of ' + stream.key + ' is not all shown'];
+      if ((whole || (stream.ended && stream.known)) && !stream.whole) return ['the reveal of ' + stream.key + ' is not all shown'];
       if (whole && stream.ended) return [stream.key + ' still drains'];
       return stream.whole || stream.shown > (shown.get(stream.key) ?? 0)
         ? [] : ['the reveal of ' + stream.key + ' shows no more than its ' + stream.shown + ' characters'];
@@ -313,20 +355,20 @@ async function buildAssets() {
   const css = [styles.outputFiles[0], ...bundle.outputFiles.filter((file) => file.path.endsWith('.css'))]
     .map((file) => file.text)
     .join('\n');
-  return { script, css };
+  return pageAssets(script, css);
 }
 
 let shared;
 async function openPage(t, { phone = false, touch = false } = {}) {
   shared ??= (async () => {
-    const assets = await buildAssets();
+    const installAssets = await buildAssets();
     const browser = await launchPuppeteerBrowser(puppeteer, {
       ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
       headless: true,
     });
-    return { assets, browser };
+    return { installAssets, browser };
   })();
-  const { assets, browser } = await shared;
+  const { installAssets, browser } = await shared;
   const page = await browser.newPage();
   t.after(() => page.close());
   const errors = [];
@@ -340,9 +382,7 @@ async function openPage(t, { phone = false, touch = false } = {}) {
   await page.setContent(
     `<!doctype html><html ${phone ? 'data-mixdog-mobile-tabs' : ''}><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="root"></div></body></html>`
   );
-  await page.addStyleTag({ content: assets.css });
-  await page.addStyleTag({ content: '#root { position: fixed; inset: 0; display: flex; container-type: size; }' });
-  await page.addScriptTag({ content: assets.script });
+  await installAssets(page, '#root { position: fixed; inset: 0; display: flex; container-type: size; }');
   return { page, errors };
 }
 test.after(async () => {
@@ -421,9 +461,7 @@ function moves(before, after) {
   const was = new Map(before.rows.map((row) => [row.key, row]));
   return after.rows.map((row) => {
     const old = was.get(row.key);
-    return old
-      ? { key: row.key, dy: row.top - old.top, grew: Math.abs(row.height - old.height) > 1 }
-      : { key: row.key };
+    return old ? { key: row.key, dy: row.top - old.top, grew: row.height !== old.height } : { key: row.key };
   });
 }
 
@@ -539,7 +577,7 @@ function assertOneBand(samples, label) {
   const keys = [...new Set(bands.map((band) => band.row.key))];
   assert.deepEqual(keys, [keys[0]], `${label}: the working band changes identity`);
   const seated = bands.filter((band) => band.above === 'AssistantPart' || band.above === 'ToolActivity');
-  const heights = [...new Set(seated.map((band) => Math.round(band.row.height)))];
+  const heights = [...new Set(seated.map(({ row }) => Math.round(row.easing ? row.natural : row.height)))];
   assert.deepEqual(heights, heights.slice(0, 1), `${label}: the working band changes height under the turn's output`);
 }
 
@@ -596,13 +634,18 @@ async function playCase(
       assert.ok(samples.length > 0, `${label}: the pane is shown`);
       if (index === remountAt) {
         // Shown again (or read again, every row under its stored id): each row on screen, counted from the bottom, lands
-        // where the one it stands for was left, and stays.
+        // where the one it stands for was left, and stays. A turn's changes card the first visit held back (its read
+        // landed after that visit was shown, and would have moved the rows in view) is drawn by the return from its
+        // first frame: the rows above it stand higher by it. A reply the reader left with text still to reveal shows all
+        // it received from the return's first frame (its list enters: use-transcript-text-reveal.ts
+        // TranscriptEnteringContext), so it stands taller by what that text takes, and the rows above it higher.
         const left = all.at(-1);
         if (mode === 'pinned') {
           assertPinned(samples, label, under);
+          let grown = 0;
           // Whole rows: a sliver at the top edge leaves with the least growth below.
           for (const [back, row] of [...left.rows].reverse().entries()) {
-            if (row.top < left.viewTop) continue;
+            if (row.top - grown < left.viewTop) continue;
             const missing = samples.findIndex((sample) => !sample.rows.at(-1 - back));
             assert.equal(
               missing,
@@ -610,10 +653,34 @@ async function playCase(
               `${label}: shown again, the row in ${row.key}'s place (${row.top.toFixed(0)}..${(row.top + row.height).toFixed(0)}) is missing at frame ${missing}, back at frame ${samples.findIndex((sample, at) => at > missing && sample.rows.at(-1 - back))}; view from ${samples[missing]?.viewTop}`
             );
             const now = samples[0].rows.at(-1 - back);
+            // Only the card's own room is taken out of the row's growth: any other growth of the row fails.
+            const card = now?.card && !row.card ? now.cardHeight : 0;
+            const unrevealed = left.streams.find((stream) => stream.key === row.key && !stream.whole);
+            let revealed = 0;
+            if (unrevealed && now) {
+              const returned = samples[0].streams.find((stream) => stream.key === row.key);
+              assert.ok(
+                returned?.whole,
+                `${label}: shown again, ${row.key}, left with ${unrevealed.shown} characters shown, shows ${returned?.shown} on the return's first frame, not all it received`
+              );
+              // The room the text revealed on the return takes, and nothing else the row grew by.
+              assert.ok(
+                row.textHeight !== null && now.textHeight !== null,
+                `${label}: shown again, ${row.key}'s text is measured as it was left and as it is shown`
+              );
+              revealed = now.textHeight - row.textHeight;
+              assert.ok(
+                revealed >= -1,
+                `${label}: shown again, ${row.key} shows all it received ${-revealed}px shorter`
+              );
+            }
             assert.ok(
-              now && Math.abs(now.top - row.top) <= 1 && Math.abs(now.height - row.height) <= 1,
-              `${label}: shown again, ${row.key} lands as ${now?.key} ${now ? `${(now.top - row.top).toFixed(1)}px away, ${(now.height - row.height).toFixed(1)}px taller` : 'off screen'}; left ${left.rows.map((r) => `${r.key}@${r.top.toFixed(0)}/${r.height.toFixed(0)}`).join(' ')}; shown ${samples[0].rows.map((r) => `${r.key}@${r.top.toFixed(0)}/${r.height.toFixed(0)}`).join(' ')}`
+              now &&
+                Math.abs(now.top + card + revealed - (row.top - grown)) <= 1 &&
+                Math.abs(now.height - card - revealed - row.height) <= 1,
+              `${label}: shown again, ${row.key} lands as ${now?.key} ${now ? `${(now.top - row.top).toFixed(1)}px away, ${(now.height - row.height).toFixed(1)}px taller` : 'off screen'}${card ? ` (its changes card ${card.toFixed(0)}px)` : ''}${revealed ? ` (${revealed.toFixed(0)}px of text left to reveal)` : ''}; left ${left.rows.map((r) => `${r.key}@${r.top.toFixed(0)}/${r.height.toFixed(0)}`).join(' ')}; shown ${samples[0].rows.map((r) => `${r.key}@${r.top.toFixed(0)}/${r.height.toFixed(0)}`).join(' ')}`
             );
+            grown += card + revealed;
           }
         }
         all.length = 0;
@@ -1173,6 +1240,7 @@ for (const [surface, options] of SURFACES)
 /** The frames a compaction's divider arrives in: it has the box the working band had, and no band still says compacting. */
 function assertDividerSeated({ samples, label, pinned, before }, { goesOn }) {
   const was = bandOf(before);
+  let shown = 0;
   for (const [at, sample] of samples.entries()) {
     const index = sample.rows.findIndex((row) => row.tag !== 'TurnGap' && row.key.includes('divider:k1'));
     if (pinned) assert.ok(index >= 0, `${label} frame ${at}: the divider is drawn: ${placed(sample)}`);
@@ -1181,8 +1249,13 @@ function assertDividerSeated({ samples, label, pinned, before }, { goesOn }) {
     if (goesOn && pinned) assert.equal(sample.rows.at(-1).tag, 'Thinking', `${label} frame ${at}: the band goes on`);
     if (index < 0 || !was) continue;
     const row = sample.rows[index];
+    const growing = row.easing && index < sample.rows.length - 1;
+    if (growing) {
+      assert.ok(row.height >= shown && row.height <= was.height, `${label} frame ${at}: the added space only grows`);
+    }
+    shown = row.height;
     assert.ok(
-      Math.abs(row.height - was.height) <= 1,
+      Math.abs((growing ? row.natural : row.height) - was.height) <= 1,
       `${label} frame ${at}: the divider is ${(row.height - was.height).toFixed(1)}px taller than the band it follows; before: ${placed(before)}; after: ${placed(sample)}`
     );
     if (band) {
@@ -1321,7 +1394,7 @@ test('touch: a queued message keeps its whole tap row over a live band that show
     };
   });
   assert.equal(tap.reasoning, true, 'the band shows its reasoning');
-  assert.equal(tap.height, 44, 'the ✕ keeps its 44px tap box');
+  assert.equal(tap.height, 28, 'the ✕ keeps its 28px tap box');
   assert.equal(tap.takesTap, true, 'the bottom of the ✕ tap box takes the tap, not the band under it');
 });
 

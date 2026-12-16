@@ -11,6 +11,7 @@ test.after(restore);
 const { createRoot } = await import('react-dom/client');
 const { ModelManagementPanel } = await import('./model-management-panel.tsx');
 const { readModelManagementCatalog } = await import('../model-catalog-cache.ts');
+const { requestModelManagementProvider } = await import('../model-visibility.ts');
 
 const REQUEST_REFUSED = { kind: 'invalid_request', code: '', status: 0, retryAfterMs: null, resetAt: null };
 const SIGNED_OUT = { kind: 'auth', code: '', status: 401, retryAfterMs: null, resetAt: null };
@@ -251,8 +252,6 @@ test('an incomplete catalog keeps rows and drafts until that provider actually r
   assert.match(document.querySelector('[data-model-provider="anthropic-oauth"]').textContent, /1 \/ 1 shown/);
 });
 
-// Regression: the open card's reason comes with its rows from one read, so Refresh moves it into an actionable error and
-// out of it again; the error is never one a different read left behind.
 test('an open card is refreshed into and out of an actionable error with its rows', async (t) => {
   let reply;
   const api = { invokeCapability: async () => ({ value: reply }) };
@@ -316,4 +315,479 @@ test('providers are listed in the Providers page order', async (t) => {
     __loadedSections: ['providerSetup', 'models'],
   });
   assert.deepEqual(providerIds(), ['a-oauth', 'b-oauth', 'zeta-api', 'alpha-api', 'custom-z']);
+});
+
+test('Antigravity ACP models appear as one grouped card and save under each real provider', async (t) => {
+  const calls = [];
+  const root = createRoot(document.querySelector('main'));
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+  const acpData = {
+    providerSetup: {
+      oauth: [
+        { id: 'openai-oauth', name: 'OpenAI', group: 'oauth', authenticated: true },
+        { id: 'antigravity-oauth', name: 'Antigravity', group: 'oauth', authenticated: true },
+      ],
+      api: [{ id: 'openai-api', name: 'OpenAI API', group: 'api', authenticated: true }],
+      local: [],
+    },
+    models: [
+      option('openai-oauth', 'gpt-5.5'),
+      option('antigravity-oauth', 'gemini-3.8-flash'),
+      option('openai-api', 'gpt-5.4'),
+      option('acp-antigravity', 'gemini-4-neon', { display: 'Antigravity · Gemini 4 Neon', runner: 'acp' }),
+      option('acp-antigravity', 'gemini-3.8-flash', {
+        display: 'Antigravity · Gemini 3.8 Flash',
+        runner: 'acp',
+        savedHidden: true,
+      }),
+      option('acp-antigravity-cli', 'claude-opus-5-5', {
+        display: 'Antigravity · Claude Opus 5.5',
+        runner: 'acp',
+      }),
+      option('acp-antigravity-cli', 'claude-sonnet-4-6', {
+        display: 'Antigravity · Claude Sonnet 4.6',
+        runner: 'acp',
+        savedHidden: true,
+      }),
+    ],
+    __loadedSections: ['providerSetup', 'models'],
+  };
+  await act(async () =>
+    root.render(
+      React.createElement(ModelManagementPanel, {
+        api: {},
+        data: acpData,
+        snapshot: { provider: 'acp-antigravity-cli', model: 'claude-opus-5-5' },
+        pending: '',
+        run: async (...args) => calls.push(args),
+        confirm: () => {},
+      })
+    )
+  );
+  assert.deepEqual(providerIds(), ['openai-oauth', 'antigravity-oauth', 'acp:antigravity-oauth', 'openai-api']);
+  const acpRow = document.querySelector('[data-model-provider="acp:antigravity-oauth"]');
+  assert.match(acpRow.textContent, /Antigravity ACP/);
+  assert.equal(acpRow.querySelector('small').textContent, 'ACP');
+  assert.match(acpRow.textContent, /2 \/ 4 shown/);
+
+  await click(acpRow);
+  assert.equal(card().dataset.modelCard, 'acp:antigravity-oauth');
+  assert.match(card().querySelector('[data-model-row="claude-opus-5-5"]').textContent, /In use/);
+  assert.equal(card().querySelector('[data-model-row="gemini-4-neon"]').textContent.includes('In use'), false);
+
+  await click(card().querySelector('[data-model-row="gemini-4-neon"] .model-mgmt-star'));
+  await click(card().querySelector('[data-model-row="claude-opus-5-5"] .model-mgmt-star'));
+  await click(checkbox('claude-sonnet-4-6'));
+  assert.match(card().textContent, /3 changed/);
+
+  await click(button('Save', card()));
+  assert.deepEqual(
+    calls.map((call) => call.slice(0, 2)),
+    [
+      ['setModelPreferences', ['acp-antigravity', [{ model: 'gemini-4-neon', favorite: true }]]],
+      [
+        'setModelPreferences',
+        [
+          'acp-antigravity-cli',
+          [
+            { model: 'claude-opus-5-5', favorite: true },
+            { model: 'claude-sonnet-4-6', hidden: false },
+          ],
+        ],
+      ],
+    ]
+  );
+  assert.equal(card(), null);
+});
+
+test('Open model management deep-link for a secondary ACP provider opens its grouped card', async (t) => {
+  requestModelManagementProvider('acp-antigravity-cli');
+  await mountLive(t, {
+    providerSetup: {
+      oauth: [{ id: 'openai-oauth', name: 'OpenAI', group: 'oauth', authenticated: true }],
+      api: [{ id: 'openai-api', name: 'OpenAI API', group: 'api', authenticated: true }],
+      local: [],
+    },
+    models: [
+      option('openai-oauth', 'gpt-5.5'),
+      option('openai-api', 'gpt-5.4'),
+      option('acp-antigravity', 'gemini-4-neon', { display: 'Antigravity · Gemini 4 Neon', runner: 'acp' }),
+      option('acp-antigravity-cli', 'claude-opus-5-5', {
+        display: 'Antigravity · Claude Opus 5.5',
+        runner: 'acp',
+      }),
+    ],
+    __loadedSections: ['providerSetup', 'models'],
+  });
+  assert.deepEqual(providerIds(), ['openai-oauth', 'acp:antigravity-oauth', 'openai-api']);
+  assert.equal(card()?.dataset.modelCard, 'acp:antigravity-oauth');
+  assert.ok(card().querySelector('[data-model-row="gemini-4-neon"]'));
+  assert.ok(card().querySelector('[data-model-row="claude-opus-5-5"]'));
+});
+
+test('an open Antigravity ACP card keeps its edits when the other preset arrives later', async (t) => {
+  const initial = {
+    providerSetup: {
+      oauth: [{ id: 'openai-oauth', name: 'OpenAI', group: 'oauth', authenticated: true }],
+      api: [],
+      local: [],
+    },
+    models: [
+      option('openai-oauth', 'gpt-5.5'),
+      option('acp-antigravity-cli', 'claude-opus-5-5', {
+        display: 'Antigravity · Claude Opus 5.5',
+        runner: 'acp',
+      }),
+    ],
+    __loadedSections: ['providerSetup', 'models'],
+  };
+  const render = await mountLive(t, initial);
+  await click(document.querySelector('[data-model-provider="acp:antigravity-oauth"]'));
+  await click(card().querySelector('[data-model-row="claude-opus-5-5"] .model-mgmt-star'));
+  assert.match(card().textContent, /1 changed/);
+
+  // Official preset rows arrive ahead of CLI rows on a later catalog update.
+  await render({
+    ...initial,
+    models: [
+      option('openai-oauth', 'gpt-5.5'),
+      option('acp-antigravity', 'gemini-4-neon', { display: 'Antigravity · Gemini 4 Neon', runner: 'acp' }),
+      option('acp-antigravity-cli', 'claude-opus-5-5', {
+        display: 'Antigravity · Claude Opus 5.5',
+        runner: 'acp',
+      }),
+    ],
+  });
+  assert.equal(card()?.dataset.modelCard, 'acp:antigravity-oauth');
+  assert.ok(card().querySelector('[data-model-row="gemini-4-neon"]'));
+  assert.equal(
+    card().querySelector('[data-model-row="claude-opus-5-5"] .model-mgmt-star').getAttribute('aria-pressed'),
+    'true'
+  );
+  assert.match(card().textContent, /1 changed/);
+});
+
+test('a grouped card whose second provider refuses the save stays open with the error, and saves on the next try', async (t) => {
+  let refuse = true;
+  const calls = [];
+  const root = createRoot(document.querySelector('main'));
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+  await act(async () =>
+    root.render(
+      React.createElement(ModelManagementPanel, {
+        api: {},
+        data: {
+          providerSetup: {
+            oauth: [{ id: 'openai-oauth', name: 'OpenAI', group: 'oauth', authenticated: true }],
+            api: [],
+            local: [],
+          },
+          models: [
+            option('openai-oauth', 'gpt-5.5'),
+            option('acp-antigravity', 'gemini-4-neon', { display: 'Antigravity · Gemini 4 Neon', runner: 'acp' }),
+            option('acp-antigravity-cli', 'claude-opus-5-5', {
+              display: 'Antigravity · Claude Opus 5.5',
+              runner: 'acp',
+            }),
+          ],
+          __loadedSections: ['providerSetup', 'models'],
+        },
+        snapshot: { provider: 'openai-oauth', model: 'gpt-5.5' },
+        pending: '',
+        run: async (_capability, [provider]) => {
+          calls.push(provider);
+          if (provider === 'acp-antigravity-cli' && refuse) throw new Error('the agent refused the save');
+        },
+        confirm: () => {},
+      })
+    )
+  );
+  await click(document.querySelector('[data-model-provider="acp:antigravity-oauth"]'));
+  await click(card().querySelector('[data-model-row="gemini-4-neon"] .model-mgmt-star'));
+  await click(card().querySelector('[data-model-row="claude-opus-5-5"] .model-mgmt-star'));
+
+  await click(button('Save', card()));
+  assert.ok(card(), 'the card stays open');
+  assert.ok(card().querySelector('[role="alert"]'), 'the failure is shown in the card');
+  assert.equal(button('Save', card()).disabled, false);
+
+  refuse = false;
+  await click(button('Save', card()));
+  assert.equal(card(), null);
+  assert.equal(calls.at(-1), 'acp-antigravity-cli');
+});
+
+const acpCardData = {
+  providerSetup: {
+    oauth: [{ id: 'openai-oauth', name: 'OpenAI', group: 'oauth', authenticated: true }],
+    api: [],
+    local: [],
+  },
+  models: [
+    option('openai-oauth', 'gpt-5.5'),
+    option('acp-antigravity', 'gemini-4-neon', { display: 'Antigravity · Gemini 4 Neon', runner: 'acp' }),
+    option('acp-antigravity-cli', 'claude-opus-5-5', { display: 'Antigravity · Claude Opus 5.5', runner: 'acp' }),
+  ],
+  __loadedSections: ['providerSetup', 'models'],
+};
+
+const acpRows = acpCardData.models.filter((row) => row.runner === 'acp');
+
+/** A stand-in for the core. Each setModelPreferences call is refused before it commits, commits and then rejects (its
+ *  call's own snapshot read failed), or commits, as `outcomeOf(provider)` says; listProviderModels answers what is
+ *  stored while `readable`, leaving out the providers in `missing` (a partial answer). */
+function preferenceStore(outcomeOf) {
+  const stored = new Map(acpRows.map((row) => [`${row.provider}/${row.model}`, { favorite: false }]));
+  const writes = [];
+  const store = {
+    readable: true,
+    missing: new Set(),
+    writes,
+    stored: () => structuredClone(Object.fromEntries(stored)),
+  };
+  store.run = async (_capability, [provider, changes]) => {
+    const outcome = outcomeOf(provider);
+    writes.push([provider, changes]);
+    if (outcome === 'refused') throw new Error('connection lost');
+    for (const change of changes) {
+      const row = stored.get(`${provider}/${change.model}`);
+      if (change.hidden !== undefined) row.hidden = change.hidden;
+      if (change.favorite !== undefined) row.favorite = change.favorite;
+    }
+    if (outcome === 'committed, then rejected') throw new Error('connection lost');
+  };
+  store.api = {
+    invokeCapability: async ({ capability }) => {
+      assert.equal(capability, 'listProviderModels');
+      if (!store.readable) throw new Error('connection lost');
+      const models = acpRows
+        .filter((row) => !store.missing.has(row.provider))
+        .map(({ model: id, ...row }) => {
+          const saved = stored.get(`${row.provider}/${id}`);
+          return {
+            id,
+            ...row,
+            ...(saved.hidden === undefined ? {} : { savedHidden: saved.hidden }),
+            ...(saved.favorite ? { favorite: true } : {}),
+          };
+        });
+      const answered = [...new Set(acpRows.map((row) => row.provider))].filter((id) => !store.missing.has(id));
+      return { value: { models, completeProviders: answered, failedProviders: {} } };
+    },
+  };
+  return store;
+}
+
+const star = (model) => card().querySelector(`[data-model-row="${model}"] .model-mgmt-star`);
+const rowName = (model) => card().querySelector(`[data-model-row="${model}"] .model-mgmt-name`).textContent;
+const notice = () => card().querySelector('.error-notice').textContent;
+const GEMINI = ['acp-antigravity', [{ model: 'gemini-4-neon', favorite: true }]];
+const CLAUDE = ['acp-antigravity-cli', [{ model: 'claude-opus-5-5', favorite: true }]];
+const starsKept = () => {
+  assert.equal(star('gemini-4-neon').getAttribute('aria-pressed'), 'true', 'the edits stay');
+  assert.equal(star('claude-opus-5-5').getAttribute('aria-pressed'), 'true');
+};
+
+async function mountAcpCard(t, store) {
+  const root = createRoot(document.querySelector('main'));
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+  await act(async () =>
+    root.render(
+      React.createElement(ModelManagementPanel, {
+        api: store.api,
+        data: acpCardData,
+        snapshot: { provider: 'openai-oauth', model: 'gpt-5.5' },
+        pending: '',
+        run: store.run,
+        confirm: () => {},
+      })
+    )
+  );
+  await click(document.querySelector('[data-model-provider="acp:antigravity-oauth"]'));
+  await click(star('gemini-4-neon'));
+  await click(star('claude-opus-5-5'));
+}
+
+test('a provider missing from a partial read-back is not confirmed, and nothing is undone', async (t) => {
+  const store = preferenceStore((provider) => (provider === 'acp-antigravity-cli' ? 'refused' : 'committed'));
+  store.missing.add('acp-antigravity-cli');
+  await mountAcpCard(t, store);
+
+  await click(button('Save', card()));
+  assert.deepEqual(store.writes, [GEMINI, CLAUDE], 'no write the edits do not require');
+  assert.ok(card(), 'the card stays open');
+  assert.match(notice(), /Couldn't confirm which changes were saved\./);
+  assert.ok(notice().includes(`Saved: ${rowName('gemini-4-neon')}.`), notice());
+  assert.ok(notice().includes(`Not confirmed: ${rowName('claude-opus-5-5')}.`), notice());
+  starsKept();
+  assert.match(card().textContent, /1 changed/, 'only what is not confirmed is left to save');
+});
+
+test('edits made after an unconfirmed save survive Check again', async (t) => {
+  const store = preferenceStore((provider) =>
+    provider === 'acp-antigravity-cli' ? 'committed, then rejected' : 'committed'
+  );
+  store.readable = false;
+  await mountAcpCard(t, store);
+
+  await click(button('Save', card()));
+  assert.match(notice(), new RegExp(`Not confirmed: .*${rowName('claude-opus-5-5')}`));
+  await click(checkbox('gemini-4-neon'));
+  assert.equal(checkbox('gemini-4-neon').checked, false);
+
+  store.readable = true;
+  await click(button('Check again', card()));
+  assert.ok(card(), 'an unsaved edit keeps the card open');
+  assert.equal(checkbox('gemini-4-neon').checked, false, 'the later edit stays');
+  starsKept();
+  assert.match(card().textContent, /1 changed/);
+  assert.deepEqual(store.writes, [GEMINI, CLAUDE], 'Check again writes nothing');
+
+  await click(button('Save', card()));
+  assert.deepEqual(store.writes.at(-1), ['acp-antigravity', [{ model: 'gemini-4-neon', hidden: true }]]);
+  assert.equal(store.writes.length, 3);
+  assert.equal(card(), null);
+});
+
+test('Check again only reads, and Save again writes only what is not saved', async (t) => {
+  let refuse = true;
+  const store = preferenceStore((provider) => (provider === 'acp-antigravity-cli' && refuse ? 'refused' : 'committed'));
+  store.readable = false;
+  await mountAcpCard(t, store);
+
+  await click(button('Save', card()));
+  assert.match(notice(), /Couldn't confirm which changes were saved\./);
+  store.readable = true;
+  await click(button('Check again', card()));
+  assert.deepEqual(store.writes, [GEMINI, CLAUDE], 'Check again writes nothing');
+  assert.match(notice(), /Only some changes were saved\./);
+  assert.ok(notice().includes(`Saved: ${rowName('gemini-4-neon')}.`), notice());
+  assert.ok(notice().includes(`Not saved: ${rowName('claude-opus-5-5')}.`), notice());
+  assert.equal(button('Check again', card()), undefined, 'nothing is left unconfirmed');
+  starsKept();
+  assert.match(card().textContent, /1 changed/);
+
+  refuse = false;
+  await click(button('Save', card()));
+  assert.deepEqual(store.writes, [GEMINI, CLAUDE, CLAUDE], 'only the remainder is written');
+  assert.equal(card(), null);
+  for (const row of Object.values(store.stored())) assert.equal(row.favorite, true);
+});
+
+test('a failed save sends no write the current edits do not require', async (t) => {
+  const store = preferenceStore((provider) => (provider === 'acp-antigravity-cli' ? 'refused' : 'committed'));
+  await mountAcpCard(t, store);
+
+  await click(button('Save', card()));
+  assert.ok(notice().includes(`Saved: ${rowName('gemini-4-neon')}.`), notice());
+  assert.ok(notice().includes(`Not saved: ${rowName('claude-opus-5-5')}.`), notice());
+  await click(star('claude-opus-5-5'));
+  assert.equal(card().textContent.includes('changed'), false, 'what is left matches what is stored');
+  assert.equal(button('Save', card()).disabled, true);
+  await click(button('Cancel', card()));
+  assert.equal(card(), null);
+  assert.deepEqual(store.writes, [GEMINI, CLAUDE]);
+  assert.deepEqual(store.stored()['acp-antigravity/gemini-4-neon'], { favorite: true }, 'as the notice said');
+});
+
+test('a catalog refresh after an unconfirmed save is the newer stored state', async (t) => {
+  const store = preferenceStore((provider) =>
+    provider === 'acp-antigravity-cli' ? 'committed, then rejected' : 'committed'
+  );
+  store.missing.add('acp-antigravity-cli');
+  await mountAcpCard(t, store);
+
+  await click(button('Save', card()));
+  assert.ok(notice().includes(`Not confirmed: ${rowName('claude-opus-5-5')}.`), notice());
+  assert.match(card().textContent, /1 changed/);
+
+  store.missing.clear();
+  await click(button('Refresh models', card()));
+  starsKept();
+  assert.equal(card().textContent.includes('changed'), false, 'the refresh confirmed both providers');
+  assert.equal(button('Save', card()).disabled, true);
+  assert.ok(notice().includes(`Saved: ${rowName('gemini-4-neon')}, ${rowName('claude-opus-5-5')}.`), notice());
+  assert.equal(button('Check again', card()), undefined);
+  assert.deepEqual(store.writes, [GEMINI, CLAUDE]);
+});
+
+test('a save the first provider refuses lists every model as not saved', async (t) => {
+  const store = preferenceStore((provider) => (provider === 'acp-antigravity' ? 'refused' : 'committed'));
+  await mountAcpCard(t, store);
+
+  await click(button('Save', card()));
+  assert.deepEqual(store.writes, [GEMINI]);
+  assert.ok(
+    card()
+      .querySelector('[role="alert"]')
+      .textContent.includes(`Not saved: ${rowName('gemini-4-neon')}, ${rowName('claude-opus-5-5')}.`),
+    notice()
+  );
+  starsKept();
+});
+
+test('a save that commits before its call rejects reads back as saved once Check again can read it', async (t) => {
+  const store = preferenceStore((provider) =>
+    provider === 'acp-antigravity-cli' ? 'committed, then rejected' : 'committed'
+  );
+  store.readable = false;
+  await mountAcpCard(t, store);
+
+  await click(button('Save', card()));
+  assert.match(notice(), /Couldn't confirm which changes were saved\./);
+  starsKept();
+  store.readable = true;
+  await click(button('Check again', card()));
+  assert.equal(card(), null, 'nothing differs from what is stored');
+  assert.deepEqual(store.writes, [GEMINI, CLAUDE]);
+});
+
+test('the Persistent usage note follows the connected providers list, right below it', async (t) => {
+  const PERSISTENT_LEVELS = [
+    { value: 'high', label: 'High' },
+    { value: 'persistent', label: 'Persistent' },
+  ];
+  const root = createRoot(document.querySelector('main'));
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+  const render = (providerSetup, models) =>
+    act(async () =>
+      root.render(
+        React.createElement(ModelManagementPanel, {
+          api: {},
+          data: { providerSetup, models, __loadedSections: ['providerSetup', 'models'] },
+          snapshot: {},
+          pending: '',
+          run: () => {},
+          confirm: () => {},
+        })
+      )
+    );
+  const note = () => document.querySelector('[data-settings-note="persistent"]');
+  const apiKey = { id: 'openai', name: 'OpenAI API', group: 'api', authenticated: true };
+  const persistentRow = option('openai', 'gpt-6.3-astra', { effortOptions: PERSISTENT_LEVELS });
+
+  await render({ oauth: [], api: [apiKey], local: [] }, [persistentRow]);
+  assert.match(
+    note().textContent,
+    /Persistent mode.*Keep working on long-running tasks\. You may reach your usage limits sooner\./
+  );
+  const providersGroup = document.querySelector('[data-model-provider="openai"]').closest('.settings-group');
+  assert.equal(providersGroup.nextElementSibling, note().closest('.settings-group'), 'right below the providers');
+
+  // The provider is gone but its row lingers in the catalog (an incomplete answer keeps rows).
+  await render({ oauth: [], api: [{ ...apiKey, authenticated: false }], local: [] }, [persistentRow]);
+  assert.match(document.querySelector('main').textContent, /No connected providers/);
+  assert.equal(note(), null);
+
+  // A connected provider whose models do not take it.
+  await render({ oauth: [], api: [apiKey], local: [] }, [option('openai', 'gpt-6.3-astra-mini')]);
+  assert.equal(note(), null);
 });

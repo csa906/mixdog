@@ -97,7 +97,15 @@ import type {
   DesktopSshHostSettings,
   DesktopSshInspection,
   DesktopSshProgress,
+  DesktopSshServerLoginFlow,
+  DesktopSshServerLogins,
 } from './contract-ssh';
+import type {
+  DesktopConnectionLinkView,
+  DesktopConnectionNotice,
+  DesktopServerRestoreProgress,
+} from './contract-connection-link';
+import type { DesktopPortForward, DesktopServerPortsView } from './contract-server-ports';
 import type {
   DesktopBrowserCredentialFillResult,
   DesktopBrowserCredentialSuggestion,
@@ -177,6 +185,7 @@ import type {
   DesktopRemotePairCode,
   DesktopRemotePairCodeUnsupported,
   DesktopRendererDiagnostic,
+  DesktopSessionRecord,
   DesktopSessionSummary,
   DesktopTextFileEncoding,
   DesktopWorkspaceTextReplaceResult,
@@ -237,6 +246,16 @@ export interface DesktopAgentMemoryEntry {
   id: number;
   indexRevision: string;
   summary: string;
+}
+
+/** A preview a paired device must download whole before it shows: its bytes as they arrive, and the user's stop. */
+export interface PreviewDownloadOptions {
+  onProgress?(received: number, total: number): void;
+  /** The download starts over at the first byte: the file changed since the bytes so far were read. */
+  onRestart?(): void;
+  signal?: AbortSignal;
+  /** Kept by the preview across its loads of one file: a download a lost connection cut short goes on from its bytes so far. */
+  resume?: object;
 }
 
 /** Small, last-writer-wins UI projection shared by Electron and paired web
@@ -371,7 +390,12 @@ export interface DesktopApi {
   serverDownloadFinish?(downloadId: string): Promise<{ path: string }>;
   serverDownloadAbort?(downloadId: string): Promise<boolean>;
   /** Opens a file this window downloaded from its server with this PC's app. */
-  openServerDownload?(path: string, confirmedPath?: string): Promise<void | FileLaunchConfirmation>;
+  openServerDownload?(
+    path: string,
+    confirmedPath?: string,
+    /** Ask before launching whatever its type (see `openFilePath`). */
+    alwaysConfirm?: boolean
+  ): Promise<void | FileLaunchConfirmation>;
   /** Server window: whether deleting in this project can use the server's trash. */
   serverTrashInfo?(projectPath: string): Promise<{ available: boolean; path: string }>;
   /** Editor tab: project file IO (traversal-guarded in main). */
@@ -392,7 +416,9 @@ export interface DesktopApi {
   previewProjectFile?(
     projectPath: string,
     relPath: string,
-    accessToken?: string
+    accessToken?: string,
+    /** Paired device only (never across the preload bridge): a file it must download before it shows. */
+    download?: PreviewDownloadOptions
   ): Promise<{
     url: string;
     kind: 'image' | 'pdf' | 'audio' | 'video';
@@ -487,7 +513,7 @@ export interface DesktopApi {
   folderUnwatch?(dir: string, recursive?: boolean): Promise<void>;
   subscribeFolderChanges?(listener: (dir: string) => void): () => void;
   /** Monaco definition/reference/document-symbol providers via code_graph. */
-  codeGraphQuery?(projectPath: string, mode: 'find_symbol' | 'references' | 'symbols', query: string): Promise<string>;
+  codeGraphQuery?(projectPath: string, mode: 'definition' | 'references' | 'outline', query: string): Promise<string>;
   /** Dynamic project language servers. Unsupported or missing servers quietly
    *  return unavailable so Monaco/code_graph remain the fallback. */
   lspDocument?(input: DesktopLspDocumentInput): Promise<DesktopLspServerState>;
@@ -509,6 +535,9 @@ export interface DesktopApi {
    *  store changes (any mixdog process). Renderers fall back to their
    *  safety-net poll when the host does not provide it (remote shim). */
   subscribeSessions?(listener: (sessions: DesktopSessionSummary[]) => void): () => void;
+  /** The core's deletion of a session (`thread/deleted`), told once per event: the only sign a session is gone. A row a
+   *  catalog leaves out is not one. */
+  subscribeSessionDeleted?(listener: (sessionId: string) => void): () => void;
   /** Event-driven process-global agent lifecycle pool. */
   listAgentPool?(): Promise<DesktopAgentPoolRow[]>;
   /** Full-text search over session message content. */
@@ -599,8 +628,8 @@ export interface DesktopApi {
   ): Promise<{ sessionId: string; snapshot: SessionSnapshot | null }>;
   /** Settings → Connection: pairing QRs + URLs for the phone remote. Only
    *  the in-process desktop implements it (null while the bridge is off);
-   *  the remote shim omits it — a phone never needs its own pairing card. */
-  /** `activate: false` only reads: it never starts the relay or activates
+   *  the remote shim omits it — a phone never needs its own pairing card.
+   *  `activate: false` only reads: it never starts the relay or activates
    *  remote access on an install that has not used it yet. Default true. */
   getRemoteAccessInfo?(options?: { activate?: boolean }): Promise<DesktopRemoteAccessInfo | null>;
   /** The setup status reads any window of this Desktop answers (`setup/hostRequest`, sent to a Desktop window's own
@@ -682,20 +711,16 @@ export interface DesktopApi {
   subscribeSshCleanupProgress?(listener: (progress: DesktopSshCleanupProgress) => void): () => void;
   subscribeSshProgress?(listener: (progress: DesktopSshProgress) => void): () => void;
   /** The provider logins stored on a saved server (its window must be attached with server accounts). */
-  sshServerLogins?(id: string): Promise<import('./contract-ssh').DesktopSshServerLogins>;
+  sshServerLogins?(id: string): Promise<DesktopSshServerLogins>;
   /** Starts a subscription login on the server and opens it in this PC's browser. */
-  sshServerLoginBegin?(id: string, provider: string): Promise<import('./contract-ssh').DesktopSshServerLoginFlow>;
-  sshServerLoginStatus?(id: string, flowId: string): Promise<import('./contract-ssh').DesktopSshServerLoginFlow>;
+  sshServerLoginBegin?(id: string, provider: string): Promise<DesktopSshServerLoginFlow>;
+  sshServerLoginStatus?(id: string, flowId: string): Promise<DesktopSshServerLoginFlow>;
   /** A server login's later states, pushed by the server's core as it progresses (`login:<flowId>` feed). */
   subscribeSshServerLoginUpdated?(
-    listener: (update: { id: string; flow: import('./contract-ssh').DesktopSshServerLoginFlow }) => void
+    listener: (update: { id: string; flow: DesktopSshServerLoginFlow }) => void
   ): () => void;
   /** Completes a pending login with the address the browser was redirected to. */
-  sshServerLoginComplete?(
-    id: string,
-    flowId: string,
-    redirectUrl: string
-  ): Promise<import('./contract-ssh').DesktopSshServerLoginFlow>;
+  sshServerLoginComplete?(id: string, flowId: string, redirectUrl: string): Promise<DesktopSshServerLoginFlow>;
   sshServerLoginCancel?(id: string, flowId: string): Promise<void>;
   /** Stores an API key on the server. */
   sshServerLoginSaveKey?(id: string, provider: string, key: string): Promise<void>;
@@ -704,13 +729,9 @@ export interface DesktopApi {
   /** Deletes a custom provider (and its models) from the server. */
   sshServerLoginRemoveCustom?(id: string, provider: string): Promise<void>;
   /** A server window's link to its daemon; null in this PC's window. */
-  getConnectionLink?(): Promise<import('./contract-connection-link').DesktopConnectionLinkView | null>;
-  subscribeConnectionLink?(
-    listener: (view: import('./contract-connection-link').DesktopConnectionLinkView) => void
-  ): () => void;
-  subscribeConnectionNotice?(
-    listener: (notice: import('./contract-connection-link').DesktopConnectionNotice) => void
-  ): () => void;
+  getConnectionLink?(): Promise<DesktopConnectionLinkView | null>;
+  subscribeConnectionLink?(listener: (view: DesktopConnectionLinkView) => void): () => void;
+  subscribeConnectionNotice?(listener: (notice: DesktopConnectionNotice) => void): () => void;
   /** Reconnects this server window now; a stopped connection is opened again. */
   retryConnection?(): Promise<void>;
   /** Runs the waiting reconnect attempt now instead of after its countdown. */
@@ -722,21 +743,16 @@ export interface DesktopApi {
   /** "Reopen server windows when the app starts" (this PC's window only). */
   getReopenServerWindows?(): Promise<boolean>;
   setReopenServerWindows?(enabled: boolean): Promise<boolean>;
-  subscribeServerRestoreProgress?(
-    listener: (progress: import('./contract-connection-link').DesktopServerRestoreProgress) => void
-  ): () => void;
+  subscribeServerRestoreProgress?(listener: (progress: DesktopServerRestoreProgress) => void): () => void;
   /** The reopenings still running or failed when this window subscribed. */
-  getServerRestoreProgress?(): Promise<import('./contract-connection-link').DesktopServerRestoreProgress[]>;
+  getServerRestoreProgress?(): Promise<DesktopServerRestoreProgress[]>;
   /** Server window's Ports panel: the view as last pushed. */
-  listServerPorts?(): Promise<import('./contract-server-ports').DesktopServerPortsView>;
+  listServerPorts?(): Promise<DesktopServerPortsView>;
   /** The saved SSH servers or remote PCs, or which of them are open, changed: read the lists again. */
   subscribeHostListsChanged?(listener: () => void): () => void;
-  subscribeServerPorts?(listener: (view: import('./contract-server-ports').DesktopServerPortsView) => void): () => void;
+  subscribeServerPorts?(listener: (view: DesktopServerPortsView) => void): () => void;
   /** Forwards a server port to 127.0.0.1 on this PC (the same number when free, unless `localPort` is given). */
-  forwardServerPort?(
-    remotePort: number,
-    localPort?: number | null
-  ): Promise<import('./contract-server-ports').DesktopPortForward>;
+  forwardServerPort?(remotePort: number, localPort?: number | null): Promise<DesktopPortForward>;
   stopServerPortForward?(remotePort: number): Promise<void>;
   dismissServerPort?(port: number): Promise<void>;
   /** Opens http://127.0.0.1:<local>/ of an active forward in this PC's default browser. */
@@ -757,6 +773,9 @@ export interface DesktopApi {
   resolveRemoteClientClaim?(claimId: string, approved: boolean): Promise<boolean>;
   /** A persisted transcript tail for paint only. Does not open or follow the session. */
   previewSession?(sessionId: string): Promise<SessionSnapshot | null>;
+  /** The core's own record of a session (`thread/read` of its header, no items), listed or not; rejects with the core's
+   *  `threadNotFound` when the session does not exist. */
+  readSessionRecord?(sessionId: string): Promise<DesktopSessionRecord>;
   /** `retry`: the user's Retry of a transcript that did not arrive; the host starts a new attach instead of waiting on the
    *  one that is out. */
   prefetchSession?(
@@ -858,17 +877,30 @@ export interface DesktopApi {
    *  null. Synchronous so the first paint can use it; absent on the phone/remote surface. */
   readRendererCache?(name: RendererCacheName): string | null;
   writeRendererCache?(name: RendererCacheName, text: string): void;
-  /** Dock terminal: create or reattach the shared PTY (main-process owned). */
+  /** Dock terminal: create or reattach the shared PTY (main-process owned). `size` is the pane's grid a shell this call starts
+   *  starts at (the core's default without it); a running shell keeps its own. `spawned`: this call started the shell.
+   *  `replayGrids`: the core's `[{at, cols, rows}]`, the grids the replay was written at (read by `terminalReplayGrids`); absent
+   *  from a core that does not record them. */
   termEnsure?(
     id: string | null,
     cwd?: string | null,
-    shell?: string | null
-  ): Promise<{ id: string; replay: string; sizeOwner?: { cols: number; rows: number; own: boolean } }>;
+    shell?: string | null,
+    size?: { cols: number; rows: number } | null
+  ): Promise<{
+    id: string;
+    replay: string;
+    sizeOwner?: { cols: number; rows: number; own: boolean };
+    replayGrids?: unknown;
+    spawned?: unknown;
+  }>;
   /** Warm-ups: attach to a PTY that is already running (its replay), or null
    *  when it is not running. Never starts or changes a process. */
-  termAttach?(
-    id: string
-  ): Promise<{ id: string; replay: string; sizeOwner?: { cols: number; rows: number; own: boolean } } | null>;
+  termAttach?(id: string): Promise<{
+    id: string;
+    replay: string;
+    sizeOwner?: { cols: number; rows: number; own: boolean };
+    replayGrids?: unknown;
+  } | null>;
   /** Detach this window's output feed subscription for a hidden terminal without ending its PTY. */
   termDetach?(id: string): void;
   termWrite?(id: string, data: string): void;
@@ -877,7 +909,9 @@ export interface DesktopApi {
   termResize?(id: string, cols: number, rows: number, phoneOwner?: boolean): void;
   termAcknowledge?(id: string, charCount: number): void;
   termDispose?(id: string): Promise<void>;
-  subscribeTermData?(listener: (event: { id: string; data: string; reset?: true }) => void): () => void;
+  subscribeTermData?(
+    listener: (event: { id: string; data: string; reset?: true; replayGrids?: unknown }) => void
+  ): () => void;
   /** A phone claimed, released or lost a PTY's size; other views follow or re-fit. */
   subscribeTermSizeOwner?(listener: (event: TerminalSizeOwnerEvent) => void): () => void;
   /** Every live terminal whose command activity is known (integrated shells). */
@@ -959,7 +993,6 @@ export interface DesktopApi {
   gitCherryPickCommit?(cwd: string, hash: string): Promise<string>;
   gitCreateTag?(cwd: string, tag: string, hash: string): Promise<string>;
   gitDeleteTag?(cwd: string, tag: string): Promise<string>;
-  /** Check out `hash` itself: a detached HEAD. */
   /**
    * Changes view: the working tree (incl. untracked) vs merge-base(default branch, HEAD)
    * for `branch` (default), or vs `HEAD` for `uncommitted`. Paths are repo-root-relative.
@@ -978,7 +1011,10 @@ export interface DesktopApi {
     cwd: string,
     path: string,
     accessToken?: string,
-    confirmedPath?: string
+    confirmedPath?: string,
+    /** Ask before launching whatever its type: the default-app open offered
+     *  for any file, where a type list cannot know what the OS runs. */
+    alwaysConfirm?: boolean
   ): Promise<void | FileLaunchConfirmation>;
   /** Transcript attachment chip: hand a submitted image to the OS viewer. The
    *  renderer holds those bytes only as a session-lifetime preview data URL, so
@@ -1097,6 +1133,8 @@ export interface DesktopApi {
   onZoomFactorChanged(listener: (factor: number) => void): () => void;
   /** Desktop host only: the user clicked a "task finished" OS notification. */
   onNotificationOpenSession?(listener: (sessionId: string) => void): () => void;
+  /** Desktop host only: the OS handed this app a `mixdog://session/<id>` link. */
+  onSessionLinkOpen?(listener: (sessionId: string) => void): () => void;
   /** Agent browser bridge (desktop host only): retain the owning session's
    *  Browser surface and optionally reveal its dock for a foreground call. */
   onBrowserOpenRequested?(listener: (request: DesktopBrowserOpenRequest) => void): () => void;
@@ -1114,9 +1152,23 @@ export interface DesktopApi {
   /** The source text of a displayed visualize pane (an HTML file; the host
    *  caps it), for the panel's source view. */
   visualizePaneText?(sessionId: string, tabId: string, index: number): Promise<VisualizePaneText>;
+  /** The live file a displayed visualize pane shows, in this PC's default
+   *  app, with the editor's launch confirmation. */
+  visualizeOpenFile?(
+    sessionId: string,
+    tabId: string,
+    index: number,
+    confirmedPath?: string
+  ): Promise<void | FileLaunchConfirmation>;
   /** Paired web app only: one visualize pane's content, fetched over the
    *  encrypted RPC lane (pane URLs name the host's loopback servers). */
-  visualizePaneSource?(sessionId: string, tabId: string, index: number): Promise<VisualizePaneSource>;
+  visualizePaneSource?(
+    sessionId: string,
+    tabId: string,
+    index: number,
+    /** A media pane it must download (no media lane) before it shows. */
+    download?: PreviewDownloadOptions
+  ): Promise<VisualizePaneSource>;
   /** Paired web app only: the source of an inline pane its snapshot left
    *  out (`inline.deferred`), read when the pane is shown. */
   visualizePaneInline?(sessionId: string, tabId: string, index: number): Promise<VisualizeInlineContent>;

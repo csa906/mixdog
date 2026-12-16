@@ -3,10 +3,7 @@
 //! coercions (`||` skips every falsy value, `??` only null, `String(value)` of an array joins it, a string's length is in
 //! UTF-16 units).
 
-use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::sync::LazyLock;
-use std::sync::Mutex;
 
 use mixdog_js::JsRegex;
 use mixdog_js::is_js_space;
@@ -31,8 +28,6 @@ pub const STATUS_SEPARATOR: &str = " · ";
 
 /// The self-plugin's MCP server: its tools render as their builtin names, not as external MCP calls.
 const SELF_MCP_SERVER: &str = "plugin_mixdog_mixdog";
-/// Shortened MCP tool names remembered per process (the oldest go first).
-const MCP_TOOL_IDENTITY_MAX: usize = 4096;
 
 // ── JavaScript value helpers ────────────────────────────────────────────────
 
@@ -41,16 +36,7 @@ pub(crate) fn defined(value: Option<&Value>) -> Option<&Value> {
     value.filter(|v| !v.is_null())
 }
 
-/// JavaScript truthiness of a parsed value (an absent one is `undefined`).
-pub(crate) fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(flag)) => *flag,
-        Some(Value::Number(number)) => number.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(_) => true,
-    }
-}
+pub(crate) use mixdog_js::truthy_opt as truthy;
 
 /// `a.k` of an arguments value: only an object has fields.
 pub(crate) fn field<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
@@ -102,11 +88,6 @@ pub(crate) fn picked_lower(args: &Value, keys: &[&str]) -> String {
 /// `Number(value)` of a field (undefined is NaN).
 pub(crate) fn number_of(value: Option<&Value>) -> f64 {
     value.map_or(f64::NAN, to_number)
-}
-
-/// A number as JavaScript prints it.
-pub(crate) fn count_text(count: f64) -> String {
-    number_to_string(count)
 }
 
 /// `text.replace(/\s+/g, ' ')`.
@@ -168,15 +149,6 @@ pub struct McpToolName {
     pub tool: String,
 }
 
-#[derive(Default)]
-struct McpIdentities {
-    by_name: HashMap<String, (u64, McpToolName)>,
-    by_age: BTreeMap<u64, String>,
-    next: u64,
-}
-
-static MCP_IDENTITIES: LazyLock<Mutex<McpIdentities>> = LazyLock::new(Mutex::default);
-
 fn raw_tool_name(name: &str) -> &str {
     let text = if name.is_empty() { "tool" } else { name };
     text.strip_prefix("functions.").unwrap_or(text)
@@ -198,52 +170,11 @@ fn split_mcp(rest: &str, min_server: usize) -> Option<(&str, &str)> {
     (!tool.is_empty()).then_some((&rest[..at], tool))
 }
 
-/// Remembers the server and tool a shortened MCP tool name stands for (`rememberMcpToolIdentity`).
-pub fn remember_mcp_tool_identity(name: &str, server: &str, tool: &str) {
-    if name.is_empty() {
-        return;
-    }
-    let Ok(mut identities) = MCP_IDENTITIES.lock() else { return };
-    if let Some((age, _)) = identities.by_name.remove(name) {
-        identities.by_age.remove(&age);
-    }
-    let age = identities.next;
-    identities.next += 1;
-    identities.by_age.insert(age, name.to_owned());
-    identities.by_name.insert(name.to_owned(), (age, McpToolName { server: server.to_owned(), tool: tool.to_owned() }));
-    if identities.by_name.len() > MCP_TOOL_IDENTITY_MAX
-        && let Some((_, oldest)) = identities.by_age.pop_first()
-    {
-        identities.by_name.remove(&oldest);
-    }
-}
-
-/// Server and tool of a shortened MCP tool name, when this process built it (`knownMcpToolIdentity`).
-pub fn known_mcp_tool_identity(name: &str) -> Option<McpToolName> {
-    let identities = MCP_IDENTITIES.lock().ok()?;
-    identities.by_name.get(raw_tool_name(name)).map(|(_, known)| known.clone())
-}
-
-/// `parseMcpToolName(name)`: a recorded shortened name first, else the `mcp__<server>__<tool>` form.
+/// `parseMcpToolName(name)`: the `mcp__<server>__<tool>` form.
 pub fn parse_mcp_tool_name(name: &str) -> Option<McpToolName> {
     let text = raw_tool_name(name);
-    if let Some(known) = known_mcp_tool_identity(text) {
-        return Some(known);
-    }
     let (server, tool) = split_mcp(text.strip_prefix("mcp__")?, 1)?;
     Some(McpToolName { server: server.to_owned(), tool: tool.to_owned() })
-}
-
-/// `parseMcpToolName(tool)` of a tool definition: its `mcpServerName` / `mcpToolName` metadata wins.
-pub fn parse_mcp_tool_definition(definition: &Value) -> Option<McpToolName> {
-    let server = js_trim(&text_or_empty(field(definition, "mcpServerName"))).to_owned();
-    let parsed = parse_mcp_tool_name(&text_or_empty(field(definition, "name")));
-    if server.is_empty() {
-        return parsed;
-    }
-    let tool = text_or_empty(field(definition, "mcpToolName"));
-    let tool = if tool.is_empty() { parsed.map(|p| p.tool).unwrap_or_default() } else { tool };
-    Some(McpToolName { server, tool })
 }
 
 pub fn is_mcp_tool_name(name: &str) -> bool {
@@ -462,9 +393,6 @@ pub fn display_tool_search_target(value: &str) -> String {
     if text.len() >= 6 && text.is_char_boundary(6) && text[..6].eq_ignore_ascii_case("skill:") {
         return text[6..].to_owned();
     }
-    if let Some(known) = known_mcp_tool_identity(text) {
-        return format!("{}.{}", known.server, known.tool);
-    }
     if let Some((server, tool)) = text.strip_prefix("mcp__").and_then(|rest| split_mcp(rest, 0)) {
         return format!("{server}.{tool}");
     }
@@ -536,13 +464,13 @@ pub fn summarize_line_window(args: &Value) -> String {
     let start = number_of(offset);
     let count = number_of(limit);
     if start.is_finite() && count.is_finite() && count > 0.0 {
-        return format!("lines {}-{}", count_text(start), count_text(start.max(start + count - 1.0)));
+        return format!("lines {}-{}", number_to_string(start), number_to_string(start.max(start + count - 1.0)));
     }
     if start.is_finite() {
-        return format!("from line {}", count_text(start));
+        return format!("from line {}", number_to_string(start));
     }
     if count.is_finite() {
-        return format!("{} lines", count_text(count));
+        return format!("{} lines", number_to_string(count));
     }
     String::new()
 }
@@ -604,7 +532,7 @@ pub fn pluralize<'a>(count: f64, singular: &'a str, plural: &'a str) -> &'a str 
 /// `N unit(s)`, or nothing for a count of zero.
 pub fn format_counted_unit(count: f64, singular: &str, plural: &str) -> String {
     let n = if count.is_nan() { 0.0 } else { count.max(0.0) };
-    if n > 0.0 { format!("{} {}", count_text(n), pluralize(n, singular, plural)) } else { String::new() }
+    if n > 0.0 { format!("{} {}", number_to_string(n), pluralize(n, singular, plural)) } else { String::new() }
 }
 
 /// The files a patch call touches: the distinct headers of its patch text, else its path fields.
@@ -621,11 +549,11 @@ pub fn patch_file_count(args: &Value) -> i64 {
     count_of(args, &["path", "file", "file_path", "base_path"])
 }
 
-/// The aggregate category of a `code_graph` call.
+/// The aggregate category of a `code_graph` call. The replaced mode names stay for calls recorded before the rename.
 pub fn code_graph_label(args: &Value) -> &'static str {
     match picked_lower(args, &["mode", "action"]).as_str() {
         "prewarm" | "index" | "build" | "refresh" => "Setup",
-        "search" | "symbol_search" | "find_symbol" | "references" | "callers" | "callees" => "Search",
+        "name_search" | "definition" | "search" | "symbol_search" | "find_symbol" | "references" | "callers" | "callees" => "Search",
         _ => "Read",
     }
 }
@@ -644,7 +572,7 @@ pub fn code_graph_summary(args: &Value, max: usize) -> String {
     let mode = picked_text(args, &["mode", "action"]);
     let symbols = list_of(coalesce(args, &["symbols", "symbol"]));
     let files: Vec<String> = list_of(coalesce(args, &["files", "file", "path"])).iter().map(|file| display_tool_path(file)).collect();
-    let targets: Vec<String> = if matches!(mode.as_str(), "overview" | "imports" | "dependents" | "related" | "impact") {
+    let targets: Vec<String> = if matches!(mode.as_str(), "overview" | "imports" | "importers" | "impact" | "dependents" | "related") {
         files.into_iter().chain(symbols).collect()
     } else {
         symbols.into_iter().chain(files).collect()
@@ -694,14 +622,6 @@ mod tests {
         assert!(!is_external_mcp_tool_name("mcp__plugin_mixdog_mixdog__shell"));
         assert_eq!(normalize_tool_name("mcp__plugin_mixdog_mixdog__Tool-Search"), "load_tool");
         assert_eq!(title_case_mcp_server("play_wright-X"), "Play Wright X");
-    }
-
-    #[test]
-    fn a_shortened_mcp_name_resolves_through_the_remembered_identity() {
-        remember_mcp_tool_identity("short_name_for_test", "my_server", "long_tool");
-        assert_eq!(parse_mcp_tool_name("short_name_for_test"), Some(McpToolName { server: "my_server".into(), tool: "long_tool".into() }));
-        assert_eq!(display_tool_search_target("short_name_for_test"), "my_server.long_tool");
-        assert_eq!(strip_tool_prefix("functions.short_name_for_test"), "long_tool");
     }
 
     #[test]
@@ -772,6 +692,17 @@ mod tests {
         assert_eq!(code_graph_label(&json!({})), "Read");
         assert_eq!(code_graph_summary(&json!({ "mode": "overview", "files": ["a/b.rs"], "symbols": "S" }), 80), "overview · b.rs, S");
         assert_eq!(code_graph_summary(&json!({ "mode": "search", "symbol": "S", "path": "a/b.rs" }), 80), "search · S, b.rs");
+    }
+
+    /// The renamed modes read as the ones they replaced; a call recorded under a replaced name still reads as it did.
+    #[test]
+    fn renamed_code_graph_modes_keep_their_categories() {
+        for (mode, old) in [("definition", "find_symbol"), ("name_search", "symbol_search"), ("outline", "symbols"), ("importers", "dependents")] {
+            assert_eq!(code_graph_label(&json!({ "mode": mode })), code_graph_label(&json!({ "mode": old })), "{mode}");
+        }
+        assert_eq!(code_graph_label(&json!({ "mode": "definition" })), "Search");
+        assert_eq!(code_graph_summary(&json!({ "mode": "importers", "files": "a/b.rs", "symbols": "S" }), 80), "importers · b.rs, S");
+        assert_eq!(code_graph_summary(&json!({ "mode": "related", "files": "a/b.rs", "symbols": "S" }), 80), "related · b.rs, S");
     }
 
     #[test]

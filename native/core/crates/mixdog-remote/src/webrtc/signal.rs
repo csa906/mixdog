@@ -52,8 +52,6 @@ fn fail<T>(what: &str) -> Result<T, Refusal> {
     Err(format!("remote webrtc {what} is invalid."))
 }
 
-// ---- JavaScript value semantics ------------------------------------------------------------------
-
 fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
@@ -100,8 +98,6 @@ pub(crate) fn js_string(value: &Value) -> String {
         Value::Object(_) => "[object Object]".into(),
     }
 }
-
-// ---- field readers (Node's `record`, `positiveInteger`, ...) --------------------------------------
 
 type Fields = Map<String, Value>;
 
@@ -162,8 +158,6 @@ fn opaque_id(value: &Value, what: &str) -> Result<String, Refusal> {
         _ => fail(what),
     }
 }
-
-// ---- identity and geometry ----------------------------------------------------------------------
 
 /// What is streamed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -323,8 +317,6 @@ impl Resize {
         }
     }
 }
-
-// ---- fingerprints, SDP, candidates ---------------------------------------------------------------
 
 /// A DTLS certificate fingerprint as SDP `a=fingerprint` carries it: lower-case algorithm,
 /// upper-case colon-separated hex.
@@ -637,8 +629,6 @@ pub fn ice_servers_json(servers: &[IceServer]) -> Value {
     )
 }
 
-// ---- transport state machine -----------------------------------------------------------------
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportState {
     Relay,
@@ -698,6 +688,11 @@ impl TransportState {
             Self::Demoting | Self::Closed => None,
             _ => Some("relay"),
         }
+    }
+
+    /// Whether the state holds a peer connection.
+    pub(super) fn holds_peer(self) -> bool {
+        matches!(self, Self::Negotiating | Self::Connected | Self::Promoting | Self::Webrtc)
     }
 }
 
@@ -762,8 +757,6 @@ impl CloseReason {
     }
 }
 
-// ---- signals ---------------------------------------------------------------------------------
-
 /// The largest video the phone wants, in device pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VideoLimit {
@@ -823,6 +816,65 @@ pub enum ClientSignal {
         reason: CloseReason,
         detail: Option<String>,
     },
+}
+
+/// The phone's own error names (`String(error)` of a failed WebRTC call starts with one).
+const PHONE_ERROR_NAMES: &[&str] = &[
+    "Error",
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "RTCError",
+    "OperationError",
+    "InvalidStateError",
+    "InvalidAccessError",
+    "InvalidModificationError",
+    "NotSupportedError",
+    "NotAllowedError",
+    "NotFoundError",
+    "NotReadableError",
+    "NetworkError",
+    "AbortError",
+    "TimeoutError",
+    "DataError",
+    "UnknownError",
+    "QuotaExceededError",
+];
+
+/// A phone's close detail as a word of this PC's: the detail is the phone's text (an error can quote an SDP, ICE credentials or a
+/// token), so only a detail the phone's viewer is known to send, the name of the error it carries, or `other:<UTF-16 length>` is
+/// ever logged.
+pub fn close_detail_word(detail: &str) -> String {
+    let fixed = match detail {
+        "answer without a fingerprint" => Some("answer-without-fingerprint"),
+        "offer while promoted" => Some("offer-while-promoted"),
+        _ if detail.starts_with("unexpected channel ") => Some("unexpected-channel"),
+        _ if detail.starts_with("promote in ") => Some("promote-out-of-state"),
+        _ if detail.starts_with("promote-ack not delivered") => Some("promote-ack-not-delivered"),
+        _ => {
+            let name = detail.split_once(':').map_or(detail, |(name, _)| name);
+            PHONE_ERROR_NAMES.iter().copied().find(|known| *known == name)
+        }
+    };
+    fixed.map_or_else(|| format!("other:{}", utf16_len(detail)), str::to_owned)
+}
+
+/// A phone signal's `type` as a word of this PC's: one of the types a phone may send, `none` without one, `other` for anything else.
+pub fn signal_type_word(signal: &Value) -> &'static str {
+    match signal.get("type").map(Value::as_str) {
+        None => "none",
+        Some(Some("ready")) => "ready",
+        Some(Some("geometry-ack")) => "geometry-ack",
+        Some(Some("resize-request")) => "resize-request",
+        Some(Some("answer")) => "answer",
+        Some(Some("candidate")) => "candidate",
+        Some(Some("media-ready")) => "media-ready",
+        Some(Some("promote-ack")) => "promote-ack",
+        Some(Some("demote-ack")) => "demote-ack",
+        Some(Some("close")) => "close",
+        Some(_) => "other",
+    }
 }
 
 impl ClientSignal {
@@ -1200,8 +1252,6 @@ impl DesktopSignal {
     }
 }
 
-// ---- the data channel ----------------------------------------------------------------------------
-
 /// A data-channel message from the phone, as a browser source's viewer reads it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChannelMessage {
@@ -1245,8 +1295,6 @@ impl ChannelMessage {
         Ok(Self::Input { epoch, seq, geometry_generation, sent_at, control: normalize_remote_control(control)? })
     }
 }
-
-// ---- a screen source's channel messages ----------------------------------------------------------
 
 /// Windows' documented credential-field maxima (`CREDUI_MAX_USERNAME_LENGTH`, `CREDUI_MAX_PASSWORD_LENGTH`), in UTF-16 units.
 const CREDUI_MAX_USERNAME_LENGTH: usize = 513;

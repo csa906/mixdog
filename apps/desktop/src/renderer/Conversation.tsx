@@ -19,13 +19,19 @@ import { useConversationReleaseHold } from './conversation-release';
 import { ConversationComposerDock } from './conversation-pane-composer-dock';
 import { useConversationIsland } from './use-conversation-island';
 import { useConversationRowRenderer } from './use-conversation-row-renderer';
+import { TurnLoopContext } from './turn-loop';
+import { TranscriptEnteringContext } from './use-transcript-text-reveal';
 import { useConversationSubmission } from './use-conversation-submission';
 import { useConversationTranscriptSource } from './use-conversation-transcript-source';
 import { useConversationViewport } from './use-conversation-viewport';
 import { useSteerActions } from './steer-actions';
 import { ComposerQueueTray } from './composer-queue-tray';
+import { ComposerTray } from './ComposerTray';
 import { MessageUndoProvider, useUndoLocked } from './message-undo';
 import { useSessionEntry } from './transcript-list-reader-place';
+import { ConversationFindBar, isConversationFindChord, useConversationFind } from './ConversationFindBar';
+import { ConversationFindQueryContext } from './conversation-find-hint';
+import { useMobileRemoteSurface } from './mobile-surface';
 
 export function Conversation(props: ConversationProps) {
   const {
@@ -43,6 +49,7 @@ export function Conversation(props: ConversationProps) {
     warmPaintHandoff = false,
     transcriptPending = false,
     onEntryRevealed,
+    onEntryStalled,
     onTranscriptHiddenChange,
   } = props;
   // Every effect below runs in the order its hook is called here: viewport,
@@ -129,9 +136,10 @@ export function Conversation(props: ConversationProps) {
     agentMode,
     listHeld: props.transcriptListHeld,
     onEntryRevealed,
+    onEntryStalled,
     onTranscriptHiddenChange,
   });
-  const { renderTranscriptRow } = useConversationRowRenderer({
+  const { renderTranscriptRow, turnLoop } = useConversationRowRenderer({
     snapshot,
     disclosureScope: String(routeSnapshot.sessionId || 'new-task'),
     readOnly,
@@ -143,7 +151,22 @@ export function Conversation(props: ConversationProps) {
     submit: actions.composerSubmit,
     questionCard: readOnly ? null : approvals.questionCard,
     agentMode,
+    historyStart: source.transcriptHistoryStart,
   });
+  const find = useConversationFind({
+    rows: timeline.transcriptRows,
+    sessionKey: transcriptSessionKey,
+    sessionId: draftMode ? '' : routeSessionId,
+    viewport: view.viewport,
+    pauseFollow: view.follow.pause,
+    toEnd: timeline.jumpToLatest,
+    older:
+      source.transcriptHasOlder === true
+        ? { load: timeline.loadOlderHistory, reading: Boolean(source.transcriptOlderReading) }
+        : null,
+    offered: surfaceVisible,
+  });
+  const phone = useMobileRemoteSurface();
   const reveal = turnRowsRevealOf(timeline.transcriptRows);
   const links = useConversationLinkSurfaces(props, {
     // Per-turn changed-files cards. A read-only view mounts none: their
@@ -199,37 +222,50 @@ export function Conversation(props: ConversationProps) {
         ref={view.conversation}
         data-chat-mode={agentMode ? 'agent' : undefined}
         data-transcript-entering={timeline.transcriptRevealed ? undefined : 'true'}
-        onKeyDownCapture={(event) =>
+        onKeyDownCapture={(event) => {
+          if (isConversationFindChord(event.nativeEvent)) {
+            event.preventDefault();
+            event.stopPropagation();
+            find.openFind();
+            return;
+          }
           conversationKeyDownCapture(event, {
             readOnly,
             viewport: view.viewport,
             onTranscriptKey: view.follow.handleKeyDown,
-          })
-        }
+          });
+        }}
       >
+        {find.open && <ConversationFindBar find={find} docked={phone} />}
         <HandoffQuestionsContext.Provider value={handoffQuestionsContext}>
-          <ConversationTranscript
-            view={view}
-            source={source}
-            timeline={timeline}
-            links={links}
-            sessionKey={transcriptSessionKey}
-            busy={Boolean(snapshot.busy || snapshot.commandBusy)}
-            draftMode={draftMode}
-            routeSessionId={routeSessionId}
-            activeProjectPath={activeProjectPath}
-            transitioning={transitioning}
-            pendingPromptCount={pendingItems.length}
-            visibleWarmPaintHandoff={visibleWarmPaintHandoff}
-            project={routeProject}
-            multiDevice={approvals.multiDevice}
-            viewerDevice={approvals.viewerDevice}
-            renderRow={renderTranscriptRow}
-            itemCount={itemCount}
-            cover={props.transcriptCover}
-            intro={agentMode ? <AgentChatIntro sessionId={routeSessionId} /> : undefined}
-            agentMode={agentMode}
-          />
+          <ConversationFindQueryContext.Provider value={find.open ? find.query : ''}>
+            <TurnLoopContext.Provider value={turnLoop}>
+              <TranscriptEnteringContext.Provider value={timeline.transcriptEntering}>
+                <ConversationTranscript
+                  view={view}
+                  source={source}
+                  timeline={timeline}
+                  links={links}
+                  sessionKey={transcriptSessionKey}
+                  busy={Boolean(snapshot.busy || snapshot.commandBusy)}
+                  draftMode={draftMode}
+                  routeSessionId={routeSessionId}
+                  activeProjectPath={activeProjectPath}
+                  transitioning={transitioning}
+                  pendingPromptCount={pendingItems.length}
+                  visibleWarmPaintHandoff={visibleWarmPaintHandoff}
+                  project={routeProject}
+                  multiDevice={approvals.multiDevice}
+                  viewerDevice={approvals.viewerDevice}
+                  renderRow={renderTranscriptRow}
+                  itemCount={itemCount}
+                  cover={props.transcriptCover}
+                  intro={agentMode ? <AgentChatIntro sessionId={routeSessionId} /> : undefined}
+                  agentMode={agentMode}
+                />
+              </TranscriptEnteringContext.Provider>
+            </TurnLoopContext.Provider>
+          </ConversationFindQueryContext.Provider>
         </HandoffQuestionsContext.Provider>
         {/* The dock is the column's in-flow sibling below the transcript's shell;
           the scroller runs on under it, so its height changes move the
@@ -256,10 +292,14 @@ export function Conversation(props: ConversationProps) {
           />
         )}
         {/* A read-only view mounts no composer: its held messages keep their tray, with no actions (no steering context). */}
-        {readOnly && steer.heldItems.length > 0 && (
-          <div className="composer-region">
-            <ComposerQueueTray items={steer.heldItems} />
-          </div>
+        {readOnly && (!botDeleted || steer.heldItems.length > 0) && (
+          <ComposerTray scope={routeSessionId}>
+            {steer.heldItems.length > 0 && (
+              <div className="composer-region">
+                <ComposerQueueTray items={steer.heldItems} />
+              </div>
+            )}
+          </ComposerTray>
         )}
         {botDeleted && (
           <p className="conversation-deleted-notice" role="status">

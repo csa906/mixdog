@@ -79,9 +79,10 @@ pub trait WarmRequest: Send + Sync {
     fn detached(&self) -> Detached {
         Detached::Keep
     }
-    /// The session rested while still loaded: drops any in-memory request payload in place when
-    /// committed history reproduces it, without disturbing the warm chain.
-    async fn release_rested(&self) {}
+    /// The request as its owner's own type, for the owner to let go of what it holds while the chain goes on undisturbed.
+    fn as_any(&self) -> &dyn std::any::Any {
+        &()
+    }
     /// One warm of this request ended, sent or not: what reading it opened for the warm is let go.
     fn warmed(&self) {}
 }
@@ -224,6 +225,19 @@ impl Chain {
     fn inner(&self) -> MutexGuard<'_, ChainInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// What a stopped chain keeps to start again: its request, its confirmed touch and its schedule's facts.
+    fn suspended(&self) -> Suspended {
+        let c = self.inner();
+        Suspended {
+            request: self.request.clone(),
+            ttl_ms: c.ttl_ms,
+            touch_at: c.touch_at,
+            prompt_tokens: c.prompt_tokens,
+            account_id: c.account_id.clone(),
+            latency_ms: c.latency_ms,
+        }
+    }
 }
 
 /// What a turn that entered a session keeps of the chain it stopped.
@@ -291,14 +305,10 @@ impl Warmer {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn enabled_now(&self) -> bool {
-        let mut state = self.state();
-        *state.on.get_or_insert_with(|| self.deps.read_config_enabled())
-    }
-
     /// Whether warming is on, as arming reads it.
     pub fn enabled(&self) -> bool {
-        self.enabled_now()
+        let mut state = self.state();
+        *state.on.get_or_insert_with(|| self.deps.read_config_enabled())
     }
 
     /// The setting changed: authoritative. Off ends every armed chain and removes every durable touch: while it is off nothing
@@ -339,12 +349,9 @@ impl Warmer {
         }
     }
 
-    /// The session rested while still loaded: lets its current chain's request demote any
-    /// in-memory payload in place without touching the chain's timer, deadline, touch, or any
-    /// in-flight warm.
-    pub async fn release_rested(&self, session_id: &str) {
-        let Some(chain) = self.state().chains.get(session_id).cloned() else { return };
-        chain.request.release_rested().await;
+    /// The request the session's chain repeats, if one is armed.
+    pub fn chain_request(&self, session_id: &str) -> Option<Arc<dyn WarmRequest>> {
+        self.state().chains.get(session_id).map(|chain| chain.request.clone())
     }
 
     /// The session left memory (an unload): its chain goes on with the same schedule and touch, its request swapped for the one
@@ -356,17 +363,7 @@ impl Warmer {
             Detached::Stored(request) => request,
             Detached::Unreproducible => return self.forget(session_id),
         };
-        let from = {
-            let c = chain.inner();
-            Suspended {
-                request,
-                ttl_ms: c.ttl_ms,
-                touch_at: c.touch_at,
-                prompt_tokens: c.prompt_tokens,
-                account_id: c.account_id.clone(),
-                latency_ms: c.latency_ms,
-            }
-        };
+        let from = Suspended { request, ..chain.suspended() };
         let latency = from.latency_ms;
         self.stop_chain(session_id, &chain, "session unloaded", true);
         let detached = self.start_chain(session_id, from);
@@ -606,7 +603,7 @@ impl Warmer {
         {
             self.gaps.open_gap(session_id, request.sent_at());
         }
-        if !self.enabled_now() {
+        if !self.enabled() {
             if !session_id.is_empty() {
                 self.touches.forget(session_id);
             }
@@ -636,7 +633,7 @@ impl Warmer {
     /// lead left, replaying the request its next turn rebuilds. An expired touch is dropped.
     /// Answers how many chains were armed.
     pub async fn rearm_after_restart(self: &Arc<Self>) -> usize {
-        if !self.enabled_now() {
+        if !self.enabled() {
             return 0;
         }
         let candidates = self.restart_candidates();
@@ -646,7 +643,7 @@ impl Warmer {
         self.deps.providers_ready().await;
         let mut armed = 0;
         for (id, touch) in candidates {
-            if !self.enabled_now() {
+            if !self.enabled() {
                 return armed;
             }
             let (request, read) = match self.deps.last_sent_request(&id).await {
@@ -656,7 +653,7 @@ impl Warmer {
                     (None, false)
                 }
             };
-            if !self.enabled_now() {
+            if !self.enabled() {
                 return armed;
             }
             if self.state().chains.contains_key(&id) {

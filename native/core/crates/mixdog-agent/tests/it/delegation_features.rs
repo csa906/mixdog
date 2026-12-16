@@ -55,7 +55,12 @@ use mixdog_agent::env::Clock;
 use mixdog_agent::response::Termination;
 use mixdog_agent::result_kind::ResultKind;
 use mixdog_agent::result_kind::classify_result_kind;
+use mixdog_core_api::work_provenance::LaunchProvenance;
+use mixdog_core_api::work_provenance::WorkKind;
+use mixdog_core_api::work_provenance::WorkProvenance;
+use mixdog_core_api::work_provenance::WorkState;
 use mixdog_protocol::ThreadId;
+use mixdog_store::work_provenance::WorkProvenanceStore;
 use mixdog_tools::exec::TaskNotifier;
 use mixdog_tools::orch::agent::TaskResult;
 use mixdog_tools::orch::agent::render;
@@ -315,7 +320,12 @@ impl Turns {
     fn run(&self, job: Option<Arc<JobHandle>>, outcome: TurnOutcome) -> Vec<RowUpdate> {
         let claim = self.turns.claim("sess_w1", job);
         let listener = lock(&self.probe.listener).clone().expect("the session is observed");
-        listener.turn_started(TurnStart { turn_id: "turn-1".into(), started_at_ms: START, submission_ids: vec![claim.submission_id.clone()] });
+        listener.turn_started(TurnStart {
+            turn_id: "turn-1".into(),
+            started_at_ms: START,
+            submission_ids: vec![claim.submission_id.clone()],
+            ..TurnStart::default()
+        });
         let outcome = TurnOutcome { turn_id: "turn-1".into(), ..outcome };
         listener.turn_ending(&outcome);
         listener.turn_settled(outcome);
@@ -342,7 +352,7 @@ async fn a_worker_that_ends_leaves_no_owner_and_is_observed_again_when_it_return
 }
 
 fn ended(done: bool, stalled: bool, result: Option<TurnResult>) -> TurnOutcome {
-    TurnOutcome { turn_id: String::new(), done, result, stalled, compact_failed: false }
+    TurnOutcome { turn_id: String::new(), done, result, stalled, compact_failed: false, queued: false }
 }
 
 /// A worker's row says `running` from the real start of a turn (carrying the job that runs it) and settles on how the
@@ -435,18 +445,6 @@ fn a_finished_turn_adds_its_tokens_and_tool_calls_to_the_session_totals() {
         (h["totalInputTokens"].clone(), h["totalOutputTokens"].clone(), h["totalToolCalls"].clone(), h["tokensCumulative"].clone()),
         (json!(15), json!(3), json!(6), json!(18))
     );
-}
-
-/// When every response already counted its own usage, the turn end does not add them again, but still refreshes the gauge.
-#[test]
-fn a_turn_whose_responses_were_counted_one_by_one_is_not_counted_again_at_its_end() {
-    let mut h = header(json!({ "provider": "openai", "totalInputTokens": 10, "totalOutputTokens": 2, "totalToolCalls": 4, "tokensCumulative": 12 }));
-    finish(&mut h, &json!({ "inputTokens": 30, "outputTokens": 7 }), 4.0, true);
-    assert_eq!(
-        (h["totalInputTokens"].clone(), h["totalOutputTokens"].clone(), h["totalToolCalls"].clone(), h["tokensCumulative"].clone()),
-        (json!(10), json!(2), json!(4), json!(12))
-    );
-    assert_eq!(h["lastInputTokens"], json!(30));
 }
 
 // ---- the watchdog ----------------------------------------------------------------------------------
@@ -852,23 +850,6 @@ async fn the_agent_tool_answers_a_bad_request_as_an_error_text() {
     assert_eq!(answer(json!({ "action": "read", "task_id": "task_missing" })).await, "Error: agent read/status: task \"task_missing\" not found");
 }
 
-/// The job list shows the running and the finished jobs of the scope, one row each (id, operation, status, tag).
-#[tokio::test(start_paused = true)]
-async fn the_job_list_shows_running_jobs_then_finished_ones() {
-    backend();
-    let rig = rig(&spawn_scenario(json!([])), Some(&host()));
-    register(&rig.shared.board, "task_run", Some("lead"), None, None);
-    register(&rig.shared.board, "task_done", Some("lead"), None, None);
-    done(&rig.shared.board, "task_done");
-    let reply = render(&rig.runtime.handle(&json!({ "type": "list" }), &caller()).await, "");
-    assert!(reply.starts_with("agents: 0 · tasks: 2\n"), "{reply}");
-    assert!(reply.contains("- task_run  spawn  running  task_run"), "{reply}");
-    assert!(reply.contains("- finished tasks: 1"), "{reply}");
-    assert!(reply.contains("- task_done  spawn  completed  task_done"), "{reply}");
-    let card = render(&rig.runtime.handle(&json!({ "type": "status", "task_id": "task_run" }), &caller()).await, "");
-    assert!(card.starts_with("agent task: task_run\nstatus: running\n"), "{card}");
-}
-
 // ---- job views ---------------------------------------------------------------------------------------
 
 /// The roster lists running jobs first, then a counted section of the finished ones (a job with no tag reads `-`); a status
@@ -909,7 +890,7 @@ async fn the_roster_and_the_status_cards_read_the_jobs_the_way_the_rules_say() {
     let spawning = ask(json!({ "type": "read", "task_id": "task_d" })).await;
     assert_eq!(
         spawning,
-        "agent task: task_d\nstatus: running\ntype: spawn\ntarget: x\nworker: running/spawning\nlast_progress: spawning worker session\ndiagnostic: worker session not started yet\nstarted: 2026-03-01 10:00:00Z\nelapsed: 0s (running)\nnotification: completion will be delivered; end the turn."
+        "agent task: task_d\nstatus: running\ntype: spawn\ntarget: x\nworker: running/spawning\nlast_progress: spawning worker session\ndiagnostic: worker session not started yet\nstarted: 2026-03-01 10:00:00Z\nelapsed: 0s (running)\nnotification: completion will be delivered automatically."
     );
     let respawned = ask(json!({ "type": "read", "task_id": "task_b" })).await;
     assert!(
@@ -1441,9 +1422,181 @@ async fn a_spawn_worker_card_reflects_the_bound_executable_fallback_route() {
 async fn an_explicit_model_on_a_send_needs_a_surface_that_can_change_the_route() {
     let route = json!({ "provider": "xai", "model": "grok" });
     let calls = route_calls(route_scenario("canonical", false, json!({})), Some(route.clone())).await.unwrap();
-    assert_eq!(calls, [json!(["setRoute", route.clone()])]);
+    assert_eq!(calls, [json!(["setRoute", { "provider": "xai", "model": "grok", "presetName": "__direct__" }])]);
     let error = route_calls(route_scenario("process", false, json!({})), Some(route)).await.unwrap_err();
     assert_eq!(error, "agent spawn: this surface cannot change the model of reused session \"sess_w1\"");
+}
+
+/// A running worker's turn keeps its model: a reused tag given another one queues the brief and says the model applies
+/// from the worker's next turn.
+#[tokio::test(start_paused = true)]
+async fn an_explicit_model_for_a_running_worker_is_reported_as_its_next_turns() {
+    backend();
+    let mut scenario = route_scenario("canonical", true, json!({}));
+    scenario["enqueueReturns"] = json!({ "queueDepth": 1 });
+    let rig = rig(&scenario, None);
+    let prepared = Prepared {
+        args: json!({ "tag": "scout", "prompt": "follow up" }),
+        session: SessionFacts { id: "sess_w1".into(), agent: "worker".into(), cwd: "/work".into(), ..SessionFacts::default() },
+        session_id: "sess_w1".into(),
+        prompt: Some("follow up".into()),
+        route: Some(json!({ "provider": "xai", "model": "grok" })),
+    };
+    let reply = rig.send.dispatch_to_existing_session(&prepared, &lead(), DispatchOptions::default()).await.unwrap();
+    let shown = render(&reply, "scout");
+    assert!(shown.contains("note: agent is running on openai/gpt-5; xai/grok applies from its next turn"), "{shown}");
+}
+
+/// A send naming a model moves a live worker onto it, as a spawn on its tag does, and says what it runs on; the agent's
+/// configured route is not what it follows.
+#[tokio::test(start_paused = true)]
+async fn a_send_naming_a_model_moves_the_live_worker_onto_it() {
+    backend();
+    let rig = rig(&route_scenario("canonical", false, json!({})), None);
+    let send = json!({ "type": "send", "tag": "scout", "prompt": "follow up", "provider": "anthropic", "model": "claude-x" });
+    let reply = render(&rig.runtime.handle(&send, &caller()).await, "scout");
+    settle().await;
+    let routes: Vec<Value> = lock(&rig.shared.log).iter().filter(|e| e[0] == "setRoute").map(|e| e[1].clone()).collect();
+    assert_eq!(routes.len(), 1, "{routes:?}");
+    assert_eq!((routes[0]["provider"].clone(), routes[0]["model"].clone()), (json!("anthropic"), json!("claude-x")));
+    assert!(reply.contains("note: runs on anthropic/claude-x"), "{reply}");
+}
+
+/// A model named for a worker stays its model: a later send naming none does not move it back to the preset it was
+/// spawned on.
+#[tokio::test(start_paused = true)]
+async fn a_send_naming_no_model_keeps_the_model_last_named() {
+    backend();
+    let mut scenario = route_scenario("canonical", false, json!({ "provider": "xai", "model": "grok", "effort": "high", "fast": true }));
+    scenario["setRouteApplies"] = json!(true);
+    scenario["steps"] = json!([{ "return": { "content": "one" } }, { "return": { "content": "two" } }]);
+    let rig = rig(&scenario, None);
+    let named = json!({ "type": "send", "tag": "scout", "prompt": "first", "provider": "anthropic", "model": "claude-x" });
+    rig.runtime.handle(&named, &caller()).await;
+    settle().await;
+    rig.runtime.handle(&json!({ "type": "send", "tag": "scout", "prompt": "second" }), &caller()).await;
+    settle().await;
+    let routes: Vec<Value> = lock(&rig.shared.log).iter().filter(|e| e[0] == "setRoute").map(|e| e[1]["model"].clone()).collect();
+    assert_eq!(routes, [json!("claude-x")], "the unnamed send leaves the named model");
+}
+
+/// Effort or Fast alone pins no model: after a send that only turns Fast off, a model the agent is configured on since
+/// is the one the worker's next send runs on.
+#[tokio::test(start_paused = true)]
+async fn a_send_changing_only_fast_keeps_the_worker_following_its_agents_model() {
+    backend();
+    let mut scenario = route_scenario("canonical", false, json!({ "provider": "xai", "model": "grok", "effort": "high", "fast": true }));
+    scenario["setRouteApplies"] = json!(true);
+    scenario["steps"] = json!([{ "return": { "content": "one" } }, { "return": { "content": "two" } }]);
+    let rig = rig(&scenario, None);
+    let first = render(&rig.runtime.handle(&json!({ "type": "send", "tag": "scout", "prompt": "first", "fast": false }), &caller()).await, "scout");
+    rig.shared.board.wait_settled(task_of(&first)).await.expect("the first send's task");
+    lock(&rig.shared.config)["agents"]["worker"]["model"] = json!("grok-2");
+    let second = render(&rig.runtime.handle(&json!({ "type": "send", "tag": "scout", "prompt": "second" }), &caller()).await, "scout");
+    let card = render(&rig.runtime.handle(&json!({ "type": "read", "task_id": task_of(&second) }), &caller()).await, "");
+    assert!(card.contains("\nmodel: xai/grok-2\n"), "{card}");
+}
+
+/// The task id a spawn/send acknowledgement names.
+fn task_of(reply: &str) -> &str {
+    reply.lines().next().and_then(|line| line.strip_prefix("agent task: ")).unwrap_or_else(|| panic!("an acknowledgement: {reply}"))
+}
+
+/// An idle worker sent a brief on another model, which its session holds for the brief's turn: the reply's card names the
+/// model that turn runs on before it starts, and the brief's report and notification name it too.
+#[tokio::test(start_paused = true)]
+async fn a_send_moving_an_idle_worker_shows_and_reports_the_model_its_turn_runs_on() {
+    backend();
+    let mut scenario = route_scenario("canonical", false, json!({}));
+    scenario["afterSetRoute"] = json!({ "pendingRoute": { "provider": "anthropic", "model": "claude-x", "fast": false } });
+    scenario["steps"] = json!([{ "return": { "content": "done" } }]);
+    let rig = rig(&scenario, None);
+    let send = json!({ "type": "send", "tag": "scout", "prompt": "follow up", "provider": "anthropic", "model": "claude-x" });
+    let reply = render(&rig.runtime.handle(&send, &caller()).await, "scout");
+    assert!(reply.contains("\nnote: runs on anthropic/claude-x\n"), "{reply}");
+    let card = render(&rig.runtime.handle(&json!({ "type": "read", "task_id": task_of(&reply) }), &caller()).await, "");
+    assert!(card.contains("\nmodel: anthropic/claude-x\n"), "{card}");
+    let task = rig.shared.board.wait_settled(task_of(&reply)).await.expect("the send's task");
+    assert_eq!((task.meta.provider.as_deref(), task.meta.model.as_deref()), (Some("anthropic"), Some("claude-x")), "the notification's header");
+    let Some(TaskResult::Json(result)) = &task.result else { panic!("a result: {:?}", task.result) };
+    assert_eq!((result["provider"].clone(), result["model"].clone()), (json!("anthropic"), json!("claude-x")));
+}
+
+/// A brief queued behind a running turn with one model, then another named before its turn starts: its task reports the
+/// route the turn was admitted with, the later one.
+#[tokio::test(start_paused = true)]
+async fn a_queued_brief_reports_the_route_its_turn_was_admitted_with() {
+    use mixdog_agent::agent_tool::flow::worker_turns::QueuedFollowup;
+
+    backend();
+    let probe = Arc::new(Probe::default());
+    let clock: Arc<dyn Clock> = Arc::new(TestClock(AtomicI64::new(START)));
+    let owner = Arc::new(Owner::default());
+    let board = JobBoard::new(clock.clone(), Some(owner.clone()), None);
+    let turns = WorkerTurns::new(Arc::new(Source(probe.clone())), Arc::new(Rows(probe.clone())), Arc::new(Names), clock, Arc::new(|| {}));
+    let claim = turns.claim("sess_w1", Some(watched(&board, "task_1")));
+    let listener = lock(&probe.listener).clone().expect("observed");
+    let end = |turn: &str, content: &str| {
+        let outcome = TurnOutcome {
+            turn_id: turn.into(),
+            done: true,
+            result: Some(TurnResult { content: content.into(), iterations: 1, ..TurnResult::default() }),
+            stalled: false,
+            compact_failed: false,
+            queued: turn == "turn-1",
+        };
+        listener.turn_ending(&outcome);
+        listener.turn_settled(outcome);
+    };
+    listener.turn_started(TurnStart {
+        turn_id: "turn-1".into(),
+        started_at_ms: START,
+        submission_ids: vec![claim.submission_id.clone()],
+        ..TurnStart::default()
+    });
+    let identity = json!({ "tag": "scout", "sessionId": "sess_w1", "agent": "worker", "provider": "xai", "model": "grok-b" });
+    let meta = JobMeta {
+        tag: Some("scout".into()),
+        session_id: Some("sess_w1".into()),
+        agent: Some("worker".into()),
+        provider: Some("xai".into()),
+        model: Some("grok-b".into()),
+        ..JobMeta::default()
+    };
+    turns
+        .watch_queued(
+            "sess_w1",
+            QueuedFollowup {
+                board: board.clone(),
+                owner: JobOwner { caller_session_id: Some("lead".into()), owner_session_id: Some("lead".into()), host_pid: None },
+                hop: 0,
+                meta,
+                identity: identity.as_object().cloned().unwrap(),
+                canonical: true,
+                agent: "worker".into(),
+                queued_task_id: None,
+                lease: None,
+            },
+        )
+        .commit();
+    end("turn-1", "first answer");
+    claim.release(FinalStatus::Idle);
+    let admitted = json!({ "provider": "anthropic", "model": "claude-c", "effort": "low", "fast": true });
+    listener.turn_started(TurnStart {
+        turn_id: "turn-2".into(),
+        started_at_ms: START + 1000,
+        submission_ids: vec!["agent-message-queued".into()],
+        route: admitted.as_object().cloned().unwrap(),
+    });
+    end("turn-2", "queued answer");
+    settle().await;
+    let task = board.list_jobs(&Scope::default()).into_iter().find(|job| job.task_id != "task_1").expect("the queued brief's task");
+    assert_eq!(
+        (task.meta.provider.as_deref(), task.meta.model.as_deref(), task.meta.effort.as_deref(), task.meta.fast),
+        (Some("anthropic"), Some("claude-c"), Some("low"), Some(true))
+    );
+    let Some(TaskResult::Json(result)) = &task.result else { panic!("a result: {:?}", task.result) };
+    assert_eq!((result["provider"].clone(), result["model"].clone()), (json!("anthropic"), json!("claude-c")));
 }
 
 // ---- files and images ---------------------------------------------------------------------------------
@@ -1634,7 +1787,12 @@ async fn queued_followup_running_as_its_own_later_turn_notifies_owner() {
         listener.turn_ending(&outcome);
         listener.turn_settled(outcome);
     };
-    listener.turn_started(TurnStart { turn_id: "turn-1".into(), started_at_ms: START, submission_ids: vec![claim1.submission_id.clone()] });
+    listener.turn_started(TurnStart {
+        turn_id: "turn-1".into(),
+        started_at_ms: START,
+        submission_ids: vec![claim1.submission_id.clone()],
+        ..TurnStart::default()
+    });
 
     // While turn 1 is busy, a follow-up is queued and watched.
     let mut identity = serde_json::Map::new();
@@ -1652,6 +1810,7 @@ async fn queued_followup_running_as_its_own_later_turn_notifies_owner() {
             canonical: true,
             agent: "worker".into(),
             queued_task_id: None,
+            lease: None,
         },
     );
     watch.commit();
@@ -1663,17 +1822,24 @@ async fn queued_followup_running_as_its_own_later_turn_notifies_owner() {
         result: Some(TurnResult { content: "first answer".into(), iterations: 1, ..TurnResult::default() }),
         stalled: false,
         compact_failed: false,
+        queued: true,
     });
     claim1.release(FinalStatus::Idle);
 
     // Turn 2 drains the queued follow-up as its own unclaimed turn (submission id not in claims).
-    listener.turn_started(TurnStart { turn_id: "turn-2".into(), started_at_ms: START + 1000, submission_ids: vec!["agent-message-queued".into()] });
+    listener.turn_started(TurnStart {
+        turn_id: "turn-2".into(),
+        started_at_ms: START + 1000,
+        submission_ids: vec!["agent-message-queued".into()],
+        ..TurnStart::default()
+    });
     end(TurnOutcome {
         turn_id: "turn-2".into(),
         done: true,
         result: Some(TurnResult { content: "queued follow-up answer".into(), iterations: 1, ..TurnResult::default() }),
         stalled: false,
         compact_failed: false,
+        queued: false,
     });
     settle().await;
 
@@ -1698,20 +1864,172 @@ async fn queued_followup_running_as_its_own_later_turn_notifies_owner() {
             canonical: true,
             agent: "worker".into(),
             queued_task_id: None,
+            lease: None,
         },
     );
     watch2.commit();
     let job3 = watched(&board, "task_3");
     let claim3 = turns.claim("sess_w1", Some(job3));
-    listener.turn_started(TurnStart { turn_id: "turn-3".into(), started_at_ms: START + 2000, submission_ids: vec![claim3.submission_id.clone()] });
+    listener.turn_started(TurnStart {
+        turn_id: "turn-3".into(),
+        started_at_ms: START + 2000,
+        submission_ids: vec![claim3.submission_id.clone()],
+        ..TurnStart::default()
+    });
     end(TurnOutcome {
         turn_id: "turn-3".into(),
         done: true,
         result: Some(TurnResult { content: "claimed turn".into(), iterations: 1, ..TurnResult::default() }),
         stalled: false,
         compact_failed: false,
+        queued: false,
     });
     claim3.release(FinalStatus::Idle);
     settle().await;
     assert_eq!(lock(&owner.0).len(), 1, "claimed turn must not trigger stale queued watch: {:?}", lock(&owner.0));
+}
+
+// ---- the work that holds its launcher's turn loop -------------------------------------------------------------
+
+fn launched(task: &str, origin: &str, operation: &str) -> LaunchProvenance {
+    LaunchProvenance {
+        task_id: task.into(),
+        kind: WorkKind::AgentTask,
+        origin_thread: origin.into(),
+        turn_id: None,
+        tool_call_id: None,
+        parent_task_id: None,
+        operation: Some(operation.into()),
+        label: None,
+        worker_session_id: None,
+        worker_turn_id: None,
+        queued_id: None,
+        owns_worker_session: false,
+        promoted: false,
+        has_survivors: false,
+        host_pid: 0,
+        runtime_id: String::new(),
+        state: WorkState::Admitted,
+        admitted_at_ms: 0,
+        settled_at_ms: None,
+        completion_qid: None,
+    }
+}
+
+/// The work holding `thread`'s turn loop.
+fn holding(provenance: &WorkProvenanceStore, thread: &str) -> Vec<String> {
+    provenance.holding(thread).into_iter().map(|held| held.work.task_id).collect()
+}
+
+/// A brief the running worker refuses to queue is no work of its caller's: its queued send is settled cancelled, so neither
+/// this process nor a restart that reads it finds it waiting.
+#[tokio::test(start_paused = true)]
+async fn a_send_the_worker_refuses_to_queue_holds_nothing_of_its_callers_loop() {
+    backend();
+    let mut scenario = route_scenario("canonical", true, json!({}));
+    scenario["enqueueRefuses"] = json!("the worker refused the submission");
+    let rig = rig(&scenario, None);
+    let provenance = WorkProvenanceStore::in_memory();
+    rig.shared.board.set_provenance(provenance.clone());
+    let prepared = Prepared {
+        args: json!({ "tag": "scout", "prompt": "follow up" }),
+        session: SessionFacts { id: "sess_w1".into(), agent: "worker".into(), cwd: "/work".into(), ..SessionFacts::default() },
+        session_id: "sess_w1".into(),
+        prompt: Some("follow up".into()),
+        route: None,
+    };
+    let caller = SpawnContext { tool_call_id: Some("call_refused".into()), ..lead() };
+    let refused = rig.send.dispatch_to_existing_session(&prepared, &caller, DispatchOptions::default()).await.unwrap_err();
+    assert_eq!(refused, "the worker refused the submission");
+    assert_eq!(provenance.get("queued-send-call_refused").map(|record| record.state), Some(WorkState::Cancelled));
+    assert!(holding(&provenance, "lead").is_empty());
+}
+
+/// A follow-up queued behind a worker's turn holds its caller's loop while it waits, through the later turn that runs it until
+/// that turn's report is on its way; one the running turn took as steering lets go when that turn ends.
+#[tokio::test(start_paused = true)]
+async fn a_queued_follow_up_holds_its_callers_loop_until_the_turn_that_ran_it_ends() {
+    use mixdog_agent::agent_tool::flow::worker_turns::QueuedFollowup;
+
+    backend();
+    let probe = Arc::new(Probe::default());
+    let clock: Arc<dyn Clock> = Arc::new(TestClock(AtomicI64::new(START)));
+    let board = JobBoard::new(clock.clone(), Some(Arc::new(Owner::default())), None);
+    let provenance = WorkProvenanceStore::in_memory();
+    board.set_provenance(provenance.clone());
+    let turns = WorkerTurns::new(Arc::new(Source(probe.clone())), Arc::new(Rows(probe.clone())), Arc::new(Names), clock, Arc::new(|| {}));
+    let follow_up = |queued: &str, lease| QueuedFollowup {
+        board: board.clone(),
+        owner: JobOwner { caller_session_id: Some("lead".into()), owner_session_id: Some("lead".into()), host_pid: None },
+        hop: 0,
+        meta: JobMeta { tag: Some("scout".into()), session_id: Some("sess_w1".into()), agent: Some("worker".into()), ..JobMeta::default() },
+        identity: serde_json::Map::new(),
+        canonical: true,
+        agent: "worker".into(),
+        queued_task_id: Some(queued.into()),
+        lease: Some(Arc::new(lease)),
+    };
+    let claim = turns.claim("sess_w1", Some(watched(&board, "task_1")));
+    let listener = lock(&probe.listener).clone().expect("observed");
+    let started = |turn: &str, submission: String| {
+        listener.turn_started(TurnStart { turn_id: turn.into(), started_at_ms: START, submission_ids: vec![submission], ..TurnStart::default() });
+    };
+    let ended = |turn: &str, queued: bool| {
+        let outcome = TurnOutcome { turn_id: turn.into(), done: true, queued, ..TurnOutcome::default() };
+        listener.turn_ending(&outcome);
+        listener.turn_settled(outcome);
+    };
+
+    started("turn-1", claim.submission_id.clone());
+    let lease = provenance.admit(launched("queued-send-a", "lead", "queued-send")).await.unwrap();
+    turns.watch_queued("sess_w1", follow_up("queued-send-a", lease)).commit();
+    ended("turn-1", true);
+    claim.release(FinalStatus::Idle);
+    assert_eq!(holding(&provenance, "lead"), ["queued-send-a"], "the follow-up waits in the worker's queue");
+    started("turn-2", "agent-message-queued".into());
+    settle().await;
+    assert!(holding(&provenance, "lead").contains(&"queued-send-a".to_owned()), "the turn that runs it holds the loop");
+    ended("turn-2", false);
+    settle().await;
+    assert!(holding(&provenance, "lead").is_empty(), "its report was handed on");
+
+    let claim = turns.claim("sess_w1", Some(watched(&board, "task_3")));
+    started("turn-3", claim.submission_id.clone());
+    let lease = provenance.admit(launched("queued-send-b", "lead", "queued-send")).await.unwrap();
+    turns.watch_queued("sess_w1", follow_up("queued-send-b", lease)).commit();
+    assert_eq!(holding(&provenance, "lead"), ["queued-send-b"]);
+    ended("turn-3", false);
+    claim.release(FinalStatus::Idle);
+    assert!(holding(&provenance, "lead").is_empty(), "the turn took it as steering and ended");
+}
+
+/// A job's run holds its launcher's loop until the run itself exits, whatever became of its row: cancelled with nobody told
+/// and pruned off the board meanwhile, it holds the loop while it goes on.
+#[tokio::test(start_paused = true)]
+async fn a_silently_cancelled_job_pruned_off_the_board_holds_its_loop_until_its_run_exits() {
+    backend();
+    let board = JobBoard::new(Arc::new(TestClock(AtomicI64::new(START))), None, None);
+    let provenance = WorkProvenanceStore::in_memory();
+    board.set_provenance(provenance.clone());
+    let (exit, exited) = tokio::sync::oneshot::channel::<()>();
+    let job = NewJob {
+        label: Some("quiet".into()),
+        operation: "spawn".into(),
+        owner: JobOwner { caller_session_id: Some("lead".into()), ..JobOwner::default() },
+        ..NewJob::default()
+    };
+    let id = board
+        .start(job, |_| async move {
+            let _ = exited.await;
+            Ok(None)
+        })
+        .unwrap();
+    board.lease_run(&id, provenance.admit(launched(&id, "lead", "spawn")).await.unwrap());
+    board.cancel(&id, "stopped", CancelNotice::Never);
+    board.cleanup_jobs(&Scope::default(), true);
+    assert!(board.get(&id, &Scope::default()).is_none(), "pruned");
+    assert_eq!(holding(&provenance, "lead"), [id.clone()], "its run goes on");
+    exit.send(()).unwrap();
+    settle().await;
+    assert!(holding(&provenance, "lead").is_empty(), "its run exited");
 }

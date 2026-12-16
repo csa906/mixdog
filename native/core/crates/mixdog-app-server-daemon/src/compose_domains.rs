@@ -32,6 +32,7 @@ use mixdog_core_agents::setup::DomainSettings;
 use mixdog_core_agents::setup::FeatureActivity;
 use mixdog_core_agents::setup::FeatureStatus;
 use mixdog_core_agents::setup::ModelStatus;
+use mixdog_core_agents::setup::PreferenceSetup;
 use mixdog_core_agents::setup::QuotaAutoResume;
 use mixdog_core_agents::setup::SettingsSetup;
 use mixdog_core_agents::setup::SetupRequests;
@@ -73,6 +74,7 @@ use mixdog_services::tidy::process::Processes;
 use mixdog_workspace::transfer::TransferSource;
 use tokio_util::sync::CancellationToken;
 
+pub use adapters::AudienceDevices;
 pub use adapters::ConfigExtensions;
 pub use adapters::DoctorHost;
 pub use adapters::LateDomains;
@@ -197,7 +199,7 @@ pub struct DomainSeams {
     /// The live route, provider registry and session facts of the workflow, orchestration-mode,
     /// web-search-route, model-preference and onboarding methods: WP-SESSION, WP-AI-SVC.
     pub workflow_host: Arc<dyn WorkflowHost>,
-    /// The pending quota resumes (quota-resume.json): the setup action set_quota_auto_resume drops them when it turns the switch off.
+    /// The pending quota resumes (quota-resume.json): the setup action set_quota_auto_resume drops the automatic ones when it turns the switch off.
     pub quota_resume: Arc<mixdog_core_base::quota_resume::QuotaResumeStore>,
     /// Whether the desktop's browser, computer and terminal bridges are up (the MIXDOG_FEATURE_* overrides first, then the bridge
     /// discovery files) for a tool the core registered: the same fact the skill gate reads. The `features` status prints it.
@@ -205,6 +207,9 @@ pub struct DomainSeams {
     /// The live Lead route (provider, model, effort, fast, model parameters, context limits): the session's fact, printed
     /// by the `summary` status.
     pub live_route: Arc<dyn mixdog_core_agents::setup::LiveRoute>,
+    /// The paired devices and this PC's notification support, as the notify domain's audience reads them: the setup
+    /// notification preferences check pairing against it at the moment of the write.
+    pub notification_devices: Arc<dyn mixdog_core_agents::setup::NotificationDevices>,
     /// The OAuth account roster (`ProviderRoster`, implemented by `ProviderAdmin`): the setup action set_media_default checks an
     /// account id against it. WP-AI-ADMIN.
     pub provider_roster: Arc<dyn ProviderRoster>,
@@ -237,6 +242,7 @@ pub struct PluginSeams {
 
 pub struct DomainInputs {
     pub tokens: LaneTokens,
+    pub package_version: String,
     /// The stored-secret change marker the daemon's other parts share: the config watch follows it, so another process saving or
     /// forgetting a key reaches this one (`ensureConfigWatcher` watches the marker beside the file).
     pub secrets: Arc<mixdog_core_config::config::SecretChanges>,
@@ -384,6 +390,7 @@ pub async fn compose_domains_pre(inputs: &DomainInputs) -> Result<PreDomains, Co
     services.push(plugins.clone());
     let late = Arc::new(LateDomains::default());
     let update_cell = Arc::new(UpdateCell::default());
+    let preferences = Arc::new(PreferenceSetup::new(late.clone(), config.clone(), inputs.seams.notification_devices.clone()));
     let setup_actions: Vec<Arc<dyn SetupActions>> = vec![
         LocalSetup::new(local.service),
         Arc::new(DomainSettings::new(late.clone())),
@@ -393,15 +400,19 @@ pub async fn compose_domains_pre(inputs: &DomainInputs) -> Result<PreDomains, Co
             UpdateSetup::new(settings.clone(), update_cell.clone()),
             QuotaAutoResume::new(config.clone(), inputs.seams.quota_resume.clone()),
         )),
+        preferences.clone(),
     ];
     let features = Arc::new(FeatureStatus::new(late.clone(), settings, inputs.seams.feature_activity.clone()));
     let status_readers: Vec<Arc<dyn StatusReader>> = vec![
         Arc::new(ConfigStatus::new(late.clone())),
         Arc::new(WorkflowStatus::new(Arc::new(WorkflowGetters(workflow_config.clone())), late.clone())),
         features.clone(),
-        Arc::new(SummaryStatus::new(late.clone(), Arc::new(WorkflowGetters(workflow_config)), features, inputs.seams.live_route.clone())),
-        Arc::new(ModelStatus::new(inputs.seams.live_route.clone())),
+        Arc::new(
+            SummaryStatus::new(late.clone(), Arc::new(WorkflowGetters(workflow_config)), features, inputs.seams.live_route.clone()).with_config(config.clone()),
+        ),
+        Arc::new(ModelStatus::new(inputs.seams.live_route.clone()).with_config(config.clone())),
         local.media_status,
+        preferences,
     ];
     Ok(PreDomains {
         services,
@@ -453,7 +464,7 @@ pub async fn compose_domains_post(inputs: &DomainInputs, post: PostSeams, pre: P
         Arc::new(ServiceDoctor::new(late.clone(), post.doctor)),
         DoctorConfig {
             data_dir: inputs.paths.data_dir.clone(),
-            package_version: Some(rows.package_version.clone()),
+            package_version: Some(inputs.package_version.clone()),
             check_timeout: DoctorConfig::CHECK_TIMEOUT,
         },
         inputs.scopes.scopes("diagnostics")?,

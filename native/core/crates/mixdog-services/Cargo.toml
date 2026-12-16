@@ -1,6 +1,6 @@
 [package]
 name = "mixdog-services"
-version.workspace = true
+version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
 autotests = false
@@ -21,7 +21,6 @@ assigned-pg-port = []
 workspace = true
 
 [dependencies]
-mixdog-mcp = { workspace = true }
 mixdog-ai = { workspace = true }
 mixdog-tools = { workspace = true }
 mixdog-store = { workspace = true }

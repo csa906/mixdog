@@ -22,6 +22,7 @@ export type ConversationProps = {
   selectedSessionId?: string;
   /** The selected session's lane cannot be read (it ended, or its read failed): what waits for it is dropped. */
   selectedUnavailable?: boolean;
+  promotedDraftId?: string;
   invokeResult: <T>(action: () => T | Promise<T>) => Promise<T | undefined>;
   errors: string[];
   submit: (content: DesktopPromptContent, options?: DesktopSubmitOptions) => Promise<unknown>;
@@ -98,10 +99,10 @@ export type ConversationProps = {
    *  frame): the timeline mounts once, with the real rows, so the entry
    *  offset is resolved exactly once. */
   transcriptPending?: boolean;
-  /** This session's entry settled: populated rows laid out and every
-   *  entry-pending chrome (the review bar's first read) either decided or
-   *  answered. */
+  /** This session's entry settled: populated rows mounted and placed, or none to show. */
   onEntryRevealed?: (sessionKey: string) => void;
+  /** This session's entry, its records in hand, stayed unshown with no read out for as long as a read is given. */
+  onEntryStalled?: (sessionKey: string) => void;
   /** The transcript is hidden awaiting its reveal. The pane keeps its loading
    *  cover up for as long as this holds. */
   onTranscriptHiddenChange?: (hidden: boolean) => void;

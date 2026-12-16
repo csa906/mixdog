@@ -11,7 +11,6 @@
 type GatewayEngines = (Vec<(Wire, Arc<dyn ProviderAdapter>)>, WirePick, bool);
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -182,9 +181,9 @@ pub struct DefaultProviderBuilder {
     /// The roster walk of every custom provider's key pool (quota strikes, session bindings).
     key_rotation: AccountRotation,
     custom_rejected_history: Arc<custom::responses::RejectedHistory>,
-    /// The resizer every Messages engine fits its images with (`prepareAnthropicImages`); none where the host has no
-    /// extension host.
-    images: Option<Arc<dyn mixdog_core_api::domain::ext::ProfiledImageResizer>>,
+    /// What every Messages engine fits its images with (`prepareAnthropicImages`): one fitter, so the engines share
+    /// one refit cache; none where the host has no extension host.
+    images: Option<crate::providers::anthropic::images::ImageFitter>,
     /// The roster walk of the account providers' sends ([`Self::bind_account_rotation`]). The host's one rotation is
     /// built after the registry (it measures through the usage service, which reads the registry), so it arrives late.
     account_rotation: Arc<std::sync::OnceLock<AccountRotation>>,
@@ -234,13 +233,12 @@ impl DefaultProviderBuilder {
 
     /// Every Messages engine this builder builds fits its images with `resizer`.
     pub fn with_images(mut self, resizer: Arc<dyn mixdog_core_api::domain::ext::ProfiledImageResizer>) -> Self {
-        self.images = Some(resizer);
+        self.images = Some(crate::providers::anthropic::images::ImageFitter::new(resizer, self.env.gzip_lane));
         self
     }
 
-    /// The resizer with the lane its images are decoded on.
     fn fitter(&self) -> Option<crate::providers::anthropic::images::ImageFitter> {
-        self.images.clone().map(|resizer| crate::providers::anthropic::images::ImageFitter::new(resizer, self.env.gzip_lane))
+        self.images.clone()
     }
 
     /// A custom provider sends through its key roster (`createCustomKeyPoolProvider`): with additional API keys the
@@ -290,7 +288,7 @@ struct CustomOwnKey {
     name: String,
     cfg: Value,
     env: BuilderEnv,
-    images: Option<Arc<dyn mixdog_core_api::domain::ext::ProfiledImageResizer>>,
+    images: Option<crate::providers::anthropic::images::ImageFitter>,
     /// The provider's own adapter: a keyless endpoint (`auth: none`) reads no key, so it is fixed already.
     keyless: Arc<dyn ProviderAdapter>,
     rejected_history: Arc<custom::responses::RejectedHistory>,
@@ -1152,7 +1150,8 @@ impl DefaultProviderBuilder {
             "muse-code-oauth" => (vec![(Wire::Responses, responses())], WirePick::Fixed(Wire::Responses), false),
             "deepseek" => {
                 let base = format!("{}/anthropic", messages_base(&chat_base));
-                let engine = self.gateway_messages_engine(name, base, keyed("x-api-key", false), identifying.clone(), Arc::new(anthropic_http()), &untuned);
+                let tune = |config: &mut AnthropicConfig| config.custom_reasoning = Some(Arc::new(crate::providers::compat::chat::deepseek_messages_reasoning));
+                let engine = self.gateway_messages_engine(name, base, keyed("x-api-key", false), identifying.clone(), Arc::new(anthropic_http()), &tune);
                 (vec![(Wire::Messages, Arc::new(engine))], WirePick::Routed, false)
             }
             "openrouter" => {
@@ -1443,6 +1442,18 @@ impl DefaultProviderBuilder {
         )
     }
 
+    fn build_antigravity_cli(&self, name: &str) -> Result<Arc<dyn ProviderAdapter>, String> {
+        let built = Arc::new(crate::providers::antigravity_cli::AntigravityCliAdapter::new(
+            self.env.accounts.data_dir().to_path_buf(),
+            self.file(name)?,
+            self.env.http.clone(),
+            reqwest::Client::new(),
+            self.env.listing.clone(),
+        ));
+        self.declare(name, built.clone());
+        Ok(built)
+    }
+
     async fn build_antigravity(&self, name: &str) -> Result<Arc<dyn ProviderAdapter>, String> {
         let store = Arc::new(FileTokenStore(self.file(name)?));
         let built = google::antigravity(
@@ -1553,7 +1564,7 @@ impl DefaultProviderBuilder {
                         (custom::responses_codec(name, &base_url), Protocol::OpenaiResponses)
                     };
                     let rewriter = CustomRewriter { config: request.clone(), wire: wire_protocol, reasoning: reasoning.clone() };
-                    let engine = HttpAdapter::new(
+                    let engine = HttpAdapter::from_rewrite(
                         ProviderId::from(name),
                         Arc::new(RewriteCodec::new(family, rewriter)),
                         Arc::new(GatewayHttp::new(self.env.http.clone()).through_sdk(Sdk::OpenAi, &request.headers)),
@@ -1604,7 +1615,7 @@ impl DefaultProviderBuilder {
         config.custom_endpoint = true;
         // The model row's thinking and effort, never the catalog's by-id capabilities (`applyRequestReasoning`).
         let resolver = reasoning.clone();
-        config.custom_reasoning = Some(Arc::new(move |request: &ModelRequest| resolver.resolve(&Protocol::Anthropic, request).fields));
+        config.custom_reasoning = Some(Arc::new(move |request: &ModelRequest| Some(resolver.resolve(&Protocol::Anthropic, request).fields)));
         // The Anthropic SDK's own `accept`.
         config.extra_headers = vec![("accept".to_owned(), "application/json".to_owned())];
         let rewriter = CustomRewriter { config: request.clone(), wire: Protocol::Anthropic, reasoning: reasoning.clone() };
@@ -1653,6 +1664,7 @@ impl DefaultProviderBuilder {
             "gemini" => self.build_gemini(name, cfg).await,
             "vertex-ai" => self.build_vertex(name, cfg).await,
             "antigravity-oauth" => self.build_antigravity(name).await,
+            "acp-antigravity" => self.build_antigravity_cli(name),
             "xai" | "deepseek" | "openrouter" | "stepfun" | "mimo-oauth" | "command-code-oauth" | "muse-code-oauth" | "opencode-go-oauth" => {
                 self.build_compat(name, cfg).await
             }
@@ -1707,7 +1719,7 @@ struct OAuthEngines {
     provider: String,
     cfg: Value,
     env: BuilderEnv,
-    images: Option<Arc<dyn mixdog_core_api::domain::ext::ProfiledImageResizer>>,
+    images: Option<crate::providers::anthropic::images::ImageFitter>,
     rotation: Arc<std::sync::OnceLock<AccountRotation>>,
     snapshots: Arc<std::sync::OnceLock<Arc<dyn crate::warmer::gate::UsageSnapshots>>>,
     /// The provider's builder's table of listed models, which each account's engine shares.
@@ -1779,7 +1791,7 @@ impl super::key_pool::AccountEngines for OAuthEngines {
     }
 
     fn cooldown_policy(&self, _account: &str) -> Option<crate::accounts::rotation::CooldownPolicy> {
-        (self.provider == "antigravity-oauth").then(antigravity_cooldown_policy)
+        matches!(self.provider.as_str(), "antigravity-oauth" | "acp-antigravity").then(antigravity_cooldown_policy)
     }
 
     /// A subscription meter is the plan's own: a destination the configuration redirects to another service has no
@@ -1925,34 +1937,6 @@ fn xai_server_tool_search(cfg: &Value) -> bool {
 
 #[cfg(test)]
 mod tests;
-
-/// Names the default builder can construct (the rest are unknown providers).
-pub fn buildable_names() -> HashSet<&'static str> {
-    [
-        "anthropic",
-        "anthropic-oauth",
-        "openai",
-        "openai-oauth",
-        "gemini",
-        "vertex-ai",
-        "antigravity-oauth",
-        "xai",
-        "deepseek",
-        "openrouter",
-        "stepfun",
-        "mimo-oauth",
-        "command-code-oauth",
-        "muse-code-oauth",
-        "opencode-go-oauth",
-        "grok-oauth",
-        "cursor-oauth",
-        "cursor-api",
-        "devin-oauth",
-    ]
-    .into_iter()
-    .collect()
-}
-
 #[cfg(test)]
 mod credential_probe_tests {
     #![allow(clippy::disallowed_methods, reason = "the credential fixtures are written directly")]

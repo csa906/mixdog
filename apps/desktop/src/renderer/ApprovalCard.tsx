@@ -45,6 +45,7 @@ import {
 import { PixelIcon, type PixelIconName } from './pixel-icon';
 import { carriedLatest } from './list-carry';
 import { asRecord, textOf } from './text-format';
+import { HeightSeat } from './transcript-height-motion';
 import { ownedFocus } from './own-scroll-writes';
 import {
   type CardRow,
@@ -195,9 +196,7 @@ export function releaseApprovalSessionState(sessionId: string): void {
   for (const [id, owner] of [...approvalOwners]) {
     if (owner === sessionId) releaseApprovalCardState(id);
   }
-  if (heldSettled.delete(sessionId)) {
-    for (const listener of heldListeners) listener();
-  }
+  if (heldSettled.delete(sessionId)) notifyHeld();
 }
 
 /** Once the request ended (decided here or answered elsewhere) its card's remount memory goes. */
@@ -867,7 +866,8 @@ function editFiles(tool: string, args: Record<string, unknown> | null): EditFile
   }
   const path = text(args.file_path) || text(args.path) || text(args.notebook_path);
   const pairs = Array.isArray(args.edits)
-    ? args.edits.map(asRecord).map((edit) => [text(edit?.old_string), text(edit?.new_string)] as const)
+    ? // An `edit` by lines names the lines it replaces, not their text: only its new `text` shows.
+      args.edits.map(asRecord).map((edit) => [text(edit?.old_string), text(edit?.new_string) || text(edit?.text)] as const)
     : [[text(args.old_string), text(args.new_string || args.new_source)] as const];
   const content = text(args.content);
   const lines = content
@@ -1501,6 +1501,9 @@ const subscribeHeld = (listener: () => void) => {
   heldListeners.add(listener);
   return () => heldListeners.delete(listener);
 };
+const notifyHeld = () => {
+  for (const listener of heldListeners) listener();
+};
 
 /** Retains `sessionId`'s held-settlement table while a conversation pane shows it; drops it when the last pane leaves. */
 export function retainHeldSettlements(sessionId: string): () => void {
@@ -1516,9 +1519,7 @@ export function retainHeldSettlements(sessionId: string): () => void {
       return;
     }
     heldReaders.delete(sessionId);
-    if (heldSettled.delete(sessionId)) {
-      for (const listener of heldListeners) listener();
-    }
+    if (heldSettled.delete(sessionId)) notifyHeld();
   };
 }
 
@@ -1530,7 +1531,7 @@ export function publishHeldSettlements(sessionId: string, items: readonly Transc
   if (previous.size === next.size && [...next].every(([key, value]) => previous.get(key) === value)) return;
   if (next.size) heldSettled.set(sessionId, next);
   else heldSettled.delete(sessionId);
-  for (const listener of heldListeners) listener();
+  notifyHeld();
 }
 
 const NO_SETTLEMENTS: ReadonlyMap<string, string> = new Map();
@@ -1602,25 +1603,30 @@ export function HeldRequestCard({ held, sessionId }: { held: Record<string, unkn
     const timer = window.setTimeout(() => setShownSettled(null), 4_000);
     return () => window.clearTimeout(timer);
   }, [settledKey]);
-  if (!pending && !shownSettled) return null;
   const run = asRecord(held.run);
   const routine = String(run?.name || '') || (run?.kind === 'webhook' ? t('Webhook') : t('Schedule'));
+  // Waiting, then (answered elsewhere) saying who answered, then gone: the card eases between them.
+  const shown = pending ? 'pending' : shownSettled ? 'settled' : 'gone';
   return (
-    <ApprovalCard
-      approval={heldApproval(held)}
-      agentMode
-      settled={shownSettled}
-      meta={
-        expiresAt
-          ? t('{{routine}} run · {{left}} left', { routine, left: clock(expiresAt - now) })
-          : t('{{routine}} run', { routine })
-      }
-      resolve={async (decision) => {
-        decidedHere.current = true;
-        const accepted = await window.mixdogDesktop.resolveToolApprovalForSession(sessionId, id, decision);
-        if (accepted !== true) decidedHere.current = false;
-        return accepted;
-      }}
-    />
+    <HeightSeat motionKey={shown}>
+      {shown === 'gone' ? null : (
+        <ApprovalCard
+          approval={heldApproval(held)}
+          agentMode
+          settled={shownSettled}
+          meta={
+            expiresAt
+              ? t('{{routine}} run · {{left}} left', { routine, left: clock(expiresAt - now) })
+              : t('{{routine}} run', { routine })
+          }
+          resolve={async (decision) => {
+            decidedHere.current = true;
+            const accepted = await window.mixdogDesktop.resolveToolApprovalForSession(sessionId, id, decision);
+            if (accepted !== true) decidedHere.current = false;
+            return accepted;
+          }}
+        />
+      )}
+    </HeightSeat>
   );
 }

@@ -16,17 +16,7 @@ use super::common::fail;
 use super::hints::nearest_line;
 
 pub(super) fn same_strings_error(shown: Option<&str>, content: &str, old: &str) -> ToolError {
-    let mut target = old.to_owned();
-    if find_occurrences(content, &target).is_empty() && has_eol(&target) {
-        for eol in ["\r\n", "\n", "\r"] {
-            let candidate = convert_eol(&target, eol);
-            if candidate != target && !find_occurrences(content, &candidate).is_empty() {
-                target = candidate;
-                break;
-            }
-        }
-    }
-    let positions = find_occurrences(content, &target);
+    let Plan { old: target, positions, .. } = plan_eol(content, old, old);
     let place = shown.map(|s| format!(" in {s}")).unwrap_or_default();
     let detail = match positions.len() {
         0 => format!("old_string is not present{place}"),
@@ -43,7 +33,10 @@ fn conflict(matches: u32, text: String) -> ToolError {
     fail(ToolErrorCode::Conflict { matches }, text)
 }
 
-// ---- dialect: replacement hygiene, typographic rematch, deletion absorption ----
+/// `edit failed (<message>)` with the excerpt of `content` around where `old` was looked for.
+fn edit_failed(matches: u32, message: &str, content: &str, old: &str) -> ToolError {
+    conflict(matches, format!("Error: edit failed ({message}){}", failure_excerpt(content, old, message)))
+}
 
 /// Trailing spaces and tabs of lines that end with a line break inside `text`; the final
 /// unterminated segment is kept verbatim because the replacement may end mid-line.
@@ -162,21 +155,20 @@ fn typographic_rematch(content: &str, old: &str, new: &str, replace_all: bool) -
     let mut line = 1usize;
     let mut at = 0usize;
     while at + len <= folded.len() {
-        if folded[at..at + len] == want[..] {
-            let splits = protect_crlf
+        let hit = folded[at..at + len] == want[..]
+            && !(protect_crlf
                 && ((units[at] == u16::from(b'\n') && at > 0 && units[at - 1] == u16::from(b'\r'))
-                    || (units[at + len - 1] == u16::from(b'\r') && units.get(at + len) == Some(&u16::from(b'\n'))));
-            if !splits {
-                let slice = &units[at..at + len];
-                match first {
-                    None => first = Some(slice),
-                    Some(f) if slice != f => all_same = false,
-                    _ => {}
-                }
-                count += 1;
-                if lines.len() < 8 {
-                    lines.push(line);
-                }
+                    || (units[at + len - 1] == u16::from(b'\r') && units.get(at + len) == Some(&u16::from(b'\n')))));
+        if hit {
+            let slice = &units[at..at + len];
+            match first {
+                None => first = Some(slice),
+                Some(f) if slice != f => all_same = false,
+                _ => {}
+            }
+            count += 1;
+            if lines.len() < 8 {
+                lines.push(line);
             }
         }
         if units[at] == u16::from(b'\n') {
@@ -197,7 +189,7 @@ fn typographic_rematch(content: &str, old: &str, new: &str, replace_all: bool) -
         let message = format!(
             "old_string found {count} times{hint} (matched after typographic normalization); add surrounding lines to make it unique, or set replace_all to true to change every occurrence"
         );
-        return Err(conflict(count as u32, format!("Error: edit failed ({message}){}", failure_excerpt(content, &span, &message))));
+        return Err(edit_failed(count as u32, &message, content, &span));
     }
     if first == &old_units[..] || (replace_all && !all_same) {
         return Ok(None);
@@ -229,6 +221,118 @@ pub(super) fn dialect(
     Ok((old, new, typographic))
 }
 
+/// `n` and the text of a line shown as `<n>\t<text>`.
+fn line_number_split(line: &str) -> Option<(u64, &str)> {
+    let (digits, text) = line.split_once('\t')?;
+    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((digits.parse().ok()?, text))
+}
+
+/// Whether a line of an edit or hunk is on the old side only, on both (hunk context), or on the new side only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Side {
+    Old,
+    Both,
+    New,
+}
+
+pub(super) const RESEND_WITHOUT_LINE_NUMBERS: &str =
+    "a new line starts with a `<n>\\t` line-number prefix but copies no old line; resend the old and new text without line-number prefixes";
+
+/// `lines` read without the `<n>\t` prefixes of a model that copied read/grep gutters, or `None` to read them as written.
+/// They are read as written unless every old line carries a prefix with consecutive numbers and `exact` (given the old
+/// lines as written) finds no occurrence of them in the file: text the file holds exactly is its own content. Once the old
+/// lines are read without prefixes, a new line copying one of them loses its prefix too; any other new line carrying a
+/// prefix is an error, as nothing tells a number shown by the tool from the line's own text.
+pub(super) fn unnumbered<'a>(lines: &[(Side, &'a str)], exact: impl FnOnce(&[&str]) -> bool) -> Option<Result<Vec<&'a str>, &'static str>> {
+    let old: Vec<&str> = lines.iter().filter(|(side, _)| *side != Side::New).map(|(_, line)| *line).collect();
+    let mut next = None;
+    for line in &old {
+        let (n, _) = line_number_split(line)?;
+        if next.is_some_and(|expected| expected != n) {
+            return None;
+        }
+        next = Some(n.checked_add(1)?);
+    }
+    if old.is_empty() || exact(&old) {
+        return None;
+    }
+    Some(
+        lines
+            .iter()
+            .map(|&(side, line)| match line_number_split(line) {
+                Some((_, text)) if side != Side::New || old.contains(&line) => Ok(text),
+                Some(_) => Err(RESEND_WITHOUT_LINE_NUMBERS),
+                None => Ok(line),
+            })
+            .collect(),
+    )
+}
+
+/// What a string edit made of a text.
+#[derive(Debug)]
+pub(super) struct Replaced {
+    pub text: String,
+    pub count: usize,
+    /// Whether typographic normalization matched.
+    pub typographic: bool,
+    /// Each byte range of the text before that was replaced, with the bytes written in its place, in order.
+    pub splices: Vec<(usize, usize, usize)>,
+}
+
+/// The edit of `content`. `old` is read without line-number prefixes only as [`unnumbered`] decides, before any
+/// tolerant matching.
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+#[allow(clippy::too_many_arguments, reason = "the edit call's inputs, passed through to dialect and apply")]
+pub(super) fn replace(
+    content: &str,
+    preserve_trailing_blanks: bool,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+    utf8: bool,
+    occupation: Option<EditOccurrence>,
+    shown: Option<&str>,
+    views: bool,
+) -> Result<Replaced, ToolError> {
+    let attempt = |old: &str, new: &str| -> Result<Replaced, ToolError> {
+        // A same-anchor batch member skips dialect normalization: its occurrence count is bound to the original
+        // old_string (`adaptStrReplace`).
+        let (old, new, dialect_typographic) = match occupation {
+            Some(_) => (old.to_owned(), new.to_owned(), false),
+            None => dialect(content, preserve_trailing_blanks, old.to_owned(), new.to_owned(), replace_all)?,
+        };
+        if old == new {
+            return Err(same_strings_error(shown, content, &old));
+        }
+        let mut replaced = apply(content, &old, &new, replace_all, utf8, occupation, shown)?;
+        replaced.typographic |= dialect_typographic;
+        Ok(replaced)
+    };
+    let exact = |old: &str, new: &str| !plan_eol(content, old, new).positions.is_empty();
+    // While views are shown, a `[path#TAG]` line above numbered rows names the view they came from: it goes with their
+    // prefixes, or stays text.
+    fn headless(text: &str) -> Option<&str> {
+        text.split_once('\n').filter(|(first, _)| super::view::is_view_header(first)).map(|(_, rest)| rest)
+    }
+    let (rows_old, rows_new) = match headless(old) {
+        Some(rest) if views && !exact(old, new) => (rest, headless(new).unwrap_or(new)),
+        _ => (old, new),
+    };
+    let (old_body, new_body) = (rows_old.strip_suffix('\n').unwrap_or(rows_old), rows_new.strip_suffix('\n').unwrap_or(rows_new));
+    let lines: Vec<(Side, &str)> = old_body.split('\n').map(|l| (Side::Old, l)).chain(new_body.split('\n').map(|l| (Side::New, l))).collect();
+    match unnumbered(&lines, |_| exact(old, new) || exact(rows_old, rows_new)) {
+        None => attempt(old, new),
+        Some(Err(why)) => Err(super::common::invalid("new_string", "line_numbers", format!("Error: {why}"))),
+        Some(Ok(texts)) => {
+            let (old_texts, new_texts) = texts.split_at(old_body.split('\n').count());
+            attempt(&(old_texts.join("\n") + &rows_old[old_body.len()..]), &(new_texts.join("\n") + &rows_new[new_body.len()..]))
+        }
+    }
+}
+
 /// Extends a deleted span over its immediately following line break when the match covers whole
 /// line(s) (starts at line start, does not itself start or end with a break, and sits right before
 /// a break).
@@ -248,8 +352,6 @@ fn absorb_eol(bytes: &[u8], start: usize, end: usize) -> usize {
         end
     }
 }
-
-// ---- line-ending plan ----
 
 fn has_eol(text: &str) -> bool {
     text.contains(['\r', '\n'])
@@ -371,10 +473,8 @@ fn plan_eol(content: &str, old: &str, new: &str) -> Plan {
     Plan { old: match_old, rebased, positions, replacements, uniform }
 }
 
-// ---- appliers ----
-
-/// The edited text, replacement count, and whether typographic normalization matched, or the
-/// model-facing failure. `utf8` is false for a UTF-16 file, which only the exact applier splices.
+/// The edit of `content`, or the model-facing failure. `utf8` is false for a UTF-16 file, which only the exact applier
+/// splices.
 /// `occupation` is a same-anchor batch member's `editOccurrence`: when `skip + expected`
 /// occurrences remain, the occurrence after `skip` earlier-written matches is consumed; any other
 /// count falls through to strict ambiguity/not-found handling.
@@ -387,7 +487,7 @@ pub(super) fn apply(
     utf8: bool,
     occupation: Option<EditOccurrence>,
     shown: Option<&str>,
-) -> Result<(String, usize, bool), ToolError> {
+) -> Result<Replaced, ToolError> {
     let plan = plan_eol(content, old, new);
     if !plan.positions.is_empty() && plan.replacements.iter().all(|r| *r == plan.old) {
         return Err(same_strings_error(shown, content, &plan.old));
@@ -399,27 +499,25 @@ pub(super) fn apply(
         if occ.expected >= 1 && needed >= 2 && plan.positions.len() == needed {
             let idx = occ.skip as usize;
             let at = plan.positions[idx];
-            return Ok((format!("{}{}{}", &content[..at], plan.replacements[idx], &content[at + plan.old.len()..]), 1, false));
+            let text = format!("{}{}{}", &content[..at], plan.replacements[idx], &content[at + plan.old.len()..]);
+            return Ok(Replaced { text, count: 1, typographic: false, splices: vec![(at, at + plan.old.len(), plan.replacements[idx].len())] });
         }
         if occ.skip > 0 && plan.positions.len() <= occ.skip as usize {
-            let message = "old_string not found";
-            return Err(conflict(0, format!("Error: edit failed ({message}){}", failure_excerpt(content, &plan.old, message))));
+            return Err(edit_failed(0, "old_string not found", content, &plan.old));
         }
     }
     let absorb = occupation.is_none();
     if !utf8 || plan.rebased || !plan.uniform {
-        let (out, count) = apply_exact(content, &plan, replace_all, absorb)?;
-        return Ok((out, count, false));
+        return apply_exact(content, &plan, replace_all, absorb);
     }
     apply_tiered(content, &plan.old, new, replace_all, absorb)
 }
 
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-fn apply_exact(content: &str, plan: &Plan, replace_all: bool, absorb: bool) -> Result<(String, usize), ToolError> {
+fn apply_exact(content: &str, plan: &Plan, replace_all: bool, absorb: bool) -> Result<Replaced, ToolError> {
     let n = plan.positions.len();
     if n == 0 {
-        let message = "old_string not found";
-        return Err(conflict(0, format!("Error: edit failed ({message}){}", failure_excerpt(content, &plan.old, message))));
+        return Err(edit_failed(0, "old_string not found", content, &plan.old));
     }
     if n > 1 && !replace_all {
         let message = format!("old_string found {n} times");
@@ -435,6 +533,7 @@ fn apply_exact(content: &str, plan: &Plan, replace_all: bool, absorb: bool) -> R
     let bytes = content.as_bytes();
     let count = if replace_all { n } else { 1 };
     let mut out = String::with_capacity(content.len());
+    let mut splices = Vec::with_capacity(count);
     let mut cursor = 0;
     for k in 0..count {
         let at = plan.positions[k];
@@ -444,10 +543,11 @@ fn apply_exact(content: &str, plan: &Plan, replace_all: bool, absorb: bool) -> R
         }
         out.push_str(&content[cursor..at]);
         out.push_str(&plan.replacements[k]);
+        splices.push((at, end, plan.replacements[k].len()));
         cursor = end;
     }
     out.push_str(&content[cursor..]);
-    Ok((out, count))
+    Ok(Replaced { text: out, count, typographic: false, splices })
 }
 
 enum Miss {
@@ -456,16 +556,16 @@ enum Miss {
 }
 
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-fn apply_tiered(content: &str, old: &str, new: &str, replace_all: bool, absorb: bool) -> Result<(String, usize, bool), ToolError> {
+fn apply_tiered(content: &str, old: &str, new: &str, replace_all: bool, absorb: bool) -> Result<Replaced, ToolError> {
     let (spans, tier) = match locate(content, old, replace_all) {
         Ok(found) => found,
         Err(Miss::NotFound(hint)) => {
-            let message = format!("old_string not found{hint}");
-            return Err(conflict(0, format!("Error: edit failed ({message}){}", failure_excerpt(content, old, &message))));
+            return Err(edit_failed(0, &format!("old_string not found{hint}"), content, old));
         }
         Err(Miss::Many(n)) => {
-            let message = format!("old_string found {n} times; add surrounding lines to make it unique, or set replace_all to true to change every occurrence");
-            let hinted = message.replacen(&format!("found {n} times"), &format!("found {n} times{}", match_line_hint(content, old)), 1);
+            let advice = "add surrounding lines to make it unique, or set replace_all to true to change every occurrence";
+            let message = format!("old_string found {n} times; {advice}");
+            let hinted = format!("old_string found {n} times{}; {advice}", match_line_hint(content, old));
             return Err(conflict(n as u32, format!("Error: edit failed ({hinted}){}", failure_excerpt(content, old, &message))));
         }
     };
@@ -473,21 +573,24 @@ fn apply_tiered(content: &str, old: &str, new: &str, replace_all: bool, absorb: 
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut cursor = 0;
     let count = spans.len();
+    let mut splices = Vec::with_capacity(count);
     let loose = !matches!(tier, Tier::Exact);
     for (start, mut end) in spans {
         if absorb && new.is_empty() {
             end = absorb_eol(bytes, start, end);
         }
         out.extend_from_slice(&bytes[cursor..start]);
+        let written = out.len();
         if !new.is_empty() {
             let replacement = if loose { restore_loose(&content[start..end], old, new, tier, bytes) } else { preserve_eol(new, &bytes[start..end], bytes) };
             out.extend_from_slice(&replacement);
         }
+        splices.push((start, end, out.len() - written));
         cursor = end;
     }
     out.extend_from_slice(&bytes[cursor..]);
     // Spans fall on character boundaries and the replacement is text.
-    Ok((String::from_utf8(out).expect("spliced text stays valid UTF-8"), count, loose))
+    Ok(Replaced { text: String::from_utf8(out).expect("spliced text stays valid UTF-8"), count, typographic: loose, splices })
 }
 
 fn is_view_boundary(v: &View, k: usize) -> bool {
@@ -555,8 +658,6 @@ fn restore_loose(span: &str, old: &str, new: &str, tier: Tier, file: &[u8]) -> V
     out.extend_from_slice(&span.as_bytes()[span_suffix_start..]);
     out
 }
-
-// ---- tiered location ----
 
 #[derive(Clone, Copy)]
 enum Tier {
@@ -700,6 +801,11 @@ fn preserve_eol(new: &str, slice: &[u8], file: &[u8]) -> Vec<u8> {
     preserve_eol_part(new, slice, file, true)
 }
 
+/// `new` as the whole replacement of `content`, in the line endings `content` used.
+pub(super) fn whole_file_eol(content: &str, new: &str) -> String {
+    String::from_utf8(preserve_eol(new, content.as_bytes(), content.as_bytes())).expect("line-ending conversion keeps UTF-8")
+}
+
 fn preserve_eol_part(new: &str, slice: &[u8], file: &[u8], keep_trailing_cr: bool) -> Vec<u8> {
     let slice_str = String::from_utf8_lossy(slice);
     let has_crlf = slice_str.contains("\r\n");
@@ -725,8 +831,6 @@ fn preserve_eol_part(new: &str, slice: &[u8], file: &[u8], keep_trailing_cr: boo
     }
     result.into_bytes()
 }
-
-// ---- failure text ----
 
 fn format_line_hint(lines: &[usize], total: usize) -> String {
     if lines.is_empty() {
@@ -808,12 +912,7 @@ mod tests {
     use super::*;
 
     fn run_full(content: &str, preserve_blanks: bool, old: &str, new: &str, replace_all: bool) -> Result<(String, usize, bool), ToolError> {
-        let (old, new, dialect_typo) = dialect(content, preserve_blanks, old.to_owned(), new.to_owned(), replace_all)?;
-        if old == new {
-            return Err(same_strings_error(None, content, &old));
-        }
-        let (next, count, apply_typo) = apply(content, &old, &new, replace_all, true, None, None)?;
-        Ok((next, count, dialect_typo || apply_typo))
+        replace(content, preserve_blanks, old, new, replace_all, true, None, None, false).map(|done| (done.text, done.count, done.typographic))
     }
 
     fn run(content: &str, preserve_blanks: bool, old: &str, new: &str, replace_all: bool) -> Result<(String, usize), ToolError> {
@@ -908,12 +1007,72 @@ mod tests {
 
     #[test]
     fn occupation_skips_occurrences_written_by_earlier_group_members() {
-        let (next, count, _) = apply("x = 10\ny = 2\nx = 1\n", "x = 1", "x = 20", false, true, Some(EditOccurrence { expected: 1, skip: 1 }), None).unwrap();
-        assert_eq!(next, "x = 10\ny = 2\nx = 20\n");
-        assert_eq!(count, 1);
+        let done = apply("x = 10\ny = 2\nx = 1\n", "x = 1", "x = 20", false, true, Some(EditOccurrence { expected: 1, skip: 1 }), None).unwrap();
+        assert_eq!(done.text, "x = 10\ny = 2\nx = 20\n");
+        assert_eq!((done.count, done.splices), (1, vec![(13, 18, 6)]));
 
         let err = apply("x = 10\ny = 2\n", "x = 1", "x = 20", false, true, Some(EditOccurrence { expected: 1, skip: 1 }), None).unwrap_err();
         assert_eq!(err.code, ToolErrorCode::Conflict { matches: 0 });
+    }
+
+    #[test]
+    fn numbered_multi_line_target_applies_and_writes_unnumbered_replacement() {
+        let (next, count) = run("fn a() {\n    one();\n    two();\n}\n", false, "2\t    one();\n3\t    two();\n", "    uno();\n    dos();\n", false).unwrap();
+        assert_eq!(next, "fn a() {\n    uno();\n    dos();\n}\n");
+        assert_eq!(count, 1);
+
+        let (plain_new, _) = run("a\nb\nc\n", false, "1\ta\n2\tb", "x\ny", false).unwrap();
+        assert_eq!(plain_new, "x\ny\nc\n");
+    }
+
+    #[test]
+    fn numbered_single_line_target_applies() {
+        let (next, count) = run("let a = 1;\nlet b = 2;\n", false, "2\tlet b = 2;", "let b = 3;", false).unwrap();
+        assert_eq!(next, "let a = 1;\nlet b = 3;\n");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn tab_separated_content_matching_as_written_is_not_stripped() {
+        let tsv = "1\talpha\n2\tbeta\n";
+        let (next, _) = run(tsv, false, "2\tbeta", "2\tgamma", false).unwrap();
+        assert_eq!(next, "1\talpha\n2\tgamma\n");
+
+        // The target matches both as written (rows 1-2) and stripped (rows 3-4): only the written match changes.
+        let both = "1\talpha\n2\tbeta\nalpha\nbeta\n";
+        let (next, count) = run(both, false, "1\talpha\n2\tbeta", "1\tALPHA\n2\tBETA", false).unwrap();
+        assert_eq!(next, "1\tALPHA\n2\tBETA\nalpha\nbeta\n");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn numbered_target_is_stripped_before_typographic_matching() {
+        let (next, _) = run("2\t\u{201C}old\u{201D}\n\"old\"\n", false, "2\t\"old\"", "\"new\"", false).unwrap();
+        assert_eq!(next, "2\t\u{201C}old\u{201D}\n\"new\"\n");
+    }
+
+    #[test]
+    fn numbered_replacement_never_writes_copied_prefixes() {
+        let (inserted, _) = run("a\nb\nc\n", false, "1\ta\n2\tb", "1\ta\nX\n2\tb", false).unwrap();
+        assert_eq!(inserted, "a\nX\nb\nc\n");
+    }
+
+    /// Defect caught: a prefixed new line that copies no target line had its leading number dropped (or the call took
+    /// the number for a prefix when every new line carried one), so `10\tAlice` was written as `Alice`.
+    #[test]
+    fn prefixed_new_lines_not_copied_from_a_numbered_target_fail_with_resend_message() {
+        for new in ["10\tAlice\n20\tBob", "1\ta\n2\tnew\n2\tb", "X\n5\tY"] {
+            let err = run("a\nb\nc\n", false, "1\ta\n2\tb", new, false).unwrap_err();
+            assert!(err.message_for_model.contains("resend the old and new text without line-number prefixes"), "{new:?}: {}", err.message_for_model);
+        }
+    }
+
+    #[test]
+    fn non_consecutive_or_partial_line_numbers_are_not_stripped() {
+        for old in ["1\ta\n3\tb", "1\ta\nb", "01\ta\n02\tb", "1 a\n2 b"] {
+            let err = run("a\nb\n", false, old, "x", false).unwrap_err();
+            assert_eq!(err.code, ToolErrorCode::Conflict { matches: 0 }, "{old:?}");
+        }
     }
 
     #[test]

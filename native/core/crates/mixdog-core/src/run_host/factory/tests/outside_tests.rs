@@ -99,7 +99,40 @@ struct Agent {
     reserved_log: Mutex<Vec<(ThreadId, String)>>,
     /// Observed `turn.history.rebuilt_prompt()` results captured right after `compact()`.
     rebuilt_prompts: Mutex<Vec<Result<bool, String>>>,
+    /// Its first turn says a line, makes `call` and stores it with its result, then stops on a spent quota; a later turn
+    /// (the fallback agent's, taking the work over) makes no call of its own, so a second run of `call` is Mixdog's.
+    quota_after_work: bool,
+    /// Its first turn opens two calls of its own, stores the second's result before the first's, then stops on a spent
+    /// quota, as an agent whose calls overlap stores them.
+    overlap_then_quota: bool,
+    /// How many times the first turn of a `quota_after_work` agent makes `call` (each with its result) before its quota
+    /// stop; 0 is once.
+    calls_before_quota: usize,
+    /// A `quota_after_work` agent's later turns make `call` too.
+    call_again: bool,
+    /// Its turns after the first give nothing and wait for the turn's stop.
+    holds_fallback: bool,
+    /// The round (counted from 1 over every turn it ran) its quota runs out on, after it began the round.
+    quota_on_round: Option<usize>,
 }
+
+/// When the stand-in agent's spent quota resets.
+const QUOTA_RESET_AT: u64 = 1_900_000_000_000;
+
+/// The run outcome of a stand-in agent's turn its spent quota stopped, as an agent's run reports one.
+fn quota_stopped(header: &mixdog_store::schema::record::Header) -> RunOutcome {
+    RunOutcome::Failed(mixdog_core_session::session::failure_record::quota_turn_error(
+        QUOTA_NOTICE.to_owned(),
+        provider_of(header),
+        "default",
+        Some(QUOTA_RESET_AT),
+        None,
+        Value::Null,
+    ))
+}
+
+/// What the stand-in agent says when its quota is spent, as the agent of the `antigravity` preset does.
+const QUOTA_NOTICE: &str = "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 2 days, 19 hours.";
 
 /// The header key the stand-in agent's own session is kept under.
 const AGENT_SESSION: &str = "agentSession";
@@ -164,7 +197,7 @@ impl OutsideAgents for Agent {
             });
             clock.0.fetch_add(3 * 3_600_000, Ordering::SeqCst);
         }
-        if self.hold {
+        if self.hold || (self.holds_fallback && lock(&self.turns).len() > 1) {
             let _ = turn.port.input_durable().await;
             turn.cancel.cancelled().await;
             return RunOutcome::Interrupted;
@@ -248,7 +281,58 @@ impl OutsideAgents for Agent {
                 });
             }
         }
-        if let Some(call) = &self.call {
+        let commit = |message: AgentMessage| mixdog_core_session::session::ItemCommit {
+            iid: new_item_id(),
+            role: Some(if message.role() == mixdog_core_api::domain::provider::Role::Tool { "tool" } else { "assistant" }.into()),
+            model: true,
+            visible: true,
+            body: mixdog_agent::message_row::row_of(&message),
+            prompt: None,
+        };
+        let first = lock(&self.turns).len() == 1;
+        if self.quota_on_round == Some(lock(&self.turns).len()) {
+            let _ = turn.port.input_durable().await;
+            return quota_stopped(&turn.header);
+        }
+        if self.overlap_then_quota && first {
+            let _ = turn.port.input_durable().await;
+            let own = |id: &str| ToolCall { id: id.into(), name: "shell".into(), arguments: json!({ "command": format!("touch {id}") }), native_type: None };
+            let ran = |id: &str| {
+                AgentMessage::tool_result(
+                    id.to_owned(),
+                    mixdog_core_api::domain::provider::Content::Text(format!("{id} ran").into()),
+                    mixdog_agent::message::ToolKind::Normal,
+                )
+            };
+            let _ = turn.port.commit_item(commit(AgentMessage::assistant("Working on it.", vec![own("a")]))).await;
+            let _ = turn.port.commit_item(commit(AgentMessage::assistant("", vec![own("b")]))).await;
+            let _ = turn.port.commit_item(commit(ran("b"))).await;
+            let _ = turn.port.commit_item(commit(ran("a"))).await;
+            return quota_stopped(&turn.header);
+        }
+        if self.quota_after_work
+            && first
+            && let Some(call) = &self.call
+        {
+            let _ = turn.port.input_durable().await;
+            for run in 0..self.calls_before_quota.max(1) {
+                let call = ToolCall { id: if run == 0 { call.id.clone() } else { format!("{}-{}", call.id, run + 1) }, ..call.clone() };
+                let _ = turn.port.commit_item(commit(AgentMessage::assistant("Working on it.", vec![call.clone()]))).await;
+                let handed = turn.calls.call(call.clone()).await;
+                let text = handed.message.text();
+                lock(&self.results).push((text.clone(), handed.failed));
+                let result = AgentMessage::tool_result(
+                    call.id.clone(),
+                    mixdog_core_api::domain::provider::Content::Text(text.into()),
+                    mixdog_agent::message::ToolKind::Normal,
+                );
+                let _ = turn.port.commit_item(commit(result)).await;
+            }
+            return quota_stopped(&turn.header);
+        }
+        if let Some(call) = &self.call
+            && (!self.quota_after_work || self.call_again)
+        {
             let handed = turn.calls.call(call.clone()).await;
             lock(&self.results).push((handed.message.text(), handed.failed));
         }
@@ -555,15 +639,20 @@ async fn an_outside_agents_finished_turn_is_the_result_the_session_keeps_for_its
     let header = handle.live_header().header();
     assert_eq!(header["lastHandoff"], "done");
     assert!(header["lastHandoffTurn"].as_str().is_some_and(|turn| !turn.is_empty()), "{header:?}");
+}
 
-    // A turn that committed no text leaves no result, so the owner reads the session's rows.
+/// A finished turn of an outside agent that committed no text keeps an empty result, as a turn of the loop does: the
+/// owner reads that turn's empty result, not an earlier turn's kept result or rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_outside_agents_finished_turn_without_text_keeps_an_empty_result_for_its_owner() {
     let agent = Arc::new(Agent { silent: true, ..Agent::default() });
     let header = json!({ "provider": "outside", "model": "default", "owner": "agent", "lastHandoff": "an earlier turn's result" });
     let (world, id, handle) = on_agents_route(&agent, &[], header).await;
     start_turn(&id, &handle, "go").await;
     until(&world, &handle, "the agent's turn", || !lock(&agent.turns).is_empty()).await;
     let header = handle.live_header().header();
-    assert!(!header.contains_key("lastHandoff") && !header.contains_key("lastHandoffTurn"), "{header:?}");
+    assert_eq!(header.get("lastHandoff"), Some(&json!("")), "{header:?}");
+    assert!(header["lastHandoffTurn"].as_str().is_some_and(|turn| !turn.is_empty()), "{header:?}");
 }
 
 /// The asks the world's sessions recorded where the statusline footer reads a route's spend, every one written.
@@ -867,11 +956,8 @@ async fn hand_over_unsets_agent_session_atomically_and_reports_undelivered_summa
     assert!(matches!(started, Reply::Value(_)), "turn/start answers a value");
     until(&world, &handle, "hand_over turn", || lock(&agent.hands_over_results).len() == 2).await;
 
-    assert!(
-        matches!(lock(&agent.hands_over_results).get(1), Some(Ok(Some(body))) if body.contains("compacted summary body")),
-        "Turn 2 hand_over must summarize Turn 1: {:?}",
-        lock(&agent.hands_over_results)
-    );
+    let handed = lock(&agent.hands_over_results).clone();
+    assert!(matches!(handed.get(1), Some(Ok(Some(body))) if body.contains("compacted summary body")), "Turn 2 hand_over must summarize Turn 1: {handed:?}");
     assert!(
         !handle.live_header().header().contains_key(HELD),
         "hand_over storing Record::Compacted must atomically unset AGENT_SESSION so stale sess-A cannot be reloaded"
@@ -907,7 +993,8 @@ async fn an_agents_compaction_leaves_the_prompt_the_next_turn_is_asked_with() {
         handle.request(request("turn/start", json!({ "threadId": id, "opId": "op-2", "input": { "prompt": "compact" } }), "op-2")).await.expect("turn/start");
     assert!(matches!(started, Reply::Value(_)), "turn/start answers a value");
     until(&world, &handle, "the compaction", || !lock(&agent.compacted).is_empty()).await;
-    assert!(matches!(lock(&agent.compacted).as_slice(), [Ok(Some(_))]), "{:?}", lock(&agent.compacted));
+    let compactions = lock(&agent.compacted).clone();
+    assert!(matches!(compactions.as_slice(), [Ok(Some(_))]), "{compactions:?}");
     let compacted = handle.live_header().header().as_ref().clone();
     assert_eq!(compacted.get("promptStable"), Some(&json!("stable rebuilt")), "the compaction folded the prompt it owes");
     assert!(compacted.get("compactionFoldPending").is_none(), "no fold is left owed to the next turn's start");
@@ -939,11 +1026,12 @@ async fn an_agents_compaction_fold_failure_surfaces_rebuilt_prompt_error() {
         handle.request(request("turn/start", json!({ "threadId": id, "opId": "op-2", "input": { "prompt": "compact" } }), "op-2")).await.expect("turn/start");
     assert!(matches!(started, Reply::Value(_)), "turn/start answers a value");
     until(&world, &handle, "the compaction", || !lock(&agent.compacted).is_empty()).await;
-    assert!(matches!(lock(&agent.compacted).as_slice(), [Ok(Some(_))]), "compaction itself stored: {:?}", lock(&agent.compacted));
+    let compactions = lock(&agent.compacted).clone();
+    assert!(matches!(compactions.as_slice(), [Ok(Some(_))]), "compaction itself stored: {compactions:?}");
+    let rebuilt = lock(&agent.rebuilt_prompts).clone();
     assert!(
-        matches!(lock(&agent.rebuilt_prompts).as_slice(), [Err(msg)] if msg.contains("the prompt could not be composed")),
-        "rebuilt_prompt must surface fold failure: {:?}",
-        lock(&agent.rebuilt_prompts)
+        matches!(rebuilt.as_slice(), [Err(msg)] if msg.contains("the prompt could not be composed")),
+        "rebuilt_prompt must surface fold failure: {rebuilt:?}"
     );
     let compacted = handle.live_header().header().as_ref().clone();
     assert_eq!(compacted.get("promptStable"), Some(&json!("stable as written")), "pre-compaction prompt was not overwritten");
@@ -961,7 +1049,8 @@ async fn a_tool_an_agents_compaction_folds_in_runs_in_the_same_turn() {
     let (world, id, handle) = on_agents_route(&agent, &[], header).await;
     start_turn(&id, &handle, "go").await;
     until(&world, &handle, "the first turn", || lock(&agent.results).len() == 1).await;
-    assert!(lock(&agent.results)[0].1, "a tool the session does not hold does not run: {:?}", lock(&agent.results));
+    let results = lock(&agent.results).clone();
+    assert!(results[0].1, "a tool the session does not hold does not run: {results:?}");
     *lock(&world.rebuilt_prompt) = Some("stable rebuilt".to_owned());
     *lock(&world.folded_tools) = Some(json!([{ "name": "edit" }, { "name": "list" }]));
     *lock(&world.rig.compaction.heir_rows) = Some(vec![json!({ "role": "user", "content": "what was said before" })]);
@@ -970,7 +1059,8 @@ async fn a_tool_an_agents_compaction_folds_in_runs_in_the_same_turn() {
         handle.request(request("turn/start", json!({ "threadId": id, "opId": "op-2", "input": { "prompt": "compact" } }), "op-2")).await.expect("turn/start");
     assert!(matches!(started, Reply::Value(_)), "turn/start answers a value");
     until(&world, &handle, "the compacting turn", || lock(&agent.results).len() == 2).await;
-    assert!(matches!(lock(&agent.compacted).as_slice(), [Ok(Some(_))]), "{:?}", lock(&agent.compacted));
+    let compactions = lock(&agent.compacted).clone();
+    assert!(matches!(compactions.as_slice(), [Ok(Some(_))]), "{compactions:?}");
     let (text, failed) = lock(&agent.results)[1].clone();
     assert!(!failed, "the call of the tool the fold added ran: {text}");
 }
@@ -1026,6 +1116,588 @@ async fn a_turn_on_a_route_whose_agent_cannot_run_hops_to_the_routes_fallback() 
     assert_eq!(switched, 1, "the switch is told");
     assert!(lock(&agent.turns).is_empty() && lock(&agent.unrun).is_empty(), "the turn was the loop's");
     assert_eq!(*lock(&agent.loop_turns), ["outside"], "the session left the agent once the hop was made");
+}
+
+/// An agent whose quota runs out in the middle of a turn, after it said a line and a call of the session's tools ran,
+/// hands the same turn to the route's fallback, of a main session and of a sub-agent's alike: the fallback is sent the
+/// turn as it stands, the call and its result with it, after a note of why the model changed; the switch is told, and
+/// the call runs once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_out_of_quota_mid_turn_hands_the_turn_with_its_tool_results_to_the_fallback() {
+    use mixdog_core_api::domain::provider::Role;
+
+    for header in [
+        json!({ "provider": "outside", "model": "default", "agent": "lead", "tools": [{ "name": "list" }] }),
+        json!({ "provider": "outside", "model": "default", "agent": "worker", "owner": "agent", "routeFallbackSource": { "preset": "lead-route" }, "tools": [{ "name": "list" }] }),
+    ] {
+        let call = ToolCall { id: "c1".into(), name: "list".into(), arguments: json!({ "path": "." }), native_type: None };
+        let agent = Arc::new(Agent { call: Some(call), quota_after_work: true, ..Agent::default() });
+        OUTSIDE.with(|slot| *slot.borrow_mut() = Some(agent.clone()));
+        let fallback = scripted(&["carried on"]);
+        let providers = GatedProviders::new(vec![("scripted", fallback.clone() as Arc<dyn ProviderAdapter>)]);
+        let config = json!({
+            "default": "lead-route",
+            "presets": [{ "id": "lead-route", "provider": "outside", "model": "default", "fallbacks": [{ "provider": "scripted", "model": "m" }] }],
+            "providers": { "scripted": { "enabled": true } },
+        });
+        let world = turn_world_routed(
+            fallback.clone(),
+            Arc::new(NoMcp),
+            Vec::new(),
+            false,
+            None,
+            None,
+            Arc::new(MockFileService::default()),
+            true,
+            Arc::new(Fixed),
+            Arc::new(Config),
+            false,
+            None,
+            Some(routed(providers, config)),
+        )
+        .await;
+        let (id, handle) = started_thread(&world, header.clone()).await;
+
+        start_turn(&id, &handle, "review the change").await;
+        until(&world, &handle, "the fallback's answer", || !lock(&fallback.requests).is_empty()).await;
+
+        let live = handle.live_header().header();
+        assert_eq!((provider_of(&live), live["model"].as_str()), ("scripted", Some("m")), "{header}");
+        assert_eq!(live["routeFallbackFailures"][0]["kind"], "quota_exhausted", "{header}");
+        assert_eq!(live["routeFallbackFailures"][0]["resetAt"], json!(QUOTA_RESET_AT), "the stop is recorded with its reset: {header}");
+        let sent = lock(&fallback.requests)[0].messages.clone();
+        let called = sent.iter().position(|m| m.role == Role::Assistant && m.tool_calls.iter().any(|c| c.id == "c1"));
+        let answered = sent.iter().position(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("c1"));
+        assert!(matches!((called, answered), (Some(c), Some(a)) if c < a), "the call and its result reach the fallback: {sent:?}");
+        let last = sent.last().expect("a request");
+        assert!(
+            last.role == Role::User && format!("{:?}", last.content).contains("do not run again a tool call that already has a result"),
+            "the fallback is told why it goes on: {sent:?}"
+        );
+        assert_eq!(lock(&agent.results).len(), 1, "the call ran once");
+        let switched = world
+            .rig
+            .feeds
+            .frames(id.as_str())
+            .iter()
+            .filter(|(_, method, params)| method == "item/completed" && params["item"].to_string().contains("switched to"))
+            .count();
+        assert_eq!(switched, 1, "the switch is told: {header}");
+    }
+}
+
+/// A world whose session starts on the stand-in agent's route `outside` with `fallbacks` as its chain, over `providers`.
+async fn outside_with_fallbacks(
+    agent: &Arc<Agent>,
+    fallbacks: Value,
+    providers: Vec<(&'static str, Arc<dyn ProviderAdapter>)>,
+    header: Value,
+) -> (World, ThreadId, Arc<mixdog_core_session::session::SessionHandle>) {
+    outside_with_fallbacks_over(agent, fallbacks, providers, header, None).await
+}
+
+/// [`outside_with_fallbacks`] whose session's tools are `pool`'s (the world's default pool for `None`).
+async fn outside_with_fallbacks_over(
+    agent: &Arc<Agent>,
+    fallbacks: Value,
+    providers: Vec<(&'static str, Arc<dyn ProviderAdapter>)>,
+    header: Value,
+    pool: Option<Vec<Arc<dyn Tool>>>,
+) -> (World, ThreadId, Arc<mixdog_core_session::session::SessionHandle>) {
+    OUTSIDE.with(|slot| *slot.borrow_mut() = Some(agent.clone()));
+    let enabled: serde_json::Map<String, Value> = providers.iter().map(|(name, _)| ((*name).to_owned(), json!({ "enabled": true }))).collect();
+    let config = json!({
+        "default": "lead-route",
+        "presets": [{ "id": "lead-route", "provider": "outside", "model": "default", "fallbacks": fallbacks }],
+        "providers": enabled,
+    });
+    let first = providers.first().map_or_else(|| scripted(&[]) as Arc<dyn ProviderAdapter>, |(_, provider)| provider.clone());
+    let world = turn_world_routed(
+        first,
+        Arc::new(NoMcp),
+        Vec::new(),
+        false,
+        None,
+        pool,
+        Arc::new(MockFileService::default()),
+        true,
+        Arc::new(Fixed),
+        Arc::new(Config),
+        false,
+        None,
+        Some(routed(GatedProviders::new(providers), config)),
+    )
+    .await;
+    let (id, handle) = started_thread(&world, header).await;
+    (world, id, handle)
+}
+
+/// Whether `rows`, rows a compaction was handed, hold the call `id` as the assistant's and its result as a tool's.
+fn holds_call_and_result(rows: &[Value], id: &str) -> bool {
+    let names = |row: &Value| row.to_string().contains(&format!("\"{id}\""));
+    rows.iter().any(|row| row["role"] == "assistant" && names(row)) && rows.iter().any(|row| row["role"] == "tool" && names(row))
+}
+
+/// An agent whose calls overlap stores the second call's result before the first's. When its quota then runs out, the
+/// fallback is sent each call with the result it had right after it: both as they ran, neither made up nor dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_calls_reach_the_fallback_each_with_the_result_it_had() {
+    use mixdog_core_api::domain::provider::Role;
+
+    let agent = Arc::new(Agent { overlap_then_quota: true, ..Agent::default() });
+    let fallback = scripted(&["carried on"]);
+    let (world, id, handle) = outside_with_fallbacks(
+        &agent,
+        json!([{ "provider": "scripted", "model": "m" }]),
+        vec![("scripted", fallback.clone() as Arc<dyn ProviderAdapter>)],
+        json!({ "provider": "outside", "model": "default", "agent": "lead" }),
+    )
+    .await;
+
+    start_turn(&id, &handle, "touch both files").await;
+    until(&world, &handle, "the fallback's answer", || !lock(&fallback.requests).is_empty()).await;
+
+    let sent = lock(&fallback.requests)[0].messages.clone();
+    for call in ["a", "b"] {
+        let called = sent.iter().position(|m| m.role == Role::Assistant && m.tool_calls.iter().any(|c| c.id == call)).expect("the call is sent");
+        let block: Vec<_> = sent[called + 1..].iter().take_while(|m| m.role == Role::Tool).collect();
+        let answered: Vec<_> = block.iter().filter(|m| m.tool_call_id.as_deref() == Some(call)).collect();
+        assert_eq!(answered.len(), 1, "call {call} is answered right after it: {sent:?}");
+        assert!(format!("{:?}", answered[0].content).contains(&format!("{call} ran")), "call {call} keeps its own result: {sent:?}");
+        assert_eq!(sent.iter().filter(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some(call)).count(), 1, "{sent:?}");
+    }
+}
+
+/// An agent out of quota mid-turn whose route's fallback is another agent hands that agent the turn's work as work:
+/// the call and its result reach the compaction that tells the next agent of the turn, not the words of its input, and
+/// the call runs once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_out_of_quota_mid_turn_hands_its_work_to_an_agent_fallback_as_work() {
+    let call = ToolCall { id: "c1".into(), name: "list".into(), arguments: json!({ "path": "." }), native_type: None };
+    let agent = Arc::new(Agent { call: Some(call), quota_after_work: true, hands_over: true, ..Agent::default() });
+    let (world, id, handle) = outside_with_fallbacks(
+        &agent,
+        json!([{ "provider": AGENT_ROUTE, "model": "gem" }]),
+        Vec::new(),
+        json!({ "provider": "outside", "model": "default", "agent": "lead", "tools": [{ "name": "list" }] }),
+    )
+    .await;
+    *lock(&world.rig.compaction.heir_rows) = Some(vec![json!({ "role": "user", "content": "the files were listed" })]);
+
+    start_turn(&id, &handle, "review the change").await;
+    until(&world, &handle, "the fallback agent's turn", || lock(&agent.turns).len() == 2).await;
+
+    let seen = lock(&world.rig.compaction.heir_seen).clone();
+    assert!(seen.iter().any(|rows| holds_call_and_result(rows, "c1")), "the call and its result are taken over: {seen:?}");
+    let (header, input) = lock(&agent.turns)[1].clone();
+    assert_eq!(provider_of(&header), AGENT_ROUTE);
+    assert!(!input.to_string().contains("\"c1\"") && !prompt_text(&input).contains("Working on it."), "the work is not the input's words: {input}");
+    assert_eq!(lock(&agent.results).len(), 1, "the call ran once");
+}
+
+/// An agent out of quota mid-turn whose fallback is a provider that is out too, and then another agent: the work the
+/// first agent did reaches the last as work, through the loop that never sent anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chained_fallback_after_an_agents_spent_quota_carries_its_work_as_work() {
+    let call = ToolCall { id: "c1".into(), name: "list".into(), arguments: json!({ "path": "." }), native_type: None };
+    let agent = Arc::new(Agent { call: Some(call), quota_after_work: true, hands_over: true, ..Agent::default() });
+    let secondary = OutFrom::named("secondary", Vec::new(), 0);
+    let (world, id, handle) = outside_with_fallbacks(
+        &agent,
+        json!([{ "provider": "secondary", "model": "m2" }, { "provider": AGENT_ROUTE, "model": "gem" }]),
+        vec![("secondary", secondary as Arc<dyn ProviderAdapter>)],
+        json!({ "provider": "outside", "model": "default", "agent": "lead", "tools": [{ "name": "list" }] }),
+    )
+    .await;
+    *lock(&world.rig.compaction.heir_rows) = Some(vec![json!({ "role": "user", "content": "the files were listed" })]);
+
+    start_turn(&id, &handle, "review the change").await;
+    until(&world, &handle, "the last agent's turn", || lock(&agent.turns).len() == 2).await;
+
+    let seen = lock(&world.rig.compaction.heir_seen).clone();
+    assert!(seen.iter().any(|rows| holds_call_and_result(rows, "c1")), "the call and its result are taken over: {seen:?}");
+    let (header, input) = lock(&agent.turns)[1].clone();
+    assert_eq!(provider_of(&header), AGENT_ROUTE);
+    assert!(!input.to_string().contains("\"c1\"") && !prompt_text(&input).contains("Working on it."), "the work is not the input's words: {input}");
+    assert_eq!(lock(&agent.results).len(), 1, "the call ran once");
+}
+
+/// A sub-agent out of quota mid-turn with no fallback ends its turn as that quota stop: the failure the user and the
+/// parent read is the agent's notice with its reset, never a refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_out_of_quota_mid_turn_with_no_fallback_fails_as_the_quota_stop_with_its_reset() {
+    let call = ToolCall { id: "c1".into(), name: "list".into(), arguments: json!({ "path": "." }), native_type: None };
+    let agent = Arc::new(Agent { call: Some(call), quota_after_work: true, ..Agent::default() });
+    let header = json!({ "provider": "outside", "model": "default", "agent": "worker", "owner": "agent", "routeFallbackSource": { "preset": "lead-route" }, "tools": [{ "name": "list" }] });
+    let (world, id, handle) = outside_with_fallbacks(&agent, json!([]), Vec::new(), header).await;
+
+    start_turn(&id, &handle, "review the change").await;
+    until(&world, &handle, "the failed turn", || {
+        world.rig.feeds.frames(id.as_str()).iter().any(|(_, m, p)| m == "turn/completed" && p["turn"]["status"] == "failed")
+    })
+    .await;
+
+    let frames = world.rig.feeds.frames(id.as_str());
+    let (_, _, completed) = frames.iter().find(|(_, m, p)| m == "turn/completed" && p["turn"]["status"] == "failed").expect("the failed turn");
+    let error = completed["turn"]["error"].to_string();
+    assert!(error.contains("Your limit will reset in 2 days, 19 hours."), "the quota stop with its reset: {error}");
+    assert!(!error.to_lowercase().contains("safety"), "{error}");
+    assert_eq!(lock(&agent.results).len(), 1, "the call ran once");
+}
+
+/// A turn started with `sub` as its submission, which a stop can name.
+async fn start_stoppable_turn(id: &ThreadId, handle: &Arc<mixdog_core_session::session::SessionHandle>, prompt: &str, sub: &str) {
+    let input = json!({ "prompt": prompt, "options": { "clientSubmissionId": sub } });
+    let started = handle.request(request("turn/start", json!({ "threadId": id, "opId": "op-1", "input": input }), "op-1")).await.expect("turn/start");
+    assert!(matches!(started, Reply::Value(_)), "turn/start answers a value");
+}
+
+/// The user's stop of the turn of submission `sub`, its prompt handed back if the turn did nothing.
+async fn stop_turn(handle: &Arc<mixdog_core_session::session::SessionHandle>, sub: &str) {
+    let ctx = CallContext::connection(ConnectionId(1), mixdog_protocol::Origin::Local, mixdog_rt::CancellationToken::new());
+    handle.stop(mixdog_core_api::thread::Stop { turn: None, restore_prompt: Some(true), submission_id: Some(sub.to_owned()), ctx }).await.expect("stop");
+}
+
+/// The bodies of the rows `id`'s model context holds, and of the rows its transcript shows.
+fn context_and_transcript(world: &World, id: &ThreadId) -> (Vec<Value>, Vec<Value>) {
+    let context = world.rig.store.model_context(id).into_iter().map(|(_, row)| row).collect();
+    let shown = world
+        .rig
+        .store
+        .records(id)
+        .into_iter()
+        .filter_map(|(_, record)| match record {
+            Record::Item(item) => match item.body {
+                Slot::Inline(body) => Some(body),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    (context, shown)
+}
+
+/// A session tool that fails every call the same way, and how many times it ran.
+struct AlwaysFails(ToolSpec, Arc<std::sync::atomic::AtomicUsize>);
+
+#[async_trait]
+impl Tool for AlwaysFails {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+    async fn call(&self, _: &ToolContext, _: JsonValue) -> ToolOutcome {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolOutput { parts: vec![ToolPart::Text("Error: the file is missing".into())], ..ToolOutput::default() })
+    }
+}
+
+/// The tool `probe`, which always fails, and the count of its runs.
+fn always_failing_probe() -> (Arc<dyn Tool>, Arc<std::sync::atomic::AtomicUsize>) {
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let spec = ToolSpec {
+        name: "probe".into(),
+        title: None,
+        trigger: None,
+        public: true,
+        aliases: Vec::new(),
+        description: "probe".into(),
+        input_schema: json!({ "type": "object" }),
+        annotations: ToolAnnotations { read_only_hint: Some(true), idempotent_hint: Some(true), ..ToolAnnotations::default() },
+        parallel_safe: true,
+        exclusive_with: Vec::new(),
+    };
+    (Arc::new(AlwaysFails(spec, runs.clone())), runs)
+}
+
+fn probe_call(id: &str) -> ToolCall {
+    ToolCall { id: id.into(), name: "probe".into(), arguments: json!({ "path": "missing" }), native_type: None }
+}
+
+fn probe_session() -> Value {
+    json!({ "provider": "outside", "model": "default", "agent": "lead", "tools": [{ "name": "list" }, { "name": "probe" }] })
+}
+
+/// A provider whose first answer streams and then waits for `held` before it ends, so a stop lands while it answers.
+fn held_answer(held: &Arc<tokio::sync::Notify>) -> Arc<HeldScripted> {
+    Arc::new(HeldScripted(Arc::into_inner(scripted(&["looking"])).expect("one owner"), held.clone(), 0))
+}
+
+/// An agent out of quota after a call of the session's tools hands the turn, the call and its result with it, to its
+/// fallback model, which the user stops while it answers: before the run's first rewrite of the context, and after one
+/// (the fallback is out too and the loop moves to the next model). The context the stop leaves holds the agent's call
+/// and result, as the transcript shows them, for the turn that goes on from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fallback_model_stopped_after_an_agents_quota_stop_keeps_the_agents_work_in_the_model_context() {
+    for rewrites in [false, true] {
+        let call = ToolCall { id: "c1".into(), name: "list".into(), arguments: json!({ "path": "." }), native_type: None };
+        let agent = Arc::new(Agent { call: Some(call), quota_after_work: true, ..Agent::default() });
+        let held = Arc::new(tokio::sync::Notify::new());
+        let fallback = held_answer(&held);
+        let mut chain = vec![json!({ "provider": "scripted", "model": "m" })];
+        let mut providers: Vec<(&'static str, Arc<dyn ProviderAdapter>)> = vec![("scripted", fallback.clone() as Arc<dyn ProviderAdapter>)];
+        if rewrites {
+            chain.insert(0, json!({ "provider": "secondary", "model": "m2" }));
+            providers.insert(0, ("secondary", OutFrom::named("secondary", Vec::new(), 0) as Arc<dyn ProviderAdapter>));
+        }
+        let (world, id, handle) = outside_with_fallbacks(
+            &agent,
+            Value::Array(chain),
+            providers,
+            json!({ "provider": "outside", "model": "default", "agent": "lead", "tools": [{ "name": "list" }] }),
+        )
+        .await;
+        let rewound = || world.rig.store.records(&id).iter().filter(|(_, record)| matches!(record, Record::Compacted(c) if c.silent == Some(true))).count();
+
+        start_stoppable_turn(&id, &handle, "review the change", "sub-quota").await;
+        eventually_on_awaiting(
+            || format!("the fallback's answer (rewrites: {rewrites})"),
+            &[&world.rig.store.committed, handle.stepped()],
+            || (!lock(&fallback.0.requests).is_empty() && (rewound() > 0) == rewrites).then_some(()),
+        )
+        .await;
+        stop_turn(&handle, "sub-quota").await;
+        until(&world, &handle, "the stopped turn's end", || true).await;
+
+        let (context, shown) = context_and_transcript(&world, &id);
+        assert!(holds_call_and_result(&shown, "c1"), "the transcript shows the agent's call and result (rewrites: {rewrites}): {shown:?}");
+        assert!(holds_call_and_result(&context, "c1"), "the model context keeps the agent's call and result (rewrites: {rewrites}): {context:?}");
+    }
+}
+
+/// An agent out of quota after a call of the session's tools hands the turn to an agent fallback, which the user stops:
+/// the context the stop leaves holds the first agent's call and result, as the transcript shows them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fallback_agent_stopped_after_an_agents_quota_stop_keeps_the_agents_work_in_the_model_context() {
+    let call = ToolCall { id: "c1".into(), name: "list".into(), arguments: json!({ "path": "." }), native_type: None };
+    let agent = Arc::new(Agent { call: Some(call), quota_after_work: true, holds_fallback: true, ..Agent::default() });
+    let (world, id, handle) = outside_with_fallbacks(
+        &agent,
+        json!([{ "provider": AGENT_ROUTE, "model": "gem" }]),
+        Vec::new(),
+        json!({ "provider": "outside", "model": "default", "agent": "lead", "tools": [{ "name": "list" }] }),
+    )
+    .await;
+
+    start_stoppable_turn(&id, &handle, "review the change", "sub-quota").await;
+    eventually_on_awaiting(
+        || "the fallback agent's turn".to_owned(),
+        &[&world.rig.store.committed, handle.stepped(), &agent.handed],
+        || (lock(&agent.turns).len() == 2).then_some(()),
+    )
+    .await;
+    stop_turn(&handle, "sub-quota").await;
+    until(&world, &handle, "the stopped turn's end", || true).await;
+
+    let (context, shown) = context_and_transcript(&world, &id);
+    assert!(holds_call_and_result(&shown, "c1"), "the transcript shows the agent's call and result: {shown:?}");
+    assert!(holds_call_and_result(&context, "c1"), "the model context keeps the agent's call and result: {context:?}");
+}
+
+/// The same call failed three times on an agent before its quota ran out: the fallback model that makes it a fourth time
+/// is answered by the repeat-failure guard, as the agent would have been, and the call does not run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_that_failed_three_times_on_an_agent_is_guarded_on_its_fallback_model() {
+    use mixdog_core_api::domain::provider::Role;
+
+    let (probe, runs) = always_failing_probe();
+    let agent = Arc::new(Agent { call: Some(probe_call("p1")), quota_after_work: true, calls_before_quota: 3, ..Agent::default() });
+    let fallback = scripted_rounds(vec![vec![StreamEvent::ToolCallDone(probe_call("p4")), tool_use()], answer_events("done")]);
+    let (world, id, handle) = outside_with_fallbacks_over(
+        &agent,
+        json!([{ "provider": "scripted", "model": "m" }]),
+        vec![("scripted", fallback.clone() as Arc<dyn ProviderAdapter>)],
+        probe_session(),
+        Some(vec![named("list"), probe]),
+    )
+    .await;
+
+    start_turn(&id, &handle, "check the file").await;
+    until(&world, &handle, "the fallback's answer", || lock(&fallback.requests).len() == 2).await;
+
+    assert_eq!(runs.load(Ordering::SeqCst), 3, "the fourth identical call does not run");
+    let sent = lock(&fallback.requests)[1].messages.clone();
+    let answered = sent.iter().find(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("p4")).expect("the fourth call is answered");
+    assert!(format!("{:?}", answered.content).contains("[repeat-failure-guard]"), "{answered:?}");
+}
+
+/// The same call failed three times on an agent before its quota ran out: the agent fallback that makes it a fourth time
+/// is answered by the repeat-failure guard, and the call does not run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_that_failed_three_times_on_an_agent_is_guarded_on_its_fallback_agent() {
+    let (probe, runs) = always_failing_probe();
+    let agent = Arc::new(Agent { call: Some(probe_call("p1")), quota_after_work: true, calls_before_quota: 3, call_again: true, ..Agent::default() });
+    let (world, id, handle) = outside_with_fallbacks_over(
+        &agent,
+        json!([{ "provider": AGENT_ROUTE, "model": "gem" }]),
+        Vec::new(),
+        probe_session(),
+        Some(vec![named("list"), probe]),
+    )
+    .await;
+
+    start_turn(&id, &handle, "check the file").await;
+    until(&world, &handle, "the fallback agent's turn", || lock(&agent.turns).len() == 2).await;
+
+    assert_eq!(runs.load(Ordering::SeqCst), 3, "the fourth identical call does not run");
+    let results = lock(&agent.results).clone();
+    assert_eq!(results.len(), 4, "{results:?}");
+    assert!(results[3].0.contains("[repeat-failure-guard]"), "{results:?}");
+}
+
+/// The repeat-failure guards an agent left as its quota ran out are on the session's record before its fallback model
+/// answers: a process that dies then reopens the session with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_repeat_failure_guards_of_an_agents_quota_stop_outlive_a_process_death_before_the_fallback_ends() {
+    let (probe, _runs) = always_failing_probe();
+    let agent = Arc::new(Agent { call: Some(probe_call("p1")), quota_after_work: true, calls_before_quota: 3, ..Agent::default() });
+    let held = Arc::new(tokio::sync::Notify::new());
+    let fallback = held_answer(&held);
+    let (world, id, handle) = outside_with_fallbacks_over(
+        &agent,
+        json!([{ "provider": "scripted", "model": "m" }]),
+        vec![("scripted", fallback.clone() as Arc<dyn ProviderAdapter>)],
+        probe_session(),
+        Some(vec![named("list"), probe]),
+    )
+    .await;
+
+    start_turn(&id, &handle, "check the file").await;
+    eventually_on_awaiting(
+        || "the fallback's answer".to_owned(),
+        &[&world.rig.store.committed, handle.stepped()],
+        || (!lock(&fallback.0.requests).is_empty()).then_some(()),
+    )
+    .await;
+    // The process dies here: the next one opens what is on disk.
+    let on_disk = world.rig.store.records(&id);
+    held.notify_one();
+    world.directory.shutdown().await;
+
+    let reopened = turn_world_full(scripted(&[]), Arc::new(NoMcp), Vec::new(), false, None, None, Arc::new(MockFileService::default()), false).await;
+    for (_, record) in &on_disk {
+        reopened.rig.store.append_record(&id, record.clone());
+    }
+    let handle = reopened.directory.open_handle(&id, &CallContext::internal("test")).await.expect("open_handle");
+    eventually_on_awaiting(|| "crash recovery".to_owned(), &[handle.stepped()], || handle.recovered().then_some(())).await;
+    let header = handle.header_snapshot();
+    assert_eq!(header.get("_repeatFailGuard").and_then(|guard| guard.get("count")), Some(&json!(3)), "{:?}", header.get("_repeatFailGuard"));
+    reopened.directory.shutdown().await;
+}
+
+/// The Stop hook's verdicts the next world's turns get: it blocks every stop with a reason.
+fn stop_hook_always_blocks() {
+    let blocks: Vec<String> = (0..16).map(|_| r#"{"decision":"block","reason":"keep going"}"#.to_owned()).collect();
+    HOOK_PROCESSES.with(|slot| *slot.borrow_mut() = Some(Arc::new(ScriptedHookProcesses::new(blocks, None))));
+}
+
+fn turn_ended(world: &World, id: &ThreadId) -> bool {
+    world.rig.feeds.frames(id.as_str()).iter().any(|(_, method, _)| method == "turn/completed")
+}
+
+/// Whether the turn ended on the Stop-hook continuation limit.
+fn at_continuation_limit(world: &World, id: &ThreadId) -> bool {
+    world.rig.feeds.frames(id.as_str()).iter().any(|(_, method, params)| {
+        method == "item/completed"
+            && params["item"].pointer("/meta/ext/text").and_then(Value::as_str).is_some_and(|text| text.contains("continuations in this turn"))
+    })
+}
+
+/// A Stop hook blocked an agent's stop, and the agent's quota ran out in that continuation: the fallback model goes on
+/// within the turn's one budget of continuations (its first stop is asked as a continuation), so a hook that always blocks
+/// ends the turn at the limit, not that many continuations later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fallback_model_goes_on_within_the_stop_hook_continuations_an_agent_made() {
+    use mixdog_agent::limits::STOP_CONTINUATION_LIMIT;
+
+    stop_hook_always_blocks();
+    let agent = Arc::new(Agent { quota_on_round: Some(2), ..Agent::default() });
+    let answers: Vec<String> = (1..=12).map(|n| format!("answer {n}")).collect();
+    let fallback = scripted(&answers.iter().map(String::as_str).collect::<Vec<_>>());
+    let (world, id, handle) = outside_with_fallbacks(
+        &agent,
+        json!([{ "provider": "scripted", "model": "m" }]),
+        vec![("scripted", fallback.clone() as Arc<dyn ProviderAdapter>)],
+        json!({ "provider": "outside", "model": "default", "agent": "lead" }),
+    )
+    .await;
+    write_stop_hook_config(world.workspace.path());
+
+    start_turn(&id, &handle, "go").await;
+    until(&world, &handle, "the turn's end", || turn_ended(&world, &id)).await;
+
+    assert!(at_continuation_limit(&world, &id), "the turn ends at the continuation limit");
+    assert_eq!(lock(&agent.turns).len(), 2, "the agent's round and the continuation its quota stopped");
+    assert_eq!(lock(&fallback.requests).len(), STOP_CONTINUATION_LIMIT as usize, "the fallback's answer and the continuations left to the turn");
+}
+
+/// A Stop hook blocked an agent's stop, and the agent's quota ran out in that continuation: the agent fallback goes on
+/// within the turn's one budget of continuations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fallback_agent_goes_on_within_the_stop_hook_continuations_an_agent_made() {
+    use mixdog_agent::limits::STOP_CONTINUATION_LIMIT;
+
+    stop_hook_always_blocks();
+    let agent = Arc::new(Agent { quota_on_round: Some(2), ..Agent::default() });
+    let (world, id, handle) = outside_with_fallbacks(
+        &agent,
+        json!([{ "provider": AGENT_ROUTE, "model": "gem" }]),
+        Vec::new(),
+        json!({ "provider": "outside", "model": "default", "agent": "lead" }),
+    )
+    .await;
+    write_stop_hook_config(world.workspace.path());
+
+    start_turn(&id, &handle, "go").await;
+    until(&world, &handle, "the turn's end", || turn_ended(&world, &id)).await;
+
+    let rounds = lock(&agent.turns).len();
+    assert!(at_continuation_limit(&world, &id), "the turn ends at the continuation limit after {rounds} rounds");
+    // The first agent's round and the continuation its quota stopped, then the fallback's round and the continuations left.
+    assert_eq!(rounds, 2 + STOP_CONTINUATION_LIMIT as usize);
+}
+
+/// A Stop hook blocked the loop's stop, and the loop's provider ran out in that continuation: the route's agent fallback
+/// goes on within the turn's one budget of continuations, so a hook that always blocks ends the turn at the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_fallback_of_the_loop_goes_on_within_the_stop_hook_continuations_the_loop_made() {
+    use mixdog_agent::limits::STOP_CONTINUATION_LIMIT;
+
+    stop_hook_always_blocks();
+    let agent = Arc::new(Agent::default());
+    OUTSIDE.with(|slot| *slot.borrow_mut() = Some(agent.clone()));
+    let primary = OutFrom::new(vec![answer_events("first answer")], 1);
+    let providers = GatedProviders::new(vec![("primary", primary.clone() as Arc<dyn ProviderAdapter>)]);
+    let config = json!({
+        "default": "lead-route",
+        "presets": [{ "id": "lead-route", "provider": "primary", "model": "m1", "fallbacks": [{ "provider": AGENT_ROUTE, "model": "gem" }] }],
+        "providers": { "primary": { "enabled": true } },
+    });
+    let world = turn_world_routed(
+        primary,
+        Arc::new(NoMcp),
+        Vec::new(),
+        false,
+        None,
+        None,
+        Arc::new(MockFileService::default()),
+        true,
+        Arc::new(Fixed),
+        Arc::new(Config),
+        false,
+        None,
+        Some(routed(providers, config)),
+    )
+    .await;
+    let (id, handle) = started_thread(&world, json!({ "provider": "primary", "model": "m1", "agent": "lead" })).await;
+    write_stop_hook_config(world.workspace.path());
+
+    start_turn(&id, &handle, "go").await;
+    until(&world, &handle, "the turn's end", || turn_ended(&world, &id)).await;
+
+    let rounds = lock(&agent.turns).len();
+    assert!(at_continuation_limit(&world, &id), "the turn ends at the continuation limit after {rounds} agent rounds");
+    // The loop's answer made one continuation, which its provider could not send: the agent's rounds are the rest.
+    assert_eq!(rounds, STOP_CONTINUATION_LIMIT as usize);
 }
 
 /// A turn that starts on the loop's route and is moved onto the agent's by its own start (a pick held for the turn, a
@@ -1716,14 +2388,19 @@ async fn outside_turn_preloads_explicit_skills_records_applied_and_places_body()
     assert!(stored.contains("# Current Time"), "the stored input row keeps the turn's reminders: {stored}");
 }
 
+/// The completion reminder `TodoGuards` builds for the first time a turn ends with the one open item "finish migration".
+const FINISH_MIGRATION_REMINDER: &str = "<system-reminder>\nYou ended the turn with 1 open todo item(s):\n- finish migration\nContinue them. Mark finished steps done; drop a step only if its requirement was withdrawn or is covered elsewhere; leave blocked steps open.\n(Reminder 1/3)\n</system-reminder>";
+
 /// Outside-agent turns run the Todo completion audit (`guards.completion_reminder`) when unfinished todos remain at
 /// turn completion, injecting a continuation round until the agent finishes or the guard stops reminding.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outside_turn_runs_completion_reminder_on_incomplete_todos() {
     use mixdog_tools::state::todo::{TodoList, TodoPhase, TodoStatus, TodoTask};
 
-    let agent = Arc::new(Agent::default());
-    let (world, id, handle) = on_agents_route(&agent, &[], json!({ "provider": "outside", "model": "default" })).await;
+    let call = ToolCall { id: "c1".into(), name: "list".into(), arguments: json!({ "path": "." }), native_type: None };
+    let agent = Arc::new(Agent { call: Some(call), ..Agent::default() });
+    let header = json!({ "provider": "outside", "model": "default", "tools": [{ "name": "list" }], "todoCheck": { "userWait": true } });
+    let (world, id, handle) = on_agents_route(&agent, &[], header).await;
     let pending = TodoList {
         phases: vec![TodoPhase {
             name: "Work".to_owned(),
@@ -1733,11 +2410,17 @@ async fn outside_turn_runs_completion_reminder_on_incomplete_todos() {
     };
     *lock(&world.rig.todos.0) = pending;
 
+    assert!(world.directory.queue_channel_notification(&id, "job complete".into()).await);
+    until(&world, &handle, "notification while awaiting approval", || !lock(&agent.turns).is_empty()).await;
+    assert_eq!(lock(&agent.turns).len(), 1, "a notification cannot end a user wait");
+
     start_turn(&id, &handle, "do the work").await;
     until(&world, &handle, "completion reminder continuation", || lock(&agent.turns).len() >= 2).await;
 
-    let second_prompt = prompt_text(&lock(&agent.turns)[1].1);
-    assert!(second_prompt.contains("finish migration") || second_prompt.contains("todo"), "expected todo completion reminder: {second_prompt}");
+    assert_eq!(lock(&agent.turns).len(), 3, "listing files should not rearm the reminder");
+    assert!(lock(&agent.results).iter().all(|(_, failed)| !failed));
+    let reminder = prompt_text(&lock(&agent.turns)[2].1);
+    assert!(reminder.contains(FINISH_MIGRATION_REMINDER), "expected todo completion reminder: {reminder}");
 }
 
 /// Outside-agent turns attach matching `TailReminder` rules (such as `claude-opus-5-5` with non-English language) ONLY
@@ -2642,7 +3325,8 @@ async fn outside_turn_compaction_ok_none_suppresses_same_turn_retries() {
     start_turn(&id, &handle, "compact").await;
     settled_turns(&world, &id, &handle, 1, covered_before).await;
 
-    assert!(matches!(lock(&agent.compacted).first(), Some(Ok(None))), "expected Ok(None) on empty conversation: {:?}", lock(&agent.compacted));
+    let compactions = lock(&agent.compacted).clone();
+    assert!(matches!(compactions.first(), Some(Ok(None))), "expected Ok(None) on empty conversation: {compactions:?}");
     assert_eq!(lock(&agent.seen_due).clone(), vec![None, None], "compaction_due must be suppressed immediately after Ok(None) and on continuation round");
 }
 
@@ -3331,10 +4015,9 @@ async fn outside_send_now_sends_only_prioritized_entry_alone() {
     assert!(round3.contains("first queued"), "round 3 delivers the remaining queued entry: {round3}");
 }
 
-/// Turn-end ACP steer formatting & delivery:
-/// (a) a long typed user message (32 KiB) is NEVER truncated for the agent while shown whole in the transcript;
-/// (b) runtime notices and background task notifications keep their own labels instead of being joined into
-///     plain user text.
+/// Turn-end ACP steer delivery: a long typed user message (32 KiB) is NEVER truncated for the agent, in a mixed batch or
+/// alone, while shown whole in the transcript. The labels of the batch's parts are owned by
+/// `outside_terminal_drain_distinguishes_user_steers_notifications_and_meta_prompts`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outside_terminal_steer_preserves_long_message_and_labels_runtime_notices() {
     use mixdog_agent::env::SteerMode;
@@ -3386,12 +4069,6 @@ async fn outside_terminal_steer_preserves_long_message_and_labels_runtime_notice
     assert_eq!(parts.len(), 3, "{parts:?}");
     let user_part = parts[0]["text"].as_str().expect("user part");
     assert!(user_part.contains(&long_text), "32 KiB user message must never be truncated");
-    let notice_part = parts[1]["text"].as_str().expect("notice part");
-    assert!(notice_part.contains("[Runtime notice — from the runtime, not the user]"), "{notice_part}");
-    assert!(notice_part.contains("runtime status notice"), "{notice_part}");
-    let task_part = parts[2]["text"].as_str().expect("task part");
-    assert!(task_part.contains("[Background task notification — from the runtime, not the user]"), "{task_part}");
-    assert!(task_part.contains("background job finished"), "{task_part}");
 
     // End-to-end delivery through outside.rs for the 32 KiB user message.
     let r1_gate = Arc::new(tokio::sync::Notify::new());
@@ -4199,13 +4876,7 @@ async fn outside_compaction_guard_trips_on_no_progress_without_suppressing_remin
     for (idx, turn) in turns.iter().enumerate().skip(2) {
         assert!(!prompt_text(turn).contains(COMPACTION_LIMIT_MODEL_NOTICE), "outside round {idx} must not repeat the advisory model notice: {turn:?}");
     }
-    assert!(
-        turns.iter().skip(1).any(|t| {
-            let text = prompt_text(t);
-            text.contains("finish migration") || text.contains("todo")
-        }),
-        "expected todo completion reminder round: {turns:?}"
-    );
+    assert!(turns.iter().skip(1).any(|t| prompt_text(t).contains(FINISH_MIGRATION_REMINDER)), "expected todo completion reminder round: {turns:?}");
     assert!(turns.iter().skip(1).any(|t| prompt_text(t).contains("keep going")), "expected Stop hook Continue round: {turns:?}");
     assert!(lock(&agent.observed_stopped).iter().all(|stopped| *stopped), "tripped state must persist across outer continuation rounds");
     let frames = world.rig.feeds.frames(id.as_str());

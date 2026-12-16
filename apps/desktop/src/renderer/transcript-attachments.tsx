@@ -1,4 +1,4 @@
-import { useContext, useEffect, useState } from 'react';
+import { useCallback, useContext, useEffect, useState, useSyncExternalStore } from 'react';
 import { submissionIdentity } from './transcript-rows';
 import {
   fitImageThumbnail,
@@ -21,6 +21,9 @@ import type { TranscriptItem } from './desktop-types';
 import { t } from './i18n';
 import { VISUALIZE_TWEAKS_MARK } from './visualize-feedback-store';
 import { imagePreviewCache, imagePreviewKey, sentImagePreview, sentImageSlot } from './transcript-metrics';
+import { registerIdleReclaim } from './idle-reclaim';
+import { RendererLruCache } from './renderer-lru-cache';
+import { enforceRendererCacheBudget, RENDERER_CACHE_BUDGET_CHARS } from './renderer-cache-budget';
 
 export function stripImageTokens(text: string): string {
   return text
@@ -165,10 +168,11 @@ function markerChipRefs(
 const inflightThumbnails = new Map<string, Promise<string | undefined>>();
 const failedThumbnails = new Set<string>();
 
-// A deleted session's attachments are gone with it: forget their misses.
 onSessionPreviewsDeleted((session) => {
   const prefix = previewKey(session, '');
+  for (const key of inflightThumbnails.keys()) if (key.startsWith(prefix)) inflightThumbnails.delete(key);
   for (const key of failedThumbnails) if (key.startsWith(prefix)) failedThumbnails.delete(key);
+  storedPastes.deletePrefix(storedPasteKey(session, ''));
 });
 
 /** The cached thumbnail of a stored attachment; on a miss it is rebuilt from
@@ -183,8 +187,9 @@ export function loadAttachmentThumbnail(
   const key = previewKey(session, `attachment:${ref}`);
   const pending = inflightThumbnails.get(key);
   if (pending) return pending;
-  const request = (async () => {
+  const load = async () => {
     const cached = await persistentImagePreviews.get(key).catch(() => undefined);
+    if (inflightThumbnails.get(key) !== request) return undefined;
     if (cached) return cached;
     if (failedThumbnails.has(key)) return undefined;
     const read = window.mixdogDesktop?.readAttachmentThumbnail;
@@ -197,13 +202,17 @@ export function loadAttachmentThumbnail(
     }
     // A phone gets the original: fit it to thumbnail size before it is cached.
     const url = picture ? await fit(picture).catch(() => undefined) : undefined;
+    if (inflightThumbnails.get(key) !== request) return undefined;
     if (!url) {
       failedThumbnails.add(key);
       return undefined;
     }
     await persistentImagePreviews.put(key, session, url).catch(() => undefined);
     return url;
-  })().finally(() => inflightThumbnails.delete(key));
+  };
+  const request: Promise<string | undefined> = load().finally(() => {
+    if (inflightThumbnails.get(key) === request) inflightThumbnails.delete(key);
+  });
   inflightThumbnails.set(key, request);
   return request;
 }
@@ -254,6 +263,128 @@ function chipAttachments(
   return { files, pasted };
 }
 
+/** How many rows and finds read each stored paste now, by session and attachment id: those are not let go. */
+const storedPasteReaders = new Map<string, number>();
+/** The stored pastes read back, by session and attachment id: those no row or find reads go first (read back again on
+ *  return). */
+const storedPastes = new RendererLruCache<string, string>({
+  name: 'stored-pastes',
+  maxEntries: 64,
+  maxChars: Number.POSITIVE_INFINITY,
+  measure: (text, key) => text.length + key.length,
+  isPinned: (key) => storedPasteReaders.has(key),
+});
+registerIdleReclaim(() => storedPastes.trim(0));
+const storedPasteKey = (session: string, id: string): string => `${session}\n${id}`;
+/** A stored paste as a reader asks for it: its attachment id, and after a colon its stored size in bytes when known. */
+const storedPasteEntry = (id: string, size: number | undefined): string =>
+  Number.isFinite(size) ? `${id}:${size}` : id;
+const storedPasteEntries = (ids: string): Array<{ id: string; size: number }> =>
+  ids
+    ? ids.split(',').map((entry) => {
+        const at = entry.indexOf(':');
+        return at < 0 ? { id: entry, size: Number.NaN } : { id: entry.slice(0, at), size: Number(entry.slice(at + 1)) };
+      })
+    : [];
+const storedPasteKeys = (session: string, ids: string): string[] =>
+  storedPasteEntries(ids).map(({ id }) => storedPasteKey(session, id));
+
+/** Whether the stored paste `id` of `session` is read back and kept now. */
+export function storedPasteRead(session: string, id: string): boolean {
+  return storedPastes.peek(storedPasteKey(session, id)) !== undefined;
+}
+
+let storedPasteTrimQueued = false;
+
+function holdStoredPastes(keys: readonly string[]): () => void {
+  for (const key of keys) storedPasteReaders.set(key, (storedPasteReaders.get(key) ?? 0) + 1);
+  let held = true;
+  return () => {
+    if (!held) return;
+    held = false;
+    let freed = false;
+    for (const key of keys) {
+      const left = (storedPasteReaders.get(key) ?? 1) - 1;
+      if (left > 0) storedPasteReaders.set(key, left);
+      else {
+        storedPasteReaders.delete(key);
+        freed = true;
+      }
+    }
+    if (!freed || storedPasteTrimQueued) return;
+    // After the commit: a reader whose ids changed lets go of them just before it holds the new ones.
+    storedPasteTrimQueued = true;
+    queueMicrotask(() => {
+      storedPasteTrimQueued = false;
+      storedPastes.trim(Number.POSITIVE_INFINITY);
+      enforceRendererCacheBudget();
+    });
+  };
+}
+let storedPastesRead = 0;
+const storedPasteListeners = new Set<() => void>();
+const storedPasteKeyListeners = new Map<string, Set<() => void>>();
+
+export function subscribeStoredPastes(listener: () => void): () => void {
+  storedPasteListeners.add(listener);
+  return () => void storedPasteListeners.delete(listener);
+}
+
+/** Moves each time a stored paste is read back. */
+export function storedPastesVersion(): number {
+  return storedPastesRead;
+}
+
+/** `listener` is told when one of `keys` is read back. */
+function subscribeStoredPasteKeys(keys: readonly string[], listener: () => void): () => void {
+  for (const key of keys) {
+    let listeners = storedPasteKeyListeners.get(key);
+    if (!listeners) {
+      listeners = new Set();
+      storedPasteKeyListeners.set(key, listeners);
+    }
+    listeners.add(listener);
+  }
+  return () => {
+    for (const key of keys) {
+      const listeners = storedPasteKeyListeners.get(key);
+      listeners?.delete(listener);
+      if (listeners?.size === 0) storedPasteKeyListeners.delete(key);
+    }
+  };
+}
+
+function keepStoredPaste(session: string, id: string, text: string): void {
+  const key = storedPasteKey(session, id);
+  storedPastes.set(key, text);
+  storedPastesRead += 1;
+  for (const listener of [...(storedPasteKeyListeners.get(key) ?? [])]) listener();
+  for (const listener of [...storedPasteListeners]) listener();
+}
+
+/** The original of each pasted-text token of a sent user message, in token order, as far as it is known now; the id
+ *  and stored size of the attachment each token not in the sent cache stands for. */
+export function sentPastes(
+  item: TranscriptItem,
+  session: string
+): Array<{ text: string | undefined; sent: boolean; id: string; size: number | undefined }> {
+  if (item.kind !== 'user') return [];
+  const records = sentPastedRecords(item);
+  return extractPastedTextMarkers(String(item.text || '')).chips.map((chip, index) => {
+    const cached = sentPastedTextSource(chip.token, chip.name, item.id);
+    const id = records[index]?.id ?? '';
+    const sent = cached.kind === 'pasted-text' ? cached.text : undefined;
+    const text = sent ?? (id ? storedPastes.get(storedPasteKey(session, id)) : undefined);
+    return { text, sent: sent !== undefined, id, size: records[index]?.size };
+  });
+}
+
+/** The original text of each pasted-text token of a sent user message, in token order, as its row shows it and the
+ *  conversation's find reads it; undefined where it is not known (yet). */
+export function sentPastedTexts(item: TranscriptItem, session: string): Array<string | undefined> {
+  return sentPastes(item, session).map((paste) => paste.text);
+}
+
 /** The original text of each pasted-text token in a sent user message, in
  *  token order; undefined where it is unavailable (the card stays).
  *  Source: this run's in-memory sent cache first, else the stored attachment
@@ -263,30 +394,61 @@ export function useSentPastedTexts(
   item: TranscriptItem,
   session: string
 ): { texts: Array<string | undefined>; records: Array<SentAttachmentRecord | undefined> } {
-  const chips = item.kind === 'user' ? extractPastedTextMarkers(String(item.text || '')).chips : [];
   const records = item.kind === 'user' ? sentPastedRecords(item) : [];
-  const [loaded, setLoaded] = useState<Record<string, string>>({});
-  const wanted = chips.map((chip, index) => {
-    const cached = sentPastedTextSource(chip.token, chip.name, item.id);
-    const text = cached.kind === 'pasted-text' ? cached.text : undefined;
-    return { text, id: records[index]?.id ?? '' };
-  });
-  // Every id still needed, whether or not it has loaded yet: a completed read
-  // must not change the key, or it would restart the reads still in flight.
+  const wanted = sentPastes(item, session);
+  // Every id the sent cache lacks, whether or not it has been read back yet: a completed read must not change the
+  // key, or it would restart the reads still in flight.
   const requiredKey = wanted
-    .filter((entry) => entry.text === undefined && entry.id)
-    .map((entry) => entry.id)
+    .filter((paste) => !paste.sent && paste.id)
+    .map((paste) => storedPasteEntry(paste.id, paste.size))
     .join(',');
-  useEffect(() => {
-    const read = window.mixdogDesktop?.readSessionAttachment;
-    if (!session || !requiredKey || !read) return;
-    return readStoredPastes(read, session, requiredKey.split(','), (id, text) =>
-      setLoaded((previous) => ({ ...previous, [id]: text }))
-    );
-  }, [session, requiredKey]);
-  return {
-    texts: wanted.map((entry) => entry.text ?? (entry.id ? loaded[entry.id] : undefined)),
-    records,
+  // Told only of this row's own pastes arriving.
+  const subscribe = useCallback(
+    (listener: () => void) => subscribeStoredPasteKeys(storedPasteKeys(session, requiredKey), listener),
+    [session, requiredKey]
+  );
+  const arrived = useCallback(
+    () =>
+      storedPasteKeys(session, requiredKey)
+        .map((key) => (storedPastes.peek(key) === undefined ? '0' : '1'))
+        .join(''),
+    [session, requiredKey]
+  );
+  useSyncExternalStore(subscribe, arrived, arrived);
+  useEffect(() => readBackStoredPastes(session, requiredKey), [session, requiredKey]);
+  return { texts: wanted.map((paste) => paste.text), records };
+}
+
+/** The stored pastes of `items` the sent cache lacks, read back or not: what a find reads back for the rows not
+ *  mounted, joined so that a completed read never changes it. */
+export function storedPasteIds(items: readonly TranscriptItem[], session: string): string {
+  const entries = new Map<string, string>();
+  for (const item of items) {
+    for (const paste of sentPastes(item, session)) {
+      if (!paste.sent && paste.id) entries.set(paste.id, storedPasteEntry(paste.id, paste.size));
+    }
+  }
+  return [...entries.values()].join(',');
+}
+
+/** Reads back those of `ids` (as `storedPasteIds` joins them) not read yet, for every row and find of the session, and
+ *  keeps those pastes until the returned function drops the reads still outstanding. */
+export function readBackStoredPastes(session: string, ids: string): (() => void) | undefined {
+  const read = window.mixdogDesktop?.readSessionAttachment;
+  if (!session || !ids || !read) return undefined;
+  const release = holdStoredPastes(storedPasteKeys(session, ids));
+  const missing = storedPasteEntries(ids).filter(({ id }) => storedPastes.peek(storedPasteKey(session, id)) === undefined);
+  const drop =
+    missing.length > 0
+      ? readStoredPastes(read, session, missing, (id, text) => keepStoredPaste(session, id, text))
+      : undefined;
+  const unsubscribe = drop && onSessionPreviewsDeleted((deleted) => {
+    if (deleted === session) drop();
+  });
+  return () => {
+    unsubscribe?.();
+    drop?.();
+    release();
   };
 }
 
@@ -298,26 +460,68 @@ export function sentPastedRecords(item: TranscriptItem): Array<SentAttachmentRec
   return chipAttachments(item.attachments, extractEscapedFileMarkers(text).chips, chips).pasted;
 }
 
-/** Reads each stored paste and hands its text over as it arrives. The returned
- *  function drops every result still outstanding. */
+/** Characters the reads in flight may hold together: each holds its payload, as base64 (4/3 of its bytes) and decoded
+ *  (at most its bytes), until it lands in the stored-paste cache, which counts against the renderer budget. A read of
+ *  unknown size counts as the whole budget, and one larger than it runs alone. */
+let pasteReadChars = 0;
+const queuedPasteReads: Array<{ owner: object; chars: number; run: () => Promise<void> }> = [];
+
+const readCharsOf = (size: number): number =>
+  Number.isFinite(size) && size >= 0 ? Math.ceil((size * 4) / 3) + size : RENDERER_CACHE_BUDGET_CHARS;
+
+function pumpPasteReads(): void {
+  for (let next = queuedPasteReads[0]; next; next = queuedPasteReads[0]) {
+    if (pasteReadChars > 0 && pasteReadChars + next.chars > RENDERER_CACHE_BUDGET_CHARS) return;
+    queuedPasteReads.shift();
+    const { chars } = next;
+    pasteReadChars += chars;
+    void next.run().finally(() => {
+      pasteReadChars -= chars;
+      pumpPasteReads();
+    });
+  }
+}
+
+/** Reads each stored paste and hands its text over as it arrives. The returned function drops every result still
+ *  outstanding: those not asked for yet are not asked for, those arriving are not decoded. */
 function readStoredPastes(
   read: (session: string, id: string) => Promise<{ dataUrl: string }>,
   session: string,
-  ids: readonly string[],
+  pastes: ReadonlyArray<{ id: string; size: number }>,
   onText: (id: string, text: string) => void
 ): () => void {
+  const owner = {};
   let active = true;
-  for (const id of ids) {
-    void read(session, id)
-      .then((attachment) => {
-        const base64 = attachment.dataUrl.slice(attachment.dataUrl.indexOf(',') + 1);
-        const text = new TextDecoder().decode(Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)));
-        if (active) onText(id, text);
-      })
-      .catch(() => undefined);
+  for (const { id, size } of pastes) {
+    queuedPasteReads.push({
+      owner,
+      chars: readCharsOf(size),
+      run: () => {
+        // Read back meanwhile for another row or find.
+        if (storedPastes.peek(storedPasteKey(session, id)) !== undefined) return Promise.resolve();
+        let request: Promise<{ dataUrl: string }>;
+        try {
+          request = read(session, id);
+        } catch {
+          return Promise.resolve();
+        }
+        return request
+          .then((attachment) => {
+            if (!active) return;
+            const base64 = attachment.dataUrl.slice(attachment.dataUrl.indexOf(',') + 1);
+            onText(id, new TextDecoder().decode(Uint8Array.from(atob(base64), (c) => c.charCodeAt(0))));
+          })
+          .catch(() => undefined);
+      },
+    });
   }
+  pumpPasteReads();
   return () => {
     active = false;
+    for (let index = queuedPasteReads.length - 1; index >= 0; index -= 1) {
+      if (queuedPasteReads[index]?.owner === owner) queuedPasteReads.splice(index, 1);
+    }
+    pumpPasteReads();
   };
 }
 
@@ -559,10 +763,12 @@ export function ReturnedAttachments({ records }: { records: TranscriptItem['atta
     // biome-ignore lint/a11y/useSemanticElements: a <fieldset> brings its own border, padding and min-width into the card row.
     <div className="message-attachments" role="group" aria-label={t('Attachments')}>
       {list.map((record) => {
+        // A record is one name its bytes were returned under: the same bytes under two names are two cards.
+        const key = `${record.id}\n${record.name}`;
         if (record.kind === 'image') {
           return (
             <SentImageCard
-              key={record.id}
+              key={key}
               session={session}
               attachmentRef={record.id}
               name={record.name}
@@ -576,7 +782,7 @@ export function ReturnedAttachments({ records }: { records: TranscriptItem['atta
         const source = { kind, name: record.name, stored: storedAttachmentRef(session, record.id) } as const;
         return (
           <AttachmentCard
-            key={record.id}
+            key={key}
             kind={kind === 'text-file' ? 'text' : kind}
             name={record.name}
             menu={menuProps(source)}

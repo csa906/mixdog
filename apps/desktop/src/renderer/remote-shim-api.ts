@@ -94,9 +94,11 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
   } = ctx;
   // A linked file's grant that ended under a held token is granted again once;
   // the records survive a reload in this device's pairing storage.
+  const relayRead = <T>(method: string, params?: unknown[], signal?: AbortSignal): Promise<T> =>
+    relayCall<T>(method, params, undefined, signal);
   const call = ctx.pairingKeys?.fileGrants
-    ? withFileGrantRefresh(relayCall, storedGrantSources(localStorage, ctx.pairingKeys.fileGrants))
-    : withFileGrantRefresh(relayCall);
+    ? withFileGrantRefresh(relayRead, storedGrantSources(localStorage, ctx.pairingKeys.fileGrants))
+    : withFileGrantRefresh(relayRead);
   // An attempt of a send goes to the router with what binds it; a send carries no file grant to refresh.
   const sendAttempt = <T>(
     method: string,
@@ -264,6 +266,7 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
     markSessionRead: (sessionId, messageCount, consumedUnread) =>
       call<boolean>('markSessionRead', [sessionId, messageCount, consumedUnread]),
     subscribeSessions: (listener) => sessionsCatalog.subscribe(listener),
+    subscribeSessionDeleted: (listener) => listenOn(ctx.sessionDeletedListeners, listener),
     listAgentPool: () => readCatalog(agentsCatalog, 'listAgentPool'),
     searchSessionContent: (query) => call('searchSessionContent', [query]),
     subscribeAgentPool: (listener) => agentsCatalog.subscribe(listener),
@@ -353,7 +356,8 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
       ]),
     getSnapshot: () => call('getSnapshot'),
     subscribeState: (listener) => listenOn(stateListeners, listener),
-    termEnsure: (id, cwd, shell) => call('termEnsure', [id, cwd ?? null, shell ?? null]),
+    termEnsure: (id, cwd, shell, size) =>
+      call('termEnsure', size ? [id, cwd ?? null, shell ?? null, size] : [id, cwd ?? null, shell ?? null]),
     termAttach: (id) => call('termAttach', [id]),
     termProfiles: () => call('termProfiles'),
     termWrite: (id, data) => fire('termWrite', [id, data]),
@@ -600,10 +604,10 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
       await visualizeServed();
       return readRemoteVisualizePaneText(call, sessionId, tabId, index);
     },
-    visualizePaneSource: async (sessionId, tabId, index) => {
+    visualizePaneSource: async (sessionId, tabId, index, download) => {
       await visualizeServed();
       // Media panes stream on the encrypted media lane when it answers.
-      return readRemoteVisualizePane(call, sessionId, tabId, index, laneUrl, ctx.visualizePages);
+      return readRemoteVisualizePane(call, sessionId, tabId, index, laneUrl, ctx.visualizePages, download);
     },
     visualizePanePages: async (sessionId, tabId, index, options) => {
       await visualizeServed();

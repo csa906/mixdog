@@ -69,6 +69,19 @@ test('git summaries accept raw status, mutations, batches, failures and stored J
     'error: command must begin with git'
   );
   assert.equal(summarizeToolResult('git', {}, '{"ok":true,"clean":true}'), 'Ok');
+  assert.equal(summarizeToolResult('worktree', { action: 'enter' }, '{"ok":true,"clean":true}'), 'Ok');
+  assert.equal(summarizeToolResult('worktree', { action: 'enter' }, 'error: not the Lead'), 'error: not the Lead');
+  const unmerged =
+    '{"ok":false,"code":"WORKTREE_UNMERGED","error":"The worktree branch has commits that are not merged."}';
+  assert.equal(
+    summarizeToolResult('worktree', { action: 'remove' }, unmerged),
+    'The worktree branch has commits that are not merged.'
+  );
+  assert.equal(
+    summarizeToolResult('git', { action: 'worktree' }, unmerged),
+    'Failed',
+    'as the old git worktree row read'
+  );
 });
 
 test('tagged completion summaries show result content or failure, not wire fields', () => {
@@ -151,6 +164,23 @@ test('aggregate detail merges counted summaries by kind in first-seen order and 
   assert.equal(
     formatAggregateDetail(['Read 3 lines', '5 lines', 'image', 'Found 48 matches', 'Found 1 match', 'Docs', 'Docs']),
     '8 lines, 1 image, 49 matches, Docs'
+  );
+});
+
+test("an edit's delete and move read as their outcome line and fold into the files-changed detail", () => {
+  const deleted = summarizeToolResult('edit', { file_path: 'a.txt', op: 'delete' }, 'Deleted a.txt');
+  const moved = summarizeToolResult('edit', { file_path: 'b.txt', op: 'move', to: 'c/b.txt' }, 'Moved b.txt → c/b.txt');
+  assert.equal(deleted, 'Deleted a.txt');
+  assert.equal(moved, 'Moved b.txt → c/b.txt');
+  assert.equal(formatAggregateDetail([moved]), 'Moved b.txt → c/b.txt');
+  assert.equal(formatAggregateDetail([deleted, moved]), 'Updated 2 files');
+  assert.equal(
+    summarizeToolResult(
+      'edit',
+      { file_path: 'a.txt', old_string: 'x', new_string: 'y' },
+      'Updated a.txt (1 replacement)'
+    ),
+    null
   );
 });
 
@@ -302,6 +332,12 @@ test('translate callback never sees raw content as keys', () => {
   assert.equal(summarizeToolResult('cwd', {}, '{"cwd":"3 files"}', false, tr), '3 files');
   assert.equal(summarizeToolResult('update_plan', {}, '{"message":"Image"}', false, tr), 'Image');
   assert.deepEqual(calls, []);
+});
+
+test("a read's view line is not counted as a line of the file", () => {
+  assert.equal(summarizeToolResult('read', {}, '[a.txt#AB12CD34]\n1\ta\n2\tb'), '2 lines');
+  const tagged = 'read 2\n\n[a.txt#AB12CD34]\n1\ta\n\n[b.txt#1234ABCD]\n1\tb';
+  assert.equal(summarizeToolResult('read', {}, tagged), '7 lines');
 });
 
 test('default translate preserves English output', () => {

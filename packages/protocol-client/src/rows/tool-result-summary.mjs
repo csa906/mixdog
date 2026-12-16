@@ -14,8 +14,9 @@ import {
   truncateToolText,
 } from './tool-primitives.mjs';
 import { isCancelAction, toolResultTerminalStatus } from './tool-status.mjs';
+import { isViewHeader, replacesBatchHeader } from './read-row-numbers.mjs';
 import { parseTaskNotification } from '../shared/task-notification-envelope.mjs';
-import { gitResultError, gitResultExitCode } from './tool-card-model/git-result.mjs';
+import { gitResultError, gitResultExitCode, worktreeRefusal } from './tool-card-model/git-result.mjs';
 import { mediaResultSummary } from './tool-card-model/media-result.mjs';
 
 const keepOriginal = (_key, original) => original;
@@ -192,7 +193,7 @@ export function formatLineDelta(totals) {
 }
 
 export function parseUpdateSummary(text) {
-  const match = /^(Updated|Created|Deleted|Checked)\s+(.+?)(?:\s+·\s+|$)/i.exec(String(text || '').trim());
+  const match = /^(Updated|Created|Deleted|Moved|Checked)\s+(.+?)(?:\s+·\s+|$)/i.exec(String(text || '').trim());
   if (!match) return null;
   const action = titleWord(match[1]);
   const target = match[2].trim();
@@ -296,6 +297,10 @@ const ENVELOPE_HEADER_LINE_RE = /^(?:agent result|background task)\b/i;
 // Bracketed control fields such as `[status: completed]` or `[exit: 0]`.
 const BRACKETED_FIELD_LINE_RE = /^\[[a-z-]+:\s*[^\]]*\]$/i;
 
+// A line that is only an envelope tag (`<result>`, `</final-answer>`, `<usage …>`).
+export const ENVELOPE_TAG_LINE_RE =
+  /^<\/?(?:final-answer|task-id|tool-use-id|output-file|result|status|summary|usage|total_tokens|tool_uses|duration_ms|worktree|worktreePath|worktreeBranch)[^>]*>$/i;
+
 function firstAgentResultLine(text) {
   const notification = parseTaskNotification(text);
   if (notification) return firstAgentResultLine(notification.result);
@@ -305,12 +310,7 @@ function firstAgentResultLine(text) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     if (ENVELOPE_HEADER_LINE_RE.test(trimmed)) continue;
-    if (
-      /^<\/?(?:final-answer|task-id|tool-use-id|output-file|result|status|summary|usage|total_tokens|tool_uses|duration_ms|worktree|worktreePath|worktreeBranch)[^>]*>$/i.test(
-        trimmed
-      )
-    )
-      continue;
+    if (ENVELOPE_TAG_LINE_RE.test(trimmed)) continue;
     if (ENVELOPE_FIELD_LINE_RE.test(trimmed)) continue;
     if (BRACKETED_FIELD_LINE_RE.test(trimmed)) continue;
     return truncateSingleLine(trimmed, AGENT_SURFACE_BRIEF_MAX);
@@ -479,7 +479,7 @@ function summarizeReadResult({ text, trimmed, translate }) {
   if (/^\[image:/i.test(trimmed)) return translate('Image', 'Image');
   if (!trimmed) return null;
   if (trimmed.startsWith('(no lines in range')) return countLabel(translate, 0, 'line');
-  const n = text.split('\n').length;
+  const n = text.split('\n').filter((line, i, lines) => !isViewHeader(line) || replacesBatchHeader(lines, i)).length;
   return countLabel(translate, n, 'line');
 }
 
@@ -504,6 +504,16 @@ function summarizePatchResult({ text, args }) {
   }
   if (a > 0 || r > 0) return `+${a} -${r}`;
   return null;
+}
+
+// An `edit` update shows its diff instead; only a delete or move reads its outcome line (`Deleted a`, `Moved a → b`).
+function summarizeEditResult({ text, args }) {
+  const op = String(parseToolArgs(args).op ?? '').toLowerCase();
+  if (op !== 'delete' && op !== 'move') return null;
+  const line = String(text ?? '')
+    .trim()
+    .split('\n')[0];
+  return parseUpdateSummary(line) ? line : null;
 }
 
 function summarizeShellResult({ text, trimmed, translate }) {
@@ -551,6 +561,12 @@ function summarizeGitResult({ text, trimmed, translate }) {
   }
   const firstLine = text.split('\n').find((line) => line.trim() && !/^## .*git(?:\.exe)?(?:\s|$)/i.test(line));
   return firstLine ? truncateSingleLine(firstLine, AGENT_SURFACE_BRIEF_MAX) : noOutput(translate);
+}
+
+// A refusal says why, or what the user is asked to decide.
+function summarizeWorktreeResult(result) {
+  const refusal = worktreeRefusal(result.text);
+  return refusal?.error ? truncateSingleLine(refusal.error, AGENT_SURFACE_BRIEF_MAX) : summarizeGitResult(result);
 }
 
 function summarizeCodeGraphResult({ text, translate }) {
@@ -688,6 +704,7 @@ const TOOL_RESULT_SUMMARIZERS = new Map(
     [['ask_user', 'handoff_user'], summarizeAskUserResult],
     [['read', 'view_image', 'read_mcp_resource'], summarizeReadResult],
     [['apply_patch'], summarizePatchResult],
+    [['edit'], summarizeEditResult],
     [['grep'], summarizeGrepResult],
     [['media'], ({ args, text }) => mediaResultSummary(parseToolArgs(args), text)],
     [['glob'], (result) => summarizeLineCount(result, { singular: 'file', plural: 'files' })],
@@ -695,6 +712,7 @@ const TOOL_RESULT_SUMMARIZERS = new Map(
     [['list', 'ls'], (result) => summarizeLineCount(result, { singular: 'entry', plural: 'entries' })],
     [['shell', 'bash', 'bash_session', 'shell_command', 'job_wait'], summarizeShellResult],
     [['git'], summarizeGitResult],
+    [['worktree'], summarizeWorktreeResult],
     [['code_graph'], summarizeCodeGraphResult],
     [['web_fetch', 'fetch'], summarizeFetchResult],
     [['search_query', 'image_query', 'web_search', 'web_search_call'], summarizeSearchResult],

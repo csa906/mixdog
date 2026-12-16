@@ -187,6 +187,10 @@ struct Rig {
 }
 
 fn rig() -> Rig {
+    rig_selecting(Arc::new(NoneSelected))
+}
+
+fn rig_selecting(selected: Arc<dyn SelectedAccounts>) -> Rig {
     let data = tempfile::tempdir().unwrap();
     let tokens = mixdog_rt::testing::tokens();
     let stores = Arc::new(Stores::default());
@@ -209,7 +213,7 @@ fn rig() -> Rig {
     let generator = StudioGenerator::new(GeneratorParts {
         data_dir: data.path().to_owned(),
         host: Vec::new(),
-        selected: Arc::new(NoneSelected),
+        selected,
         accounts: Arc::new(AccountedProbe(probe.clone())),
         http: wire.clone(),
         public: Arc::new(NoPublic),
@@ -280,11 +284,11 @@ async fn a_pinned_account_is_the_credential_file_of_the_whole_job() {
     // An account id is a UUID (`requireAccountId`); anything else is refused before the job runs.
     const WORK: &str = "3f2a7c1e-9b4d-4e6a-8c10-5d7e2a9b1f44";
     let rig = rig();
-    let work = rig.data.path().join("provider-accounts").join("openai-oauth").join(format!("{WORK}.json"));
+    let work = connect(&rig, "openai-oauth", WORK);
     rig.generator.generate(request("openai-oauth", "image", "gpt-image-2", WORK)).await.unwrap_err();
     assert_eq!(rig.codex_files.lock().unwrap().first(), Some(&Some(work)));
     // The OAuth stores of the other lanes are asked about the same account's file.
-    let grok = rig.data.path().join("provider-accounts").join("grok-oauth").join(format!("{WORK}.json"));
+    let grok = connect(&rig, "grok-oauth", WORK);
     rig.generator.generate(request("grok-oauth", "image", "grok-imagine-image", WORK)).await.unwrap_err();
     assert_eq!(rig.stores.0.lock().unwrap().first(), Some(&Some(grok)));
     // No pin: the provider's own file.
@@ -296,6 +300,54 @@ async fn rig_unpinned() -> Rig {
     let rig = rig();
     rig.generator.generate(request("grok-oauth", "image", "grok-imagine-image", "")).await.unwrap_err();
     rig
+}
+
+/// Connects an account of the provider: its credential file in the pool. Answers the file.
+fn connect(rig: &Rig, provider: &str, id: &str) -> PathBuf {
+    let file = rig.data.path().join("provider-accounts").join(provider).join(format!("{id}.json"));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"{}").unwrap();
+    file
+}
+
+/// The account a provider has selected, switched by the test.
+struct Switching(Mutex<Option<String>>);
+
+#[async_trait]
+impl SelectedAccounts for Switching {
+    async fn selected(&self, _: &str) -> Option<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// A job not pinned is bound at submission to the account selected then; a pinned one to its pin; a lane without accounts
+/// to none.
+#[tokio::test]
+async fn a_job_is_bound_to_the_account_selected_when_it_is_submitted() {
+    const A: &str = "0a2a7c1e-9b4d-4e6a-8c10-5d7e2a9b1f44";
+    const B: &str = "0b2a7c1e-9b4d-4e6a-8c10-5d7e2a9b1f44";
+    let selected = Arc::new(Switching(Mutex::new(Some(A.to_owned()))));
+    let rig = rig_selecting(selected.clone());
+    let bound = rig.generator.payer("antigravity-oauth", "").await;
+    *selected.0.lock().unwrap() = Some(B.to_owned());
+    assert_eq!(bound, A);
+    assert_eq!(rig.generator.payer("antigravity-oauth", A).await, A, "a pin is kept whatever is selected");
+    assert_eq!(rig.generator.payer("gemini", "").await, "", "a lane with one key binds no account");
+    *selected.0.lock().unwrap() = None;
+    assert_eq!(rig.generator.payer("openai-oauth", "").await, "default", "nothing selected: the provider's own login");
+}
+
+/// A job bound to an account taken out of the pool since is not sent, to it or to the account selected now.
+#[tokio::test]
+async fn a_job_whose_account_left_the_pool_fails_without_a_request() {
+    const A: &str = "0a2a7c1e-9b4d-4e6a-8c10-5d7e2a9b1f44";
+    const B: &str = "0b2a7c1e-9b4d-4e6a-8c10-5d7e2a9b1f44";
+    let rig = rig_selecting(Arc::new(Switching(Mutex::new(Some(B.to_owned())))));
+    connect(&rig, "antigravity-oauth", B);
+    let failure = rig.generator.generate(request("antigravity-oauth", "image", "gemini-3-pro-image", A)).await.unwrap_err();
+    assert_eq!(failure.code.as_deref(), Some("MEDIA_LANE_UNAUTHENTICATED"), "{}", failure.message);
+    assert!(failure.message.contains("no longer connected"), "{}", failure.message);
+    assert!(rig.wire.0.lock().unwrap().is_empty(), "nothing was sent");
 }
 
 #[tokio::test]
@@ -326,22 +378,21 @@ impl super::acp_image::AcpImageBackend for RecordingAcpImage {
         request: super::acp_image::AcpImageRequest,
         _cancel: &CancellationToken,
     ) -> Result<super::acp_image::AcpImageReply, super::jobs::MediaFailure> {
+        let count = request.count;
         self.seen.lock().unwrap().push(request);
         Ok(super::acp_image::AcpImageReply {
-            bytes: b"\x89PNG\r\n\x1a\nacp-out".to_vec(),
-            mime: "image/png".into(),
+            images: vec![(b"\x89PNG\r\n\x1a\nacp-out".to_vec(), "image/png".into()); count],
             revised_prompt: Some("refined cat".into()),
-            usage: Some(json!({ "inputTokens": 100, "outputTokens": 20, "images": 1 })),
+            usage: Some(json!({ "inputTokens": 100, "outputTokens": 20, "images": count })),
         })
     }
 }
 
-#[tokio::test]
-async fn acp_antigravity_lane_routes_generate_and_edit_through_acp_backend() {
+/// A generator whose Antigravity lane runs on `acp`.
+fn acp_rig(acp: Arc<dyn super::acp_image::AcpImageBackend>) -> (tempfile::TempDir, StudioGenerator) {
     let data = tempfile::tempdir().unwrap();
     let tokens = mixdog_rt::testing::tokens();
     let stores = Arc::new(Stores::default());
-    let acp = Arc::new(RecordingAcpImage::default());
     let probe = Arc::new(FileAccountProbe::new(ProbeParts {
         data_dir: data.path().to_owned(),
         lane: tokens.durability_io,
@@ -367,9 +418,16 @@ async fn acp_antigravity_lane_routes_generate_and_edit_through_acp_backend() {
         provider_auth: stores,
         codex: Arc::new(|_| Arc::new(Codex)),
         antigravity: Arc::new(|_| Arc::new(Antigravity)),
-        acp_image: Some(acp.clone()),
+        acp_image: Some(acp),
         dreamina: None,
     });
+    (data, generator)
+}
+
+#[tokio::test]
+async fn acp_antigravity_lane_routes_generate_and_edit_through_acp_backend() {
+    let acp = Arc::new(RecordingAcpImage::default());
+    let (_data, generator) = acp_rig(acp.clone());
 
     let resolved = generator.resolve("acp-antigravity", "image", "").await.expect("resolve acp-antigravity");
     assert_eq!((resolved.lane.as_str(), resolved.model.as_str(), resolved.max_references), ("acp-antigravity", "antigravity-image", 3));
@@ -382,12 +440,53 @@ async fn acp_antigravity_lane_routes_generate_and_edit_through_acp_backend() {
     assert_eq!(generated.revised_prompt.as_deref(), Some("refined cat"));
     assert_eq!(generated.usage, Some(json!({ "inputTokens": 100, "outputTokens": 20, "images": 1 })));
 
+    let mut batch = request("acp-antigravity", "image", "antigravity-image", "");
+    batch.options = json!({ "count": 2 });
+    let batch = generator.generate(batch).await.unwrap();
+    assert_eq!(batch.outputs.len(), 2);
+    assert_eq!(batch.usage.unwrap()["images"], 2);
+    let mut invalid = request("acp-antigravity", "image", "antigravity-image", "");
+    invalid.options = json!({ "count": 0 });
+    assert!(generator.generate(invalid).await.is_err());
     let recorded = acp.seen.lock().unwrap();
-    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].count, 1);
+    assert_eq!(recorded[1].count, 2);
     assert_eq!(recorded[0].provider, "acp-antigravity");
     assert_eq!(recorded[0].aspect_ratio.as_deref(), Some("16:9"));
     assert_eq!(recorded[0].references.len(), 1);
     assert!(!recorded[0].references[0].bytes.is_empty());
+}
+
+/// An agent that takes `.0` to hand over its picture.
+struct SlowAcpImage(Duration);
+
+#[async_trait]
+impl super::acp_image::AcpImageBackend for SlowAcpImage {
+    async fn authenticated(&self, provider: &str) -> bool {
+        provider == "acp-antigravity"
+    }
+
+    async fn catalog_models(&self, _provider: &str) -> Result<Vec<Value>, super::catalog::CatalogFailure> {
+        Ok(vec![json!({ "id": "antigravity-image", "displayName": "Antigravity Image", "imageGeneration": true })])
+    }
+
+    async fn generate(
+        &self,
+        _request: super::acp_image::AcpImageRequest,
+        _cancel: &CancellationToken,
+    ) -> Result<super::acp_image::AcpImageReply, super::jobs::MediaFailure> {
+        mixdog_rt::time::sleep(self.0).await;
+        Ok(super::acp_image::AcpImageReply { images: vec![(b"\x89PNG\r\n\x1a\nslow".to_vec(), "image/png".into())], revised_prompt: None, usage: None })
+    }
+}
+
+/// The Antigravity lane sets no limit of its own on a turn: one that takes long hands over its picture.
+#[tokio::test(start_paused = true)]
+async fn an_antigravity_image_turn_that_takes_long_hands_over_its_picture() {
+    let (_data, generator) = acp_rig(Arc::new(SlowAcpImage(Duration::from_secs(30 * 60))));
+    let generated = generator.generate(request("acp-antigravity", "image", "antigravity-image", "")).await.expect("the picture is handed over");
+    assert_eq!(generated.outputs[0].bytes, b"\x89PNG\r\n\x1a\nslow");
 }
 
 struct StaticCatalog(Value);

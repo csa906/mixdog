@@ -10,19 +10,19 @@ use super::background_task::background_task_failure_detail;
 use super::background_task::is_background_task_tool;
 use super::card_input::CardBase;
 use super::displayed_result::DisplayedResult;
-use super::git_result::git_terminal_status;
+use super::git_result::git_result_terminal_status;
 use super::media_result::media_terminal_status;
 use super::shell_surface::ShellStatusInput;
 use super::shell_surface::shell_display_status;
 use super::terminal_status::normalize_terminal_status;
-use super::terminal_status::result_control_status;
-use super::terminal_status::result_envelope_status;
 use super::terminal_status::shell_result_elapsed;
 use crate::errors::err_text::background_task_failure_status_label;
 use crate::tool_primitives::field;
 use crate::tool_primitives::text_or_empty;
 use crate::tool_primitives::truthy;
 use crate::tool_status::is_user_control_cancellation;
+use crate::tool_status::tool_result_control_status;
+use crate::tool_status::tool_result_envelope_status;
 
 /// The tools whose result opens with a task or bridge envelope that reports the call's status.
 const ENVELOPE_STATUS_TOOLS: [&str; 7] = ["agent", "bridge", "task", "web_search", "search_query", "image_query", "web_search_call"];
@@ -67,7 +67,7 @@ pub fn derive_card_status(base: &CardBase, surface: &CardSurface, display: &Disp
         _ => String::new(),
     };
     let background_metadata_header_failure = if display.has_display_result { String::new() } else { metadata_failure };
-    let raw_envelope_status = result_envelope_status(&display.displayed_result_text);
+    let raw_envelope_status = tool_result_envelope_status(&display.displayed_result_text);
     let is_outcome_unknown = raw_envelope_status == "outcome-unknown";
     let agent_header_failure = if !base.pending
         && !is_outcome_unknown
@@ -85,7 +85,7 @@ pub fn derive_card_status(base: &CardBase, surface: &CardSurface, display: &Disp
     } else {
         String::new()
     };
-    let git_status = if normalized_name == "git" { git_terminal_status(&display.displayed_result_text) } else { "" };
+    let git_status = git_result_terminal_status(normalized_name, &display.displayed_result_text);
     let call_failed = !base.pending && !is_outcome_unknown && (base.is_error || base.failed_count > 0.0);
     // A reported "completed" never outranks a failed call; every other reported outcome (cancelled, denied, failed) still
     // describes the call.
@@ -107,7 +107,7 @@ pub fn derive_card_status(base: &CardBase, surface: &CardSurface, display: &Disp
             reported(display.background_meta.as_ref().map_or("", |meta| meta.status.as_str())),
             reported(&text_or_empty(field(parsed_args, "status"))),
             reported(envelope_status),
-            result_control_status(&display.displayed_result_text),
+            tool_result_control_status(&display.displayed_result_text),
             // A one-line error body is hidden from display, so read the raw result.
             if is_user_control_cancellation(base.rt.as_deref().unwrap_or_default()) { "cancelled" } else { "" },
         ];
@@ -181,6 +181,12 @@ mod tests {
         assert_eq!(shell.terminal_status, "exit");
         let git = status_of("git", json!({}), json!({ "result": "## main\nexit 1\n", "isError": false }));
         assert_eq!(git.terminal_status, "exit");
+        let worktree = status_of("worktree", json!({ "action": "enter" }), json!({ "result": "error: not the Lead", "isError": false }));
+        assert_eq!(worktree.terminal_status, "failed");
+        let refused = json!({ "result": r#"{"ok":false,"code":"WORKTREE_DIRTY","error":"The worktree has uncommitted changes."}"# });
+        assert_eq!(status_of("worktree", json!({ "action": "remove" }), refused).terminal_status, "failed");
+        let asked = json!({ "result": r#"{"ok":false,"code":"WORKTREE_LARGE_REPO_CONFIRM","error":"confirm"}"# });
+        assert_eq!(status_of("worktree", json!({ "action": "enter" }), asked).terminal_status, "completed");
     }
 
     #[test]

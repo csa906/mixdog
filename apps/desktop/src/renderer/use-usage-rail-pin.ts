@@ -180,37 +180,37 @@ function useRailPrefs(enabled: boolean) {
   // once per toggle instead of inside a (possibly re-invoked) state updater.
   const pinnedRef = useRef(usagePinned);
   pinnedRef.current = usagePinned;
-  const toggleUsagePin = () => {
+  // A local choice outranks a settings read still on its way.
+  const takeLocal = () => {
     revision.current += 1;
+    setSettingsReady(true);
+  };
+  const toggleUsagePin = () => {
+    takeLocal();
     const next = !pinnedRef.current;
     pinnedRef.current = next;
-    setSettingsReady(true);
     setUsagePinned(next);
     saveSetting('usagePinned', next);
   };
   // The ring mode is persisted beside the pin choice and applies at once.
   const setRailBars = (next: UsageRailBars) => {
-    revision.current += 1;
-    setSettingsReady(true);
+    takeLocal();
     setRailBarsState(next);
     saveSetting('usageRailShortLong', next === 'short-long');
   };
   const setAccountsExpanded = (next: boolean) => {
-    revision.current += 1;
-    setSettingsReady(true);
+    takeLocal();
     setAccountsExpandedState(next);
     saveSetting('usageAccountsExpanded', next);
   };
   const setRailPercent = (next: boolean) => {
-    revision.current += 1;
-    setSettingsReady(true);
+    takeLocal();
     setRailPercentState(next);
     saveSetting('usageRailPercent', next);
   };
   // Stored as two flags: 3 and All; neither means the default 5.
   const setRailSlots = (next: UsageRailSlots) => {
-    revision.current += 1;
-    setSettingsReady(true);
+    takeLocal();
     setRailSlotsState(next);
     for (const [key, value] of [
       ['usageRailSlotsThree', next === '3'],
@@ -264,21 +264,24 @@ export function useUsageRailPin(
   const real = usagePinned ? dashboardEntries : NO_ENTRIES;
   const [remembered, setRemembered] = useState(readRailRoster);
   const [setupRoster, setSetupRoster] = useState<UsagePinRosterEntry[] | null>(null);
+  // Placeholder rows for a pinned stack with no cached or remembered rows of its own.
+  const rosterWanted = enabled && usagePinned && !remembered && dashboardEntries.length === 0;
   useEffect(() => {
-    if (!enabled || remembered) return;
+    if (!rosterWanted) return;
     let live = true;
     void readGlobalCapabilities(window.mixdogDesktop, [{ capability: 'getProviderSetup', args: [] }]).then(
       ([setup]) => {
         if (live) setSetupRoster(usagePinRosterFromSetup(setup));
       },
       () => {
-        /* the quota result alone decides the rows */
+        // The quota result alone decides the rows.
+        if (live) setSetupRoster([]);
       }
     );
     return () => {
       live = false;
     };
-  }, [enabled, remembered]);
+  }, [rosterWanted]);
   const liveResult = snapshot.status === 'ready';
   const providerRows = useMemo(() => {
     if (!usagePinned) return NO_ENTRIES;
@@ -347,10 +350,14 @@ export function useUsageRailPin(
         Math.max(0, Math.min(Math.min(current, wanted.length - visibleCount) + direction, wanted.length - visibleCount))
       ),
   };
+  // A pinned stack with nothing to draw yet waits for its roster read, or for a live read once one is under way; the
+  // live read itself starts only after the restored conversation is shown (ActivityRail).
+  const rosterUnknown = remembered === null && setupRoster === null;
   const loading =
     enabled &&
     wanted.length === 0 &&
-    (!settingsReady || (usagePinned && (snapshot.status === 'idle' || snapshot.status === 'loading')));
+    (!settingsReady ||
+      (usagePinned && (snapshot.status === 'loading' || (snapshot.status === 'idle' && rosterUnknown))));
   if (enabled) beginBootSurface('usage-controls', 'pin');
   useEffect(() => {
     if (enabled && !loading) reportBootSurfaceReady('usage-controls', 'pin');

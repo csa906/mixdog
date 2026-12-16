@@ -517,7 +517,6 @@ test('file edits of an open tab during a turn only mark it; it reloads once when
     for (let edit = 0; edit < 3; edit += 1) {
       writeFileSync(join(t.cwd, 'site', 'a.html'), `<h1>edit ${edit}</h1>`);
       onChange();
-      await new Promise((resolve) => setTimeout(resolve, 20));
     }
     await t.service.settled();
     assert.equal(t.shown().length, 0, 'no reload reaches the panel mid-turn');
@@ -947,7 +946,8 @@ test('heldCalls travels through events and snapshots, hides skewed calls mid-tur
       const ending = t2.service.setTurnActive(SESSION, false);
       await picture.asked;
       await t2.service.setTurnActive(SESSION, true);
-      await t2.service.execute({
+      // The open waits for Turn 1's end, which waits for the held picture.
+      const opening = t2.service.execute({
         sessionId: SESSION,
         cwd: t2.cwd,
         callId: 'call-b',
@@ -956,6 +956,7 @@ test('heldCalls travels through events and snapshots, hides skewed calls mid-tur
       });
       picture.release();
       await ending;
+      await opening;
       for (const event of t2Events.splice(0)) applyVisualizeEvent(event);
       assert.deepEqual(
         [...(visualizeHeldCalls(SESSION) ?? [])],
@@ -1094,7 +1095,10 @@ test('held open and check list computed layout findings directly and state consi
   try {
     await t.service.setTurnActive(SESSION, true);
     const opened = await t.run('open', { targets: ['site/a.html'] });
-    assert.match(opened.text, /edits reload the tab, so do not re-open it/);
+    assert.match(
+      opened.text,
+      /edits reload the tab: do not re-open it this turn; after a later turn's edits, open it once again/
+    );
     assert.doesNotMatch(opened.text, /open again freely/);
     assert.match(opened.text, /check, inspect, act, capture and export work on the tab now, off screen/);
     assert.match(

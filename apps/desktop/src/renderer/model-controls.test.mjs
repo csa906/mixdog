@@ -297,6 +297,47 @@ async function mountedStreamPicker(id, state, body) {
 const sheetRow = (label) =>
   [...document.querySelectorAll('.route-sheet-row')].find((row) => row.textContent.includes(label));
 
+test('a saved Antigravity tier selects its base row and changing effort unpins the old tier', async (t) => {
+  const provider = 'acp-antigravity';
+  const id = 'neon-tier';
+  availableModels = [
+    { ...model, provider, model: 'gemini-4-carbon', display: 'Gemini 4 Carbon', fastCapable: false },
+    {
+      ...model,
+      provider,
+      model: 'gemini-4-neon',
+      display: 'Gemini 4 Neon',
+      fastCapable: false,
+      contextWindow: 500_000,
+      maxContextWindow: 1_048_576,
+    },
+  ];
+  providerSetup = { oauth: [{ id: provider, authenticated: true, usable: true }] };
+  const writes = [];
+  const previous = window.mixdogDesktop.setModelRoute;
+  window.mixdogDesktop.setModelRoute = async (selection, session) => {
+    writes.push([session, selection.model, selection.effort, selection.contextTokens]);
+    return null;
+  };
+  t.after(() => {
+    window.mixdogDesktop.setModelRoute = previous;
+  });
+  const route = { provider, model: 'gemini-4-neon-high' };
+  await mountedStreamPicker(id, { route, context: { contextTokens: 524_288 } }, async ({ host }) => {
+    await act(async () => sheetRow('Model').click());
+    const current = document.querySelector('.model-group--provider [aria-selected="true"]')?.textContent;
+    await act(async () => host.querySelector('.model-trigger').click());
+    await act(async () => host.querySelector('.model-trigger').click());
+    await act(async () => sheetRow('Reasoning effort').click());
+    assert.equal(option('High').getAttribute('aria-checked'), 'true');
+    await act(async () => option('Low').click());
+    assert.deepEqual(
+      { current, writes },
+      { current: 'Gemini 4 Neon', writes: [[id, 'gemini-4-neon', 'low', 524_288]] }
+    );
+  });
+});
+
 test('after a quota hop the composer keeps the edited conversation’s speed, effort and model when reopened', async () => {
   const primary = {
     ...model,
@@ -400,7 +441,7 @@ test('after a quota hop the composer keeps the edited conversation’s speed, ef
 // its own call answers, and the late answer must not put the pick back: once it answered, only the stream's value shows.
 for (const setting of ['speed', 'model', 'effort', 'context']) {
   test(`a late ${setting} answer cannot mask what another device set after it on the stream`, async () => {
-    const second = { ...model, model: 'gpt-stream-second', display: 'Stream second' };
+    const second = { ...model, model: 'gpt-stream-second', display: 'Stream second', resolvedEffort: 'high' };
     const windowed = { ...model, contextWindow: 400_000 };
     availableModels = setting === 'context' ? [windowed] : [model, second];
     const route = {
@@ -474,6 +515,13 @@ for (const setting of ['speed', 'model', 'effort', 'context']) {
         await act(step.open);
         await act(step.pick);
         assert.ok(step.shows('pick', host), 'the pick shows at once');
+        if (setting === 'model') {
+          assert.match(
+            host.querySelector('.model-trigger').textContent,
+            /High/,
+            'preview includes the new model’s default'
+          );
+        }
         // The pick's own mutation, then the other device's change, both framed before this window's call answers.
         await stream(step.own);
         await stream(step.other);
@@ -1385,6 +1433,209 @@ test('a route picker that opts out of Auto shows only the effort levels', async 
   }
 });
 
+test('ModelRouteEditor resolves a grouped native Antigravity tier, preserves exact pins until explicit change, and unpins on effort or model pick', async (t) => {
+  const { ModelRouteEditor } = await import('./ModelRouteEditor.tsx');
+  window.localStorage.clear();
+  const provider = 'acp-antigravity';
+  const carbon = {
+    ...model,
+    provider,
+    model: 'gemini-4-carbon',
+    display: 'Gemini 4 Carbon',
+    fastCapable: false,
+  };
+  const neon = {
+    ...model,
+    provider,
+    model: 'gemini-4-neon',
+    display: 'Gemini 4 Neon',
+    fastCapable: false,
+    contextWindow: 500_000,
+    maxContextWindow: 1_048_576,
+  };
+  const changes = [];
+  const host = document.createElement('main');
+  document.body.append(host);
+  const root = createRoot(host);
+  t.after(async () => {
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  const renderEditor = async (value, models = [carbon, neon]) => {
+    await act(async () =>
+      root.render(
+        React.createElement(ModelRouteEditor, {
+          models,
+          value,
+          composerParity: true,
+          onChange: (next) => changes.push(next),
+        })
+      )
+    );
+  };
+
+  const savedTier = { provider, model: 'gemini-4-neon-high', contextTokens: 524_288 };
+  await renderEditor(savedTier);
+  assert.match(host.querySelector('.model-trigger').textContent, /Gemini 4 Neon/);
+  assert.match(host.querySelector('.model-trigger').textContent, /High/);
+  assert.deepEqual(changes, [], 'displaying a saved tier never mutates the pin');
+
+  // Opening the model pane selects the grouped base model row.
+  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => sheetRow('Model').click());
+  assert.equal(document.querySelector('.model-group--provider [aria-selected="true"]')?.textContent, 'Gemini 4 Neon');
+
+  // Reopening the sheet shows the pinned tier checked; clicking it again keeps the exact pin.
+  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => sheetRow('Reasoning effort').click());
+  assert.equal(option('High')?.getAttribute('aria-checked'), 'true');
+  assert.ok(option('Low'));
+  await act(async () => option('High').click());
+  assert.deepEqual(changes, [], 'clicking the already-pinned tier does not rewrite the route');
+
+  // Non-effort tuning preserves the exact suffixed pin without inventing an effort field.
+  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => sheetRow('Context').click());
+  const resetDefault = [...document.querySelectorAll('button')].find((button) =>
+    button.textContent.includes('Default')
+  );
+  assert.ok(resetDefault);
+  await act(async () => resetDefault.click());
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].model, 'gemini-4-neon-high');
+  assert.equal('effort' in changes[0], false);
+
+  // Explicit effort change unpins to the base model while keeping unrelated route fields.
+  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => sheetRow('Reasoning effort').click());
+  await act(async () => option('Low').click());
+  assert.equal(changes.length, 2);
+  assert.equal(changes[1].model, 'gemini-4-neon');
+  assert.equal(changes[1].effort, 'low');
+  assert.equal(changes[1].contextTokens, 524_288);
+
+  // Explicit model pick of the grouped base row unpins while preserving the tier effort and context.
+  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => sheetRow('Model').click());
+  const neonOption = [...document.querySelectorAll('.model-group--provider [role="option"]')].find(
+    (row) => row.textContent === 'Gemini 4 Neon'
+  );
+  assert.ok(neonOption);
+  await act(async () => neonOption.click());
+  assert.equal(changes.length, 3);
+  assert.equal(changes[2].model, 'gemini-4-neon');
+  assert.equal(changes[2].effort, 'high');
+  assert.equal(changes[2].contextTokens, 524_288);
+
+  // Conflicting effort metadata on a native Antigravity pin defers to the pinned tier until explicit change.
+  const conflictingPin = { provider, model: 'gemini-4-neon-high', effort: 'low', contextTokens: 524_288 };
+  await renderEditor(conflictingPin);
+  assert.match(host.querySelector('.model-trigger').textContent, /Gemini 4 Neon/);
+  assert.match(host.querySelector('.model-trigger').textContent, /High/);
+  assert.equal(changes.length, 3, 'displaying a conflicting tier pin never mutates it');
+
+  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => sheetRow('Reasoning effort').click());
+  assert.equal(option('High')?.getAttribute('aria-checked'), 'true');
+  assert.equal(option('Low')?.getAttribute('aria-checked'), 'false');
+  await act(async () => option('High').click());
+  assert.equal(changes.length, 3, 'clicking the already-pinned tier preserves the exact pin');
+
+  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => sheetRow('Context').click());
+  const resetConflicting = [...document.querySelectorAll('button')].find((button) =>
+    button.textContent.includes('Default')
+  );
+  assert.ok(resetConflicting);
+  await act(async () => resetConflicting.click());
+  assert.equal(changes.length, 4);
+  assert.equal(changes[3].model, 'gemini-4-neon-high');
+  assert.equal(changes[3].effort, 'low');
+
+  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => sheetRow('Reasoning effort').click());
+  await act(async () => option('Low').click());
+  assert.equal(changes.length, 5);
+  assert.equal(changes[4].model, 'gemini-4-neon');
+  assert.equal(changes[4].effort, 'low');
+  assert.equal(changes[4].contextTokens, 524_288);
+
+  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => host.querySelector('.model-trigger').click());
+  await act(async () => sheetRow('Model').click());
+  const neonOptionAgain = [...document.querySelectorAll('.model-group--provider [role="option"]')].find(
+    (row) => row.textContent === 'Gemini 4 Neon'
+  );
+  assert.ok(neonOptionAgain);
+  await act(async () => neonOptionAgain.click());
+  assert.equal(changes.length, 6);
+  assert.equal(changes[5].model, 'gemini-4-neon');
+  assert.equal(changes[5].effort, 'high');
+  assert.equal(changes[5].contextTokens, 524_288);
+
+  await renderEditor({ provider, model: 'gemini-4-neon-high', effectiveEffort: 'low' });
+  assert.match(host.querySelector('.model-trigger').textContent, /High/);
+  await renderEditor({ provider, model: 'gemini-4-neon-high', modelParameters: { thinkingLevel: 'low' } });
+  assert.match(host.querySelector('.model-trigger').textContent, /High/);
+});
+
+test('ModelRouteEditor prefers exact listed rows and leaves undeclared tiers and other providers unchanged', async (t) => {
+  const { ModelRouteEditor } = await import('./ModelRouteEditor.tsx');
+  window.localStorage.clear();
+  const provider = 'acp-antigravity';
+  const neon = {
+    ...model,
+    provider,
+    model: 'gemini-4-neon',
+    display: 'Gemini 4 Neon',
+    fastCapable: false,
+  };
+  const exactLow = {
+    ...model,
+    provider,
+    model: 'gemini-4-neon-low',
+    display: 'Gemini 4 Neon Exact Low',
+    effortOptions: [],
+    fastCapable: false,
+  };
+  const otherProvider = { ...neon, provider: 'antigravity-oauth' };
+  const host = document.createElement('main');
+  document.body.append(host);
+  const root = createRoot(host);
+  t.after(async () => {
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  const renderTrigger = async (value, models) => {
+    await act(async () => root.render(React.createElement(ModelRouteEditor, { models, value, onChange() {} })));
+    return host.querySelector('.model-trigger').textContent;
+  };
+
+  assert.match(
+    await renderTrigger({ provider, model: 'gemini-4-neon-low' }, [neon, exactLow]),
+    /Gemini 4 Neon Exact Low/,
+    'exact listed row wins over grouped tier'
+  );
+  assert.equal(
+    await renderTrigger({ provider, model: 'gemini-4-neon-xhigh' }, [neon]),
+    'Select model',
+    'undeclared suffix never resolves'
+  );
+  assert.equal(
+    await renderTrigger({ provider: 'antigravity-oauth', model: 'gemini-4-neon-high' }, [otherProvider]),
+    'Select model',
+    'other providers stay exact-only'
+  );
+});
+
 const ultraModel = {
   ...model,
   model: 'gpt-ultra-test',
@@ -1626,6 +1877,276 @@ test('exact context tokens: input parsing, clamping, and the default/stop collap
   assert.equal(routedExactContextTokens(undefined, 500000, max), 0);
 });
 
+test('Context shows the window a session runs at and only a moved Context control writes one (#562)', async () => {
+  const { routePreferenceStore } = await import('./app-route-preference.ts');
+  const { modelChoiceSelection } = await import('./model-controls.tsx');
+  // A non-Lead model whose saved Context (100%) differs from its default window (272k of 872k: 30%).
+  const windowModel = {
+    ...model,
+    model: 'gpt-context-window-test',
+    display: 'Window test',
+    fastCapable: false,
+    contextWindow: 272000,
+    maxContextWindow: 872000,
+    savedContextPercent: 100,
+    modelParameterOptions: [
+      {
+        id: 'verbosity',
+        label: 'Verbosity',
+        kind: 'enum',
+        options: [
+          { value: 'terse', label: 'Terse' },
+          { value: 'verbose', label: 'Verbose' },
+        ],
+      },
+    ],
+  };
+  availableModels = [model, windowModel];
+  const routes = [];
+  const drafts = [];
+  window.mixdogDesktop.setModelRoute = async (selection, sessionId) => {
+    routes.push({ selection, sessionId });
+    return { ok: true };
+  };
+  const host = document.createElement('main');
+  document.body.append(host);
+  let root = null;
+  const mount = async (extra) => {
+    if (root) await act(async () => root.unmount());
+    root = createRoot(host);
+    await act(async () =>
+      root.render(
+        React.createElement(ModelSelector, {
+          provider: windowModel.provider,
+          model: windowModel.model,
+          effort: 'high',
+          fast: false,
+          fastCapable: false,
+          modelParameters: {},
+          modelDisabled: false,
+          tuningDisabled: false,
+          invokeResult: (work) => work(),
+          applySnapshot() {},
+          onOpenSettings() {},
+          // What the app does with a session's applied tuning: it seeds the next draft of that model.
+          onRoutePreferenceApplied: (selection) => routePreferenceStore.remember(selection),
+          ...extra,
+        })
+      )
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => host.querySelector('.model-trigger').click());
+  };
+  const openRow = async (pattern) => {
+    const row = [...document.querySelectorAll('.route-sheet-row')].find((button) => pattern.test(button.textContent));
+    await act(async () => row.click());
+  };
+  const contextSlider = async () => {
+    await openRow(/^Context/);
+    return document.querySelector('input[type="range"][aria-label="Context"]');
+  };
+  const pickVerbose = async () => {
+    await openRow(/^Verbosity/);
+    await act(async () => option('Verbose').click());
+  };
+  const slide = async (slider, percent) => {
+    // React's input polyfill in this DOM reads the change off the focused element at a key event.
+    await act(async () => slider.focus());
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set.call(slider, String(percent));
+    for (const type of ['keydown', 'keyup']) {
+      await act(async () =>
+        slider.dispatchEvent(new dom.window.KeyboardEvent(type, { key: 'ArrowRight', bubbles: true }))
+      );
+    }
+  };
+  try {
+    // An older session with no Context of its own: only a model parameter changes.
+    await mount({ sessionId: 'session-context-unset-tuning' });
+    await pickVerbose();
+    assert.equal(routes.length, 1);
+    assert.equal(routes[0].selection.modelParameters.verbosity, 'verbose');
+    assert.equal('contextPercent' in routes[0].selection, false, 'the shown default window is not sent');
+    assert.equal('contextTokens' in routes[0].selection, false);
+    const remembered = routePreferenceStore.get(windowModel.provider, windowModel.model);
+    assert.equal(remembered.modelParameters.verbosity, 'verbose', 'the tuning reached the next-draft preference');
+    assert.equal('contextPercent' in remembered, false, 'the next-draft preference keeps no Context');
+
+    // The next draft that picks this model starts on its saved setting.
+    const nextDraft = modelChoiceSelection(windowModel, {
+      provider: model.provider,
+      model: model.model,
+      effort: 'high',
+      fast: false,
+      modelParameters: {},
+      contextPercent: 100,
+      exactContextField: {},
+    });
+    assert.equal(nextDraft.contextPercent, 100);
+    await mount({ onDraftModelSelection: (selection) => drafts.push(selection) });
+    assert.equal((await contextSlider()).value, '100', 'a new-session draft shows the saved per-model value');
+    await mount({ onDraftModelSelection: (selection) => drafts.push(selection) });
+    await pickVerbose();
+    assert.equal(
+      'contextPercent' in drafts.at(-1),
+      false,
+      'a draft tuning leaves the saved Context to session creation'
+    );
+
+    // The same session shows the window it runs at, and choosing 100% is applied.
+    await mount({ sessionId: 'session-context-unset' });
+    const slider = await contextSlider();
+    assert.equal(slider.value, '30', 'a session with no Context of its own shows the default window it runs at');
+    await slide(slider, 100);
+    assert.equal(routes.length, 2, 'choosing 100% is a change from the default window');
+    assert.equal(routes[1].sessionId, 'session-context-unset');
+    assert.equal(routes[1].selection.contextPercent, 100);
+
+    // An exact-token route travels as its own tokens, with no percent beside them.
+    await mount({ sessionId: 'session-context-exact', contextTokens: 640000 });
+    assert.equal((await contextSlider()).value, '73.4');
+    await mount({ sessionId: 'session-context-exact', contextTokens: 640000 });
+    await pickVerbose();
+    assert.equal(routes.length, 3);
+    assert.equal(routes[2].selection.contextTokens, 640000);
+    assert.equal('contextPercent' in routes[2].selection, false);
+  } finally {
+    if (root) await act(async () => root.unmount());
+    host.remove();
+    delete window.mixdogDesktop.setModelRoute;
+  }
+});
+
+test('an exact Context window survives switching a model away and back, remembered or saved', async () => {
+  const { useDraftPanePreferences } = await import('./use-draft-pane-preferences.ts');
+  const tokenModel = {
+    ...model,
+    model: 'gpt-saved-tokens-test',
+    display: 'Saved tokens test',
+    fastCapable: false,
+    contextWindow: 272000,
+    maxContextWindow: 872000,
+    savedContextTokens: 640000,
+  };
+  availableModels = [model, tokenModel];
+  const routes = [];
+  window.mixdogDesktop.setModelRoute = async (selection, sessionId) => {
+    routes.push({ selection, sessionId });
+    return { ok: true };
+  };
+  const selectorProps = {
+    effort: 'high',
+    fast: false,
+    fastCapable: false,
+    modelParameters: {},
+    modelDisabled: false,
+    tuningDisabled: false,
+    invokeResult: (work) => work(),
+    applySnapshot() {},
+    onOpenSettings() {},
+  };
+  // A conversation's picker with the app's own next-task preference callback.
+  function SessionPicker() {
+    const selection = { kind: 'session', id: 'session-saved-tokens' };
+    const selectionRef = React.useRef(selection);
+    selectionRef.current = selection;
+    const drafts = useDraftPanePreferences({
+      selection,
+      selectionRef,
+      snapshot: {},
+      projectCatalogValidated: true,
+      preferredDraftProjectPath: '',
+      effectiveDraftProjectPath: (candidate) => String(candidate || ''),
+    });
+    return React.createElement(ModelSelector, {
+      ...selectorProps,
+      provider: model.provider,
+      model: model.model,
+      sessionId: 'session-saved-tokens',
+      onRoutePreferenceApplied: drafts.rememberSessionRouteForNextTask,
+    });
+  }
+  const host = document.createElement('main');
+  document.body.append(host);
+  let root = null;
+  const mount = async (element) => {
+    if (root) await act(async () => root.unmount());
+    root = createRoot(host);
+    await act(async () => root.render(element));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+  const openRow = async (pattern) => {
+    const row = [...document.querySelectorAll('.route-sheet-row')].find((button) => pattern.test(button.textContent));
+    await act(async () => row.click());
+  };
+  const pick = async (display) => {
+    await act(async () => host.querySelector('.model-trigger').click());
+    await openRow(/^Model/);
+    const row = [...document.querySelectorAll('[role="option"]')].find((button) =>
+      button.textContent.includes(display)
+    );
+    await act(async () => row.click());
+  };
+  const contextSlider = async () => {
+    if (!document.querySelector('.route-sheet-row')) {
+      await act(async () => host.querySelector('.model-trigger').click());
+    }
+    await openRow(/^Context/);
+    return document.querySelector('input[type="range"][aria-label="Context"]');
+  };
+  try {
+    await mount(React.createElement(SessionPicker));
+    await pick('Saved tokens test');
+    assert.equal(routes.at(-1).selection.model, tokenModel.model);
+    assert.equal(routes.at(-1).selection.contextTokens, 640000, 'the saved exact window is sent');
+    assert.equal(routes.at(-1).selection.contextPercent, 70);
+    for (let round = 0; round < 2; round += 1) {
+      await pick('Fast handoff test');
+      assert.equal(routes.at(-1).selection.model, model.model);
+      await pick('Saved tokens test');
+      assert.equal(routes.at(-1).selection.contextTokens, 640000, `the exact window survives return ${round + 1}`);
+      assert.equal(routes.at(-1).selection.contextPercent, 70);
+    }
+    assert.equal((await contextSlider()).value, '73.4', 'the exact window is shown');
+
+    // A percentage chosen later replaces the exact window the preference held.
+    const slider = document.querySelector('input[type="range"][aria-label="Context"]');
+    await act(async () => slider.focus());
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set.call(slider, '50');
+    for (const type of ['keydown', 'keyup']) {
+      await act(async () =>
+        slider.dispatchEvent(new dom.window.KeyboardEvent(type, { key: 'ArrowRight', bubbles: true }))
+      );
+    }
+    assert.equal(routes.at(-1).selection.contextPercent, 50);
+    assert.equal('contextTokens' in routes.at(-1).selection, false);
+    await mount(React.createElement(SessionPicker));
+    await pick('Saved tokens test');
+    assert.equal(routes.at(-1).selection.contextPercent, 50);
+    assert.equal('contextTokens' in routes.at(-1).selection, false, 'the replaced exact window does not come back');
+
+    // A draft that never switched models shows the saved exact window.
+    await mount(
+      React.createElement(ModelSelector, {
+        ...selectorProps,
+        provider: tokenModel.provider,
+        model: tokenModel.model,
+        onDraftModelSelection() {},
+      })
+    );
+    assert.equal((await contextSlider()).value, '73.4');
+  } finally {
+    if (root) await act(async () => root.unmount());
+    host.remove();
+    delete window.mixdogDesktop.setModelRoute;
+  }
+});
+
 test('modelChoiceSelection preserves all three autoEffort states even while judge is uninstalled', async () => {
   const { modelChoiceSelection } = await import('./model-controls.tsx');
   const { publishAutoEffort } = await import('./auto-effort-store.ts');
@@ -1658,10 +2179,7 @@ test('modelChoiceSelection preserves all three autoEffort states even while judg
       false,
       'same model with absent effortAuto keeps it absent'
     );
-    assert.equal(
-      modelChoiceSelection(baseOption('current-model'), { ...current, effortAuto: true }).effortAuto,
-      true
-    );
+    assert.equal(modelChoiceSelection(baseOption('current-model'), { ...current, effortAuto: true }).effortAuto, true);
     assert.equal(
       modelChoiceSelection(baseOption('current-model'), { ...current, effortAuto: false }).effortAuto,
       false

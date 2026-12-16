@@ -13,7 +13,6 @@ use mixdog_mcp::hub::normalize_scope;
 use mixdog_mcp::mcp_glue::McpScopes;
 use mixdog_mcp::scopes::ExtensionScopes;
 use mixdog_store::schema::record::Header;
-use mixdog_tools::exec::SLEEP_TOOL_NAME;
 use mixdog_tools::policy::SessionSurface;
 use mixdog_tools::policy::Withdrawal;
 use mixdog_tools::policy::surface::{AGENT_DENIED_TOOLS, READONLY_FS_TOOL_NAMES};
@@ -27,7 +26,7 @@ use super::tool_surface::{ROUTE_TOOL_ORDER, bind_edit_dialect, filter_model_edit
 type Tools = Vec<Arc<dyn Tool>>;
 
 /// `BUILTIN_TOOLS` in definition order.
-const BUILTIN: [&str; 10] = ["read", "edit", "shell", "git", "github", "task", "grep", "glob", "find", "list"];
+const BUILTIN: [&str; 8] = ["read", "edit", "shell", "task", "grep", "glob", "find", "list"];
 const PATCH: &str = "apply_patch";
 const CODE_GRAPH: &str = "code_graph";
 /// `FILESYSTEM_TOOL_NAMES`.
@@ -60,7 +59,7 @@ fn ordered(mut tools: Tools) -> Tools {
 
 /// `_dedupByName`: the first of each name; nameless tools are dropped.
 fn dedup(tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> Tools {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     tools.into_iter().filter(|t| !name(t).is_empty() && seen.insert(name(t).to_owned())).collect()
 }
 
@@ -116,6 +115,7 @@ const STANDALONE_ORDER: &[&str] = &[
     "media",
     "tidy",
     "visualize",
+    "worktree",
     "explore",
     "setup",
     "ask_user",
@@ -125,12 +125,10 @@ const STANDALONE_ORDER: &[&str] = &[
     "agent",
 ];
 
-/// `sleep` is in no catalog: it joins a turn's tools only where the turn's surface has the persistent harness
-/// ([`SessionToolBuilder::tools`]).
 pub fn internal_tools(pool: &[Arc<dyn Tool>]) -> Tools {
     let mut tools: Tools = pool
         .iter()
-        .filter(|t| t.spec().public && (!is_builtin(name(t)) || name(t) == CODE_GRAPH) && ![TODO, "call_tool", SLEEP_TOOL_NAME].contains(&name(t)))
+        .filter(|t| t.spec().public && (!is_builtin(name(t)) || name(t) == CODE_GRAPH) && ![TODO, "call_tool"].contains(&name(t)))
         .cloned()
         .collect();
     tools.sort_by_key(|t| STANDALONE_ORDER.iter().position(|n| *n == name(t)).unwrap_or(STANDALONE_ORDER.len()));
@@ -179,7 +177,11 @@ pub fn resolve(pool: &[Arc<dyn Tool>], mcp: Tools, request: &Resolve<'_>) -> Too
                     "tools:filesystem" => chosen.extend(by_names(&FILESYSTEM)),
                     "tools:readonly" => chosen.extend(readonly.iter().cloned()),
                     "tools:shell" | "tools:analysis" => chosen.extend(by_names(&["shell", "task"])),
-                    "tools:git" => chosen.extend(by_names(&["git", "shell", "task"])),
+                    // Git runs in the shell; the managed worktrees are the deferred `worktree` tool's.
+                    "tools:git" => {
+                        chosen.extend(by_names(&["shell", "task"]));
+                        chosen.extend(merged.iter().filter(|t| name(t) == mixdog_tools::git::WORKTREE_TOOL).cloned());
+                    }
                     "tools:mcp" => chosen.extend(merged.iter().cloned()),
                     // Name-pattern match: `recall` is reached through `tools:mcp` only.
                     "tools:websearch" => chosen.extend(merged.iter().filter(|t| SEARCH.is_match(name(t))).cloned()),
@@ -240,6 +242,10 @@ impl Tool for EditDialect {
 
     fn outbound_kind(&self, args: &Value) -> Option<ActionKind> {
         self.inner.outbound_kind(args)
+    }
+
+    fn bot_outbound_kind(&self, args: &Value) -> Option<ActionKind> {
+        self.inner.bot_outbound_kind(args)
     }
 
     async fn call(&self, ctx: &ToolContext, args: Value) -> ToolOutcome {
@@ -385,19 +391,12 @@ impl SessionToolBuilder {
         for tool in resolved.iter().chain(&bridge).chain(&standalone) {
             live_by_name.entry(name(tool)).or_insert(tool);
         }
-        let stored_by_name: HashMap<&str, &Value> = header
-            .get("tools")
-            .and_then(Value::as_array)
-            .map(|docs| {
-                let mut map = HashMap::with_capacity(docs.len());
-                for doc in docs {
-                    if let Some(tool_name) = doc.get("name").and_then(Value::as_str) {
-                        map.entry(tool_name).or_insert(doc);
-                    }
-                }
-                map
-            })
-            .unwrap_or_default();
+        let mut stored_by_name: HashMap<&str, &Value> = HashMap::new();
+        for doc in header.get("tools").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(tool_name) = doc.get("name").and_then(Value::as_str) {
+                stored_by_name.entry(tool_name).or_insert(doc);
+            }
+        }
         let tools: Tools = surface
             .active_tools
             .iter()
@@ -421,14 +420,10 @@ impl SessionToolBuilder {
             })
             .collect();
         let builtins = tools.iter().map(name).filter(|n| is_builtin(n)).map(str::to_owned).collect();
-        // The client `sleep` follows the session's own tools on a surface a turn gave the persistent harness
-        // (`SessionSurface::persistent_harness`: no header's surface has it), so the harness coming into force or leaving it
-        // moves only the tail of the list; no stored list ever holds it.
-        let sleep = if surface.refusal(SLEEP_TOOL_NAME, None).is_none() { named(&self.pool, &[SLEEP_TOOL_NAME]) } else { Vec::new() };
         // A `public: false` tool is in no list a model is sent, but a call the runtime rewrites onto it
         // (`web_fetch` to `local_fetch` / `image_fetch`) is dispatched by name, whatever the session.
         let unlisted = self.pool.iter().filter(|t| !t.spec().public).cloned();
-        Ok(SessionTools { tools: tools.into_iter().chain(sleep).chain(unlisted).collect(), builtins, agent: surface.agent_owned })
+        Ok(SessionTools { tools: tools.into_iter().chain(unlisted).collect(), builtins, agent: surface.agent_owned })
     }
 
     fn stored_entry_from(stored_by_name: &HashMap<&str, &Value>, active: &str) -> Option<StoredTool> {
@@ -547,6 +542,10 @@ impl Tool for Retained {
         self.handler.as_ref().and_then(|tool| tool.outbound_kind(args))
     }
 
+    fn bot_outbound_kind(&self, args: &Value) -> Option<ActionKind> {
+        self.handler.as_ref().and_then(|tool| tool.bot_outbound_kind(args))
+    }
+
     fn runnable(&self) -> bool {
         self.handler.as_ref().is_some_and(|tool| tool.runnable())
     }
@@ -621,8 +620,8 @@ mod tests {
     }
 
     fn stub(name: &str) -> Arc<dyn Tool> {
-        // `git` and `task` have the definition delegated agents are sent, as the real ones do.
-        if matches!(name, "git" | "task") { Arc::new(Agented(spec_of(name))) } else { Arc::new(Stub(spec_of(name))) }
+        // `worktree` and `task` have the definition delegated agents are sent, as the real ones do.
+        if matches!(name, "worktree" | "task") { Arc::new(Agented(spec_of(name))) } else { Arc::new(Stub(spec_of(name))) }
     }
 
     fn names(tools: &[Arc<dyn Tool>]) -> Vec<String> {
@@ -647,9 +646,8 @@ mod tests {
         }
     }
 
-    /// A call of a server's tool the session holds while that server is still connecting waits for the connect, where
-    /// it used to be answered "not connected" at once, and one that connected before the call was made is found
-    /// connected. A server that is not there after the connect, and a cancelled call, are not.
+    /// A call of a server's tool the session holds while that server is still connecting waits for the connect, and one
+    /// that connected before the call was made is found connected. A server that is not there after the connect, and a cancelled call, are not.
     #[tokio::test]
     async fn a_held_server_tool_called_while_its_server_connects_waits_for_the_connect() {
         let held = |mcp: &Arc<Connecting>| Retained {
@@ -682,6 +680,24 @@ mod tests {
             let request = Resolve { tool_spec: spec.as_ref(), model: "", skills_listed: false, agent_owned: false, schema_allowed: None, disallowed: &[] };
             assert!(!names(&resolve(&pool, Vec::new(), &request)).contains(&"local_fetch".to_owned()), "{spec:?}");
         }
+    }
+
+    /// `tools:git` is Git's bundle now that Git runs in the shell: the shell, its jobs and the deferred `worktree` tool, and
+    /// nothing of another bundle; an agent-owned session resolves `worktree` too (its definition is the agent's).
+    #[test]
+    fn the_git_bundle_is_the_shell_and_the_worktree_tool() {
+        let pool = vec![stub("read"), stub("shell"), stub("task"), stub("github"), stub("worktree"), stub("memory")];
+        for agent_owned in [false, true] {
+            let spec = json!(["tools:git"]);
+            let request = Resolve { tool_spec: Some(&spec), model: "", skills_listed: false, agent_owned, schema_allowed: None, disallowed: &[] };
+            let mut resolved = names(&resolve(&pool, Vec::new(), &request));
+            resolved.sort();
+            assert_eq!(resolved, ["shell", "task", "worktree"], "agent_owned: {agent_owned}");
+            let full = Resolve { tool_spec: None, ..request };
+            assert!(names(&resolve(&pool, Vec::new(), &full)).contains(&"worktree".to_owned()), "agent_owned: {agent_owned}");
+        }
+        assert!(internal_tools(&pool).iter().any(|tool| name(tool) == "worktree"), "worktree is a standalone tool, deferred like the others");
+        assert!(!is_builtin("worktree") && !is_builtin("git"));
     }
 
     /// `readOnlyFilesystemTools()` holds `code_graph` (`tool-resolution.mjs:96`), but only of a pool it is registered in: the explorer host keeps one snapshot at `bind`,
@@ -735,55 +751,5 @@ mod tests {
         let denied = header(json!({ "tools": [{ "name": "shell" }, { "name": "edit" }], "disallowedTools": ["edit", "apply_patch", "write"] }));
         assert!(!holds_edit_tool(&denied, "claude-opus-4-6"), "a held tool the session denies is not held");
         assert!(holds_edit_tool(&header(json!({ "tools": [], "deferredToolCatalog": [{ "name": "apply_patch" }] })), "gpt-5"));
-    }
-
-    struct NoServers;
-
-    impl SessionMcp for NoServers {
-        fn tools(&self, _: Option<&str>, _: &Path) -> Tools {
-            Vec::new()
-        }
-    }
-
-    struct NoSkills;
-
-    #[async_trait]
-    impl SkillsListed for NoSkills {
-        async fn any_for(&self, _: &Path) -> Result<bool, String> {
-            Ok(false)
-        }
-    }
-
-    /// The definitions a turn of the session `header` is sent from `pool`, the persistent harness `in_force` at it or not.
-    async fn sent(pool: &[Arc<dyn Tool>], header: &Value, in_force: bool) -> Vec<Value> {
-        let header = header.as_object().cloned().expect("a header");
-        let surface = SessionSurface { persistent_harness: in_force, ..SessionSurface::from_header(&header, Vec::new()) };
-        let builder = SessionToolBuilder::new(pool.to_vec(), Arc::new(NoServers), Arc::new(NoSkills)).expect("a pool");
-        builder.tools(&header, &surface).await.expect("the tools").tools.iter().map(|tool| tool.definition()).collect()
-    }
-
-    /// `sleep` follows the session's own tools on a surface a turn gave the persistent harness, the headless exec's
-    /// allowlisted one too; any other surface is sent exactly what a pool without it gives, whatever effort its header
-    /// states, as is one whose session denies the tool, and no catalog holds it.
-    #[tokio::test]
-    async fn only_a_surface_under_the_persistent_harness_is_sent_sleep() {
-        let without = vec![stub("read"), stub("session")];
-        let sleep: Arc<dyn Tool> = Arc::new(mixdog_tools::exec::SleepTool::new(mixdog_tools::exec::WakeHub::new()));
-        let with: Tools = without.iter().cloned().chain([sleep.clone()]).collect();
-        let session = |fields: Value| {
-            let mut header = json!({ "provider": "openai-oauth", "model": "gpt-6.3-astra", "effort": "persistent", "tools": [{ "name": "read", "inputSchema": {} }] });
-            header.as_object_mut().expect("object").extend(fields.as_object().cloned().unwrap_or_default());
-            header
-        };
-        let headless = json!({ "toolProfile": "headless", "schemaAllowedTools": ["read"] });
-        for under in [json!({}), json!({ "effort": "max" }), headless.clone()] {
-            assert_eq!(sent(&with, &session(under.clone()), true).await, [with[0].definition(), sleep.definition()], "{under}");
-        }
-        for other in [json!({}), json!({ "effort": "max" }), json!({ "owner": "agent" }), headless] {
-            assert_eq!(sent(&with, &session(other.clone()), false).await, sent(&without, &session(other.clone()), false).await, "{other}");
-        }
-        let denied = session(json!({ "disallowedTools": ["sleep"] }));
-        assert_eq!(sent(&with, &denied, true).await, sent(&without, &denied, true).await);
-        assert_eq!(names(&internal_tools(&with)), names(&internal_tools(&without)));
     }
 }

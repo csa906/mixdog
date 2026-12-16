@@ -170,6 +170,9 @@ pub struct ReasoningSpec {
     pub default_effort: Option<String>,
     /// Request effort rewrites, `(from, to)`, applied after lowercasing.
     pub effort_aliases: Vec<(String, String)>,
+    /// The model is known to take persistent reasoning: only then does `persistent` go out as a deadline with the
+    /// hosted clock; otherwise it runs at `default_effort`.
+    pub persistent: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -288,11 +291,14 @@ pub struct BuildInputs<'a> {
     pub prompt_cache_key: Option<&'a dyn Fn(&super::cache_key::Prefix<'_>) -> String>,
     /// A later transport pass may strip a prefix, so the tool outputs must stand alone.
     pub keep_full_tool_outputs: bool,
+    /// The time a persistent request's deadline is judged against, in ms since the epoch; without it no new renewal is
+    /// added.
+    pub now_ms: Option<u64>,
 }
 
 impl<'a> BuildInputs<'a> {
     pub fn new(request: &'a ModelRequest) -> Self {
-        Self { request, continuation: None, effort: None, schemas: None, prompt_cache_key: None, keep_full_tool_outputs: false }
+        Self { request, continuation: None, effort: None, schemas: None, prompt_cache_key: None, keep_full_tool_outputs: false, now_ms: None }
     }
 }
 
@@ -320,7 +326,7 @@ fn instructions_and_environment(messages: &[Message], fallback: Option<&str>, en
     (instructions, joined(&environment, "\n\n---\n\n"))
 }
 
-fn developer_item(text: String, codex_parity: bool) -> Value {
+pub(super) fn developer_item(text: String, codex_parity: bool) -> Value {
     let mut item = Map::new();
     item.insert("type".into(), json!("message"));
     item.insert("role".into(), json!("developer"));
@@ -438,7 +444,8 @@ fn declare_tools(lowering: ToolLowering, custom: bool, tools: &[ToolDefinition])
 
 fn wire_effort(spec: &ReasoningSpec, requested: Option<&str>) -> Option<String> {
     let requested = requested.unwrap_or("").trim().to_ascii_lowercase();
-    let effort = if requested.is_empty() { spec.default_effort.clone()? } else { requested };
+    let effort =
+        if requested.is_empty() || (requested == crate::effort::PERSISTENT_EFFORT && !spec.persistent) { spec.default_effort.clone()? } else { requested };
     Some(spec.effort_aliases.iter().find(|(from, _)| from == &effort).map_or(effort, |(_, to)| to.clone()))
 }
 
@@ -493,7 +500,6 @@ pub fn build_body(profile: &ResponsesProfile, inputs: &BuildInputs<'_>) -> Built
         }
         SystemPlacement::InputItems => {}
     }
-    let keyed_instructions = keyed_instructions.or_else(|| instructions.clone());
     let fallback_memo = SchemaMemo::default();
     let mut excluded = Vec::new();
     let custom = profile.input.custom_tools;
@@ -504,19 +510,31 @@ pub fn build_body(profile: &ResponsesProfile, inputs: &BuildInputs<'_>) -> Built
         &mut |exclusion| excluded.push(exclusion),
         &|tool| custom && is_freeform(tool),
     );
-    let mut tools: Vec<Value> = crate::providers::hosted::responses_tools(options);
-    tools.extend(declare_tools(profile.tools, custom, &accepted));
     let summary = profile.reasoning.as_ref().is_some_and(|spec| spec.summary);
-    let reasoning = match (inputs.effort, profile.reasoning.as_ref()) {
-        (Some(projection), _) => Some(effort_field(&projection.initial_effort, summary)),
-        (None, Some(spec)) => wire_effort(spec, options.effort.as_deref()).map(|e| effort_field(&e, summary)),
+    let persistent = profile.reasoning.as_ref().is_some_and(|spec| spec.persistent);
+    let mut reasoning = match (inputs.effort, profile.reasoning.as_ref()) {
+        (Some(projection), spec) => {
+            let effort = match spec {
+                Some(spec) if projection.initial_effort == crate::effort::PERSISTENT_EFFORT => wire_effort(spec, Some(&projection.initial_effort)),
+                _ => Some(projection.initial_effort.clone()),
+            };
+            effort.map(|e| effort_field(&e, summary, persistent))
+        }
+        (None, Some(spec)) => wire_effort(spec, options.effort.as_deref()).map(|e| effort_field(&e, summary, persistent)),
         (None, None) => None,
     };
+    let mut tools: Vec<Value> = crate::providers::hosted::responses_tools(options);
+    // Persistent reasoning reads the time from the hosted clock, which every request of the deadline must carry.
+    if reasoning.as_ref().is_some_and(|r| r.pointer("/experimental/persistent").is_some()) {
+        tools.push(json!({"type": "clock"}));
+        super::persistent::renew(&mut input, inputs.now_ms.unwrap_or(0));
+    }
+    tools.extend(declare_tools(profile.tools, custom, &accepted));
     let parallel = if profile.honor_parallel_override { options.parallel_tool_calls.unwrap_or(true) } else { true };
     let derived = inputs.prompt_cache_key.map(|derive| {
         derive(&super::cache_key::Prefix {
             model: &request.model,
-            instructions: keyed_instructions.as_deref().unwrap_or_default(),
+            instructions: keyed_instructions.as_deref().or(instructions.as_deref()).unwrap_or_default(),
             tools: &tools,
             effort: reasoning.as_ref().and_then(|r| r.get("effort")).and_then(Value::as_str),
             service_tier: profile.service_tier.as_deref(),
@@ -526,6 +544,8 @@ pub fn build_body(profile: &ResponsesProfile, inputs: &BuildInputs<'_>) -> Built
 
     let mut body = Map::new();
     let mut input = Some(input);
+    let has_tools = !tools.is_empty();
+    let mut tools = Some(tools);
     for field in &profile.order {
         let (key, value): (&str, Option<Value>) = match field {
             BodyField::Model => ("model", Some(json!(request.model))),
@@ -535,23 +555,23 @@ pub fn build_body(profile: &ResponsesProfile, inputs: &BuildInputs<'_>) -> Built
             ),
             BodyField::PreviousResponseId => ("previous_response_id", previous_response_id.as_ref().map(|id| json!(id))),
             BodyField::Input => ("input", input.take().map(Value::Array)),
-            BodyField::Tools => ("tools", (!tools.is_empty()).then(|| Value::Array(tools.clone()))),
+            BodyField::Tools => ("tools", has_tools.then(|| tools.take()).flatten().map(Value::Array)),
             BodyField::ToolChoice => (
                 "tool_choice",
                 match profile.tool_choice {
                     ToolChoicePolicy::AutoDefault => Some(wire_tool_choice(options.tool_choice.as_deref())),
-                    ToolChoicePolicy::NoneOnly => (!tools.is_empty() && options.tool_choice.as_deref() == Some("none")).then(|| json!("none")),
+                    ToolChoicePolicy::NoneOnly => (has_tools && options.tool_choice.as_deref() == Some("none")).then(|| json!("none")),
                 },
             ),
             BodyField::ParallelToolCalls => (
                 "parallel_tool_calls",
                 match profile.parallel_tool_calls {
                     ParallelToolCalls::Always => Some(json!(parallel)),
-                    ParallelToolCalls::WithTools => (!tools.is_empty()).then(|| json!(parallel)),
+                    ParallelToolCalls::WithTools => has_tools.then(|| json!(parallel)),
                     ParallelToolCalls::Omit => None,
                 },
             ),
-            BodyField::Reasoning => ("reasoning", reasoning.clone()),
+            BodyField::Reasoning => ("reasoning", reasoning.take()),
             BodyField::Store => ("store", Some(json!(profile.store))),
             BodyField::Stream => ("stream", profile.stream.then(|| json!(true))),
             BodyField::StreamOptions => ("stream_options", profile.stream_options.clone()),
@@ -631,9 +651,15 @@ fn wire_tool_choice(choice: Option<&str>) -> Value {
     }
 }
 
-fn effort_field(effort: &str, summary: bool) -> Value {
+/// `reasoning` for a wire effort. Persistent reasoning, on a model known to take it, names its deadline and leaves
+/// `effort` unset.
+fn effort_field(effort: &str, summary: bool, persistent: bool) -> Value {
     let mut map = Map::new();
-    map.insert("effort".into(), json!(effort));
+    if persistent && effort == crate::effort::PERSISTENT_EFFORT {
+        map.insert("experimental".into(), json!({"persistent": {"deadline": super::persistent::DEADLINE}}));
+    } else {
+        map.insert("effort".into(), json!(effort));
+    }
     if summary {
         map.insert("summary".into(), json!("auto"));
     }

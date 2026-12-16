@@ -33,12 +33,18 @@ import {
   rowsOf,
   sessionStateOf,
 } from '../../../../packages/protocol-client/src/index.ts';
-import { createChatHostApi, READ_NOT_HELD, READ_NOT_VIEWED, type ChatHostShared } from './remote-chat-host';
-import { callSharingControlThread } from './remote-capability-lane';
+import {
+  createChatHostApi,
+  createTranscriptHistory,
+  READ_NOT_HELD,
+  READ_NOT_VIEWED,
+  type ChatHostShared,
+} from './remote-chat-host';
+import { phoneCapabilityLane } from './remote-capability-lane';
 import { followSessionStates, type SessionStateFollower } from './remote-session-states';
 import { phoneTransferCall } from './remote-transfer-call';
 import { remoteSessionIdOf, withRemoteSession } from '../shared/blank-snapshot.ts';
-import { createCapabilityLane } from '../main/protocol/capability-route';
+import { pageLanded, pageWindow, remoteSession } from '../shared/core-lanes/session-page';
 import { coreErrorForWindow } from '../main/protocol/core-error';
 import { routeService } from '../main/protocol/service-route';
 import { reissuedOnceIfNotApplied } from '../shared/outcome-unknown';
@@ -243,10 +249,14 @@ export function createChatApi(client: ChatClient, shared: ChatShared) {
     abandonUndo: async (sessionId: string, opId: string): Promise<DesktopUndoResult> =>
       (await send({ method: 'thread/undo/abandon', params: { threadId: sessionId, opId } })) as DesktopUndoResult,
     renameSession: (sessionId: string, title: string): Promise<void> => lane.renameSession(sessionId, title),
-    continueSessionInModel: (sessionId: string, route: DesktopModelSelection): Promise<boolean> =>
-      addressed('continueSessionInModel', [route], sessionId),
-    scheduleQuotaResume: (sessionId: string): Promise<boolean> => addressed('scheduleQuotaResume', [], sessionId),
-    cancelQuotaResume: (sessionId: string): Promise<boolean> => addressed('cancelQuotaResume', [], sessionId),
+    // The core answers the switch it made (`{ modelSwitch }`) and refuses with an error, as the desktop's call resolves or throws.
+    continueSessionInModel: async (sessionId: string, route: DesktopModelSelection): Promise<boolean> => {
+      await lane.invokeValue('continueSessionInModel', [sessionId, route], sessionId);
+      return true;
+    },
+    scheduleQuotaResume: (sessionId: string): Promise<boolean> =>
+      addressed('scheduleQuotaResume', [sessionId], sessionId),
+    cancelQuotaResume: (sessionId: string): Promise<boolean> => addressed('cancelQuotaResume', [sessionId], sessionId),
     stopShellJob: (sessionId: string, taskId: string) => lane.stopShellJob(sessionId, taskId),
     releaseShellJob: (sessionId: string, taskId: string) => lane.releaseShellJob(sessionId, taskId),
     readShellJobOutput: (sessionId: string, taskId: string, offset?: number, waitMs?: number) =>
@@ -520,17 +530,27 @@ export function createChatAdapter(options: {
       feed = createRosterFeed({
         summaries: options.roster.summaries,
         publish: (rows) => host.ctx.sessionsCatalog.publish(rows as never),
+        deleted: (id) => {
+          for (const listener of [...host.ctx.sessionDeletedListeners]) listener(id);
+        },
         ...(options.roster.timers ? { timers: options.roster.timers } : {}),
       });
       feeds.set(host.ctx, feed);
     }
     return feed;
   };
+  // Only the history belongs to the page. Each call has its own client and transmission claim.
+  const histories = new WeakMap<object, ReturnType<typeof createTranscriptHistory>>();
   const api = (host: PhoneProtocolHost) => {
     const client = host.client();
     const shared = options.sharedFor(client);
     const base = createChatApi(client, shared);
-    return createChatHostApi(client, shared, base, { remoteSession: () => options.remoteSession(client) });
+    let history = histories.get(host.ctx);
+    if (!history) {
+      history = createTranscriptHistory();
+      histories.set(host.ctx, history);
+    }
+    return createChatHostApi(client, shared, base, { history, remoteSession: () => options.remoteSession(client) });
   };
   const calls: Record<string, (params: unknown[], host: PhoneProtocolHost) => unknown> = {};
   for (const name of CHAT_CALLS) {
@@ -633,6 +653,8 @@ export function createChatAdapter(options: {
         feeds.delete(host.ctx);
         followers.get(host.ctx)?.stop();
         followers.delete(host.ctx);
+        histories.get(host.ctx)?.reset();
+        histories.delete(host.ctx);
         shells.delete(host.ctx);
       };
       const offReset = host.onPairingReset?.(retire);
@@ -648,7 +670,10 @@ export function createChatAdapter(options: {
         off = feedFor(host).attach(client);
         const chat: ChatClient = client;
         const follower = followSessionStates(client, {
-          publish: (update) => host.ctx.sessionInbox.publish(update),
+          publish: (update) => {
+            if (update.laneEnd) histories.get(host.ctx)?.forget(update.sessionId);
+            host.ctx.sessionInbox.publish(update);
+          },
           decorate: (state) => decorated(chat, state),
           stateOf: (threadId) => sessionStateOf(client, threadId),
         });
@@ -683,23 +708,10 @@ const connectionStatus = (client: ProtocolClient<SessionFold>): DesktopSectionsS
  *  connection's one control thread (`callSharingControlThread`), as Node's host sent every phone call to its one control session. */
 export const sharedFor = (scoped: ChatClient): ChatHostShared => {
   const client = scoped as unknown as ProtocolClient<SessionFold>;
-  const lane = createCapabilityLane({
-    protocol: {
-      call: callSharingControlThread(client),
-      snapshot: () => ({
-        status: connectionStatus(client),
-        entries: SECTION_NAMES.flatMap((name) => [...client.store.sections(name)]),
-      }),
-      // `client/activity` is the desktop window's rate-limited presence ping; Node's phone never sent one.
-      noteUserInput: () => undefined,
-      noteDraftProviders: (providers) => {
-        const normalized = [...new Set(providers.map((provider) => String(provider).trim()).filter(Boolean))].sort();
-        client.notify('client/draftRoute', { providers: normalized });
-      },
-      respond: (id, answer) => client.respond(id as never, answer as never),
-      pendingServerRequests: () => client.pendingServerRequests(),
-    },
-  });
+  const lane = phoneCapabilityLane(client, () => ({
+    status: connectionStatus(client),
+    entries: SECTION_NAMES.flatMap((name) => [...client.store.sections(name)]),
+  }));
   return {
     routeService,
     sendTransfer: (method, params) => phoneTransferCall(client, method, params),
@@ -765,38 +777,7 @@ type FoldClient = Pick<ProtocolClient<SessionFold>, 'resumeThread' | 'store' | '
 /** The page still on its way from a fold, by the fold's `origin` (one per snapshot): it goes with the fold. */
 const pagesOut = new WeakMap<object, Promise<boolean>>();
 
-/** The folds a page's own snapshot brought with fewer core items than the page asked for, by `origin` (it goes with the fold):
- *  the core's view of the thread ends where such a fold begins. Only `pageLanded` adds one, for a caller that names what was
- *  asked. */
-const cameShort = new WeakSet<object>();
-
-/** The window, in core items, a page of `limit` rows asks of a fold that shows `shown` rows: the rows asked beyond those shown, past
- *  the items the fold holds (`SessionFold.coreItems`: a reasoning item folds to no row, a run of tool calls to one card). 0: the
- *  fold answers as it is, holding the thread's start or showing that many rows already; there is nothing to ask the core. null:
- *  nothing older can join it (`cameShort`); older rows are read by position. */
-export function pageWindow(fold: SessionFold, shown: number, limit: number): number | null {
-  if (limit <= shown || fold.history !== 'older') return 0;
-  if (fold.origin && cameShort.has(fold.origin)) return null;
-  return (fold.coreItems?.length ?? 0) + limit - shown;
-}
-
-/** Whether `after` holds history older than `before` did: the item `before`'s window began at lies inside `after`'s, past its
- *  first, or `after` holds the thread's start. Read from the two folds alone: a window that moved toward newer history, was cut
- *  back, or belongs to the thread opened again is no page.
- *
- *  `asked` is the window the page asked for, and is given only by a caller for which `after` is the fold that page's own snapshot
- *  brought, as it was folded: such a fold holding fewer items is where the core's view ends (`cameShort`). A caller that cannot
- *  tell its snapshot from another fold of the thread gives none. */
-export function pageLanded(before: SessionFold, after: SessionFold | undefined, asked?: number): boolean {
-  if (!after) return false;
-  if (asked !== undefined && after.origin && after.origin !== before.origin && (after.coreItems?.length ?? 0) < asked)
-    cameShort.add(after.origin);
-  if (after.history !== 'older') return true;
-  const start = before.coreItems?.[0];
-  // A window that held nothing (a rewind above it took all it had) gains history with any item.
-  if (start === undefined) return (after.coreItems?.length ?? 0) > 0;
-  return (after.coreItems?.indexOf(start) ?? -1) > 0;
-}
+export { pageLanded, pageWindow, remoteSession };
 
 /** The fold's window grown to `items` core items; false when nothing older joined it.
  *
@@ -860,10 +841,6 @@ export const foldTranscript = (client: FoldClient): ChatShared['transcript'] => 
   },
   output: (_threadId, state, itemId) => remoteToolOutput(state, itemId),
 });
-
-/** The core's `hostState` key `remoteSession` as this client's section store holds it. */
-export const remoteSession = (scoped: ChatClient): unknown =>
-  (scoped as unknown as ProtocolClient<SessionFold>).store.section('hostState', 'remoteSession')?.value;
 
 /** The phone's chat adapter; `timers` is the catalog clock (a replay's own; the real one otherwise). */
 export const phoneChatAdapter = (timers?: RosterTimers): PhoneProtocolAdapter =>

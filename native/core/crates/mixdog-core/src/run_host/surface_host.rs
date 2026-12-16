@@ -1,6 +1,3 @@
-// Transparent callback/state names; existing ownership and call signatures are unchanged.
-type HiddenAgentLookup = dyn Fn(Option<&str>) -> bool + Send + Sync;
-
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -101,12 +98,14 @@ use super::turn_reminders::AgentEntry;
 use super::turn_reminders::agent_list_entries;
 use super::turn_settings::TurnSettings;
 use super::workflow_surface::RunWorkflowSurface;
+use super::workflow_surface::denials::git_feature_on;
 use super::workflow_surface::denials::reaction_disabled;
 use mixdog_ai::service::routes::tail_cache_lifetime_ms;
 use mixdog_core_prompt::prompt::notice::OwnedSections;
 use mixdog_core_prompt::prompt::notice::note_presented;
 use mixdog_core_prompt::prompt::notice::stage_prompt_settings_notice;
 
+type HiddenAgentLookup = dyn Fn(Option<&str>) -> bool + Send + Sync;
 /// A tool as the session layer holds it (Node's tool object): its definition, with `name`, `title`,
 /// `trigger`, `public` (only `false`), `description`, `inputSchema` and `annotations`, each only where
 /// the definition has it.
@@ -128,11 +127,12 @@ pub struct HubSurfaceHost {
     /// so that whether one can run is asked of it at each use ([`Tool::runnable`]): `computer` comes and goes with its helper, the
     /// desktop and its setting while the core runs.
     registered: HashMap<String, Arc<dyn Tool>>,
+    pool: Vec<Arc<dyn Tool>>,
 }
 
 impl HubSurfaceHost {
     pub fn new(pool: &[Arc<dyn Tool>], hub: Arc<McpHub>) -> Self {
-        Self { bridge: bridge_docs(pool), hub, registered: pool.iter().map(|tool| (tool.spec().name.clone(), tool.clone())).collect() }
+        Self { bridge: bridge_docs(pool), hub, registered: pool.iter().map(|tool| (tool.spec().name.clone(), tool.clone())).collect(), pool: pool.to_vec() }
     }
 }
 
@@ -163,6 +163,12 @@ impl ToolSurfaceHost for HubSurfaceHost {
 
     fn bridge_tools(&self) -> Vec<Value> {
         self.bridge.clone()
+    }
+
+    fn definition(&self, name: &str, agent_owned: bool) -> Option<Value> {
+        let tool = self.registered.get(name)?;
+        let agent = agent_owned.then(|| tool.agent_spec().map(|agent| agent.definition())).flatten();
+        Some(agent.unwrap_or_else(|| session_doc(&self.pool, tool)))
     }
 
     fn mcp_server_instructions(&self, scope: Option<&str>) -> Value {
@@ -336,15 +342,11 @@ fn finalize_docs(docs: Vec<Value>, allowed: Option<&[String]>, denied: &[String]
         .collect();
     if let Some(agent) = agent {
         kept.retain(|doc| !AGENT_DENIED_TOOLS.contains(&tool_name(doc).to_lowercase().as_str()));
-        // `bindAgentOwner` before the order: the agent text of `git` and `task`.
+        // `bindAgentOwner` before the order: the agent text of `worktree` and `task`.
         kept = bind_agent_docs(kept, agent);
         kept.sort_by_key(|doc| route_rank(&tool_name(doc)));
     }
     kept
-}
-
-fn doc_names(value: Option<&Value>) -> Vec<String> {
-    value.and_then(Value::as_array).map(|items| items.iter().map(tool_name).collect()).unwrap_or_default()
 }
 
 fn strings(value: Option<&Value>) -> Vec<String> {
@@ -382,6 +384,16 @@ fn lead_denials(header: &Header, identified: &Header, summary: &Value, agent_mod
     denied
 }
 
+/// What a thread's rules (BP1) leave out: the tools it is denied and, in a readonly thread, `worktree`, which `load_tool`
+/// refuses there (a destructive tool), so its rule never names an operation the thread cannot reach.
+fn rule_omissions(header: &Header, denied: &[String]) -> Vec<String> {
+    let mut omit = denied.to_vec();
+    if thread_mode(header) == "readonly" {
+        push_unique(&mut omit, [mixdog_tools::git::WORKTREE_TOOL.to_owned()]);
+    }
+    omit
+}
+
 fn omitted_names(denied: &[String], restricted: bool, routing: &[Arc<dyn Tool>], resolved: &[Arc<dyn Tool>]) -> Vec<String> {
     let mut omit = denied.to_vec();
     if restricted {
@@ -401,7 +413,7 @@ fn stamp_profile_revisions(seeded: &mut Header, profile_revision: &str, roster: 
 }
 
 impl LeadSurfaceHost {
-    /// The pool must give a delegated agent its `git` and `task` definitions (`check_pool`): a pool
+    /// The pool must give a delegated agent its `worktree` and `task` definitions (`check_pool`): a pool
     /// without them is refused here with a typed error.
     pub fn new(sources: SurfaceSources) -> Result<Self, VariantError> {
         check_pool(&sources.pool)?;
@@ -507,7 +519,7 @@ impl LeadSurfaceHost {
             "orchestrationMode": (s.orchestration_mode)(),
         });
         let options = ApplyOptions { provider: Some(provider), model: Some(model), disallowed: denied };
-        ToolSurface { host: s.tool_host.as_ref(), clock: s.clock.as_ref() }.apply(&mut surface, deferred_mode(self.mode), &extra, &options);
+        self.surface().apply(&mut surface, deferred_mode(self.mode), &extra, &options);
         Ok(surface.as_object().cloned().expect("surface object"))
     }
 
@@ -531,7 +543,7 @@ impl LeadSurfaceHost {
         let owner_is_agent = is_agent_owner(&session);
         let identity = header.get("promptIdentity").filter(|identity| identity.is_object());
         let (provider, model) = self.seated_route(thread, header);
-        // ctiveWorkflowContext(config): the workflow the config makes active, not the session's.
+        // `activeWorkflowContext(config)`: the workflow the config makes active, not the session's.
         let target = s.workflow.target(header, "", None).await.map_err(String::from)?;
         let denied = self.live_denied(header, &target.summary).await?;
         let allowed = self.honored_allowlist(header);
@@ -554,22 +566,22 @@ impl LeadSurfaceHost {
             session["tools"] = Value::Array(kept);
         }
         // The prompt is composed first so the deferred surface's own manifest step finds its blocks.
-        let surface = ToolSurface { host: s.tool_host.as_ref(), clock: s.clock.as_ref() };
-        let gates = self.gates(&s.feature_denied.denied(Some(header)).await?);
+        let surface = self.surface();
+        let feature_denied = s.feature_denied.denied(Some(header)).await?;
+        let gates = self.gates(&feature_denied);
         let recheck = truthy(header.get("promptSettingsRecheck"));
         let mut prompt = None;
         let mut pending_request = None;
         let settings = if identity.is_some() {
-            let names = |key: &str| doc_names(session.get(key));
-            let has_git_tool = names("tools").iter().chain(names("deferredToolCatalog").iter()).any(|name| name == "git");
+            let git_context = git_feature_on(&feature_denied);
             let request = RebuildRequest {
                 header: header.clone(),
                 target: target.clone(),
-                denied: denied.clone(),
+                denied: rule_omissions(header, &denied),
                 allow: allowed.clone(),
                 provider: provider.clone(),
                 model: model.clone(),
-                has_git_tool,
+                git_context,
             };
             if let Some(sections) = s.prompt.sections(&request).await? {
                 pending_request = Some(request);
@@ -623,7 +635,7 @@ impl LeadSurfaceHost {
     async fn definition_candidates(&self, thread: &ThreadId, header: &Header) -> Result<Vec<Value>, String> {
         let s = &self.sources;
         let (_, model) = self.seated_route(thread, header);
-        let cwd = header.get("cwd").and_then(Value::as_str).map_or_else(|| s.cwd.clone(), PathBuf::from);
+        let cwd = self.cwd_of(header);
         let spec = tool_spec_for_mode(thread_mode(header));
         let previewed = resolve(
             &s.pool,
@@ -659,8 +671,7 @@ impl LeadSurfaceHost {
                 self.note_applied_key(&work, applied);
                 return Ok(());
             }
-            let expect: Map<String, Value> =
-                change.set.keys().chain(change.unset.iter()).map(|key| (key.clone(), header.get(key).cloned().unwrap_or(Value::Null))).collect();
+            let expect = expected(&header, &change);
             // A header that moved meanwhile is read and decided again.
             if s.threads.patch_header_if(thread, expect, change.set, change.unset).await.map_err(|error| port(thread, error))?.is_none() {
                 self.note_applied_key(&work, applied);
@@ -686,6 +697,15 @@ impl LeadSurfaceHost {
         (clean(route.get("provider")), clean(route.get("model")))
     }
 
+    fn surface(&self) -> ToolSurface<'_> {
+        ToolSurface { host: self.sources.tool_host.as_ref(), clock: self.sources.clock.as_ref() }
+    }
+
+    /// The folder `header` names, else the daemon's startup folder.
+    fn cwd_of(&self, header: &Header) -> PathBuf {
+        header.get("cwd").and_then(Value::as_str).map_or_else(|| self.sources.cwd.clone(), PathBuf::from)
+    }
+
     async fn rebuild_request(&self, thread: &ThreadId, header: &Header) -> Result<(RebuildRequest, Vec<String>), String> {
         let s = &self.sources;
         let (provider, model) = self.seated_route(thread, header);
@@ -693,8 +713,8 @@ impl LeadSurfaceHost {
         let target = s.workflow.target(header, workflow_id, Some(current_mode(header).as_str())).await.map_err(String::from)?;
         let denied = self.live_denied(header, &target.summary).await?;
         let allowed = self.honored_allowlist(header);
-        let has_git_tool = doc_names(header.get("tools")).iter().chain(doc_names(header.get("deferredToolCatalog")).iter()).any(|name| name == "git");
-        let request = RebuildRequest { header: header.clone(), target, denied: denied.clone(), allow: allowed, provider, model, has_git_tool };
+        let git_context = git_feature_on(&s.feature_denied.denied(Some(header)).await?);
+        let request = RebuildRequest { header: header.clone(), target, denied: rule_omissions(header, &denied), allow: allowed, provider, model, git_context };
         Ok((request, denied))
     }
 
@@ -748,8 +768,7 @@ impl LeadSurfaceHost {
             if change.set.is_empty() && change.unset.is_empty() {
                 return Ok(Some(header));
             }
-            let expect: Map<String, Value> =
-                change.set.keys().chain(change.unset.iter()).map(|key| (key.clone(), header.get(key).cloned().unwrap_or(Value::Null))).collect();
+            let expect = expected(&header, &change);
             if s.threads.patch_header_if(thread, expect, change.set, change.unset).await.map_err(|error| port(thread, error))?.is_none() {
                 return Ok(Some(next));
             }
@@ -787,7 +806,7 @@ impl LeadSurfaceHost {
     ) -> Result<(Header, bool), String> {
         let s = &self.sources;
         let (_, model) = self.seated_route(thread, header);
-        let surface = ToolSurface { host: s.tool_host.as_ref(), clock: s.clock.as_ref() };
+        let surface = self.surface();
         let mut session = Value::Object(header.clone());
         deny_tools(&mut session, denied);
         surface.repair(&mut session);
@@ -827,10 +846,7 @@ impl LeadSurfaceHost {
                     marked.set.shift_remove("pendingCacheBreakIntent");
                 }
             }
-            for key in marked.unset {
-                next.shift_remove(&key);
-            }
-            next.extend(marked.set);
+            apply_change(&mut next, marked);
         }
         // The compaction this fold answers is no longer unsent: its parked intent would fold the next turn start again.
         if matches!(point, FoldPoint::Compacted) && compaction_unsent(&next) {
@@ -865,8 +881,7 @@ impl LeadSurfaceHost {
             if change.set.is_empty() && change.unset.is_empty() {
                 return Ok(Staged { moved, connectors, header });
             }
-            let expect: Map<String, Value> =
-                change.set.keys().chain(change.unset.iter()).map(|key| (key.clone(), header.get(key).cloned().unwrap_or(Value::Null))).collect();
+            let expect = expected(&header, &change);
             if s.threads.patch_header_if(thread, expect, change.set, change.unset).await.map_err(|error| port(thread, error))?.is_none() {
                 return Ok(Staged { moved, connectors, header: next });
             }
@@ -1012,8 +1027,7 @@ impl TurnSettings for LeadSurfaceHost {
                 return Ok(None);
             };
             let change = header_diff(&header, &next);
-            let expect: Map<String, Value> =
-                change.set.keys().chain(change.unset.iter()).map(|key| (key.clone(), header.get(key).cloned().unwrap_or(Value::Null))).collect();
+            let expect = expected(&header, &change);
             if s.threads
                 .patch_header_if(thread, expect, change.set, change.unset)
                 .await
@@ -1041,7 +1055,7 @@ impl LeadSurfaceHost {
             }
             // Read before the live tools so a connect that settles in between never looks settled on an earlier read.
             let connecting = header_scope(&header).is_some_and(|scope| !s.scopes.first_connect_settled(scope));
-            let cwd = header.get("cwd").and_then(Value::as_str).map_or_else(|| s.cwd.clone(), PathBuf::from);
+            let cwd = self.cwd_of(&header);
             let live: Vec<Value> = s.mcp.tools(header_scope(&header), &cwd).iter().map(tool_doc).collect();
             if connecting {
                 let connected: HashSet<String> = live.iter().map(tool_name).collect();
@@ -1059,8 +1073,7 @@ impl LeadSurfaceHost {
             if change.set.is_empty() && change.unset.is_empty() {
                 return Ok(());
             }
-            let mut expect: Map<String, Value> =
-                change.set.keys().chain(change.unset.iter()).map(|key| (key.clone(), header.get(key).cloned().unwrap_or(Value::Null))).collect();
+            let mut expect = expected(&header, &change);
             expect.insert("deferredInitialRefreshPending".to_owned(), header.get("deferredInitialRefreshPending").cloned().unwrap_or(Value::Null));
             if s.threads.patch_header_if(thread, expect, change.set, change.unset).await.map_err(|error| port(thread, error))?.is_none() {
                 return Ok(());
@@ -1089,15 +1102,7 @@ impl LeadSurfaceHost {
                 && waited_scope.as_deref() != Some(scope)
             {
                 let deadline = *grace_deadline.get_or_insert_with(|| {
-                    let grace_ms = std::env::var("MIXDOG_MCP_AGENT_GRACE_MS")
-                        .ok()
-                        .filter(|value| !value.is_empty())
-                        .and_then(|value| {
-                            let value = value.trim();
-                            if value.is_empty() { Some(0.0) } else { value.parse::<f64>().ok() }
-                        })
-                        .filter(|value| value.is_finite())
-                        .map_or(3_000, |value| value.clamp(0.0, 30_000.0) as u64);
+                    let grace_ms = agent_grace_ms();
                     tokio::time::Instant::now() + std::time::Duration::from_millis(grace_ms)
                 });
                 waited_scope = Some(scope.to_owned());
@@ -1110,7 +1115,7 @@ impl LeadSurfaceHost {
                 return Ok(header);
             }
             let scope = header_scope(&header);
-            let cwd = header.get("cwd").and_then(Value::as_str).map_or_else(|| s.cwd.clone(), PathBuf::from);
+            let cwd = self.cwd_of(&header);
             // Read before the live tools: a connect that settles in between leaves a list read while it was connecting.
             let connecting = scope.is_some_and(|scope| !s.scopes.first_connect_settled(scope));
             let tool_gen = s.mcp.tool_generation(scope, &cwd);
@@ -1160,8 +1165,7 @@ impl LeadSurfaceHost {
                 self.note_mcp_state(&work, state);
                 return Ok(header);
             }
-            let expect: Map<String, Value> =
-                change.set.keys().chain(change.unset.iter()).map(|key| (key.clone(), header.get(key).cloned().unwrap_or(Value::Null))).collect();
+            let expect = expected(&header, &change);
             // A header that moved meanwhile is read and decided again; the state is kept only for a fold that landed.
             if s.threads.patch_header_if(thread, expect, change.set, change.unset).await.map_err(|error| port(thread, error))?.is_none() {
                 self.note_mcp_state(&work, state);
@@ -1226,11 +1230,7 @@ impl LeadSurfaceHost {
         let (mut next, ()) = self.over_system_blocks(header, |surface, session| {
             surface.restore(session, &mode, &[], &options);
         })?;
-        let invalidated = invalidate_for_tool_surface_migration(s.clock.as_ref());
-        for key in invalidated.unset {
-            next.shift_remove(&key);
-        }
-        next.extend(invalidated.set);
+        apply_change(&mut next, invalidate_for_tool_surface_migration(s.clock.as_ref()));
         next.shift_remove("pendingCacheBreakIntent");
         Ok(Some(next))
     }
@@ -1238,8 +1238,7 @@ impl LeadSurfaceHost {
     /// `change` run over `header` as Node runs it over the live session, whose system prompt is its `messages`: the
     /// header it leaves, with the system blocks written back only where `change` rewrote them, and what `change` answered.
     fn over_system_blocks<R>(&self, header: &Header, change: impl FnOnce(&ToolSurface<'_>, &mut Value) -> R) -> Result<(Header, R), String> {
-        let s = &self.sources;
-        let surface = ToolSurface { host: s.tool_host.as_ref(), clock: s.clock.as_ref() };
+        let surface = self.surface();
         let before = SystemBlocks::from_header(header);
         let mut session = Value::Object(header.clone());
         session["messages"] = Value::Array(before.node_messages());
@@ -1285,7 +1284,7 @@ impl ResumedSurface for LeadSurfaceHost {
     async fn restored(&self, session: &Header) -> Result<Header, String> {
         let s = &self.sources;
         // Finalized for the owner as the first turn's rebuild stored them (`applyToolDenials`' `finalizeSessionToolList`):
-        // a thread that honors an allowlist gets no standalone tool outside it, a worker its own `git` and `task`.
+        // a thread that honors an allowlist gets no standalone tool outside it, a worker its own `worktree` and `task`.
         let agent_owned = is_agent_owner(&Value::Object(session.clone()));
         let standalone = finalize_docs(
             s.workflow.internal_tools(session).await.map_err(String::from)?,
@@ -1298,17 +1297,13 @@ impl ResumedSurface for LeadSurfaceHost {
         let load_tool = load_tool_def(s.tool_host.as_ref());
         let (mut next, migrating) = self.over_system_blocks(session, |surface, target| {
             // The target is the materialized session (its system messages are in `messages`): the same predicate as the boundary's.
-            let migrating = tool_exposure_migration_needed(target, None, &load_tool);
+            let migrating = tool_exposure_migration_needed(target, None, &load_tool) || surface.retires_at_once(target);
             // The stored definitions as stored: a resume is not a boundary for availability (`ToolSurface::restore`).
             surface.restore(target, mode, &standalone, &options);
             migrating
         })?;
         if migrating {
-            let marked = mark_tool_surface_migrated(s.clock.as_ref(), None, None).change;
-            for key in marked.unset {
-                next.shift_remove(&key);
-            }
-            next.extend(marked.set);
+            apply_change(&mut next, mark_tool_surface_migrated(s.clock.as_ref(), None, None).change);
         }
         Ok(next)
     }
@@ -1344,7 +1339,7 @@ impl EmptyToolSurface for LeadSurfaceHost {
 impl NewThreadTools for LeadSurfaceHost {
     async fn seed(&self, thread: &ThreadId, header: &Header) -> Result<Header, String> {
         let s = &self.sources;
-        let cwd = header.get("cwd").and_then(Value::as_str).map_or_else(|| s.cwd.clone(), PathBuf::from);
+        let cwd = self.cwd_of(header);
         // Each session is created with a scope of its own, as each `createSession` boots a runtime of its
         // own (`session-service/entries/lifecycle.mjs:47`, `begin.mjs:24`); the runtime scope is never handed on.
         let scope = uuid::Uuid::new_v4().to_string();
@@ -1372,7 +1367,7 @@ impl NewThreadTools for LeadSurfaceHost {
 
     async fn seed_agent(&self, _thread: &ThreadId, header: &Header) -> Result<Header, String> {
         let s = &self.sources;
-        let cwd = header.get("cwd").and_then(Value::as_str).map_or_else(|| s.cwd.clone(), PathBuf::from);
+        let cwd = self.cwd_of(header);
         let model = clean(header.get("model"));
         let agent = clean(header.get("agent"));
         // `honoredSchemaAllowlist`: an agent-owned session honors one only for a hidden agent.
@@ -1439,7 +1434,7 @@ impl LeadSurfaceHost {
         s.surface_generation.bump();
         let route = s.routes.route(thread);
         let (provider, model) = (clean(route.get("provider")), clean(route.get("model")));
-        let cwd = header.get("cwd").and_then(Value::as_str).map_or_else(|| s.cwd.clone(), PathBuf::from);
+        let cwd = self.cwd_of(header);
         let skills_listed = s.skills.any_for(&cwd).await?;
         // The record with the id it is created under (`sessionOptions`' `resolveSessionMode({ sessionId: rt.reservedSessionId })`):
         // an agent home's or room member's id makes it an agent-mode Lead, whose denials and workflow parts are that mode's.
@@ -1468,7 +1463,7 @@ impl LeadSurfaceHost {
                 disallowed: &denied,
             },
         );
-        let omit = omitted_names(&denied, allowed.is_some(), &routing, &resolved);
+        let omit = rule_omissions(&identified, &omitted_names(&denied, allowed.is_some(), &routing, &resolved));
         let mut session = Value::Object(identified.clone());
         session["tools"] = Value::Array(resolved.iter().map(|tool| session_doc(&s.pool, tool)).collect());
         session["disallowedTools"] = json!(denied);
@@ -1503,7 +1498,7 @@ impl LeadSurfaceHost {
             allow: allowed,
             provider: provider.clone(),
             model: model.clone(),
-            has_git_tool: routing.iter().any(|tool| tool.spec().name == "git"),
+            git_context: git_feature_on(&feature_denied),
         };
         let composed = s.prompt.rebuild(request).await?;
         let profile_revision = composed.profile_revision.clone();
@@ -1511,7 +1506,7 @@ impl LeadSurfaceHost {
         // `deferredSurfaceModeForLead(mode)` of the mode the spec was made from.
         let mode = if header.get("toolSpec") == Some(&tool_spec_for_mode("readonly")) { "readonly" } else { "lead" };
         let options = ApplyOptions { provider: Some(provider), model: Some(model.clone()), disallowed: Vec::new() };
-        ToolSurface { host: s.tool_host.as_ref(), clock: s.clock.as_ref() }.apply(&mut session, mode, &extra, &options);
+        self.surface().apply(&mut session, mode, &extra, &options);
         // `seedToolSurface`: a fresh session (never a resumed one) is eligible for the first turn's MCP fold, which
         // re-folds a server that finished its handshake between creation and that turn.
         session["deferredInitialRefreshPending"] = json!(true);
@@ -1532,6 +1527,30 @@ impl LeadSurfaceHost {
         stamp_profile_revisions(&mut seeded, &profile_revision, roster);
         Ok(seeded)
     }
+}
+
+/// The values `change` expects `header` to still hold for its keys: a conditional patch's `expect`.
+fn expected(header: &Header, change: &HeaderChange) -> Map<String, Value> {
+    change.set.keys().chain(change.unset.iter()).map(|key| (key.clone(), header.get(key).cloned().unwrap_or(Value::Null))).collect()
+}
+
+fn apply_change(header: &mut Header, change: HeaderChange) {
+    for key in change.unset {
+        header.shift_remove(&key);
+    }
+    header.extend(change.set);
+}
+
+fn agent_grace_ms() -> u64 {
+    std::env::var("MIXDOG_MCP_AGENT_GRACE_MS")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .and_then(|value| {
+            let value = value.trim();
+            if value.is_empty() { Some(0.0) } else { value.parse::<f64>().ok() }
+        })
+        .filter(|value| value.is_finite())
+        .map_or(3_000, |value| value.clamp(0.0, 30_000.0) as u64)
 }
 
 /// Whether every cached `Weak<dyn Tool>` still upgrades to the exact same `Arc` in `live`, in order.
@@ -1638,12 +1657,7 @@ fn land_prompt(session: &mut Value, mut composed: SessionPrompt, model: &str) ->
     let mut routed = header.clone();
     routed.insert("model".to_owned(), json!(model));
     let patch = refresh_environment(&routed, &SystemBlocks::from_header(&routed));
-    for key in &patch.change.unset {
-        header.shift_remove(key);
-    }
-    for (key, value) in patch.change.set {
-        header.insert(key, value);
-    }
+    apply_change(header, patch.change);
     Ok(())
 }
 #[cfg(test)]

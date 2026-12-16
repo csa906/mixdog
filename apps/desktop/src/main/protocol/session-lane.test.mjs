@@ -110,6 +110,9 @@ function connection(answer = async () => ({})) {
     change,
     follow,
     notify,
+    edge: (method, params) => {
+      for (const listener of [...eventListeners]) listener({ type: 'notification', notification: { method, params } });
+    },
     replaced: () =>
       [...replacedListeners].forEach((listener) => {
         listener();
@@ -599,12 +602,12 @@ test('a thread no listener is interested in is not projected, on its own changes
     ['t1', 't1', 't2', 't2']
   );
   assert.equal(frames[3].snapshot, frames[2].snapshot, 'the frame after it holds nothing new');
-  assert.deepEqual(frames[2].snapshot.streamingPartial, {
-    id: 'a1',
-    from: 0,
-    text: 'hi',
-    tail: { id: 'a1', kind: 'assistant', streaming: true },
-  });
+  const { tail, ...partial } = frames[2].snapshot.streamingPartial;
+  const { textEpoch, ...identity } = tail;
+  assert.deepEqual(partial, { id: 'a1', from: 0, text: 'hi' });
+  assert.deepEqual(identity, { id: 'a1', kind: 'assistant', streaming: true });
+  // Its live text's word, new for each live text begun (renderer reveal: a rewrite from growth).
+  assert.equal(typeof textEpoch, 'number');
 });
 
 test("the host's shell jobs and the remote session republish the threads shown; one no longer followed is let go", () => {
@@ -1083,4 +1086,117 @@ test('the roster stays detached until subscribeSessions or listSessions is calle
   core.replaced();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(core.calls.length, 0, 'disposed lane sends no further thread/list calls');
+});
+
+test("a session's record is its thread/read header, no items; the core's threadNotFound reaches the caller as it came", async () => {
+  const notFound = Object.assign(new Error('conversation not found'), {
+    detail: { kind: 'rpc', data: { reason: 'threadNotFound', threadId: 'sess_gone' } },
+  });
+  const core = connection(async (method, params) => {
+    assert.equal(method, 'thread/read');
+    if (params.threadId === 'sess_gone') throw notFound;
+    return {
+      thread: { id: params.threadId, title: 'Ada', preview: 'hi', sessionMode: 'agent', agentDeleted: true },
+      state: {},
+      items: [],
+      hasOlder: false,
+    };
+  });
+  const lane = createSessionLane({ protocol: core.protocol });
+  assert.deepEqual(await lane.readSessionRecord('sess_home_ada'), {
+    id: 'sess_home_ada',
+    title: 'Ada',
+    preview: 'hi',
+    sessionMode: 'agent',
+    agentDeleted: true,
+  });
+  assert.deepEqual(core.calls[0].params, { threadId: 'sess_home_ada', window: { none: true } });
+  await assert.rejects(lane.readSessionRecord('sess_gone'), (error) => error.detail?.data?.reason === 'threadNotFound');
+  lane.dispose();
+});
+
+test('an unlisted session leaves the pushed catalog with its event and is told as no deletion; thread/started lists it again', async () => {
+  const row = (id, activityAt) => ({
+    id,
+    preview: 'p',
+    title: `T ${id}`,
+    updatedAt: activityAt,
+    messageCount: 2,
+    cwd: 'C:\\Project\\mixdog',
+    classification: 'project',
+    projectPath: 'C:\\Project\\mixdog',
+    activityAt,
+  });
+  const core = connection(async () => ({ data: [row('sess_room', 2), row('sess_lead', 1)] }));
+  const lane = createSessionLane({ protocol: core.protocol });
+  const pushed = [];
+  const deleted = [];
+  lane.subscribeSessions((rows) => pushed.push(rows.map((session) => session.id)));
+  lane.subscribeSessionDeleted((id) => deleted.push(id));
+  await lane.listSessions();
+  pushed.length = 0;
+  core.edge('thread/unlisted', { threadId: 'sess_room' });
+  assert.deepEqual(pushed, [['sess_lead']], 'the row leaves with the event, no debounce later');
+  assert.deepEqual(deleted, [], 'no deletion is told');
+  assert.equal(lane.currentSession('sess_room'), undefined);
+  core.edge('thread/started', { thread: row('sess_room', 3) });
+  assert.equal(lane.currentSession('sess_room')?.id, 'sess_room', 'listed again');
+  assert.deepEqual(deleted, []);
+  lane.dispose();
+});
+
+test('chat() loads chat modules lazily on first use, shares concurrent loads, retries after failure, and resolves live client after import', async () => {
+  let loads = 0;
+  let failOnce = true;
+  let release;
+  const seenClients = [];
+  const fakeApi = { submitNewTask: async () => ({ sessionId: 's1' }) };
+  const core = connection(async () => ({ data: [] }));
+  let activeClient = core.protocol.client();
+  const protocol = { ...core.protocol, client: () => activeClient };
+  const lane = createSessionLane({
+    protocol,
+    loadChat: () => {
+      loads += 1;
+      if (failOnce) {
+        failOnce = false;
+        return Promise.reject(new Error('load failed'));
+      }
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    },
+  });
+
+  // Construction, roster reads and state subscriptions stay off the chat modules.
+  const offStates = lane.subscribeSessionStates(() => undefined);
+  await lane.listSessions();
+  assert.equal(loads, 0);
+
+  await assert.rejects(lane.chat(), /load failed/);
+  assert.equal(loads, 1);
+
+  const first = lane.chat();
+  const second = lane.chat();
+  const replacedClient = { ...activeClient, tag: 'replaced' };
+  activeClient = replacedClient;
+  assert.equal(loads, 2, 'concurrent callers after a failed load share one retry');
+  release([
+    {
+      createChatHostApi: (client) => {
+        seenClients.push(client);
+        return fakeApi;
+      },
+    },
+    { createChatApi: () => ({}), sharedFor: () => ({}) },
+  ]);
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a, fakeApi);
+  assert.equal(b, fakeApi);
+  assert.deepEqual(seenClients, [replacedClient, replacedClient], 'uses the client live after the cold import');
+  assert.equal(await lane.chat(), fakeApi);
+  assert.equal(loads, 2);
+
+  offStates();
+  lane.dispose();
 });

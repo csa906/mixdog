@@ -159,16 +159,6 @@ fn picker_of(row: &Value) -> PickerFields {
     PickerFields { service_tiers, additional_speed_tiers, access_programs: access_programs(row), ..PickerFields::default() }
 }
 
-/// The persistent-mode entries a catalog row's `model_messages` states.
-fn persistent_messages(row: &Value) -> Option<Value> {
-    let messages = row.get("model_messages")?.as_object()?;
-    let stated: serde_json::Map<String, Value> = ["persistent_instructions", "persistent_turn_budget"]
-        .into_iter()
-        .filter_map(|key| Some((key.to_owned(), messages.get(key).filter(|value| !value.is_null())?.clone())))
-        .collect();
-    (!stated.is_empty()).then_some(Value::Object(stated))
-}
-
 /// `_normalizeCodexModel` for one catalog row; a row naming no model is none.
 pub fn codex_record(row: &Value) -> Option<ModelRecord> {
     let id = ["slug", "id"].iter().filter_map(|key| row.get(*key).and_then(Value::as_str)).find(|s| !s.is_empty())?;
@@ -207,7 +197,7 @@ pub fn codex_record(row: &Value) -> Option<ModelRecord> {
     record.default_reasoning_level = row.get("default_reasoning_level").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
     record.reasoning_levels = levels;
     record.hidden = row.get("visibility").and_then(Value::as_str) == Some("hide") || access_only;
-    record.persistent_messages = persistent_messages(row);
+    record.supports_images = row.get("input_modalities").and_then(Value::as_array).map(|modalities| modalities.iter().any(|m| m.as_str() == Some("image")));
     record.raw = Some(row.clone());
     Some(record)
 }
@@ -425,6 +415,14 @@ mod tests {
         assert_eq!(stated.picker.default_service_tier.as_deref(), Some("priority"));
         let silent = codex_record(&json!({ "slug": "m", "supports_reasoning_effort_updates": "yes", "default_service_tier": "" })).unwrap();
         assert_eq!((silent.supports_reasoning_effort_updates, silent.picker.default_service_tier), (None, None));
+    }
+
+    #[test]
+    fn a_rows_input_modalities_state_vision_and_a_row_without_them_states_nothing() {
+        let vision = |row: Value| codex_record(&row).unwrap().supports_images;
+        assert_eq!(vision(json!({ "slug": "gpt-6.3-astra", "input_modalities": ["text", "image", "audio"] })), Some(true));
+        assert_eq!(vision(json!({ "slug": "m", "input_modalities": ["text"] })), Some(false));
+        assert_eq!(vision(json!({ "slug": "m" })), None);
     }
 
     #[async_trait]

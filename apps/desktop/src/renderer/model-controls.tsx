@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { routeCatalogRow, routeEffortState } from './route-effort';
 import type {
   DesktopModelOption,
   DesktopModelSelection,
@@ -13,9 +14,10 @@ import { publishInheritedOrchestrationMode, useInheritedOrchestrationMode } from
 import type { RecordValue } from './desktop-types';
 import { t } from './i18n';
 import {
-  cachedAgentTierRoute,
+  cachedModelRow,
   invalidateSharedModelCatalogRequest,
   releaseSettledModelCatalogRequest,
+  routePickerModel,
 } from './model-catalog-cache';
 import { agentProvider, useAgentRoute } from './acp-agent-status';
 import { useProviderModelCatalog } from './use-model-catalog';
@@ -31,7 +33,7 @@ import {
 import { RouteEditor } from './RouteEditor';
 import { useModelPickerStyle } from './model-picker-style-preference';
 import type { RouteSessionChoice } from './route-editor-panes';
-import { routedExactContextTokens } from './route-editor-context';
+import { contextTokensChange, routedExactContextTokens } from './route-editor-context';
 import {
   effortAutoField,
   hostRouteAutoEffort,
@@ -465,7 +467,7 @@ export function modelChoiceSelection(
     fast: boolean;
     effortAuto?: boolean | undefined;
     modelParameters: Record<string, string>;
-    contextPercent: number;
+    contextPercent?: number;
     exactContextField: { contextTokens?: number };
   }
 ): DesktopModelSelection {
@@ -498,11 +500,26 @@ export function modelChoiceSelection(
     sameModel ? current.modelParameters : remembered?.modelParameters || {}
   );
   const optionMaxWindow = modelMaxContextWindow(option);
+  const optionDefaultWindow = modelContextWindow(option);
+  const optionDefaultPercent = defaultContextPercent(optionDefaultWindow, optionMaxWindow);
+  // The last route remembered for this model wins, its exact window included; with none, the saved setting.
+  const rememberedPercent = Number(remembered?.contextPercent);
+  const rememberedTokens = routedExactContextTokens(remembered?.contextTokens, optionDefaultWindow, optionMaxWindow);
+  const restoredTokens =
+    rememberedPercent || rememberedTokens
+      ? rememberedTokens
+      : routedExactContextTokens(option.savedContextTokens, optionDefaultWindow, optionMaxWindow);
+  const restoredExact =
+    !sameModel && restoredTokens
+      ? contextTokensChange(restoredTokens, {
+          defaultPercent: optionDefaultPercent,
+          defaultTokens: optionDefaultWindow,
+          maxTokens: optionMaxWindow,
+        })
+      : null;
   const nextContextPercent = sameModel
     ? current.contextPercent
-    : Number(remembered?.contextPercent) ||
-      Number(option.savedContextPercent) ||
-      defaultContextPercent(modelContextWindow(option), optionMaxWindow);
+    : rememberedPercent || restoredExact?.percent || Number(option.savedContextPercent) || optionDefaultPercent;
   const nextFast =
     requestedFast === undefined
       ? undefined
@@ -516,8 +533,9 @@ export function modelChoiceSelection(
     ...(option.modelParameterOptions?.length
       ? { modelParameters: routeModelParameters(nextModelParameters, optionMaxWindow) }
       : {}),
-    ...(optionMaxWindow > 0 ? { contextPercent: nextContextPercent } : {}),
+    ...(optionMaxWindow > 0 && nextContextPercent ? { contextPercent: nextContextPercent } : {}),
     ...(optionMaxWindow > 0 && sameModel ? exactContextField : {}),
+    ...(optionMaxWindow > 0 && restoredExact?.tokens ? { contextTokens: restoredExact.tokens } : {}),
   };
 }
 
@@ -581,18 +599,6 @@ export const ModelSelector = memo(function ModelSelector({
   onDraftModelSelection?: (selection: DesktopModelSelection) => void;
   onRoutePreferenceApplied?: (selection: DesktopModelSelection, options?: { modelChoice?: boolean }) => void;
 }) {
-  const {
-    models,
-    setModels,
-    providerSetup,
-    setProviderSetup,
-    catalogError,
-    providerSetupError,
-    catalogLoaded,
-    startupCatalogSettled,
-    catalogRefreshing,
-    loadCatalog,
-  } = useProviderModelCatalog();
   const pickerStyle = useModelPickerStyle();
   const { selection, begin, settle } = useModelSelection(sessionId || '', {
     provider: sourceProvider,
@@ -614,6 +620,21 @@ export const ModelSelector = memo(function ModelSelector({
     contextPercent,
     contextTokens: selectedContextTokens,
   } = selection;
+  // The trigger and its tuning draw from the route's own cached row; the whole catalog is read only for a route that
+  // row cannot name, or when the picker opens (onOpenModelPane).
+  const {
+    models,
+    setModels,
+    providerSetup,
+    setProviderSetup,
+    catalogError,
+    providerSetupError,
+    catalogLoaded,
+    startupCatalogSettled,
+    liveCatalogSettled,
+    catalogRefreshing,
+    loadCatalog,
+  } = useProviderModelCatalog({ load: !cachedModelRow(provider, model) });
   // Every route write carries the route's explicit Auto flag, like `fast`.
   // An older host rejects the field, so it travels only to a host that takes it.
   const carriedEffortAutoField = effortAutoField(effortAuto, hostRouteAutoEffort());
@@ -627,28 +648,30 @@ export const ModelSelector = memo(function ModelSelector({
   // (`none:none`), then re-keys on the route: the superseded key must not
   // hold the boot cover waiting for a ready no render will report.
   useEffect(() => holdBootSurface('model-controls', modelBootKey), [modelBootKey]);
-  // An in-flight write no longer locks the controls. The selection is previewed
-  // locally the moment it is clicked, so disabling the picker until the runtime
-  // replied only made it look frozen — and swallowed the next click.
-  const modelUnavailable = modelDisabled;
-  const tuningUnavailable = tuningDisabled;
-  const displayedFast = fast;
   // The whole catalog, newest first per provider. Which rows /model lists is
   // Model management's call (selectableModels); a hidden model in use still
   // names the trigger from here.
   const catalogModels = useMemo(() => orderModelsByRecency(models), [models]);
-  const selected = catalogModels.find((option) => option.provider === provider && option.model === model);
   // The catalog starts empty on a cold start, so a perfectly valid route — a
   // schedule/webhook session opened right after it ran — could not be named
   // from it. The RAW catalog answers those cases.
-  // A route saved under an external agent's own id of one tier is that model with the tier as its effort.
-  const agentTier = cachedAgentTierRoute(provider, model);
-  const known =
-    selected || models.find((option) => option.provider === provider && option.model === model) || agentTier?.row;
+  const routeEffortInput = {
+    provider,
+    model,
+    effort,
+    effortAuto,
+    draft: Boolean(onDraftModelSelection),
+    preview: provider !== sourceProvider || model !== sourceModel,
+  };
+  const { known, agentTier } = routeCatalogRow(models, provider, model);
+  // Native Antigravity pins a suffixed id on the wire, so an effort choice must address the base model.
+  const pickerModel = routePickerModel(model, agentTier);
   // A route on an external agent is the agent's whatever the catalog holds now; the controls it has no use for
   // are left out, not disabled.
   const agentRoute = useAgentRoute(provider, model, known);
   const awaitingRoute = !known && !agentRoute && !startupCatalogSettled;
+  // A route added since the cache was written is not "Select model" until the live catalog has said so.
+  const loadingRoute = awaitingRoute || (Boolean(model) && !known && !agentRoute && !liveCatalogSettled);
   const notApplicable = agentRoute?.notApplicable ?? NOTHING_LEFT_OUT;
   const autoEffortRoute = useAutoEffortRoute(
     known?.autoEffortCapable === true && !notApplicable.has('autoEffort'),
@@ -670,25 +693,43 @@ export const ModelSelector = memo(function ModelSelector({
   const defaultContextWindow = known ? modelContextWindow(known) : 0;
   const maxContextWindow = known ? modelMaxContextWindow(known) : 0;
   const contextDefaultPercent = defaultContextPercent(defaultContextWindow, maxContextWindow);
-  const normalizedContextPercent = contextSliderPercent(
-    Number(contextPercent) || Number(known?.savedContextPercent) || contextDefaultPercent
-  );
+  // A draft starts on the model's saved setting (session creation applies it); a session that records no
+  // Context of its own runs at the model's default window.
+  const unsetContextPercent = (onDraftModelSelection && Number(known?.savedContextPercent)) || contextDefaultPercent;
+  const normalizedContextPercent = contextSliderPercent(Number(contextPercent) || unsetContextPercent);
   const exactContextTokens = routedExactContextTokens(selectedContextTokens, defaultContextWindow, maxContextWindow);
+  const unsetExactTokens =
+    onDraftModelSelection && !Number(contextPercent) && !selectedContextTokens
+      ? routedExactContextTokens(known?.savedContextTokens, defaultContextWindow, maxContextWindow)
+      : 0;
+  const shownExactTokens = exactContextTokens || unsetExactTokens;
   const contextTokens =
-    exactContextTokens ||
+    shownExactTokens ||
     contextTokensForPercent(normalizedContextPercent, {
       defaultPercent: contextDefaultPercent,
       defaultTokens: defaultContextWindow,
       maxTokens: maxContextWindow,
     });
   const exactContextField = exactContextTokens ? { contextTokens: exactContextTokens } : {};
+  // Only a Context the route records travels with another change: the window shown for none is not a choice,
+  // and a write would save it as the model's setting and the next draft's.
+  const ownContextPercent = Number(contextPercent) ? normalizedContextPercent : undefined;
+  const ownContextFields = {
+    ...(ownContextPercent ? { contextPercent: ownContextPercent } : {}),
+    ...exactContextField,
+  };
   const routedModelParameters = routeModelParameters(selectedModelParameters, maxContextWindow);
   const routedParameterFields = Object.keys(routedModelParameters).length
     ? { modelParameters: routedModelParameters }
     : {};
-  const displayEffort = notApplicable.has('effort')
-    ? ''
-    : effort || agentTier?.effort || (onDraftModelSelection ? preferredModelEffort(known) || '' : '');
+  const routeEffort = routeEffortState({
+    route: routeEffortInput,
+    known,
+    agentTier,
+    notApplicable,
+    autoOn: autoEffortRoute.autoEffort?.enabled === true,
+  });
+  const displayEffort = routeEffort.effort;
   const fastControlVisible = shouldShowFastControl(fastCapable, known?.fastCapable) && !notApplicable.has('fast');
   const fastAvailable = fastControlVisible && modelFastAvailable(known, displayEffort, selectedModelParameters);
   const selectableModels = useMemo(
@@ -710,16 +751,16 @@ export const ModelSelector = memo(function ModelSelector({
   const triggerModel = agentRoute ? agentRoute.display : knownModelName;
 
   useEffect(() => {
-    if (model && !startupCatalogSettled) return;
+    if (model && !known && !startupCatalogSettled) return;
     reportBootSurfaceStage('model-controls', modelBootKey, 'data');
-  }, [model, modelBootKey, startupCatalogSettled]);
+  }, [model, known, modelBootKey, startupCatalogSettled]);
 
   const route = async (
     selection: DesktopModelSelection,
     modelChoice = false,
     write = () => window.mixdogDesktop.setModelRoute(selection, sessionId) as Promise<unknown>
   ) => {
-    if (modelUnavailable) return false;
+    if (modelDisabled) return false;
     if (onDraftModelSelection) {
       onDraftModelSelection(selection);
       return true;
@@ -747,16 +788,17 @@ export const ModelSelector = memo(function ModelSelector({
     route(
       modelChoiceSelection(option, {
         provider,
-        model,
-        effort,
-        fast: displayedFast,
+        model: pickerModel,
+        effort: pickerModel === model ? effort : displayEffort,
+        fast,
         effortAuto,
         modelParameters: selectedModelParameters,
-        contextPercent: normalizedContextPercent,
+        contextPercent: ownContextPercent,
         exactContextField,
       }),
-      !(option.provider === provider && option.model === model)
-    ); // The /model row menu saves through Model management's own capability; the
+      !(option.provider === provider && option.model === pickerModel)
+    );
+  // The /model row menu saves through Model management's own capability; the
   // list updates at once and the re-read that follows confirms it.
   const setModelPreference = async (option: DesktopModelOption, change: Omit<ModelPreferenceChange, 'model'>) => {
     const api = window.mixdogDesktop;
@@ -773,7 +815,7 @@ export const ModelSelector = memo(function ModelSelector({
     }
   };
   const changeSpeed = async (speed: RouteSpeed) => {
-    if (tuningUnavailable) return;
+    if (tuningDisabled) return;
     const offersTier = modelOffersUltrafast(known);
     const next = speedRouteFields(speed, modelParameters ?? {}, offersTier);
     await route(
@@ -784,34 +826,30 @@ export const ModelSelector = memo(function ModelSelector({
         fast: next.fast,
         ...carriedEffortAutoField,
         modelParameters: routeModelParameters(next.modelParameters, maxContextWindow),
-        contextPercent: normalizedContextPercent,
-        ...exactContextField,
+        ...ownContextFields,
       },
       false,
       offersTier ? undefined : () => window.mixdogDesktop.setFast(next.fast, sessionId)
     );
   };
   const changeEffort = async (effort: string) => {
-    if (tuningUnavailable) return;
-    const nextFast = fastCapable
-      ? modelFastAvailable(known, effort, selectedModelParameters) && displayedFast
-      : undefined;
+    if (tuningDisabled) return;
+    const nextFast = fastCapable ? modelFastAvailable(known, effort, selectedModelParameters) && fast : undefined;
     // A picked level is explicit: it turns the route's Auto effort off (the
     // runtime's setEffort does the same), or Auto would replace it next turn.
     const pickedEffortAuto = hostRouteAutoEffort() ? { effortAuto: false } : {};
     await route(
       {
         provider,
-        model,
+        model: pickerModel,
         effort,
         ...(nextFast === undefined ? {} : { fast: nextFast }),
         ...pickedEffortAuto,
         modelParameters: routeModelParameters(modelParameters ?? {}, maxContextWindow),
-        contextPercent: normalizedContextPercent,
-        ...exactContextField,
+        ...ownContextFields,
       },
       false,
-      nextFast === false && displayedFast
+      pickerModel !== model || (nextFast === false && fast)
         ? undefined
         : async () => {
             const result = await window.mixdogDesktop.invokeCapability<string | false>({
@@ -826,12 +864,12 @@ export const ModelSelector = memo(function ModelSelector({
   };
 
   const changeContext = async (nextContextPercent: number, nextContextTokens?: number) => {
-    if (!known || !maxContextWindow || tuningUnavailable) return;
+    if (!known || !maxContextWindow || tuningDisabled) return;
     await route({
       provider,
       model,
       ...(effort ? { effort } : {}),
-      ...(fastControlVisible ? { fast: displayedFast } : {}),
+      ...(fastControlVisible ? { fast: fast } : {}),
       ...carriedEffortAutoField,
       ...routedParameterFields,
       contextPercent: nextContextPercent,
@@ -840,16 +878,15 @@ export const ModelSelector = memo(function ModelSelector({
   };
   // This route's Auto reasoning switch: the route changes, never the master.
   const changeAutoEffort = async (enabled: boolean) => {
-    if (!known || tuningUnavailable || !provider || !model) return;
+    if (!known || tuningDisabled || !provider || !model) return;
     const selection: DesktopModelSelection = {
       provider,
       model,
       ...(effort ? { effort } : {}),
-      ...(fastControlVisible ? { fast: displayedFast } : {}),
+      ...(fastControlVisible ? { fast: fast } : {}),
       effortAuto: enabled,
       ...routedParameterFields,
-      contextPercent: normalizedContextPercent,
-      ...exactContextField,
+      ...ownContextFields,
     };
     if (onDraftModelSelection) {
       onDraftModelSelection(selection);
@@ -858,11 +895,9 @@ export const ModelSelector = memo(function ModelSelector({
     await route(selection);
   };
   const changeModelParameter = async (id: string, value: string) => {
-    if (!known || tuningUnavailable) return;
+    if (!known || tuningDisabled) return;
     const nextModelParameters = { ...selectedModelParameters, [id]: value };
-    const nextFast = fastControlVisible
-      ? modelFastAvailable(known, effort, nextModelParameters) && displayedFast
-      : undefined;
+    const nextFast = fastControlVisible ? modelFastAvailable(known, effort, nextModelParameters) && fast : undefined;
     await route({
       provider,
       model,
@@ -870,12 +905,11 @@ export const ModelSelector = memo(function ModelSelector({
       ...(nextFast === undefined ? {} : { fast: nextFast }),
       ...carriedEffortAutoField,
       modelParameters: routeModelParameters(nextModelParameters, maxContextWindow),
-      contextPercent: normalizedContextPercent,
-      ...exactContextField,
+      ...ownContextFields,
     });
   };
 
-  if (awaitingRoute)
+  if (loadingRoute)
     return (
       <div className="route-controls">
         <InitialSurface variant="control" />
@@ -887,19 +921,19 @@ export const ModelSelector = memo(function ModelSelector({
         models={selectableModels}
         providerNames={providerNames}
         provider={provider}
-        model={model}
+        model={pickerModel}
         triggerModel={triggerModel}
         effort={displayEffort}
         turnEffort={notApplicable.has('effort') ? '' : turnEffort}
         effortOptions={notApplicable.has('effort') ? [] : known?.effortOptions || []}
-        fast={displayedFast && !notApplicable.has('fast')}
+        fast={fast && !notApplicable.has('fast')}
         fastVisible={fastControlVisible}
         fastAvailable={fastAvailable}
         contextVisible={maxContextWindow > 0 && !notApplicable.has('contextWindow')}
         contextPercent={normalizedContextPercent}
         contextDefaultPercent={contextDefaultPercent}
         contextTokens={contextTokens}
-        contextExactTokens={exactContextTokens}
+        contextExactTokens={shownExactTokens}
         contextMaxTokens={maxContextWindow}
         contextDefaultTokens={defaultContextWindow}
         modelParameterOptions={known?.modelParameterOptions || []}
@@ -908,8 +942,8 @@ export const ModelSelector = memo(function ModelSelector({
         catalogRefreshing={catalogRefreshing}
         catalogError={catalogError}
         providerSetupError={providerSetupError}
-        modelDisabled={modelUnavailable}
-        tuningDisabled={tuningUnavailable}
+        modelDisabled={modelDisabled}
+        tuningDisabled={tuningDisabled}
         tooltip={
           catalogLoaded && selectableModels.length === 0 ? t('Add a provider to load models') : t('Choose model')
         }

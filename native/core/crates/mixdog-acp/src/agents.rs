@@ -268,18 +268,58 @@ pub fn report_windows(report: &Value) -> Vec<Value> {
     mixdog_ai::service::usage_antigravity::quota_windows(&json!({ "groups": groups }))
 }
 
-/// Where a quota report that shows `model`'s window exhausted at `now_ms` says it resets (and what
-/// the exhausting limit covers): `Some((None, _))` when it names no time, `None` when the window has
-/// room (or the report says nothing of it).
-fn exhausted_until(report: &Value, model: &str, now_ms: i64) -> Option<(Option<u64>, Option<mixdog_core_api::domain::provider::QuotaLimitScope>)> {
-    let windows = report_windows(report).into_iter().filter_map(|window| serde_json::from_value::<Window>(window).ok()).collect();
+/// What a quota report says about a model's active binding windows at `now_ms`.
+#[derive(Debug, PartialEq, Eq)]
+enum QuotaReading {
+    /// At least one binding window covering `model` is exhausted: when it lifts (the latest of the limits holding it),
+    /// what those limits cover, and each of them with its own reset.
+    Exhausted { reset_at: Option<u64>, scope: Option<mixdog_core_api::domain::provider::QuotaLimitScope>, limits: Vec<SpentLimit> },
+    /// No window is exhausted and at least one active binding window covering `model` positively shows remaining room.
+    Room,
+    /// The report has no active binding window covering `model` (empty, other models only, disabled, or expired).
+    Silent,
+}
+
+/// One spent limit: the models it covers, and when it lifts (`None`: not known).
+type SpentLimit = (mixdog_core_api::domain::provider::QuotaLimitScope, Option<u64>);
+
+fn quota_reading(report: &Value, model: &str, now_ms: i64) -> QuotaReading {
+    let windows: Vec<Window> = report_windows(report).into_iter().filter_map(|window| serde_json::from_value::<Window>(window).ok()).collect();
     let account = Account { usage: Some(Usage { windows, checked_at: now_ms }), ..Account::new("default") };
-    policy::account_exhausted(&account, now_ms, model, false).then(|| {
+    if policy::account_exhausted(&account, now_ms, model, false) {
         let slice = std::slice::from_ref(&account);
         let reset_at = policy::accounts_reset_at(slice, now_ms, model, false).and_then(|at| u64::try_from(at).ok());
-        let scope = policy::accounts_limit_scope(slice, now_ms, model, false);
-        (reset_at, scope)
-    })
+        // Only the limits holding `model`: another spent limit is another group's, with its own reset.
+        let limits: Vec<SpentLimit> = policy::account_holds(&account, now_ms, false)
+            .into_iter()
+            .filter(|hold| policy::scope_covers(&hold.scope, model))
+            .map(|hold| (hold.scope, hold.until.and_then(|at| u64::try_from(at).ok())))
+            .collect();
+        let scope = match limits.as_slice() {
+            [] => None,
+            [(only, _)] => Some(only.clone()),
+            many => Some(mixdog_core_api::domain::provider::QuotaLimitScope::Any { scopes: many.iter().map(|(scope, _)| scope.clone()).collect() }),
+        };
+        return QuotaReading::Exhausted { reset_at, scope, limits };
+    }
+    let has_room = account.usage.as_ref().is_some_and(|usage| {
+        usage.windows.iter().any(|w| {
+            let states_remaining = w.extra.get(mixdog_ai::accounts::REMAINING).and_then(Value::as_f64).is_some_and(|left| left > 0.0);
+            w.binding != Some(false)
+                && policy::quota_window_applies_to_model(w, model)
+                && (states_remaining || w.used_pct.is_some_and(|percent| percent < 100.0))
+                && w.reset_at.is_none_or(|reset| reset == 0 || reset > now_ms)
+        })
+    });
+    if has_room { QuotaReading::Room } else { QuotaReading::Silent }
+}
+
+#[cfg(test)]
+fn exhausted_until(report: &Value, model: &str, now_ms: i64) -> Option<(Option<u64>, Option<mixdog_core_api::domain::provider::QuotaLimitScope>)> {
+    match quota_reading(report, model, now_ms) {
+        QuotaReading::Exhausted { reset_at, scope, .. } => Some((reset_at, scope)),
+        QuotaReading::Room | QuotaReading::Silent => None,
+    }
 }
 
 /// What a failure the agent itself reported for the prompt is checked against: the account's quota, read now.
@@ -293,44 +333,271 @@ pub struct QuotaCheck<'a> {
     pub stop: &'a CancellationToken,
 }
 
+/// Parses a reset instant (epoch ms) from `agy_acp_server`'s `quota_errors.py` reset sentence:
+/// `"Your limit will reset in <duration>."` or `"Your limit will reset on <Mon> <day>, <year> <HH>:<MM> UTC."`.
+fn quota_notice_reset_at(message: &str, now_ms: i64) -> Option<u64> {
+    let tail = message.trim().split_once("Your limit will reset ")?.1.strip_suffix('.')?.trim();
+    if let Some(duration) = tail.strip_prefix("in ") {
+        return reset_after(duration, now_ms);
+    }
+    reset_on(tail.strip_prefix("on ")?)
+}
+
+fn reset_after(duration: &str, now_ms: i64) -> Option<u64> {
+    let mut total_secs: i64 = 0;
+    let mut count = 0usize;
+    for part in duration.split(',') {
+        let mut words = part.split_whitespace();
+        let amount: i64 = words.next()?.parse().ok()?;
+        let unit = words.next()?;
+        if amount <= 0 || words.next().is_some() {
+            return None;
+        }
+        let unit_secs = match unit {
+            "day" | "days" => 86_400,
+            "hour" | "hours" => 3_600,
+            "minute" | "minutes" => 60,
+            "second" | "seconds" => 1,
+            _ => return None,
+        };
+        total_secs = total_secs.checked_add(amount.checked_mul(unit_secs)?)?;
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    now_ms.checked_add(total_secs.checked_mul(1_000)?).and_then(|at| u64::try_from(at).ok())
+}
+
+fn reset_on(moment: &str) -> Option<u64> {
+    let moment = moment.strip_suffix(" UTC")?;
+    let mut parts = moment.split_whitespace();
+    let month = crate::quota::month_number(parts.next()?)?;
+    let day: u32 = parts.next()?.strip_suffix(',')?.parse().ok()?;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let (hh, mm) = parts.next()?.split_once(':')?;
+    if parts.next().is_some() || !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let hour: i64 = hh.parse().ok()?;
+    let minute: i64 = mm.parse().ok()?;
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day == 0 || day > max_day || !(0..24).contains(&hour) || !(0..60).contains(&minute) {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let doy = (153 * u64::from(if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    let secs = days.checked_mul(86_400)?.checked_add(hour * 3_600 + minute * 60)?;
+    secs.checked_mul(1_000).and_then(|at| u64::try_from(at).ok())
+}
+
 impl Agents {
     /// The failure of a turn on `preset`'s agent as the run reports it. An agent that is signed out (`code` is
     /// [`AUTH_REQUIRED`]) fails as a provider's authentication does. With a `check`, a failure the agent reported fails as
     /// a spent quota does when the account's quota, read within the provider's own request time, shows the window of
-    /// `check.model` exhausted, with that window's reset time. A read that is stopped, times out or fails leaves the
-    /// failure as it is, as does every failure with no `check`: none of them starts a CLI.
+    /// `check.model` exhausted, with that window's reset time; when the agent sent its verbatim in-band quota notice and
+    /// the quota report either could not be read or says nothing about that model, the notice itself still establishes
+    /// the quota stop and any reset time it states (only a report that positively shows room for the model overrides the
+    /// notice). A read that is stopped, times out or fails leaves any other failure as it is, as does every failure with
+    /// no `check`: none of them starts a CLI.
     pub async fn failure(self: &Arc<Self>, preset: &AgentPreset, message: String, code: Option<i64>, data: Value, check: Option<QuotaCheck<'_>>) -> TurnError {
-        self.failure_on(preset, None, message, code, data, check).await.0
-    }
-
-    /// [`Self::failure`] of a turn of `thread`, whose quota is read of the pool account the thread runs on where the
-    /// preset is started from an account pool; with the reset of the spent window (`Some(None)` when the report names
-    /// none) where the failure is a spent quota.
-    pub(crate) async fn failure_on(
-        self: &Arc<Self>,
-        preset: &AgentPreset,
-        thread: Option<&ThreadId>,
-        message: String,
-        code: Option<i64>,
-        data: Value,
-        check: Option<QuotaCheck<'_>>,
-    ) -> (TurnError, Option<Option<u64>>) {
         if code == Some(AUTH_REQUIRED) {
-            return (auth_turn_error(message, &preset.provider, data), None);
+            return auth_turn_error(message, &preset.provider, data);
         }
-        // The window is the one of the model the agent runs; the stop is the route's, which the session names.
+        // The window is the one of the model the agent runs; the stop is the route's, which the session names. What is
+        // read or told from here is of the account signed in now, unless it is replaced before the stop is kept.
+        let taken = self.next_check.fetch_add(1, Ordering::SeqCst);
         let stopped = async {
             let check = check?;
-            let on = if check.model == DEFAULT_MODEL { check.current? } else { check.model };
-            let report = self.usage_for(preset, check.stop, thread, None).await?.ok()?;
-            exhausted_until(&report, on, check.now_ms).map(|(reset_at, scope)| (check.model, reset_at, scope))
+            let on = if check.model == DEFAULT_MODEL { check.current } else { Some(check.model) };
+            let read = match on {
+                Some(_) => self.usage_until(preset, check.stop).await,
+                None => None,
+            };
+            let reading = match (read, on) {
+                (Some(Ok(report)), Some(on)) => Some(quota_reading(&report, on, check.now_ms)),
+                _ => None,
+            };
+            match reading {
+                // A reading that knows no reset leaves the one the agent's own notice states.
+                Some(QuotaReading::Exhausted { reset_at, scope, limits }) => Some((
+                    check.model,
+                    reset_at.or_else(|| preset.quirks.quota_notice(&message).and_then(|notice| quota_notice_reset_at(&notice, check.now_ms))),
+                    scope,
+                    limits,
+                )),
+                Some(QuotaReading::Room) => None,
+                Some(QuotaReading::Silent) | None if !check.stop.is_cancelled() && preset.quirks.quota_notice(&message).is_some() => {
+                    Some((check.model, quota_notice_reset_at(&message, check.now_ms), None, Vec::new()))
+                }
+                _ => None,
+            }
         }
         .await;
         match stopped {
-            Some((model, reset_at, scope)) => (quota_turn_error(message, &preset.provider, model, reset_at, scope, data), Some(reset_at)),
-            None => (classified_turn_error(message, &preset.provider, data), None),
+            Some((model, reset_at, scope, limits)) => {
+                let info = mixdog_core_api::domain::provider::QuotaExhaustionInfo { reset_at, limit_scope: scope.clone(), hold: None };
+                let stop = mixdog_core_ports::ports::route_facts::AgentQuotaStop { info, said: message.clone() };
+                if self.record_quota_stop(&preset.id, model, stop, limits, taken) {
+                    quota_turn_error(message, &preset.provider, model, reset_at, scope, data)
+                } else {
+                    classified_turn_error(message, &preset.provider, data)
+                }
+            }
+            None => classified_turn_error(message, &preset.provider, data),
         }
     }
+
+    /// The quota stop on `model` of the agent of `provider`'s routes, in the agent's words; `None` for a route no agent
+    /// serves or with no such stop. A stop holds the model it was met on until its reset, and every other model on a
+    /// limit holding that model until the latest reset of the limits it is on itself, never another group's. The newest
+    /// evidence decides: a stop the agent reported, or the newest reading of the account signed in now (spent until its
+    /// reset, or with room); a reading that shows the model still spent and names no reset keeps the one known for it. A
+    /// stop is over (its reset `0`) once the account it was met by is left, or a newer reading shows room: a stop kept
+    /// from before this process started is over so too, whatever reset it was kept with. Whether a reset has passed is the
+    /// reader's to judge, and a stop with no known reset leaves the route's eligibility unknown.
+    pub fn quota_stop(&self, provider: &str, model: &str) -> Option<mixdog_core_ports::ports::route_facts::AgentQuotaStop> {
+        use mixdog_core_api::domain::provider::QuotaExhaustionInfo;
+        use mixdog_core_ports::ports::route_facts::AgentQuotaStop;
+        let preset = self.preset_of_route(provider)?;
+        let model = route_model(model);
+        let source = self.meter(preset).map(|source| source.id.clone());
+        let now_ms = crate::image::now_ms();
+        let stops = lock(&self.quota_stops);
+        // Each stop of the preset holding `model`, with when it holds it until and the number it was recorded at.
+        let met = stops
+            .stops
+            .iter()
+            .filter(|((id, _), _)| *id == preset.id)
+            .filter_map(|((_, on), kept)| {
+                if on == model {
+                    return Some((kept.stop.clone(), kept.seen));
+                }
+                let on_it: Vec<Option<u64>> = kept.limits.iter().filter(|(scope, _)| policy::scope_covers(scope, model)).map(|(_, until)| *until).collect();
+                if on_it.is_empty() {
+                    return None;
+                }
+                let mut stop = kept.stop.clone();
+                // An ended stop is over for every model it held; else each is held until its own limits lift.
+                if stop.info.reset_at != Some(0) {
+                    stop.info.reset_at = on_it.into_iter().try_fold(0, |latest: u64, until| until.map(|until| latest.max(until)));
+                }
+                Some((stop, kept.seen))
+            })
+            .max_by_key(|(_, seen)| *seen);
+        let known = met.as_ref().and_then(|(stop, _)| stop.info.reset_at).filter(|reset| i64::try_from(*reset).is_ok_and(|reset| reset > now_ms));
+        let report = source.and_then(|source| stops.reports.get(&source));
+        let read = report.filter(|(_, taken)| met.as_ref().is_none_or(|(_, seen)| taken > seen)).and_then(|(report, _)| {
+            let over = |reset_at, limit_scope| AgentQuotaStop { info: QuotaExhaustionInfo { reset_at, limit_scope, hold: None }, said: String::new() };
+            match quota_reading(report, model, now_ms) {
+                QuotaReading::Exhausted { reset_at, scope, .. } => Some(over(reset_at.or(known), scope)),
+                QuotaReading::Room if model != DEFAULT_MODEL => Some(over(Some(0), None)),
+                QuotaReading::Room | QuotaReading::Silent => None,
+            }
+        });
+        read.or_else(|| met.map(|(stop, _)| stop)).or_else(|| {
+            stops
+                .accounts
+                .contains_key(&preset.id)
+                .then(|| AgentQuotaStop { info: QuotaExhaustionInfo { reset_at: Some(0), limit_scope: None, hold: None }, said: String::new() })
+        })
+    }
+
+    /// Keeps `stop` as the last one `preset_id`'s agent reported for `model`, with the spent `limits` holding `model`
+    /// (each with its own reset), numbered after every quota read begun so far, where the account it was met by, as it
+    /// stood at `taken` (from [`AgentsState::next_check`], before the stop was read or told), is still the one signed in.
+    /// Whether it was kept.
+    pub(crate) fn record_quota_stop(
+        &self,
+        preset_id: &str,
+        model: &str,
+        stop: mixdog_core_ports::ports::route_facts::AgentQuotaStop,
+        limits: Vec<SpentLimit>,
+        taken: u64,
+    ) -> bool {
+        let mut stops = lock(&self.quota_stops);
+        if stops.accounts.get(preset_id).is_some_and(|changed| *changed > taken) {
+            return false;
+        }
+        let seen = self.next_check.fetch_add(1, Ordering::SeqCst);
+        // A limit whose reading named no reset lifts when the stop says it does, as the agent's notice may.
+        let limits = limits.into_iter().map(|(scope, until)| (scope, until.or(stop.info.reset_at))).collect();
+        stops.stops.insert((preset_id.to_owned(), route_model(model).to_owned()), KeptStop { stop, limits, seen });
+        true
+    }
+
+    /// The account of `preset_id` changed: a quota stop it reported or a reading taken of it was of the account before,
+    /// and one read or told of it from before now is never kept. Each stop is kept as one whose reset has passed, so a
+    /// session that left the route for it reads the route as eligible again.
+    pub(crate) fn forget_quota_stops(&self, preset_id: &str) {
+        let mut stops = lock(&self.quota_stops);
+        stops.accounts.insert(preset_id.to_owned(), self.next_check.fetch_add(1, Ordering::SeqCst));
+        stops.reports.remove(preset_id);
+        for ((id, _), KeptStop { stop, .. }) in &mut stops.stops {
+            if id == preset_id {
+                stop.info.reset_at = Some(0);
+            }
+        }
+    }
+
+    /// `report` is the quota of the account `source` runs under now, as the read numbered `taken` (from
+    /// [`AgentsState::next_check`], before it asked) found it: a stop it shows room for was met by an account the agent was
+    /// signed out of since (a sign-in made outside Mixdog raises no account event) or one whose limit was lifted, and is
+    /// over for each preset that reads this quota. A stop recorded after the read began may be newer than what it found,
+    /// and stays. A stop of the agent's default model names no model the report could show room for. The report is kept
+    /// as the newest reading of the account, unless that account was left since the read began or a read begun after it
+    /// was kept already.
+    pub(crate) fn end_quota_stops_with_room(&self, source: &AgentPreset, report: &Value, taken: u64) {
+        let now_ms = crate::image::now_ms();
+        let reads_it = |id: &str| self.parts.presets.iter().any(|other| other.id == id && self.meter(other).is_some_and(|theirs| theirs.id == source.id));
+        let mut stops = lock(&self.quota_stops);
+        if stops.accounts.get(&source.id).is_some_and(|changed| *changed > taken) {
+            return;
+        }
+        for ((id, model), KeptStop { stop, seen, .. }) in &mut stops.stops {
+            if *seen < taken && model != DEFAULT_MODEL && reads_it(id) && quota_reading(report, model, now_ms) == QuotaReading::Room {
+                stop.info.reset_at = Some(0);
+            }
+        }
+        if stops.reports.get(&source.id).is_none_or(|(_, kept)| *kept < taken) {
+            stops.reports.insert(source.id.clone(), (report.clone(), taken));
+        }
+    }
+}
+
+/// The quota stops the agents reported, and what decides them over.
+#[derive(Default)]
+pub(crate) struct QuotaStops {
+    /// The last stop each agent reported, by preset id and the route's model.
+    stops: HashMap<(String, String), KeptStop>,
+    /// The number each preset's account last changed at.
+    accounts: HashMap<String, u64>,
+    /// The newest quota reading of each preset whose quota is read, by that preset's id, with the number of the read
+    /// that took it.
+    reports: HashMap<String, (Value, u64)>,
+}
+
+/// A stop an agent reported, with the spent limits holding its model (each with its own reset) and the
+/// [`AgentsState::next_check`] number it was recorded at, which orders it against the quota reads.
+struct KeptStop {
+    stop: mixdog_core_ports::ports::route_facts::AgentQuotaStop,
+    limits: Vec<SpentLimit>,
+    seen: u64,
+}
+
+/// The model a route names, the agent's default for a route that names none.
+fn route_model(model: &str) -> &str {
+    if model.is_empty() { DEFAULT_MODEL } else { model }
 }
 
 /// The context window each agent reported on each of its models: preset id, then model, then size.
@@ -388,13 +655,30 @@ type Wake = dyn Fn(&ThreadId) + Send + Sync;
 /// Reads a provider's configured default reasoning effort (`providers.<id>.reasoningEffort`).
 pub type ProviderEffort = dyn Fn(&str) -> Option<String> + Send + Sync;
 
-pub struct Agents {
+// Prove Send + Sync once, not through the agents → server → weak agents cycle for every future.
+pub struct Agents(Box<dyn std::borrow::Borrow<AgentsState> + Send + Sync>);
+
+impl std::ops::Deref for Agents {
+    type Target = AgentsState;
+
+    fn deref(&self) -> &AgentsState {
+        std::borrow::Borrow::borrow(&*self.0)
+    }
+}
+
+#[doc(hidden)]
+pub struct AgentsState {
+    /// Itself, for what runs once a session let go of while busy is idle.
+    me: std::sync::Weak<Agents>,
     pub(crate) parts: AgentsParts,
     /// Each preset's CLI: its readiness, its running check and its upkeep.
     pub(crate) slots: Mutex<HashMap<String, Slot>>,
     pub(crate) next_check: AtomicU64,
     /// The window each agent last reported for its context, by preset id: what a route on the agent can be sized within.
     windows: Mutex<Windows>,
+    /// The quota stops the agents reported and what decides them over, numbered by [`Self::next_check`]: what a route's
+    /// eligibility reads for every session.
+    pub(crate) quota_stops: Mutex<QuotaStops>,
     pub(crate) sessions: Mutex<HashMap<ThreadId, Arc<AgentSession>>>,
     /// The one server of each preset whose process serves all its sessions, by preset id, while it starts and runs.
     pub(crate) shared: Mutex<HashMap<String, crate::shared::SharedSlot>>,
@@ -460,15 +744,9 @@ pub struct Agents {
     provider_effort: OnceLock<Arc<ProviderEffort>>,
     /// The sessions' tools, handed to every agent started once they are bound; unbound, an agent is handed none.
     tools: OnceLock<Arc<dyn crate::mcp::SessionTools>>,
-    /// Mixdog's account pools, which a preset that names one starts its CLI under ([`crate::pool`]).
-    pub(crate) account_pool: OnceLock<Arc<dyn crate::pool::AccountPool>>,
-    /// The pool account each thread's agent was last started under, by its id in the pool.
-    pub(crate) pooled_threads: Mutex<HashMap<ThreadId, String>>,
-    /// The pool accounts that spent their quota, by (preset id, account id): passed over until then, epoch milliseconds.
-    pub(crate) spent_accounts: Mutex<HashMap<(String, String), i64>>,
-    /// The percent of quota last read as left of each pool account, by (preset id, account id).
-    pub(crate) quota_left: Mutex<HashMap<(String, String), f64>>,
     cancel_close_grace_ms: AtomicU64,
+    /// A test's own grace for the servers' close in place of [`crate::shared::grace`]; never set in production.
+    server_grace: OnceLock<Duration>,
     /// Monotonic counter incremented before any agent session begins opening, so startup reconcile can detect
     /// concurrent session starts without arbitrary sleeps.
     pub(crate) session_open_seq: AtomicU64,
@@ -481,7 +759,8 @@ pub struct Agents {
     pub(crate) shared_home: AtomicBool,
     /// Shared OS locks held by a shared-home (`mixdog exec`) instance per preset id until shutdown/drop.
     pub(crate) shared_storage_locks: Mutex<HashMap<String, crate::files::FileLock>>,
-    /// Exit tokens of `Host::Own` (`PerSession`) processes released by thread id, so delete cleanup can await exit.
+    /// Exit tokens of `Host::Own` (`PerSession`) processes released by thread id, and of the own process trees of sessions
+    /// let go of while idle, so delete cleanup and a park can await exit.
     pub(crate) exiting_own: Mutex<HashMap<ThreadId, CancellationToken>>,
     #[cfg(any(test, feature = "test-support"))]
     exiting_own_awaited: Mutex<HashMap<ThreadId, CancellationToken>>,
@@ -497,7 +776,7 @@ pub(crate) enum ExistingSession {
     Open { stored: Option<crate::runs::Stored>, abandoned: bool },
 }
 
-/// A thread's start of its agent as [`Agents::opening`] holds it: its number, and what fires once it leaves the map (the
+/// A thread's start of its agent as [`AgentsState::opening`] holds it: its number, and what fires once it leaves the map (the
 /// thread's close, a newer start, the end of a reopen), which ends the start where it stands.
 pub(crate) struct Start {
     id: u64,
@@ -553,11 +832,19 @@ pub(crate) struct Resuming {
 
 impl Agents {
     pub fn new(parts: AgentsParts) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self(Box::new(AgentsState::new(me, parts))))
+    }
+}
+
+impl AgentsState {
+    fn new(me: &std::sync::Weak<Agents>, parts: AgentsParts) -> Self {
+        Self {
+            me: me.clone(),
             parts,
             slots: Mutex::default(),
             next_check: AtomicU64::new(0),
             windows: Mutex::default(),
+            quota_stops: Mutex::default(),
             sessions: Mutex::default(),
             shared: Mutex::default(),
             own_servers: Mutex::default(),
@@ -587,11 +874,8 @@ impl Agents {
             wake: OnceLock::new(),
             provider_effort: OnceLock::new(),
             tools: OnceLock::new(),
-            account_pool: OnceLock::new(),
-            pooled_threads: Mutex::default(),
-            spent_accounts: Mutex::default(),
-            quota_left: Mutex::default(),
             cancel_close_grace_ms: AtomicU64::new(CANCEL_CLOSE_GRACE.as_millis() as u64),
+            server_grace: OnceLock::new(),
             session_open_seq: AtomicU64::new(0),
             in_flight_opens: AtomicUsize::new(0),
             live_ephemeral: Mutex::default(),
@@ -600,9 +884,11 @@ impl Agents {
             exiting_own: Mutex::default(),
             #[cfg(any(test, feature = "test-support"))]
             exiting_own_awaited: Mutex::default(),
-        })
+        }
     }
+}
 
+impl Agents {
     pub(crate) fn note_session_open_start(&self) {
         self.session_open_seq.fetch_add(1, Ordering::SeqCst);
     }
@@ -724,6 +1010,17 @@ impl Agents {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_cancel_close_grace(&self, grace: Duration) {
         self.cancel_close_grace_ms.store(grace.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// How long a server is given to end after its input ended ([`crate::shared::grace`]).
+    pub(crate) fn server_grace(&self, harnesses: usize) -> Duration {
+        self.server_grace.get().copied().unwrap_or_else(|| crate::shared::grace(harnesses))
+    }
+
+    /// Sets the grace of every own server, sign-in and probe started from here on.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_server_grace(&self, grace: Duration) {
+        let _ = self.server_grace.set(grace);
     }
 
     /// Binds the sessions' tools: every agent started from here on is handed its session's tool surface.
@@ -868,11 +1165,12 @@ impl Agents {
         }
     }
 
-    /// The window `preset`'s agent last reported on `model`, stated as a model row states a window (`contextWindow`, and
-    /// the `maxContextWindow` a route can be sized up to); `None` until it has reported one.
+    /// The window `preset`'s agent last reported on `model`, stated as a model row states a window (default
+    /// `contextWindow`, and the `maxContextWindow` a route can be sized up to); `None` until it has reported one.
     pub fn window_meta(&self, preset: &AgentPreset, model: &str) -> Option<Value> {
-        let size = self.reported_window(preset, model)?;
-        Some(json!({ "contextWindow": size, "maxContextWindow": size }))
+        let max_window = self.reported_window(preset, model)?;
+        let default_window = crate::runs::AcpWindow::Automatic.effective(max_window);
+        Some(json!({ "contextWindow": default_window, "maxContextWindow": max_window }))
     }
 
     /// `preset`'s agent serves the account again (it answered a turn, or a sign-in succeeded): a standing refusal ends.
@@ -953,6 +1251,12 @@ impl Agents {
                         crate::preset::Distribution::Registry { supported, kept_current, .. } => *supported && *kept_current && self.parts.registry.is_some(),
                     },
                     "canSignIn": preset.login.is_some(),
+                    // The version Mixdog installs the agent at rather than following the registry's newest; none where
+                    // it is not supported, which installs nothing.
+                    "heldAt": match &preset.distribution {
+                        crate::preset::Distribution::Registry { source, supported: true, .. } => source.held().map(|version| version.to_string()),
+                        crate::preset::Distribution::Registry { .. } | crate::preset::Distribution::Cli { .. } => None,
+                    },
                     // The agent may open its sign-in page in the system's browser itself: the page is shown, not opened.
                     "loginOpensBrowser": preset.login.as_ref().is_some_and(crate::preset::Login::opens_browser),
                     // What a browser on another machine pastes is the address the page ended on, not a code it showed.
@@ -975,9 +1279,7 @@ impl Agents {
         for preset in &self.parts.presets {
             let found = lock(&self.slots).get(&preset.id).and_then(|slot| slot.readiness.clone());
             let Some(Readiness::Ready { models, .. }) = found.map(|found| self.as_refused(preset, found)) else { continue };
-            rows.extend(
-                crate::tiers::offered(&models, &preset.quirks).iter().map(|listed| self.with_window(preset, &listed.id, Self::listed_row(preset, listed))),
-            );
+            rows.extend(self.offered_rows(preset, &models));
         }
         rows
     }
@@ -991,11 +1293,13 @@ impl Agents {
         let mut rows = Vec::new();
         for preset in &self.parts.presets {
             let Some(Readiness::Ready { models, .. }) = self.known(preset) else { continue };
-            rows.extend(
-                crate::tiers::offered(&models, &preset.quirks).iter().map(|listed| self.with_window(preset, &listed.id, Self::listed_row(preset, listed))),
-            );
+            rows.extend(self.offered_rows(preset, &models));
         }
         rows
+    }
+
+    fn offered_rows(&self, preset: &AgentPreset, models: &Models) -> Vec<Value> {
+        crate::tiers::offered(models, &preset.quirks).iter().map(|listed| self.with_window(preset, &listed.id, Self::listed_row(preset, listed))).collect()
     }
 
     /// The row of a model the agent lists: its own name and its agent's apart (a list that groups the rows under the
@@ -1106,40 +1410,30 @@ impl Agents {
 
     /// Whether `preset_id` is currently enabled, not stopping, unrefused, `Ready`, and not installing or updating.
     pub(crate) fn standby_preset_ready(&self, preset_id: &str) -> bool {
-        if !self.enabled() || self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
-            return false;
-        }
-        if lock(&self.refused).as_ref().is_some_and(|refused| refused.contains_key(preset_id)) {
-            return false;
-        }
-        let slots = lock(&self.slots);
-        let Some(slot) = slots.get(preset_id) else {
-            return false;
-        };
-        matches!(slot.readiness, Some(Readiness::Ready { .. }))
-            && !matches!(slot.running_step(), Some(crate::upkeep::Step::Installing | crate::upkeep::Step::Updating))
+        self.standby_allowed(preset_id) && lock(&self.slots).get(preset_id).is_some_and(ready_for_standby)
     }
 
     /// The preset's program as the last check found it, held against a concurrent CLI update while a standby reserves
     /// its slot. Returns `None` if the preset is not currently ready, was refused, or is installing/updating.
     pub(crate) fn standby_program(self: &Arc<Self>, preset: &AgentPreset) -> Option<(crate::session::Program, crate::upkeep::Starting)> {
-        if !self.enabled() || self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
-            return None;
-        }
-        if lock(&self.refused).as_ref().is_some_and(|refused| refused.contains_key(&preset.id)) {
+        if !self.standby_allowed(&preset.id) {
             return None;
         }
         let mut slots = lock(&self.slots);
         let slot = slots.get_mut(&preset.id)?;
-        if !matches!(slot.readiness, Some(Readiness::Ready { .. })) {
-            return None;
-        }
-        if matches!(slot.running_step(), Some(crate::upkeep::Step::Installing | crate::upkeep::Step::Updating)) {
+        if !ready_for_standby(slot) {
             return None;
         }
         slot.starting += 1;
         let program = slot.program.clone().unwrap_or_else(|| crate::session::Program::at(preset.command.clone()));
         Some((program, crate::upkeep::Starting::new(self.clone(), preset.id.clone())))
+    }
+
+    /// The feature is on, the app is not stopping, and `preset_id`'s agent has not refused the account.
+    fn standby_allowed(&self, preset_id: &str) -> bool {
+        self.enabled()
+            && !self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+            && !lock(&self.refused).as_ref().is_some_and(|refused| refused.contains_key(preset_id))
     }
 
     /// The preset's program as the last check found it.
@@ -1289,7 +1583,7 @@ pub(crate) async fn goes_on_in(running: &AgentSession, preset: &AgentPreset, cwd
 }
 
 impl Agents {
-    /// Tracks `thread` in `Agents::opening` for the duration of a session spawn until registration or drop.
+    /// Tracks `thread` in `AgentsState::opening` for the duration of a session spawn until registration or drop.
     /// Replacing a prior opening synchronously closes any dedicated server that superseded opening already started
     /// so the new opening's `await_thread_stops` waits for the old tree to exit before spawning another.
     pub(crate) fn begin_opening(&self, thread: ThreadId) -> Opening<'_> {
@@ -1368,7 +1662,7 @@ impl Agents {
         // The CLI is checked before its ACP mode is started: one too old for it is never run in it. The start is
         // held against an update of the CLI until the session is among those the update looks at.
         let checking = tokio::time::Instant::now();
-        let (program, _starting) = self.ready_program_for(preset, Some(thread)).await?;
+        let (program, _starting) = self.ready_program(preset).await?;
         mixdog_rt::turn_trace!("[acp] {}'s program was ready after {}ms", preset.id, checking.elapsed().as_millis());
         let grants = {
             let _sessions = lock(&self.sessions);
@@ -1402,21 +1696,24 @@ impl Agents {
         let held = held.flatten();
         self.ensure_shared_storage_lock(preset).await;
         let _open_guard = self.begin_session_open();
+        let make_open = || Open {
+            preset,
+            program: &program,
+            cwd: cwd.clone(),
+            definitions: &self.parts.definitions,
+            stored: stored.clone(),
+            rules: rules.clone(),
+            held: held.clone(),
+            grants: grants.clone(),
+            handed: make_handed(),
+            temp: None,
+        };
         let opened = match preset.scope {
             ProcessScope::PerSession => {
-                let open = Open {
-                    preset,
-                    program: &program,
-                    cwd,
-                    definitions: &self.parts.definitions,
-                    stored,
-                    rules,
-                    held,
-                    grants,
-                    handed: make_handed(),
-                    temp: None,
-                };
-                AgentSession::open(self.parts.processes.clone(), self.parts.files.clone(), open, wake, make_on_exit()).await.map(|session| (session, None))
+                AgentSession::open(self.parts.processes.clone(), self.parts.files.clone(), make_open(), wake, make_on_exit()).await.map(|session| {
+                    let use_guard = session.try_enter_use().ok().flatten();
+                    (session, use_guard)
+                })
             }
             ProcessScope::PerSessionServer => {
                 // Wait for any previous tree of this thread still closing before spawning a replacement so stopping
@@ -1428,18 +1725,6 @@ impl Agents {
                 if !opening.current() || self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err(Refusal::Closed);
                 }
-                let make_open = || Open {
-                    preset,
-                    program: &program,
-                    cwd: cwd.clone(),
-                    definitions: &self.parts.definitions,
-                    stored: stored.clone(),
-                    rules: rules.clone(),
-                    held: held.clone(),
-                    grants: grants.clone(),
-                    handed: make_handed(),
-                    temp: None,
-                };
                 self.open_thread_own_server(preset, &program, thread, opening.token(), self.parts.files.clone(), make_open, wake, make_on_exit)
                     .await
                     .map(crate::session::OwnedSession::into_parts)
@@ -1460,19 +1745,7 @@ impl Agents {
                         if !opening.current() {
                             return Err(Refusal::Closed);
                         }
-                        let open = Open {
-                            preset,
-                            program: &program,
-                            cwd,
-                            definitions: &self.parts.definitions,
-                            stored,
-                            rules,
-                            held,
-                            grants,
-                            handed: make_handed(),
-                            temp: None,
-                        };
-                        AgentSession::open_on_shared_owned(lease, open, wake, make_on_exit()).await.map(crate::session::OwnedSession::into_parts)
+                        AgentSession::open_on_shared_owned(lease, make_open(), wake, make_on_exit()).await.map(crate::session::OwnedSession::into_parts)
                     }
                     Err(fault) => Err(fault),
                 }
@@ -1611,27 +1884,101 @@ impl Agents {
 
     /// Lets go of `thread`'s agent process while the thread keeps its agent: an idle session is ended (taken off its
     /// shared server alone), keeping what the user approved and what it carries, and the thread's next turn reopens it;
-    /// one that is not idle (a turn, a cancel, or a call left running in the agent's background) stays. Neither is
-    /// reopened on a new server before the thread's next turn.
+    /// one that is not idle (a turn, a cancel, or a call left running in the agent's background) stays until that ends,
+    /// and is ended then unless a turn or RPC used it first. Neither is reopened on a new server before the thread's next
+    /// turn.
     pub fn release_idle(&self, thread: &ThreadId) {
-        self.end_ahead(thread);
-        let session = {
+        self.release_idle_with(thread, true);
+    }
+
+    /// Lets go of `thread`'s agent process while `thread` remains loaded in memory: an idle session with no open in
+    /// flight is ended (keeping what the user approved and what it carries) and its next turn reopens it; a busy one is
+    /// ended at the end of what keeps it busy, unless a turn or RPC uses it first. Returns `false` only while an open is
+    /// under way, so the caller can check again later.
+    pub fn release_idle_loaded(&self, thread: &ThreadId) -> bool {
+        self.release_idle_with(thread, false)
+    }
+
+    fn release_idle_with(&self, thread: &ThreadId, mark_unloaded: bool) -> bool {
+        if mark_unloaded {
+            self.end_ahead(thread);
+        }
+        let (session, busy, released) = {
             let mut sessions = lock(&self.sessions);
-            self.stop_resuming(thread);
-            match sessions.get(thread) {
-                Some(running) if running.is_idle() => {
-                    lock(&self.carried).insert(thread.clone(), (running.session_id.clone(), running.carried()));
-                    sessions.remove(thread)
-                }
-                Some(_) => {
+            if mark_unloaded {
+                self.stop_resuming(thread);
+            }
+            if lock(&self.opening).contains_key(thread) {
+                if mark_unloaded {
                     lock(&self.unloaded).insert(thread.clone());
-                    None
                 }
-                None => None,
+                return false;
+            }
+            match sessions.get(thread) {
+                Some(running) if running.try_claim_idle() => {
+                    lock(&self.carried).insert(thread.clone(), (running.session_id.clone(), running.carried()));
+                    self.keep_exit(thread, running.tree_exited());
+                    (sessions.remove(thread), None, true)
+                }
+                Some(running) => {
+                    if mark_unloaded {
+                        lock(&self.unloaded).insert(thread.clone());
+                    }
+                    (None, Some(running.clone()), !mark_unloaded)
+                }
+                None => (None, None, true),
             }
         };
+        if !mark_unloaded && released {
+            self.end_ahead(thread);
+        }
         if let Some(session) = session {
             session.end();
+        }
+        // The end of what keeps the session busy ends it: nothing asks again.
+        if let Some(busy) = busy {
+            busy.release_when_idle(self.release_once_idle(thread, &busy));
+        }
+        released
+    }
+
+    /// Ends `session`, still `thread`'s, as [`Self::release_idle`] ends an idle one, where it claims it: claimed, saved and
+    /// taken out under the sessions' lock, so a send that finds the session either uses it first or finds it gone with
+    /// what it carries kept.
+    fn release_once_idle(&self, thread: &ThreadId, session: &Arc<AgentSession>) -> crate::session::IdleRelease {
+        let (agents, thread, session) = (self.me.clone(), thread.clone(), Arc::downgrade(session));
+        Arc::new(move || {
+            let (Some(agents), Some(session)) = (agents.upgrade(), session.upgrade()) else { return };
+            {
+                let mut sessions = lock(&agents.sessions);
+                if !sessions.get(&thread).is_some_and(|held| Arc::ptr_eq(held, &session)) || !session.claim_idle_release() {
+                    return;
+                }
+                lock(&agents.carried).insert(thread.clone(), (session.session_id.clone(), session.carried()));
+                agents.keep_exit(&thread, session.tree_exited());
+                sessions.remove(&thread);
+            }
+            session.end();
+        })
+    }
+
+    /// Keeps `exited`, the exit of a session's own process, for [`Self::released_exit`]. Called under the sessions'
+    /// lock, before the session leaves it: whoever finds the session gone finds its exit to wait for.
+    fn keep_exit(&self, thread: &ThreadId, exited: Option<CancellationToken>) {
+        if let Some(exited) = exited
+            && !exited.is_cancelled()
+        {
+            let mut exiting = lock(&self.exiting_own);
+            exiting.retain(|_, token| !token.is_cancelled());
+            exiting.insert(thread.clone(), exited);
+        }
+    }
+
+    /// Resolves once the process tree of `thread`'s agent let go of has exited; at once where none is exiting.
+    pub async fn released_exit(&self, thread: &ThreadId) {
+        let exiting = lock(&self.exiting_own).get(thread).cloned();
+        if let Some(exited) = exiting {
+            exited.cancelled().await;
         }
     }
 
@@ -1769,13 +2116,7 @@ impl Agents {
             sessions.remove(thread)
         };
         if let Some(session) = session {
-            if let Some(exited) = session.own_connection_exited()
-                && !exited.is_cancelled()
-            {
-                let mut exiting = lock(&self.exiting_own);
-                exiting.retain(|_, token| !token.is_cancelled());
-                exiting.insert(thread.clone(), exited);
-            }
+            self.keep_exit(thread, session.own_connection_exited());
             session.end();
         }
         self.close_thread_own_servers(thread);
@@ -1839,6 +2180,12 @@ impl Agents {
     }
 }
 
+/// `slot` is `Ready` and not installing or updating.
+fn ready_for_standby(slot: &Slot) -> bool {
+    matches!(slot.readiness, Some(Readiness::Ready { .. }))
+        && !matches!(slot.running_step(), Some(crate::upkeep::Step::Installing | crate::upkeep::Step::Updating))
+}
+
 /// A thread's hold on a shared server it had started ahead.
 pub(crate) enum AheadSlot {
     /// The start under way, by its id: one the thread let go of meanwhile is not kept, and stops waiting for the server.
@@ -1891,12 +2238,24 @@ impl Drop for LiveEphemeralGuard<'_> {
 }
 
 impl mixdog_core_session::session::purge::SessionAgentProcesses for Agents {
+    fn has_running(&self, session_id: &str) -> bool {
+        self.running(&ThreadId::from(session_id)).is_some()
+    }
+
     fn release(&self, session_id: &str) {
         Agents::release(self, &ThreadId::from(session_id));
     }
 
     fn release_idle(&self, session_id: &str) {
         Agents::release_idle(self, &ThreadId::from(session_id));
+    }
+
+    fn release_idle_loaded(&self, session_id: &str) -> bool {
+        Agents::release_idle_loaded(self, &ThreadId::from(session_id))
+    }
+
+    fn released_exit<'a>(&'a self, session_id: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move { Agents::released_exit(self, &ThreadId::from(session_id)).await })
     }
 
     fn unloaded(&self, session_id: &str) {
@@ -1919,9 +2278,10 @@ impl mixdog_core_session::session::purge::SessionAgentProcesses for Agents {
 }
 
 /// The Mixdog controls an agent's session has no use for: the agent owns its reasoning effort and its model's service
-/// options. The context window applies: the agent's reported size is the raw window, and the user's selection sets the
-/// effective window and the compaction boundary below it. A compaction replaces the stored conversation with its
-/// summary, and the agent's next turn starts a session of its own on that summary.
+/// options. The context window applies: the agent's reported size is the raw maximum, the default follows the common
+/// non-local context policy, and an explicit user selection sets the effective window and the compaction boundary up to
+/// that maximum. A compaction replaces the stored conversation with its summary, and the agent's next turn starts a
+/// session of its own on that summary.
 pub const NOT_APPLICABLE: [&str; 4] = ["effort", "autoEffort", "fast", "fallbacks"];
 
 #[cfg(test)]
@@ -1965,5 +2325,52 @@ mod tests {
         ] }] });
         let gemini_scope = mixdog_core_api::domain::provider::QuotaLimitScope::Model { models: vec!["gemini".into()], except: Vec::new() };
         assert_eq!(exhausted_until(&summary, "gemini-3-pro", now), Some((Some(1_893_474_000_000), Some(gemini_scope))));
+    }
+
+    #[test]
+    fn quota_notice_reset_at_parses_duration_and_utc_timestamp() {
+        let now = 1_700_000_000_000_i64;
+        let base = "Usage Limit Reached\n\nYou have reached your current quota for this period.";
+        assert_eq!(quota_notice_reset_at(base, now), None);
+        assert_eq!(
+            quota_notice_reset_at(&format!("{base} Your limit will reset in 3 days, 8 hours."), now),
+            Some((now + (3 * 86_400 + 8 * 3_600) * 1_000) as u64)
+        );
+        assert_eq!(quota_notice_reset_at(&format!("{base} Your limit will reset in 1 minute."), now), Some((now + 60_000) as u64));
+        // 2026-04-15T12:00:00Z = 1_776_254_400_000 ms.
+        assert_eq!(quota_notice_reset_at(&format!("{base} Your limit will reset on Apr 15, 2026 12:00 UTC."), now), Some(1_776_254_400_000));
+        assert_eq!(quota_notice_reset_at(&format!("{base} Your limit will reset on Feb 29, 2025 00:00 UTC."), now), None);
+    }
+
+    #[test]
+    fn quota_reading_distinguishes_exhausted_room_and_silent() {
+        let now = 1_700_000_000_000_i64;
+        let gemini_scope = mixdog_core_api::domain::provider::QuotaLimitScope::Model { models: vec!["gemini".into()], except: Vec::new() };
+        assert_eq!(
+            quota_reading(&report(0.0, 1.0), "gemini-4-neon", now),
+            QuotaReading::Exhausted {
+                reset_at: Some(1_893_474_000_000),
+                scope: Some(gemini_scope.clone()),
+                limits: vec![(gemini_scope, Some(1_893_474_000_000))]
+            }
+        );
+        assert_eq!(quota_reading(&report(0.5, 0.0), "gemini-4-neon", now), QuotaReading::Room);
+
+        let third_party_only = json!({ "groups": [{ "buckets": [
+            { "id": "3p-5h", "window": "5h", "remaining_fraction": 0.5, "reset_time": "2030-01-01T06:00:00Z" },
+        ] }] });
+        assert_eq!(quota_reading(&third_party_only, "gemini-4-neon", now), QuotaReading::Silent);
+        assert_eq!(quota_reading(&third_party_only, "claude-sonnet-4", now), QuotaReading::Room);
+
+        let disabled = json!({ "groups": [{ "buckets": [
+            { "id": "gemini-5h", "window": "5h", "remaining_fraction": 0.8, "reset_time": "2030-01-01T05:00:00Z", "disabled": true },
+        ] }] });
+        assert_eq!(quota_reading(&disabled, "gemini-4-neon", now), QuotaReading::Silent);
+
+        let expired = json!({ "groups": [{ "buckets": [
+            { "id": "gemini-5h", "window": "5h", "remaining_fraction": 0.5, "reset_time": "2020-01-01T00:00:00Z" },
+        ] }] });
+        assert_eq!(quota_reading(&expired, "gemini-4-neon", now), QuotaReading::Silent);
+        assert_eq!(quota_reading(&json!({ "groups": [] }), "gemini-4-neon", now), QuotaReading::Silent);
     }
 }

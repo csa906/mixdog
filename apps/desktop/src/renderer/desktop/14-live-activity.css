@@ -95,14 +95,6 @@
 .live-activity-logo stop:last-child {
   stop-color: var(--logo-b);
 }
-.turn-status-logo .arc {
-  fill: none;
-  stroke-width: 1.9;
-  stroke-linecap: round;
-  /* Static logo pose; the running animation overrides it. */
-  stroke-dasharray: 80 280;
-  stroke-dashoffset: -20;
-}
 /* Both loops of the running mark run on the compositor: no main-thread frame
    while a turn runs. Both also STEP at 24 fps on one shared 1/24 s grid: each
    duration is a whole number of 1/24 s frames and both start together. Chromium ticks the compositor at the shortest step interval of
@@ -155,71 +147,6 @@
   }
   to {
     rotate: 360deg;
-  }
-}
-/* Completion that happens in view: the muted logo pose fades out as the check
-   draws in and the label fades up. Settled rows never carry data-animate. */
-.turn-status-mark {
-  position: relative;
-  width: 16px;
-  height: 16px;
-  flex: 0 0 16px;
-  align-self: center;
-  display: block;
-  color: currentColor;
-}
-.turn-status-mark .turn-status-icon {
-  position: absolute;
-  inset: 0;
-}
-.turn-status-logo {
-  position: absolute;
-  inset: 1px;
-  width: 14px;
-  height: 14px;
-  overflow: visible;
-  color: var(--mx-text-muted);
-}
-.turn-status-logo .arc {
-  stroke: currentColor;
-}
-.turn-status-logo .star {
-  fill: currentColor;
-}
-.turn-status[data-animate="true"] .turn-status-logo {
-  animation: turn-status-logo-out 260ms cubic-bezier(0.4, 0, 1, 1) both;
-}
-.turn-status[data-animate="true"] .turn-status-check path {
-  stroke-dasharray: 1;
-  animation: turn-status-check-draw 300ms 80ms cubic-bezier(0.3, 0.7, 0.4, 1) both;
-}
-.turn-status[data-animate="true"] > span {
-  animation: turn-status-label-in 260ms 90ms ease both;
-}
-@keyframes turn-status-logo-out {
-  from {
-    opacity: 1;
-    transform: scale(1);
-  }
-  to {
-    opacity: 0;
-    transform: scale(0.82);
-  }
-}
-@keyframes turn-status-check-draw {
-  from {
-    stroke-dashoffset: 1;
-  }
-  to {
-    stroke-dashoffset: 0;
-  }
-}
-@keyframes turn-status-label-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
   }
 }
 /* The verb's sweep is the shared comet in 22-markdown.css. */
@@ -375,6 +302,11 @@ html[data-pet-over-transcript] .live-activity-tokens {
   /* A settled turn is history, not news: regular weight, so "Response
      complete" stops reading as loud as the answer above it. The running band keeps its medium weight. */
   font-weight: var(--mx-weight-regular);
+  /* The phrase keeps the live band's size, so the band settling into it changes no size; only the end time beside it
+     (.response-time) is the smaller metadata face. */
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+  font-variant-numeric: tabular-nums;
 }
 .turn-status.complete .turn-status-icon,
 .turn-status.success .turn-status-icon {
@@ -460,17 +392,27 @@ html[data-pet-over-transcript] .live-activity-tokens {
 .turn-status.complete small,
 .turn-status.success small {
   /* The clock is the settled twin of the live band's `4m 36s · 12.7k tokens`
-     readout, so it takes that exact spec — 12px muted behind a quiet middot —
-     instead of floating at the phrase's own size with no separator. */
+     readout, so it takes that exact spec — muted behind a quiet middot —
+     instead of floating with no separator. */
   color: var(--mx-text-muted);
-  /* One size and one 20px line box for every text on the settled row (phrase,
+  /* One size and one line box for every text on the settled row (phrase,
      detail, clock): a smaller face centred in the same row carries its own
      baseline, and that remainder is what read as unaligned. Colour, not size,
      keeps this rung quiet. */
-  font-size: var(--mx-font-ui);
-  line-height: var(--mx-line-ui);
+  font-size: var(--mx-font-micro);
+  line-height: var(--mx-line-meta);
   font-weight: var(--mx-weight-regular);
   font-variant-numeric: tabular-nums;
+}
+/* Waiting on background work is the live band standing still: its verb and clock take the band's size, weight and
+   ink, so the row does not shrink when the turn hands over to the wait. */
+.turn-status.complete.waiting,
+.turn-status.complete.waiting small {
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+}
+.turn-status.complete.waiting > span:not(.turn-status-dots) {
+  font-weight: var(--mx-weight-medium);
 }
 .turn-status.complete small::before,
 .turn-status.success small::before {
@@ -491,7 +433,7 @@ html[data-pet-over-transcript] .live-activity-tokens {
   background: transparent;
   /* Compaction splits the reading flow, so its label stays on the same tier
      as the prose around it instead of shrinking to operational chrome. */
-  font-size: var(--mx-font-body);
+  font-size: var(--mx-font-reply);
   font-weight: var(--mx-weight-medium);
   line-height: var(--mx-line-body);
 }
@@ -553,16 +495,8 @@ html[data-pet-over-transcript] .live-activity-tokens {
 @media (prefers-reduced-motion: reduce) {
   .live-activity-status[data-animate="true"],
   .live-activity-arc-strip,
-  .live-activity-arcs,
-  .turn-status[data-animate="true"] > span,
-  .turn-status[data-animate="true"] .turn-status-check path {
+  .live-activity-arcs {
     animation: none;
-  }
-  .turn-status[data-animate="true"] .turn-status-check path {
-    stroke-dasharray: none;
-  }
-  .turn-status[data-animate="true"] .turn-status-logo {
-    display: none;
   }
 }
 /* A paused UI freezes the mark in its static logo pose, not mid-frame. */
@@ -587,6 +521,44 @@ html[data-pet-over-transcript] .live-activity-tokens {
     .utility-dock-pane[data-surface-active="false"]
   )
   :is(.turn-status-dots > span, .mx-chat-dots > i, .agent-room-dots > i) {
+  animation-play-state: paused;
+}
+/* A Persistent turn's mark (persistent-effort.tsx): a light runs round the ∞ on the arcs' 24 fps grid and
+   holds on the same signals as they do; without motion the whole ∞ stays lit. */
+.live-activity-persistent {
+  color: var(--mx-persistent);
+}
+.live-activity-persistent .persistent-glyph {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+}
+.persistent-glyph-trace {
+  stroke-dasharray: 10 38;
+  animation: live-activity-persistent-trace 2000ms steps(48, end) infinite;
+}
+@keyframes live-activity-persistent-trace {
+  to {
+    stroke-dashoffset: -48;
+  }
+}
+:root[data-mixdog-motion="paused"] .persistent-glyph-trace {
+  animation: none;
+  stroke-dasharray: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .persistent-glyph-trace {
+    animation: none;
+    stroke-dasharray: none;
+  }
+}
+:is(
+    .transcript-virtual-row[data-offscreen="true"],
+    [data-conversation-parked="true"],
+    [data-retained],
+    .utility-dock-pane[data-surface-active="false"]
+  )
+  .persistent-glyph-trace {
   animation-play-state: paused;
 }
 /* The approval card's Office preview strip (ApprovalCard.tsx); the card

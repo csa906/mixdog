@@ -9,19 +9,20 @@ import {
   type RailUpdateSettingsTarget,
   useRailUpdate,
 } from './RailUpdateSlot';
-import { DESKTOP_SIDEBAR_DEFAULT_WIDTH } from '../shared/window-layout';
+import { DESKTOP_SIDEBAR_MIN_WIDTH } from '../shared/window-layout';
 import { desktopFeatureEnabled } from './desktop-feature-config';
 import { t } from './i18n';
 import { useMobileBack } from './mobile-back';
 import { commitImmediateOverlay, useImmediateOverlayClickGuard } from './immediate-overlay';
 import { ProviderIcon } from './provider-display';
 import { InitialSurface } from './InitialSurface';
+import { afterStartupReads } from './startup-reads';
 import { loadedSidebarUsageModule, loadSidebarUsageModule, useUsageRailPin } from './use-usage-rail-pin';
 import {
   getUsageDashboardSnapshot,
   holdUsageDashboardCadence,
   refreshUsageDashboard,
-  subscribeUsageDashboard,
+  subscribeUsageDashboardCache,
   type UsageApi,
 } from './usage-dashboard-store';
 import { displayUsagePercent, usageToneClass } from './usage-percent';
@@ -320,7 +321,9 @@ export const ActivityRail = memo(function ActivityRail({
     SidebarUsage,
   } = useUsageFlyout();
   const plainBrowserChrome = usePlainBrowserChrome();
-  const usageSnapshot = useSyncExternalStore(subscribeUsageDashboard, getUsageDashboardSnapshot);
+  const usageEnabled = desktopFeatureEnabled('usage');
+  // The cached rows only: the rail asks for live usage itself, when its meter is pinned or open (below).
+  const usageSnapshot = useSyncExternalStore(subscribeUsageDashboardCache, getUsageDashboardSnapshot);
   const railRef = useRef<HTMLElement | null>(null);
   const navRef = useRef<HTMLElement | null>(null);
   const settingsRef = useRef<HTMLButtonElement | null>(null);
@@ -342,29 +345,38 @@ export const ActivityRail = memo(function ActivityRail({
   } = useUsageRailPin(
     usageSnapshot,
     { rail: railRef, nav: navRef, settings: settingsRef },
-    desktopFeatureEnabled('usage'),
+    usageEnabled,
     railUpdate ? RAIL_UPDATE_SLOT_HEIGHT : 0,
     usageApi ?? window.mixdogDesktop
   );
   const { stepOnWheel, stepFromControl } = useUsageSlotStepping(usagePinScroll, railRef);
-  // The rail is always mounted, so restore the synchronous cache seed and start
-  // one deduped refresh immediately. This lets pinned usage paint on first entry
-  // instead of waiting for the post-boot idle queue.
+  // The cached rows paint at once; the live read and its cadence start only
+  // for a meter that is pinned or an open flyout, and never before the
+  // restored conversation is shown.
+  const usageLive = usageEnabled && (usagePinned || usageOpen);
   useEffect(() => {
-    if (!desktopFeatureEnabled('usage')) return undefined;
+    if (!usageLive) return undefined;
     const api = usageApi ?? window.mixdogDesktop;
-    const release = holdUsageDashboardCadence(api);
-    void refreshUsageDashboard(api);
+    let release: (() => void) | undefined;
+    const cancel = afterStartupReads(() => {
+      release = holdUsageDashboardCadence(api);
+      void refreshUsageDashboard(api);
+    });
     return () => {
-      release();
+      cancel();
+      release?.();
     };
-  }, [usageApi]);
+  }, [usageApi, usageLive]);
   const openUsageStats = onOpenUsageStats
     ? () => {
         setUsageOpen(false);
         onOpenUsageStats();
       }
     : undefined;
+  const warmUsage = (event: React.SyntheticEvent<HTMLButtonElement>) => {
+    prefetchSidebarUsage();
+    rememberUsageAnchor(event.currentTarget);
+  };
   return (
     <aside className="activity-rail" aria-label={t('Activity Bar')} ref={railRef}>
       {/* A plain browser tab has no title band: the PC switcher heads the rail. */}
@@ -373,7 +385,7 @@ export const ActivityRail = memo(function ActivityRail({
         <ActivityRailNavigation entries={navigationItems} activeId={activeNavigationId} onSelect={onSelectNavigation} />
       </nav>
       <div className="activity-rail-spacer" />
-      {desktopFeatureEnabled('usage') && usagePinScroll.hasPrev && (
+      {usageEnabled && usagePinScroll.hasPrev && (
         <div className="rail-usage-pin-step-row">
           <button
             type="button"
@@ -386,7 +398,7 @@ export const ActivityRail = memo(function ActivityRail({
           </button>
         </div>
       )}
-      {desktopFeatureEnabled('usage') && (
+      {usageEnabled && (
         <button
           type="button"
           onWheel={stepOnWheel}
@@ -396,14 +408,8 @@ export const ActivityRail = memo(function ActivityRail({
           aria-expanded={usageOpen}
           aria-haspopup="dialog"
           data-tooltip={t('Usage')}
-          onPointerEnter={(event) => {
-            prefetchSidebarUsage();
-            rememberUsageAnchor(event.currentTarget);
-          }}
-          onFocus={(event) => {
-            prefetchSidebarUsage();
-            rememberUsageAnchor(event.currentTarget);
-          }}
+          onPointerEnter={warmUsage}
+          onFocus={warmUsage}
           onPointerDown={(event) => {
             if (event.button !== 0) return;
             usageClickGuard.markPointerActivation();
@@ -422,7 +428,7 @@ export const ActivityRail = memo(function ActivityRail({
           {usagePinGlyph(usagePinRows, usagePinLoading, railPercent ? (railBars === 'short-long' ? 'two' : 'one') : '')}
         </button>
       )}
-      {desktopFeatureEnabled('usage') && usagePinScroll.hasNext && (
+      {usageEnabled && usagePinScroll.hasNext && (
         <div className="rail-usage-pin-step-row">
           <button
             type="button"
@@ -451,7 +457,7 @@ export const ActivityRail = memo(function ActivityRail({
         </button>
       )}
       {/* The flyout's bottom edge tracks the Usage button itself (user). */}
-      {desktopFeatureEnabled('usage') && usageOpen && (
+      {usageEnabled && usageOpen && (
         <div
           className="rail-usage-popup"
           role="dialog"
@@ -459,7 +465,7 @@ export const ActivityRail = memo(function ActivityRail({
           style={
             {
               '--rail-usage-popup-bottom': `${usageAnchorBottom}px`,
-              width: DESKTOP_SIDEBAR_DEFAULT_WIDTH + 88,
+              width: DESKTOP_SIDEBAR_MIN_WIDTH + 88,
               maxWidth: 'calc(100vw - 116px)',
             } as React.CSSProperties
           }

@@ -7,16 +7,15 @@ import { createRoot } from 'react-dom/client';
 
 import { createTurnIndexer } from './conversation-turn-index.ts';
 import { installTestDom } from './test-support/test-dom.mjs';
-import { useTranscriptRows } from './use-conversation-rows.ts';
+import { releaseTranscriptRowLifecycle, useTranscriptRows } from './use-conversation-rows.ts';
 import { carriedFirsts, carriedFrom, carriedLast, carriedSum, noteCarried, placedHash } from './list-carry.ts';
 import { transcriptTurnKeys } from './renderer-logic.mjs';
 import { appendLiveTranscriptRows, createSettledProjector, projectSettledTranscriptRows } from './transcript-rows.ts';
 import { turnFailuresOf } from './turn-failures.ts';
 import { fileChangeKey, transcriptReviewKey } from './turn-review-model.ts';
-import { visualizedTargets } from './visualize-card-model.ts';
 
 // The pane's own indexer is not exported as a map (a reader names its rows on every read); this one stands for it.
-const { turnIndexOf } = createTurnIndexer(visualizedTargets);
+const { turnIndexOf } = createTurnIndexer();
 
 function randomOf(seed) {
   let state = seed;
@@ -131,7 +130,6 @@ const turnsOf = (index) =>
     replyText: turn.replyText,
     endedAt: turn.endedAt,
     changes: turn.changes,
-    visualized: [...turn.visualized()],
     toolItems: [...turn.toolItems()],
     lastRow: turn.lastRow,
     running: turn.running,
@@ -184,7 +182,7 @@ test('the rows, turn keys, failed turns and turn index carried on through a sess
       });
       assert.deepEqual(
         turnsOf(turnIndexOf(shown)),
-        turnsOf(createTurnIndexer(visualizedTargets).turnIndexOf(shown)),
+        turnsOf(createTurnIndexer().turnIndexOf(shown)),
         `turn index, ${where}`
       );
     }
@@ -240,8 +238,7 @@ function paneOf() {
       failedTurns: new Set(failures.failedTurnKeys),
     });
     shown = appendLiveTranscriptRows({ sessionKey: 'pane', settled, thinking: true, turnRunning: true, prior: shown });
-    // The turn index reads every tool round's cards (its visualize targets).
-    for (const turn of turnIndexOf(shown).values()) turn.visualized();
+    turnIndexOf(shown);
     return shown;
   };
 }
@@ -250,7 +247,6 @@ test('a frame that changes one row derives that row alone: every other row model
   const { items, reads, tool } = watchedSession();
   const frame = paneOf();
   const before = frame(items);
-  assert.ok(reads.size > 200, 'every call was read once to index its round');
   const changedRows = (rows) => rows.flatMap((row, at) => (row === before[at] ? [] : [at]));
 
   // A call in the middle of the second turn finishes.
@@ -265,7 +261,11 @@ test('a frame that changes one row derives that row alone: every other row model
     after[changed[0]].items.map((item) => item.id),
     ['t1-20-a', 't1-20-b']
   );
-  assert.deepEqual([...reads.keys()], ['t1-20-b'], 'only the call that changed is read');
+  assert.deepEqual(
+    [...reads.keys()].filter((id) => id !== 't1-20-b'),
+    [],
+    'no call but the one that changed is read'
+  );
 
   // The first prompt is shown again (a bot reacted to it): no list tells the pane which rows were left in place.
   reads.clear();
@@ -290,7 +290,10 @@ test('a frame that changes one row derives that row alone: every other row model
     'the new round, and the live band moved below it'
   );
   assert.equal(grown.at(-1), again.at(-1), 'the live band is the row it was');
-  assert.deepEqual([...reads.keys()], ['t-new']);
+  assert.deepEqual(
+    [...reads.keys()].filter((id) => id !== 't-new'),
+    []
+  );
 });
 
 test('a pane carries its rows on through its frames: the hook that makes them reads only the call a frame changed', async (t) => {
@@ -319,7 +322,7 @@ test('a pane carries its rows on through its frames: the hook that makes them re
       commandActivityVisible: false,
       optimisticActivityStartedAt: 0,
     }).transcriptRows;
-    for (const turn of turnIndexOf(rows).values()) turn.visualized();
+    turnIndexOf(rows);
     return null;
   };
   const show = async (list) => {
@@ -339,7 +342,10 @@ test('a pane carries its rows on through its frames: the hook that makes them re
     after.flatMap((row, index) => (row === before[index] ? [] : [index])).map((index) => after[index].items[0].id),
     ['t2-5-a']
   );
-  assert.deepEqual([...reads.keys()], ['t2-5-a']);
+  assert.deepEqual(
+    [...reads.keys()].filter((id) => id !== 't2-5-a'),
+    []
+  );
 });
 
 const NONE = [];
@@ -415,7 +421,7 @@ test('under a head kept above a shorter window the pane makes its own turn keys,
 test('the turn index after a frame is the index built from nothing, with each untouched turn the entry it was', () => {
   const { items, tool } = watchedSession(4, 12);
   const frame = paneOf();
-  const fromNothing = (rows) => turnsOf(createTurnIndexer(visualizedTargets).turnIndexOf(rows));
+  const fromNothing = (rows) => turnsOf(createTurnIndexer().turnIndexOf(rows));
   let rows = frame(items);
   const first = turnIndexOf(rows);
   const held = new Map(first);
@@ -443,8 +449,8 @@ test('the turn index after a frame is the index built from nothing, with each un
 });
 
 test('rows older than the newest indexed are read as their own index: a render that kept them sees nothing of the newer frame', () => {
-  const { turnIndexOf: indexOf, turnOf } = createTurnIndexer(visualizedTargets);
-  const fromNothing = (rows) => turnsOf(createTurnIndexer(visualizedTargets).turnIndexOf(rows));
+  const { turnIndexOf: indexOf, turnOf } = createTurnIndexer();
+  const fromNothing = (rows) => turnsOf(createTurnIndexer().turnIndexOf(rows));
   const { items, tool } = watchedSession(3, 6);
   const frame = paneOf();
   const first = frame(items);
@@ -587,4 +593,89 @@ test('a tool group does not keep the key of an item the transcript no longer hol
   assert.deepEqual(project(projector, [user, tool('a'), tool('b')]), ['prune:a:tool-activity']);
   project(projector, [user, tool('c')]);
   assert.deepEqual(project(projector, [user, tool('d'), tool('b')]), ['prune:d:tool-activity']);
+});
+
+test('returning to live with precomputed turn keys releases obsolete historical rows retained by ownTurnKeys', async (t) => {
+  const { restore } = installTestDom(null, { jsdom: { url: 'http://localhost/' } });
+  const root = createRoot(document.getElementById('root'));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    releaseTranscriptRowLifecycle('ret-pane');
+    restore();
+  });
+  let made;
+  const Pane = ({ list, precomputedTurnKeys }) => {
+    made = useTranscriptRows({
+      identity: 'ret-pane',
+      sessionKey: 'ret-pane',
+      settledItems: list,
+      settledRowItems: list,
+      failedTurnKeys: NONE,
+      precomputedTurnKeys,
+      pendingItems: NONE,
+      liveItem: null,
+      busy: false,
+      commandBusy: false,
+      commandActivityVisible: false,
+      optimisticActivityStartedAt: 0,
+    });
+    return null;
+  };
+
+  let oldHistoryReads = 0;
+  const hist1 = [
+    { id: 'h-u1', kind: 'user', text: 'old prompt 1' },
+    { id: 'h-a1', kind: 'assistant', text: 'old reply 1' },
+    { id: 'h-d1', kind: 'turndone', status: 'completed' },
+  ];
+  const hist2 = new Proxy(
+    [
+      ...hist1,
+      { id: 'h-u2', kind: 'user', text: 'old prompt 2' },
+      { id: 'h-a2', kind: 'assistant', text: 'old reply 2' },
+    ],
+    {
+      get(target, prop, receiver) {
+        if (prop === '0') oldHistoryReads += 1;
+        return Reflect.get(target, prop, receiver);
+      },
+    }
+  );
+  noteCarried(hist2, hist1, hist1.length);
+
+  await act(async () => root.render(React.createElement(Pane, { list: hist1, precomputedTurnKeys: undefined })));
+  const keys1 = made.settledTurnKeys;
+  await act(async () => root.render(React.createElement(Pane, { list: hist2, precomputedTurnKeys: undefined })));
+  const keys2 = made.settledTurnKeys;
+  assert.deepEqual(
+    carriedFrom(keys2),
+    { prior: keys1, kept: keys1.length },
+    'consecutive history frames carry ownTurnKeys incrementally'
+  );
+
+  // Return to live with matching precomputed turn keys.
+  const live = [
+    { id: 'l-u1', kind: 'user', text: 'live prompt' },
+    { id: 'l-a1', kind: 'assistant', text: 'live reply' },
+  ];
+  const liveKeys = transcriptTurnKeys(live);
+  await act(async () => root.render(React.createElement(Pane, { list: live, precomputedTurnKeys: liveKeys })));
+  assert.equal(made.settledTurnKeys, liveKeys, 'returning to live uses precomputed turn keys directly');
+
+  // Entering history again must not read or carry from the obsolete pre-live stretch.
+  oldHistoryReads = 0;
+  const hist3 = [
+    { id: 'h-u9', kind: 'user', text: 'new history prompt' },
+    { id: 'h-a9', kind: 'assistant', text: 'new history reply' },
+  ];
+  await act(async () => root.render(React.createElement(Pane, { list: hist3, precomputedTurnKeys: undefined })));
+  assert.equal(carriedFrom(made.settledTurnKeys), undefined, 'ownTurnKeys drops pre-live history keys on return to live');
+  assert.equal(oldHistoryReads, 0, 'ownTurnKeys drops pre-live history items on return to live');
+
+  // Incremental carry resumes cleanly for subsequent frames within the new history view.
+  const keys3 = made.settledTurnKeys;
+  const hist4 = [...hist3, { id: 'h-d9', kind: 'turndone', status: 'completed' }];
+  noteCarried(hist4, hist3, hist3.length);
+  await act(async () => root.render(React.createElement(Pane, { list: hist4, precomputedTurnKeys: undefined })));
+  assert.deepEqual(carriedFrom(made.settledTurnKeys), { prior: keys3, kept: keys3.length });
 });

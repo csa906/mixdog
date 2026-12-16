@@ -133,11 +133,7 @@ impl RouteConfiguration {
 impl EffortConfiguration for RouteConfiguration {
     async fn configured(&self, header: &Header) -> bool {
         let (provider, model) = (text(header, "provider"), text(header, "model"));
-        let effort = if header.contains_key("effort") {
-            header.get("effort").and_then(Value::as_str).map(mixdog_js::js_trim).filter(|e| !e.is_empty())
-        } else {
-            header.get("preset").and_then(|p| p.get("effort")).and_then(Value::as_str).map(mixdog_js::js_trim).filter(|e| !e.is_empty())
-        };
+        let effort = super::assemble::route_effort(header);
         let parameters = header.get("modelParameters").filter(|p| !p.is_null()).cloned().unwrap_or_else(|| Value::Object(Map::new()));
         // An agent runs its own turns, so no provider is wired: its route takes a judged effort where the agent
         // lists the model at the judge's levels, the turn's effort picking the tier that is run.

@@ -36,7 +36,7 @@ const reason = (error: unknown): string =>
 
 /** The agent's state in words: the status pill, its tone and what to do about it. A value the core left out
  *  leaves its sentence, never a blank in one. */
-export function acpAgentWords(agent: AcpAgentStatus): { status: string; tone: ExtensionItemTone; description: string } {
+function acpAgentWords(agent: AcpAgentStatus): { status: string; tone: ExtensionItemTone; description: string } {
   const values = { name: agent.label, command: agent.command, version: agent.version, minimum: agent.minimumVersion };
   switch (agent.state) {
     case 'ready':
@@ -58,9 +58,11 @@ export function acpAgentWords(agent: AcpAgentStatus): { status: string; tone: Ex
         description: t('Updating {{name}} to the newest version.', values),
       };
     case 'notInstalled': {
+      // Mixdog installs this one itself: it is missing, never "not found" on this computer.
+      if (agent.canInstall)
+        return { status: t('Not installed'), tone: 'warn', description: t('{{name}} is not installed.', values) };
       let description = t('{{name}} was not found. Install it, then check again.', values);
-      if (agent.canInstall) description = t('{{name}} is not installed.', values);
-      else if (agent.command)
+      if (agent.command)
         description = t('The {{command}} command was not found. Install {{name}}, then check again.', values);
       return { status: t('Not found'), tone: 'warn', description };
     }
@@ -134,6 +136,15 @@ export function acpAgentWords(agent: AcpAgentStatus): { status: string; tone: Ex
   }
 }
 
+/** Whether `version` is a later `major.minor.patch` than `than`; false where either is not one. */
+function newerThan(version: string, than: string): boolean {
+  const parts = (text: string) => /^(\d+)\.(\d+)\.(\d+)/.exec(text)?.slice(1).map(Number);
+  const [left, right] = [parts(version), parts(than)];
+  if (!left || !right) return false;
+  const differs = left.findIndex((part, index) => part !== right[index]);
+  return differs >= 0 && left[differs] > right[differs];
+}
+
 /** The install or update that failed last, said beside the state it left. */
 function faultLine(agent: AcpAgentStatus): string {
   if (!agent.lastError) return '';
@@ -179,56 +190,18 @@ function agentAccountSource(
   plan: string,
   onAfterRefresh?: () => void
 ): ProviderAccountSource {
-  const usageRow = () => {
-    // Every row, not `usageRows`: the agent's own reading also when a provider's row lists it (`sameQuotaAs`).
-    const rows = record(getUsageDashboardSnapshot().dashboard).rows;
-    const list = Array.isArray(rows) ? rows.map(record) : [];
-    return usageProviders.map((id) => list.find((entry) => String(entry.id) === id)).find(Boolean);
-  };
-  /** The roster a pooled agent's accounts are of: the provider whose selection and switching its sessions follow. */
-  const rosterOf = (row: Record<string, unknown> | undefined) => String(row?.accountPool || '');
-  const roster = async (capability: 'getProviderAccounts' | 'updateProviderAccounts', args: unknown[]) =>
-    record((await window.mixdogDesktop?.invokeCapability?.({ capability, args }))?.value);
   const read = async (): Promise<ProviderAccountPool> => {
-    const { refreshedAt } = getUsageDashboardSnapshot();
-    const row = usageRow();
-    const windowsOf = (source: Record<string, unknown> | undefined) =>
-      (Array.isArray(source?.windows) ? source.windows.map(record) : []).map((window) => ({
-        label: String(window.label || ''),
-        group: String(window.group || ''),
-        usedPct: typeof window.usedPct === 'number' ? window.usedPct : null,
-        resetAt: typeof window.resetAt === 'number' ? window.resetAt : null,
-      }));
-    // An agent started from an account pool lists every account of the pool, each with its own reading.
-    const pooled = (Array.isArray(row?.accounts) ? row.accounts.map(record) : []).filter((account) => account.id);
-    if (pooled.length > 0) {
-      const shown = pooled.find((account) => JSON.stringify(account.windows) === JSON.stringify(row?.windows)) ?? pooled[0];
-      // The core serves no roster of a provider its Developer option gates off: the accounts and their readings
-      // are the row's own either way.
-      const unread: Record<string, unknown> = {};
-      const held = rosterOf(row) ? await roster('getProviderAccounts', [rosterOf(row)]).catch(() => unread) : unread;
-      const selected = pooled.find((account) => String(account.id) === String(held.selectedId)) ?? shown;
-      const policy = ['manual', 'limit', 'headroom'].find((value) => value === held.policy) as
-        | ProviderAccountPool['policy']
-        | undefined;
-      return {
-        accounts: pooled.map((account) => ({
-          id: `${provider}:${String(account.id)}`,
-          label: String(account.label || account.id),
-          authenticated: true,
-          reauthRequired: false,
-          usage: {
-            windows: windowsOf(account),
-            checkedAt: typeof account.updatedAt === 'number' ? account.updatedAt : undefined,
-          },
-        })),
-        selectedId: `${provider}:${String(selected.id)}`,
-        auto: held.auto !== false,
-        // A roster that could not be read offers no switching to change.
-        policy: Array.isArray(held.accounts) ? policy : 'manual',
-      };
-    }
-    const windows = windowsOf(row);
+    const { dashboard, refreshedAt } = getUsageDashboardSnapshot();
+    // Every row, not `usageRows`: the agent's own reading also when a provider's row lists it (`sameQuotaAs`).
+    const rows = record(dashboard).rows;
+    const list = Array.isArray(rows) ? rows.map(record) : [];
+    const row = usageProviders.map((id) => list.find((entry) => String(entry.id) === id)).find(Boolean);
+    const windows = (Array.isArray(row?.windows) ? row.windows.map(record) : []).map((window) => ({
+      label: String(window.label || ''),
+      group: String(window.group || ''),
+      usedPct: typeof window.usedPct === 'number' ? window.usedPct : null,
+      resetAt: typeof window.resetAt === 'number' ? window.resetAt : null,
+    }));
     const checkedAt = typeof row?.updatedAt === 'number' ? row.updatedAt : undefined;
     return {
       accounts: [
@@ -255,12 +228,6 @@ function agentAccountSource(
         await refreshUsageDashboard(window.mixdogDesktop, { force: true, providers: usageProviders });
         onAfterRefresh?.();
       }
-      // Which account the agent's sessions run on is its roster's to say: the selection and the switching go there.
-      const pool = rosterOf(usageRow());
-      const sent: Record<string, unknown> = {};
-      if (typeof change.policy === 'string') sent.policy = change.policy;
-      if (typeof change.selectedId === 'string') sent.selectedId = change.selectedId.slice(provider.length + 1);
-      if (pool && Object.keys(sent).length > 0) await roster('updateProviderAccounts', [pool, sent]);
       return read();
     },
   };
@@ -529,6 +496,9 @@ function AcpAgentRow({
   };
   // Only the official server has a platform it does not run on; the CLI's models stay.
   const geminiUnavailable = agent.state !== 'unsupported' && members.some((member) => member.state === 'unsupported');
+  // A step Mixdog holds at one version is never offered the registry's newer one: whatever its state, the row says it
+  // is held and why, and names a newer install it kept.
+  const held = members.find((member) => member.heldAt);
   // What a row in `shown`'s state offers: the progress of its install or update, else its install, update, sign-in
   // or check-again action, alongside Disconnect whenever any usable member is signed in (or Disconnect alone on a
   // refused account).
@@ -624,6 +594,19 @@ function AcpAgentRow({
       {geminiUnavailable && (
         <ExtensionNote>
           {t('Server models do not run on this computer. Antigravity offers its CLI models here.')}
+        </ExtensionNote>
+      )}
+      {held && (
+        <ExtensionNote>
+          {newerThan(held.version, held.heldAt)
+            ? t(
+                'Gemini models are held at version {{held}}; the newer version {{version}} installed here is kept. The public registry now distributes a different program for this agent, so Mixdog installs the last compatible server.',
+                { held: held.heldAt, version: held.version }
+              )
+            : t(
+                'Gemini models are held at version {{held}}: the public registry now distributes a different program for this agent, so Mixdog installs the last compatible server.',
+                { held: held.heldAt }
+              )}
         </ExtensionNote>
       )}
       {dialogFlow && !hidden && (

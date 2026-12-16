@@ -27,7 +27,6 @@ pub use mixdog_daemon_lifecycle::stop_watch;
 pub use mixdog_daemon_lifecycle::telemetry;
 pub use mixdog_daemon_lifecycle::verdict;
 
-pub mod acp_quota_start;
 pub mod acp_tools;
 pub mod acp_usage;
 pub mod agent_lifecycle;
@@ -157,10 +156,11 @@ pub fn boot_executors() -> Result<(Arc<Executors>, LaneTokens), ServeError> {
     Ok(mixdog_rt::exec::boot(RtConfig::detect())?)
 }
 
-pub fn run(desktop_confirmation_pipe: bool) -> Result<(), ServeError> {
+/// `owner`: the core ends with its launcher, which holds the other end of its stdin pipe (`serve --owner-stdin`).
+pub fn run(desktop_confirmation_pipe: bool, owner: bool) -> Result<(), ServeError> {
     adopt_login_shell_environment(std::io::IsTerminal::is_terminal(&std::io::stdin()));
     let (executors, tokens) = boot_executors()?;
-    startup_end(executors.handle(TaskClass::Work).block_on(serve(&executors, tokens, desktop_confirmation_pipe)))
+    startup_end(executors.handle(TaskClass::Work).block_on(serve(&executors, tokens, desktop_confirmation_pipe, owner)))
 }
 
 /// How the process records a start that ended before the core served: a lost claim yields (exit 0, recorded as the claim lost); a stop
@@ -218,13 +218,13 @@ fn adopt_login_shell_environment(started_from_terminal: bool) {
 /// Composes the core and serves until the process is told to stop.
 ///
 /// The core is the real composition (see [`compose`]); the transport and the server attach here.
-async fn serve(executors: &Arc<Executors>, tokens: LaneTokens, desktop_confirmation_pipe: bool) -> Result<(), ServeError> {
+async fn serve(executors: &Arc<Executors>, tokens: LaneTokens, desktop_confirmation_pipe: bool, owner: bool) -> Result<(), ServeError> {
     let booted_at = daemon_log::boot_clock();
     // Every install ships the manifest: a missing or broken one is a startup error.
-    let js_runtime = js_runtime::resolve_current_on(tokens.interactive_io).await?;
+    let (js_runtime, ort_library) = js_runtime::resolve_install_on(tokens.interactive_io).await?;
     let runtime_resolved = std::time::Instant::now();
     // The install names its ONNX Runtime library in the same manifest; one that names none has no models.
-    let ort_library = match js_runtime::resolve_ort_library_current_on(tokens.interactive_io).await? {
+    let ort_library = match ort_library {
         Some(library) => mixdog_services::effort_judge::model::OrtRuntime::Library(library),
         None => mixdog_services::effort_judge::model::OrtRuntime::NoBinding,
     };
@@ -243,6 +243,7 @@ async fn serve(executors: &Arc<Executors>, tokens: LaneTokens, desktop_confirmat
             runtime_root: runtime_root.clone(),
             exiter: std::sync::Arc::new(lifecycle::ProcessExiter),
             update_text: control::UPDATE_TEXT.to_owned(),
+            owner,
         },
     )
     .await?;
@@ -379,6 +380,9 @@ async fn serve(executors: &Arc<Executors>, tokens: LaneTokens, desktop_confirmat
         ready_log.log(&line);
     }
     start_after_ready_tasks(&core, &started, &stop, &sweep_dir, tokens.maintenance_io, behind, &ready_log);
+    mixdog_rt::spawn("sweep-summary-temps", TaskClass::Work, async move {
+        stale_temps::sweep_summary_temps_of_start(&tokens, &sweep_dir).await;
+    });
     // The report-only stall monitor (LR §5.4): the runtime probe and the lanes' wedge watch. It lives as long as the process serves.
     let _stall_monitor = serving.watch_stalls(executors.clone(), core.stall_description());
     // A stop that arrived on the way is handed over now: the watcher has been live since boot.

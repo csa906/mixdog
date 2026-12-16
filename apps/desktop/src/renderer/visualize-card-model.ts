@@ -110,6 +110,77 @@ export interface VisualizeCardCall {
   ownerSessionId?: string;
 }
 
+/** Who opened the card a conversation keeps of an open a session working for it made (the core's `openedBy`, owner_opens.rs):
+ *  that session's own call of it, the tabs the desktop showed, and the launch the work belongs to (the conversation's call that
+ *  launched it, in its turn). */
+interface VisualizeOpener {
+  callId: string;
+  tabs: readonly { id: string; target: string }[];
+  launchCallId: string;
+  ownerTurnId: string;
+}
+
+const text = (value: unknown): string => (typeof value === 'string' ? value : '');
+
+/** The opener of a row a conversation keeps of another session's open; null for any other row. */
+export function workerOpenOf(item: TranscriptItem | undefined): VisualizeOpener | null {
+  const by = item?.kind === 'tool' ? asRecord(item.openedBy) : null;
+  if (!by) return null;
+  const tabs = (Array.isArray(by.tabs) ? by.tabs : []).flatMap((tab) => {
+    const id = text(asRecord(tab)?.id);
+    return id ? [{ id, target: text(asRecord(tab)?.target) }] : [];
+  });
+  return { callId: text(by.callId), tabs, launchCallId: text(by.launchCallId), ownerTurnId: text(by.ownerTurnId) };
+}
+
+/** The rows of other sessions' opens among `items`, by the list. */
+const workerOpenRows = new WeakMap<readonly TranscriptItem[], readonly TranscriptItem[]>();
+
+function workerOpensIn(items: readonly TranscriptItem[]): readonly TranscriptItem[] {
+  let opens = workerOpenRows.get(items);
+  if (!opens) {
+    opens = items.filter((item) => workerOpenOf(item) !== null);
+    workerOpenRows.set(items, opens);
+  }
+  return opens;
+}
+
+/** Whether `call` launched the work `opener` names: its call, in the turn the core names when both say one. */
+function launches(call: TranscriptItem, opener: VisualizeOpener): boolean {
+  const turnId = text(call.turnId);
+  if (!opener.launchCallId) return Boolean(opener.ownerTurnId) && turnId === opener.ownerTurnId;
+  return text(call.callId) === opener.launchCallId && (!opener.ownerTurnId || !turnId || turnId === opener.ownerTurnId);
+}
+
+/** A turn's tool rounds and what each other session's open left of it in a turn's rounds, by the rounds. */
+const roundsWithOpens = new WeakMap<
+  readonly TranscriptItem[],
+  { opens: readonly TranscriptItem[]; rounds: readonly TranscriptItem[] }
+>();
+
+/** A turn's tool rounds (`toolItems`) with the rows of the opens made by work they launched (among `items`, the list the
+ *  turn is read from): such an open is a card of the turn that launched the work, wherever its row arrived. The rounds as
+ *  given when they launched none. */
+export function withWorkerOpens(
+  toolItems: readonly TranscriptItem[],
+  items: readonly TranscriptItem[]
+): readonly TranscriptItem[] {
+  const all = workerOpensIn(items);
+  if (!all.length) return toolItems;
+  const calls = flattenedToolActivityItems(toolItems);
+  const opens = all.filter((open) => {
+    const opener = workerOpenOf(open) as VisualizeOpener;
+    return calls.some((call) => launches(call, opener));
+  });
+  if (!opens.length) return toolItems;
+  const held = roundsWithOpens.get(toolItems);
+  if (held && held.opens.length === opens.length && held.opens.every((open, at) => open === opens[at]))
+    return held.rounds;
+  const rounds = [...toolItems, ...opens];
+  roundsWithOpens.set(toolItems, { opens, rounds });
+  return rounds;
+}
+
 /** The owner the host stamped on a visualize result's `toolMeta`; '' when none. */
 function stampedOwner(item: TranscriptItem): string {
   const meta = item.toolMeta;
@@ -176,17 +247,16 @@ function readVisualizeCardCalls(items: readonly TranscriptItem[]): VisualizeCard
     const { action, input } = callArgs(item);
     if (action !== 'open') continue;
     const content = inlineContentOf(input);
-    const raw = Array.isArray(input.targets) ? input.targets : [];
-    const targets = content
-      ? []
-      : raw.filter((target): target is string => typeof target === 'string' && target.trim() !== '');
+    const targets = content ? [] : namedTargets(input);
     if (!content && (!targets.length || targets.some((target) => URL_TARGET.test(target.trim())))) continue;
     const pending = !toolItemDone(item);
-    const tabId = pending ? '' : visualizeResultTabId(item);
+    // Another session's open names its tab and call itself: its reply's text may reach a paired phone cut.
+    const opener = workerOpenOf(item);
+    const tabId = pending ? '' : opener?.tabs[0]?.id || visualizeResultTabId(item);
     if (!pending && !tabId) continue;
     const version = pending ? 0 : visualizeResultVersion(item);
     const owner = pending ? '' : stampedOwner(item);
-    const callId = item.callId ?? item.id;
+    const callId = opener?.callId || item.callId || item.id;
     const call: VisualizeCardCall = {
       id: String(item.id ?? `visualize:${index}`),
       ...(callId ? { callId: String(callId) } : {}),
@@ -200,6 +270,8 @@ function readVisualizeCardCalls(items: readonly TranscriptItem[]): VisualizeCard
       ...(owner ? { ownerSessionId: owner } : {}),
     };
     const same = tabId ? calls.findIndex((earlier) => earlier.tabId === tabId) : -1;
+    // A tab's card is its latest open: another session's opens are listed after the turn's own, whenever they were made.
+    if (same >= 0 && (calls[same] as VisualizeCardCall).at > call.at) continue;
     if (same >= 0) calls.splice(same, 1);
     calls.push(call);
   }
@@ -240,9 +312,7 @@ function recordNewestTabCalls(
     if (!tabs) {
       tabs = new Map();
       registry.set(key, tabs);
-      if (limit !== undefined) {
-        while (registry.size > limit) registry.delete(registry.keys().next().value as string);
-      }
+      while (limit !== undefined && registry.size > limit) registry.delete(registry.keys().next().value as string);
     }
     const known = tabs.get(call.tabId);
     if (known && (known.id === call.id || known.at > call.at)) continue;
@@ -527,14 +597,18 @@ export function visualizeCardOwnVersion(
 // session, so later rows (check, capture, close…) name the page, not the id.
 const tabTitles = new Map<string, Map<string, string>>();
 
+/** The non-blank file targets an open named. */
+function namedTargets(input: Record<string, unknown>): string[] {
+  return Array.isArray(input.targets)
+    ? input.targets.filter((target): target is string => typeof target === 'string' && target.trim() !== '')
+    : [];
+}
+
 function openTitle(input: Record<string, unknown>): string {
   const content = asRecord(input.content);
   const label = typeof input.label === 'string' ? input.label.trim() : '';
   const contentTitle = typeof content?.title === 'string' ? content.title.trim() : '';
-  const targets = Array.isArray(input.targets)
-    ? input.targets.filter((target): target is string => typeof target === 'string' && target.trim() !== '')
-    : [];
-  return label || contentTitle || targets.join(', ');
+  return label || contentTitle || namedTargets(input).join(', ');
 }
 
 /** Remembers the titles of every tab the group's open calls named. */

@@ -24,12 +24,11 @@ import { hasSendablePromptContent, shouldBlockPromptSubmit } from './renderer-lo
 import { registerSentAttachments, sentAttachmentData } from './attachment-menu';
 import { t } from './i18n';
 import { composerSubmitErrorText } from './composer-submit-error';
-import { type SendWay, sendWayOptions } from './composer-send-way';
+import { type SendWay, sendWayOptions, submitsAsSlashCommand } from './composer-send-way';
 import { requestOpenModelPicker } from './model-picker-event';
-import { recognisedAgentRoomSlash, recognisedSlashSpan } from './slash-commands';
 import { consumeReplyQuotes, draftWithReplyQuotes, replyQuotesFor, restoreReplyQuotes } from './reply-quotes';
 import { registerSentImages } from './transcript-metrics';
-import { MAX_SUBMIT_TEXT_LENGTH, type ComposerAttachment } from './composer-support';
+import { MAX_SUBMIT_TEXT_LENGTH, attachmentUnread, type ComposerAttachment } from './composer-support';
 import {
   consumeVisualizeFeedback,
   visualizeFeedbackFor,
@@ -37,6 +36,7 @@ import {
   visualizeFeedbackPrompt,
 } from './visualize-feedback-store';
 import {
+  discardParkedPayloads,
   nextComposerSubmissionId,
   rejectComposerSubmissionRecovery,
   resolveComposerSubmissionRecovery,
@@ -45,6 +45,8 @@ import {
   textRetryKey,
   wasSubmittedHere,
 } from './composer-draft';
+import { settledFromChip, withOriginalUpload, withPageCount } from './use-composer-attachments';
+import { leavePromptHistory, type PromptHistoryNavigation } from './use-composer-history';
 
 /** A Stop reply that hands the prompt back names it with the id the session state's `promptRestore` would carry
  *  (`restoreId`). It is registered with the composer's restore dedup (`replyRestoreApplied`): true when that id was already
@@ -138,7 +140,7 @@ export function buildSubmissionContent(submittedDraft: string, submittedAttachme
   if (expandedText) contentParts.push({ type: 'text', text: expandedText });
   for (const attachment of imageAttachments) {
     if (attachment.metadataText) contentParts.push({ type: 'text', text: attachment.metadataText });
-    contentParts.push({ type: 'image', data: attachment.data, mimeType: attachment.mimeType });
+    contentParts.push({ type: 'image', data: attachment.data, mimeType: attachment.mimeType, pasteId: attachment.id });
   }
   for (const attachment of pdfAttachments) {
     contentParts.push({
@@ -167,6 +169,30 @@ export function withFeedbackText(
 
 function attachmentDataUrl(attachment: ComposerAttachment): string {
   return `data:${attachment.mimeType};base64,${attachment.data}`;
+}
+
+/** The chip once its upload and page count settled while it stayed attached; null once it left. A failed upload's error
+ *  goes to `originalErrors`. */
+async function settlePendingChip(
+  attachment: ComposerAttachment,
+  stillAttached: () => boolean,
+  originalErrors: string[]
+): Promise<ComposerAttachment | null> {
+  let next = attachment;
+  if (next.pendingOriginal) {
+    const pending = next.pendingOriginal;
+    const outcome = await awaitWhileAttached(pending, stillAttached);
+    if (outcome.removed) return null;
+    const result = outcome.value;
+    next = withOriginalUpload(next, result);
+    if (result.error && stillAttached() && claimOriginalUploadError(pending)) originalErrors.push(result.error);
+  }
+  if (next.pendingPageCount) {
+    const outcome = await awaitWhileAttached(next.pendingPageCount, stillAttached);
+    if (outcome.removed) return null;
+    next = withPageCount(next, outcome.value);
+  }
+  return stillAttached() ? next : null;
 }
 
 /** The content of a non-slash send: the draft and attachments with the
@@ -202,6 +228,29 @@ function prepareMessageSubmission(
   };
 }
 
+/** The message an Enter press asked for: everything `send` builds the outgoing message from, as it stood at the press.
+ *  It is taken once and carried through every wait (the session's lane, attachment loads); the wait's send goes only
+ *  while it still holds (`pressedStillHolds`). */
+export type PressedMessage = {
+  slash: string;
+  way: SendWay;
+  /** The editor's text, and the words sent (a voice take's, not in the editor yet; else the editor's). */
+  editor: string;
+  words: string;
+  /** The draft as the last load to write into it left it, at the press. */
+  landed: string | null;
+  attachments: readonly ComposerAttachment[];
+  chipEdits: number;
+  /** Passages quoted from replies and the session's visualize feedback; none ride with a slash command. */
+  quotes: readonly string[] | null;
+  feedback: ReturnType<typeof visualizeFeedbackFor> | null;
+  skill: string;
+  /** Room members tagged to answer it. */
+  tagged: readonly string[];
+};
+
+const NO_TAGS: readonly string[] = [];
+
 interface ComposerSubmissionOptions {
   turnBusy: boolean;
   commandBusy: boolean;
@@ -213,14 +262,25 @@ interface ComposerSubmissionOptions {
   attachmentsRef: RefObject<ComposerAttachment[]>;
   /** Attachment loads still in flight for this composer. */
   pendingLoads: RefObject<number>;
-  /** A message send met attachments still loading: the composer sends again once they have landed. */
-  deferUntilLoaded(slashOverride: string, source: DesktopRendererComposerActionDiagnostic['source']): void;
+  /** A message send met attachments still loading: the composer sends it again once they have landed, while it is still
+   *  the message pressed. */
+  deferUntilLoaded(
+    slashOverride: string,
+    source: DesktopRendererComposerActionDiagnostic['source'],
+    way: SendWay,
+    pressed: PressedMessage
+  ): void;
+  /** Chip edits made so far (`useComposerAttachments`), the draft a load last wrote and the room members tagged: with
+   *  the draft, chips, quotes, feedback and skill they make up a pressed message. */
+  chipEdits?: RefObject<number>;
+  landedDraft?: RefObject<string | null>;
+  tagged?: RefObject<readonly string[]>;
   transitioningRef: RefObject<boolean>;
   composingRef: RefObject<boolean>;
   submittingRef: RefObject<boolean>;
   submissionRetryRef: RefObject<{ key: string; id: string } | null>;
   mountedRef: RefObject<boolean>;
-  historyNavigation: RefObject<{ index: number; seed: string }>;
+  historyNavigation: RefObject<PromptHistoryNavigation>;
   setDraft: Dispatch<SetStateAction<string>>;
   setSubmitting: Dispatch<SetStateAction<boolean>>;
   setSubmissionRecoveryVersion: Dispatch<SetStateAction<number>>;
@@ -293,6 +353,9 @@ export function useComposerSubmission({
   identityScope = '',
   plainText = false,
   modelMissing = false,
+  chipEdits,
+  landedDraft,
+  tagged,
 }: ComposerSubmissionOptions) {
   // A send is working out its retry key (it awaits chip digests).
   const keyingRef = useRef(false);
@@ -300,6 +363,51 @@ export function useComposerSubmission({
   // pane and its session.
   const routeRef = useRef('');
   routeRef.current = `${identityScope}\u0000${recoveryScope}\u0000${sessionId ?? ''}`;
+  // Whether a turn runs when a send that awaited uploads or digests goes out: a "later" whose turn ended meanwhile is
+  // an ordinary message, never one held for a turn that is gone.
+  const turnBusyRef = useRef(turnBusy);
+  turnBusyRef.current = turnBusy;
+  const pressMessage = useCallback(
+    (slashOverride: string, way: SendWay, submitted?: SubmittedDraft): PressedMessage => {
+      const editor = textarea.current?.value ?? draftRef.current;
+      const words = submitted?.draft ?? editor;
+      const slashCommand = submitsAsSlashCommand((slashOverride || words).trim(), plainText);
+      return {
+        slash: slashOverride,
+        way,
+        editor,
+        words,
+        landed: landedDraft?.current ?? null,
+        attachments: [...attachmentsRef.current],
+        chipEdits: chipEdits?.current ?? 0,
+        quotes: slashCommand ? null : replyQuotesFor(sessionId),
+        feedback: slashCommand ? null : visualizeFeedbackFor(sessionId),
+        skill: selectedSkill,
+        tagged: tagged?.current ?? NO_TAGS,
+      };
+    },
+    [attachmentsRef, chipEdits, draftRef, landedDraft, plainText, selectedSkill, sessionId, tagged, textarea]
+  );
+  /** Whether the send would still build `pressed`: nothing changed since but a parked payload read back or a load that
+   *  was running at the press landing (its chip, or the path it wrote into the draft). */
+  const pressedStillHolds = useCallback(
+    (pressed: PressedMessage): boolean => {
+      const editor = textarea.current?.value ?? draftRef.current;
+      const landed = landedDraft?.current ?? null;
+      const live = attachmentsRef.current;
+      const slashCommand = pressed.quotes === null;
+      return (
+        (editor === pressed.editor || editor === pressed.words || (landed !== pressed.landed && editor === landed)) &&
+        (chipEdits?.current ?? 0) === pressed.chipEdits &&
+        pressed.attachments.every((chip) => live.some((entry) => settledFromChip(entry, chip))) &&
+        (slashCommand ? null : replyQuotesFor(sessionId)) === pressed.quotes &&
+        (slashCommand ? null : visualizeFeedbackFor(sessionId)) === pressed.feedback &&
+        selectedSkill === pressed.skill &&
+        (tagged?.current ?? NO_TAGS) === pressed.tagged
+      );
+    },
+    [attachmentsRef, chipEdits, draftRef, landedDraft, selectedSkill, sessionId, tagged, textarea]
+  );
   const sendSlash = useCallback(
     async (
       text: string,
@@ -316,12 +424,14 @@ export function useComposerSubmission({
       setDraft((current) => (current === editorDraft ? '' : current));
       removeAttachments(new Set(submittedAttachments.map((attachment) => attachment.id)));
       cleared?.();
-      historyNavigation.current = { index: -1, seed: '' };
+      leavePromptHistory(historyNavigation, attachmentsRef.current);
       const accepted = await executeSlash(text);
       if (accepted) {
         for (const attachment of submittedAttachments) {
           if (attachment.pendingPageCount) cancelPendingPageCount(attachment.pendingPageCount);
         }
+        // The accepted command took the chips with it.
+        discardParkedPayloads(submittedAttachments);
         rememberPrompt(text);
         return;
       }
@@ -336,6 +446,7 @@ export function useComposerSubmission({
       mergeRestoredAttachments(submittedAttachments, submittedDraft);
     },
     [
+      attachmentsRef,
       commandBusy,
       executeSlash,
       historyNavigation,
@@ -356,14 +467,15 @@ export function useComposerSubmission({
       slashOverride = '',
       source: DesktopRendererComposerActionDiagnostic['source'] = 'form-submit',
       submitted?: SubmittedDraft,
-      way: SendWay = 'now'
+      way: SendWay = 'now',
+      pressed?: PressedMessage
     ) => {
       const origin = routeRef.current;
       const editorDraft = textarea.current?.value ?? draftRef.current;
       const typedDraft = submitted?.draft ?? editorDraft;
       const submittedAttachments = [...attachmentsRef.current];
       const typed = (slashOverride || typedDraft).trim();
-      const slashCommand = plainText ? recognisedAgentRoomSlash(typed) : recognisedSlashSpan(typed) !== null;
+      const slashCommand = submitsAsSlashCommand(typed, plainText);
       // Passages quoted from a reply lead the message that answers them (never a slash command).
       const quotes = slashCommand ? [] : replyQuotesFor(sessionId);
       const submittedDraft = draftWithReplyQuotes(quotes, typedDraft);
@@ -371,9 +483,14 @@ export function useComposerSubmission({
       // An attachment still reading would be left out of the message: the
       // composer presses send again once the loads have landed. Words not in the
       // editor yet land there.
-      if (!slashCommand && pendingLoads.current > 0 && !transitioningRef.current) {
+      // A slash command waits only for chips being read back from the parked-payload store.
+      if (
+        pendingLoads.current > 0 &&
+        !transitioningRef.current &&
+        (!slashCommand || submittedAttachments.some(attachmentUnread))
+      ) {
         submitted?.settle(false);
-        deferUntilLoaded(slashOverride, source);
+        deferUntilLoaded(slashOverride, source, way, pressed ?? pressMessage(slashOverride, way, submitted));
         return;
       }
       // Pins and picks from the session's visualize panel ride along with a
@@ -390,6 +507,12 @@ export function useComposerSubmission({
         })
       )
         return;
+      // A chip whose parked payload could not be read back has no bytes to send: the draft stays as it is.
+      const unread = submittedAttachments.find(attachmentUnread);
+      if (unread) {
+        setAttachmentError(t('{{name}} could not be read back. Remove it and attach it again.', { name: unread.name }));
+        return;
+      }
       // No model is never auto-picked: open the model picker and keep the
       // draft. An unanswered request (no picker on this surface) falls through
       // so the runtime's model-required error surfaces.
@@ -430,35 +553,13 @@ export function useComposerSubmission({
             const preNotice = attachmentContextNotice(submittedAttachments);
             const originalErrors: string[] = [];
             const settled = await Promise.all(
-              submittedAttachments.map(async (attachment): Promise<ComposerAttachment | null> => {
-                const stillAttached = () =>
-                  attachmentsRef.current.some((live) => live.id === attachment.id && live.data === attachment.data);
-                let next = attachment;
-                if (next.pendingOriginal) {
-                  const pending = next.pendingOriginal;
-                  const outcome = await awaitWhileAttached(pending, stillAttached);
-                  if (outcome.removed) return null;
-                  const result = outcome.value;
-                  const { pendingOriginal: _done, ...rest } = next;
-                  next = result.originalRef
-                    ? {
-                        ...rest,
-                        originalRef: result.originalRef,
-                        originalMimeType: result.originalMimeType ?? next.mimeType,
-                      }
-                    : rest;
-                  if (result.error && stillAttached() && claimOriginalUploadError(pending)) {
-                    originalErrors.push(result.error);
-                  }
-                }
-                if (next.pendingPageCount) {
-                  const outcome = await awaitWhileAttached(next.pendingPageCount, stillAttached);
-                  if (outcome.removed) return null;
-                  const { pendingPageCount: _done, ...rest } = next;
-                  next = { ...rest, pageCount: outcome.value };
-                }
-                return stillAttached() ? next : null;
-              })
+              submittedAttachments.map((attachment) =>
+                settlePendingChip(
+                  attachment,
+                  () => attachmentsRef.current.some((live) => live.id === attachment.id && live.data === attachment.data),
+                  originalErrors
+                )
+              )
             );
             if (!mountedRef.current || routeRef.current !== origin || submitted?.cancelled()) return;
             resolvedAttachments = settled.filter(
@@ -523,13 +624,16 @@ export function useComposerSubmission({
             dataUrl: attachmentDataUrl(attachment),
           }))
         );
-        retainComposerSubmissionRecovery({
-          id: submissionId,
-          scope: recoveryScope,
-          // The quotes go back to their blocks on a failed send, never into the text.
-          text: typedDraft,
-          attachments: committedAttachments,
-        });
+        retainComposerSubmissionRecovery(
+          {
+            id: submissionId,
+            scope: recoveryScope,
+            // The quotes go back to their blocks on a failed send, never into the text.
+            text: typedDraft,
+            attachments: committedAttachments,
+          },
+          sessionId
+        );
         setDraft((current) => (current === editorDraft ? '' : current));
         if (quotes.length && sessionId) consumeReplyQuotes(sessionId, quotes);
         // Only the chips that went out: same id and the same content as was
@@ -543,10 +647,10 @@ export function useComposerSubmission({
           )
         );
         submitted?.settle(true);
-        historyNavigation.current = { index: -1, seed: '' };
+        leavePromptHistory(historyNavigation, attachmentsRef.current);
         const restoreSubmitted = () => {
+          if (!rejectComposerSubmissionRecovery(submissionId)) return;
           if (quotes.length && sessionId) restoreReplyQuotes(sessionId, quotes);
-          rejectComposerSubmissionRecovery(submissionId);
           if (mountedRef.current) setSubmissionRecoveryVersion((current) => current + 1);
         };
         let accepted: unknown;
@@ -556,7 +660,7 @@ export function useComposerSubmission({
             ...(submittedDisplayText ? { displayText: submittedDisplayText } : {}),
             ...(Object.keys(pastedImages).length ? { pastedImages } : {}),
             ...(Object.keys(pastedTexts).length ? { pastedTexts } : {}),
-            ...sendWayOptions(way, turnBusy),
+            ...sendWayOptions(way, turnBusyRef.current),
           });
         } catch (error) {
           // Stopped: the Stop's hand-back is its one restoration path, so the failed-submission recovery does not run, no
@@ -607,6 +711,7 @@ export function useComposerSubmission({
       mountedRef,
       pendingLoads,
       deferUntilLoaded,
+      pressMessage,
       queued,
       recoveryScope,
       rememberPrompt,
@@ -742,5 +847,5 @@ export function useComposerSubmission({
     [attachmentsRef, draftRef, selectedSkill, submissionRetryRef]
   );
 
-  return { send, stop, keepSubmissionId };
+  return { send, stop, keepSubmissionId, pressMessage, pressedStillHolds };
 }

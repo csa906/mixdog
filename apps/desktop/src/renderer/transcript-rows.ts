@@ -3,6 +3,8 @@ import { CarriedFacts, keptFrom, noteCarried } from './list-carry';
 import type { TurnChangesRef } from './turn-changes-model';
 import { completionTone, isTakenOverTurnEnd } from './transcript-primitives';
 import { isVisibleTranscriptItem } from './transcript-row';
+import { workerOpenOf } from './visualize-card-model';
+import { replyEndedAt, type TurnLoop, turnLoopEndOf } from './turn-loop';
 import { streamingTextPaints } from './use-transcript-text-reveal';
 import { isLiveOnlyTranscriptRow } from '../../../../packages/protocol-client/src/rows.ts';
 // biome-ignore format: @ts-expect-error must precede the specifier
@@ -757,6 +759,8 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
       flushToolActivity();
       pushContentItem(item, index, turnKey);
     };
+    // Another session's open has no row of its own: the card it adds to an earlier turn is drawn from a new list of rows.
+    let workerOpens = false;
     for (let index = from; index < items.length; index += 1) {
       // A mark: no group is open, and the last row is not a status row a later failure joins.
       if (
@@ -771,6 +775,7 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
       }
       const item = items[index] as TranscriptItem;
       const turnKey = keyAt(index);
+      if (workerOpenOf(item)) workerOpens = true;
       placeItem(item, index, turnKey);
       // A turn that failed without ever emitting a completion marker still owes
       // the reader one status row where it ends, whatever its last item shows.
@@ -782,7 +787,7 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
     flushToolActivity();
 
     // The rows placed again that are the rows held leave the list as it was.
-    let unchanged = prior !== null && builder.rows.length === priorRows.length;
+    let unchanged = prior !== null && !workerOpens && builder.rows.length === priorRows.length;
     for (let at = rowsKept; unchanged && at < priorRows.length; at += 1) unchanged = builder.rows[at] === priorRows[at];
     const rows = unchanged ? priorRows : builder.rows;
     if (prior && !unchanged) noteCarried(rows, priorRows, rowsKept);
@@ -878,6 +883,8 @@ export function appendLiveTranscriptRows({
   const activeTurnKey = (!opening && (openTurnKey || builder.currentTurnKey)) || `${sessionKey}:active`;
   if (liveItem) pushLiveAssistantRow(builder, sessionKey, settled, liveItem, activeTurnKey);
 
+  // Unread prompts are not output of the running turn.
+  const opened = turnRunning && !opening ? openTailToolActivity(builder.rows) : -1;
   steerItems.forEach((item, index) => {
     pushBuilderItem(
       builder,
@@ -899,7 +906,6 @@ export function appendLiveTranscriptRows({
       steerItems.length && opening ? builder.currentTurnKey : runTurnKey(builder.rows, activeTurnKey)
     );
   }
-  const opened = turnRunning ? openTailToolActivity(builder.rows) : -1;
   settledUnder.set(builder.rows, { rows: settled.rows, opened });
   const under = prior ? settledUnder.get(prior) : undefined;
   if (prior && under) {
@@ -981,9 +987,11 @@ function pushThinkingRow(
 /** Shows the tool group a running turn ends in as open; the row it replaced, or -1. */
 function openTailToolActivity(rows: TranscriptRowModel[]): number {
   let tail = rows.length - 1;
-  const passes = (row: TranscriptRowModel | undefined) =>
-    row?._tag === 'Thinking' || (row?._tag === 'AssistantPart' && !row.live && isLiveOnlyTranscriptRow(row.item));
-  while (tail >= 0 && passes(rows[tail])) tail -= 1;
+  while (tail >= 0) {
+    const row = rows[tail];
+    if (row?._tag !== 'AssistantPart' || row.live || !isLiveOnlyTranscriptRow(row.item)) break;
+    tail -= 1;
+  }
   const row = rows[tail];
   if (row?._tag !== 'ToolActivity') return -1;
   let open = openGroupRows.get(row);
@@ -998,7 +1006,8 @@ function openTailToolActivity(rows: TranscriptRowModel[]): number {
 const TURN_CHROME_KINDS = new Set(['user', 'turndone', 'statusdone', 'notice']);
 
 /** Whether the turn produced assistant or tool output before it ended — a
- *  retry then continues from that output instead of resubmitting the prompt. */
+ *  retry then continues from that output instead of resubmitting the prompt.
+ *  Another session's open arriving among its rows is none of its output. */
 export function turnSampledOutput(
   items: readonly TranscriptItem[],
   turnKeys: readonly string[],
@@ -1006,7 +1015,8 @@ export function turnSampledOutput(
 ): boolean {
   for (let index = 0; index < items.length; index += 1) {
     if ((turnKeys[index] || '') !== turnKey) continue;
-    if (!TURN_CHROME_KINDS.has(String(items[index]?.kind || ''))) return true;
+    const item = items[index];
+    if (!TURN_CHROME_KINDS.has(String(item?.kind || '')) && !workerOpenOf(item)) return true;
   }
   return false;
 }
@@ -1021,4 +1031,56 @@ export function turnPromptText(items: readonly TranscriptItem[], turnKeys: reado
     if (text) return text;
   }
   return '';
+}
+
+const stamp = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0);
+
+/** Whether a row shows the user an item: the gap between turns and the working band show none. */
+function rowShowsItem(row: TranscriptRowModel): boolean {
+  if (row._tag === 'UserMessage' || row._tag === 'AssistantPart') return isVisibleTranscriptItem(row.item);
+  if (row._tag === 'ToolActivity') return row.items.some((item) => isVisibleTranscriptItem(item));
+  return row._tag === 'Error';
+}
+
+export interface DayDividerContext {
+  /** The rows begin with the conversation's first message: no older history lies above them unloaded. */
+  historyStart: boolean;
+  /** A row the transcript paints nothing for (a task report its hand-off line already shows). */
+  hidden?: (index: number) => boolean;
+  /** The transcript's turn loops: a reply closing a loop that settled after it is dated by the settlement. */
+  loop?: TurnLoop;
+}
+
+const localDay = (at: number) => new Date(at).toDateString();
+
+/** The instant a message is dated by, the one its meta line shows: a prompt's send time (a prompt waiting for its row,
+ *  its submit time), a reply's end as its footer shows it (replyEndedAt). 0 for a row that is no message, or a message
+ *  with no time: a reply streams before the core stamps it and has no day until then, so nothing above the lines being
+ *  read changes as the clock passes midnight. */
+function messageDatedAt(row: TranscriptRowModel, loop: TurnLoop | undefined): number {
+  if (row._tag === 'UserMessage') return stamp(row.item.at) || stamp(row.item.submittedAt);
+  if (row._tag !== 'AssistantPart' || row.item.kind !== 'assistant') return 0;
+  return replyEndedAt(row.item, row.completion, loop && turnLoopEndOf(loop, row.completion));
+}
+
+/** The date shown above `rows[index]`: the message's time when its local day is not the day of the last dated message
+ *  shown before it, or when it is the conversation's first dated message; 0 for none. Rows with no time of their own
+ *  (tool rounds, undated records) say nothing of the day and are passed over. Undefined while it cannot be told: no
+ *  dated message before it is loaded yet, or a settled reply has no time yet. */
+export function transcriptDayDividerAt(
+  rows: readonly TranscriptRowModel[],
+  index: number,
+  { historyStart, hidden, loop }: DayDividerContext
+): number | undefined {
+  const row = rows[index];
+  if (row?._tag !== 'UserMessage' && !(row?._tag === 'AssistantPart' && row.item.kind === 'assistant')) return 0;
+  const at = messageDatedAt(row, loop);
+  if (!at) return row._tag === 'UserMessage' ? 0 : undefined;
+  for (let back = index - 1; back >= 0; back -= 1) {
+    const before = rows[back] as TranscriptRowModel;
+    if (!rowShowsItem(before) || hidden?.(back)) continue;
+    const dated = messageDatedAt(before, loop);
+    if (dated) return localDay(dated) === localDay(at) ? 0 : at;
+  }
+  return historyStart ? at : undefined;
 }

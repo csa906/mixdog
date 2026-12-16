@@ -1,9 +1,9 @@
 //! The ordering barriers of calls that start together. Every call of a batch runs at once except that
 //!
-//! - an `edit` waits for the earlier edits of its file (an edit whose file cannot be told waits for every earlier edit,
+//! - an `edit` waits for the earlier edits of its file and of a move's destination (an edit whose file cannot be told waits for every earlier edit,
 //!   and later edits of any file wait for it);
-//! - a mutation waits for the earlier git/github mutations (repository-wide effects);
-//! - a shell command or a git/github mutation waits for every earlier mutation, and is skipped, not run, when one of
+//! - a mutation waits for the earlier repository mutations (a managed-worktree change: repository-wide effects);
+//! - a shell command or a repository mutation waits for every earlier mutation, and is skipped, not run, when one of
 //!   them failed (the shell would verify work that was not done).
 //!
 //! Nothing else holds a call back: not its tool's kind, not an approval card another call is waiting on.
@@ -18,7 +18,7 @@ use tokio::sync::watch;
 
 const MCP_TOOL_PREFIX: &str = "mcp__plugin_mixdog_mixdog__";
 
-fn bare(name: &str) -> &str {
+pub(crate) fn bare(name: &str) -> &str {
     name.strip_prefix(MCP_TOOL_PREFIX).unwrap_or(name)
 }
 
@@ -35,8 +35,7 @@ pub(crate) fn is_edit(name: &str) -> bool {
 /// `_isGitMutationTool`.
 pub(crate) fn is_git_mutation(name: &str, args: &JsonValue) -> bool {
     match bare(name).to_lowercase().as_str() {
-        "git" => mixdog_tools::git::git_call_mutates(args),
-        "github" => mixdog_tools::github::github_call_mutates(args),
+        "worktree" => mixdog_tools::git::worktree_call_mutates(args),
         _ => false,
     }
 }
@@ -56,19 +55,12 @@ pub(crate) fn uses_result_cache(name: &str) -> bool {
     matches!(bare(name), "read" | "grep" | "glob" | "list" | "code_graph")
 }
 
-/// A call that only waits (the persistent harness's `sleep`). It changes nothing, yet its result is how long its own run
-/// waited and the model waits on it before going on: no identical call's result stands in for it, it starts once every
-/// call before it has ended, and no call after it starts until it has.
-pub(crate) fn waits(name: &str) -> bool {
-    name == mixdog_tools::exec::SLEEP_TOOL_NAME
-}
-
 struct Started {
     id: String,
-    /// `Some(key)` for an edit: its file, or `None` when it names none.
-    edit: Option<Option<String>>,
+    /// `Some(keys)` for an edit: its files (see [`edit_path_keys`]), or `None` when it names none.
+    edit: Option<Option<Vec<String>>>,
     mutation: bool,
-    /// `Some(None)` for a reuse invalidator with unknown write targets (`shell`, `git` mutation, malformed edit);
+    /// `Some(None)` for a reuse invalidator with unknown write targets (`shell`, a repository mutation, malformed edit);
     /// `Some(Some(paths))` when its writes are provably contained within `paths`.
     reuse_writes: Option<Option<Vec<String>>>,
     git_mutation: bool,
@@ -271,6 +263,31 @@ mod tests {
         assert!(third.ready().now_or_never().is_none(), "the third place waits behind the second");
     }
 
+    /// An `edit` op takes its file's place in the per-file order, so it never commits over an earlier edit of that file still
+    /// waiting (for an approval, say); a move holds its destination's place too, behind earlier calls and ahead of later ones.
+    #[test]
+    fn edit_ops_wait_for_their_files_and_a_move_for_its_destination() {
+        use serde_json::json;
+        let cwd = Path::new("/ws");
+        let mut barriers = Barriers::default();
+        let started = |barriers: &mut Barriers, id: &str, args: JsonValue| {
+            let (_, done) = watch::channel(false);
+            barriers.register(id, "edit", &args, cwd, done, Arc::new(AtomicBool::new(false)));
+        };
+        started(&mut barriers, "e1", json!({ "file_path": "a.txt", "old_string": "x", "new_string": "y" }));
+        for op in [
+            json!({ "file_path": "a.txt", "op": "delete" }),
+            json!({ "file_path": "a.txt", "op": "overwrite", "new_string": "z" }),
+            json!({ "file_path": "a.txt", "op": "move", "to": "b.txt" }),
+            json!({ "file_path": "c.txt", "op": "move", "to": "a.txt" }),
+        ] {
+            assert_eq!(barriers.preceding_for("edit", &op, cwd).ids(), ["e1"], "{op}");
+        }
+        started(&mut barriers, "m1", json!({ "file_path": "c.txt", "op": "move", "to": "d.txt" }));
+        assert_eq!(barriers.preceding_for("edit", &json!({ "file_path": "d.txt", "old_string": "", "new_string": "x" }), cwd).ids(), ["m1"]);
+        assert!(barriers.preceding_for("edit", &json!({ "file_path": "e.txt", "op": "delete" }), cwd).ids().is_empty());
+    }
+
     #[test]
     fn may_affect_read_distinguishes_disjoint_and_overlapping_targets() {
         let cwd = Path::new("/ws");
@@ -281,10 +298,10 @@ mod tests {
         let shell = serde_json::json!({ "command": "cargo test" });
         let git_mut = serde_json::json!({ "command": "git checkout -- ." });
 
-        // Unknown write scopes (`shell`, mutating `git`) conservatively affect every read.
+        // Unknown write scopes (`shell`) conservatively affect every read.
         assert!(may_affect_read("shell", &shell, "read", &serde_json::json!({ "file_path": "src/b.rs" }), cwd));
         assert!(may_affect_read("shell", &shell, "glob", &serde_json::json!({ "pattern": "docs/*.md" }), cwd));
-        assert!(may_affect_read("git", &git_mut, "read", &serde_json::json!({ "file_path": "src/b.rs" }), cwd));
+        assert!(may_affect_read("shell", &git_mut, "read", &serde_json::json!({ "file_path": "src/b.rs" }), cwd));
 
         // Disjoint declared targets do not overlap.
         assert!(!may_affect_read("edit", &edit_a, "read", &serde_json::json!({ "file_path": "src/b.rs" }), cwd));
@@ -315,6 +332,16 @@ pub(crate) fn edit_path_key(args: &JsonValue, cwd: &Path) -> Option<String> {
     let raw = args.get("file_path").or_else(|| args.get("path")).or_else(|| args.get("file"))?.as_str()?;
     let text = mixdog_js::js_trim(raw);
     (!text.is_empty()).then(|| norm_path(text, cwd))?
+}
+
+/// The files an edit takes its place in the order of: its own and, for a move, its destination; `None` when one of them
+/// cannot be told.
+fn edit_path_keys(args: &JsonValue, cwd: &Path) -> Option<Vec<String>> {
+    let mut keys = vec![edit_path_key(args, cwd)?];
+    if let Some(to) = args.get("to").filter(|v| !v.is_null()) {
+        keys.push(norm_path(to.as_str()?, cwd)?);
+    }
+    Some(keys)
 }
 
 fn norm_path(raw: &str, cwd: &Path) -> Option<String> {
@@ -416,13 +443,34 @@ fn patch_touched_paths(patch: &str) -> Vec<String> {
     out
 }
 
+/// A path argument: `Some(None)` when absent, null or blank, `None` when it is not a string.
+fn path_arg<'a>(args: &'a JsonValue, key: &str) -> Option<Option<&'a str>> {
+    match args.get(key) {
+        None | Some(JsonValue::Null) => Some(None),
+        Some(JsonValue::String(raw)) => Some(Some(mixdog_js::js_trim(raw)).filter(|text| !text.is_empty())),
+        Some(_) => None,
+    }
+}
+
+/// `raws` resolved against `base`, each once; `None` when one of them cannot be told.
+fn normalized<'a>(raws: impl IntoIterator<Item = &'a str>, base: &Path) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in raws {
+        let path = norm_path(raw, base)?;
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    Some(out)
+}
+
 /// The declared filesystem paths written by `name`/`args`, or `None` when the call's write scope cannot be bounded
-/// (such as `shell`, `git` mutations, or unparseable arguments).
+/// (such as `shell`, repository mutations, or unparseable arguments).
 pub(crate) fn write_targets(name: &str, args: &JsonValue, cwd: &Path) -> Option<Vec<String>> {
     match bare(name).to_lowercase().as_str() {
         "edit" | "write" => {
-            let mut out = Vec::new();
-            for key in ["file_path", "path", "file"] {
+            let mut texts = Vec::new();
+            for key in ["file_path", "path", "file", "to"] {
                 match args.get(key) {
                     None | Some(JsonValue::Null) => {}
                     Some(JsonValue::String(raw)) => {
@@ -430,38 +478,25 @@ pub(crate) fn write_targets(name: &str, args: &JsonValue, cwd: &Path) -> Option<
                         if text.is_empty() || has_glob_magic(text) {
                             return None;
                         }
-                        let path = norm_path(text, cwd)?;
-                        if !out.contains(&path) {
-                            out.push(path);
-                        }
+                        texts.push(text);
                     }
                     Some(_) => return None,
                 }
             }
+            let out = normalized(texts, cwd)?;
             (!out.is_empty()).then_some(out)
         }
         "apply_patch" => {
             let patch = args.get("patch")?.as_str()?;
-            let base = match args.get("base_path") {
-                None | Some(JsonValue::Null) => cwd.to_path_buf(),
-                Some(JsonValue::String(raw)) => {
-                    let text = mixdog_js::js_trim(raw);
-                    if text.is_empty() { cwd.to_path_buf() } else { std::path::PathBuf::from(crate::tools::resolve_lexically(text, cwd)) }
-                }
-                Some(_) => return None,
+            let base = match path_arg(args, "base_path")? {
+                None => cwd.to_path_buf(),
+                Some(text) => std::path::PathBuf::from(crate::tools::resolve_lexically(text, cwd)),
             };
             let raw_paths = patch_touched_paths(patch);
             if raw_paths.is_empty() {
                 return None;
             }
-            let mut out = Vec::with_capacity(raw_paths.len());
-            for raw in raw_paths {
-                let path = norm_path(&raw, &base)?;
-                if !out.contains(&path) {
-                    out.push(path);
-                }
-            }
-            Some(out)
+            normalized(raw_paths.iter().map(String::as_str), &base)
         }
         _ => None,
     }
@@ -494,137 +529,93 @@ fn glob_base_dir(raw: &str) -> String {
     if joined.is_empty() { if abs_slash { "/".to_owned() } else { ".".to_owned() } } else { joined }
 }
 
+/// The roots a `glob` call reads: its result roots, else each pattern's literal prefix under its base directory.
+fn glob_read_targets(args: &JsonValue, cwd: &Path) -> Option<Vec<String>> {
+    let base_dir = match path_arg(args, "path")? {
+        None => cwd.to_path_buf(),
+        Some(text) => {
+            let norm = text.replace('\\', "/");
+            if norm.split('/').any(|p| p == "..") {
+                return None;
+            }
+            let base = if has_glob_magic(&norm) { glob_base_dir(&norm) } else { norm };
+            std::path::PathBuf::from(crate::tools::resolve_lexically(&base, cwd))
+        }
+    };
+    let pattern_val = args.get("pattern").filter(|v| !v.is_null());
+    if args.get("patterns").is_some_and(|v| !v.is_null()) || pattern_val.is_none() {
+        let roots = mixdog_tools::fs::glob_result_roots(args)?;
+        if roots.is_empty() {
+            return None;
+        }
+        return normalized(roots.iter().map(String::as_str), cwd);
+    }
+    let raw_patterns: Vec<&str> = match pattern_val {
+        Some(JsonValue::String(s)) => vec![s.as_str()],
+        Some(JsonValue::Array(items)) if !items.is_empty() => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(item.as_str()?);
+            }
+            out
+        }
+        _ => return None,
+    };
+    let mut prefixes = Vec::new();
+    for raw in raw_patterns {
+        let text = mixdog_js::js_trim(raw);
+        if text.is_empty() || text.starts_with('!') {
+            continue;
+        }
+        let norm = text.replace('\\', "/");
+        if norm.split('/').any(|p| p == "..") {
+            return None;
+        }
+        prefixes.push(glob_base_dir(&norm));
+    }
+    let mut out = normalized(prefixes.iter().map(String::as_str), &base_dir)?;
+    if out.is_empty() {
+        out.push(norm_path(".", &base_dir)?);
+    }
+    Some(out)
+}
+
 /// The declared filesystem paths/roots read by `name`/`args`, or `None` when the call's read scope cannot be bounded.
 pub(crate) fn read_targets(name: &str, args: &JsonValue, cwd: &Path) -> Option<Vec<String>> {
     match bare(name).to_lowercase().as_str() {
         // These read no workspace file.
-        "load_tool" | "skill" | "web_search" => Some(Vec::new()),
+        "load_tool" | "skill" | "web_search" | "ask_user" | "handoff_user" => Some(Vec::new()),
         "read" => {
             let target = match (args.get("file_path").filter(|v| !v.is_null()), args.get("path").filter(|v| !v.is_null())) {
                 (Some(v), None) | (None, Some(v)) => v,
                 _ => return None,
             };
-            let mut raw_paths = Vec::new();
+            let mut texts = Vec::new();
             match target {
-                JsonValue::String(s) => raw_paths.push(s.as_str()),
+                JsonValue::String(s) => texts.push(mixdog_js::js_trim(s)),
                 JsonValue::Array(items) if !items.is_empty() => {
                     for item in items {
-                        raw_paths.push(read_item_path(item)?);
+                        texts.push(mixdog_js::js_trim(read_item_path(item)?));
                     }
                 }
                 _ => return None,
             }
-            let mut out = Vec::with_capacity(raw_paths.len());
-            for raw in raw_paths {
-                let text = mixdog_js::js_trim(raw);
-                if text.is_empty() || has_glob_magic(text) {
-                    return None;
-                }
-                // Reject path:line coordinates conservatively rather than misparsing colons.
-                let after_drive = text.get(2..).unwrap_or("");
-                if after_drive.contains(':') {
-                    return None;
-                }
-                let path = norm_path(text, cwd)?;
-                if !out.contains(&path) {
-                    out.push(path);
-                }
+            // Reject path:line coordinates conservatively rather than misparsing colons.
+            if texts.iter().any(|text| text.is_empty() || has_glob_magic(text) || text.get(2..).unwrap_or("").contains(':')) {
+                return None;
             }
-            Some(out)
+            normalized(texts, cwd)
         }
-        "glob" => {
-            let base_dir = match args.get("path") {
-                None | Some(JsonValue::Null) => cwd.to_path_buf(),
-                Some(JsonValue::String(raw)) => {
-                    let text = mixdog_js::js_trim(raw);
-                    if text.is_empty() {
-                        cwd.to_path_buf()
-                    } else {
-                        let norm = text.replace('\\', "/");
-                        if norm.split('/').any(|p| p == "..") {
-                            return None;
-                        }
-                        let base = if has_glob_magic(&norm) { glob_base_dir(&norm) } else { norm };
-                        std::path::PathBuf::from(crate::tools::resolve_lexically(&base, cwd))
-                    }
-                }
-                Some(_) => return None,
-            };
-            let pattern_val = args.get("pattern").filter(|v| !v.is_null());
-            if args.get("patterns").is_some_and(|v| !v.is_null()) || pattern_val.is_none() {
-                let roots = mixdog_tools::fs::glob_result_roots(args)?;
-                if roots.is_empty() {
-                    return None;
-                }
-                let mut out = Vec::with_capacity(roots.len());
-                for root in roots {
-                    let path = norm_path(&root, cwd)?;
-                    if !out.contains(&path) {
-                        out.push(path);
-                    }
-                }
-                return Some(out);
-            }
-            let raw_patterns: Vec<&str> = match pattern_val {
-                Some(JsonValue::String(s)) => vec![s.as_str()],
-                Some(JsonValue::Array(items)) if !items.is_empty() => {
-                    let mut out = Vec::with_capacity(items.len());
-                    for item in items {
-                        out.push(item.as_str()?);
-                    }
-                    out
-                }
-                _ => return None,
-            };
-            let mut out = Vec::new();
-            for raw in raw_patterns {
-                let text = mixdog_js::js_trim(raw);
-                if text.is_empty() || text.starts_with('!') {
-                    continue;
-                }
-                let norm = text.replace('\\', "/");
-                if norm.split('/').any(|p| p == "..") {
-                    return None;
-                }
-                let prefix = glob_base_dir(&norm);
-                let path = norm_path(&prefix, &base_dir)?;
-                if !out.contains(&path) {
-                    out.push(path);
-                }
-            }
-            if out.is_empty() {
-                out.push(norm_path(".", &base_dir)?);
-            }
-            Some(out)
-        }
+        "glob" => glob_read_targets(args, cwd),
         "list" => {
-            let root = match args.get("path") {
-                None | Some(JsonValue::Null) => ".".to_owned(),
-                Some(JsonValue::String(raw)) => {
-                    let text = mixdog_js::js_trim(raw);
-                    if text.is_empty() {
-                        ".".to_owned()
-                    } else if has_glob_magic(text) {
-                        glob_base_dir(text)
-                    } else {
-                        text.to_owned()
-                    }
-                }
-                Some(_) => return None,
+            let root = match path_arg(args, "path")? {
+                None => ".".to_owned(),
+                Some(text) if has_glob_magic(text) => glob_base_dir(text),
+                Some(text) => text.to_owned(),
             };
             Some(vec![norm_path(&root, cwd)?])
         }
-        "find" => {
-            let root = match args.get("path") {
-                None | Some(JsonValue::Null) => ".",
-                Some(JsonValue::String(raw)) => {
-                    let text = mixdog_js::js_trim(raw);
-                    if text.is_empty() { "." } else { text }
-                }
-                Some(_) => return None,
-            };
-            Some(vec![norm_path(root, cwd)?])
-        }
+        "find" => Some(vec![norm_path(path_arg(args, "path")?.unwrap_or("."), cwd)?]),
         "grep" => {
             if let Some(glob) = args.get("glob").filter(|v| !v.is_null()) {
                 let g = glob.as_str()?;
@@ -635,11 +626,6 @@ pub(crate) fn read_targets(name: &str, args: &JsonValue, cwd: &Path) -> Option<V
                 }
             }
             let raw_paths: Vec<&str> = match args.get("path") {
-                None | Some(JsonValue::Null) => vec!["."],
-                Some(JsonValue::String(raw)) => {
-                    let text = mixdog_js::js_trim(raw);
-                    vec![if text.is_empty() { "." } else { text }]
-                }
                 Some(JsonValue::Array(items)) if !items.is_empty() => {
                     let mut out = Vec::with_capacity(items.len());
                     for item in items {
@@ -648,28 +634,11 @@ pub(crate) fn read_targets(name: &str, args: &JsonValue, cwd: &Path) -> Option<V
                     }
                     out
                 }
-                Some(_) => return None,
+                _ => vec![path_arg(args, "path")?.unwrap_or(".")],
             };
-            let mut out = Vec::with_capacity(raw_paths.len());
-            for raw in raw_paths {
-                let path = norm_path(raw, cwd)?;
-                if !out.contains(&path) {
-                    out.push(path);
-                }
-            }
-            Some(out)
+            normalized(raw_paths, cwd)
         }
-        "code_graph" => {
-            let root = match args.get("cwd") {
-                None | Some(JsonValue::Null) => ".",
-                Some(JsonValue::String(raw)) => {
-                    let text = mixdog_js::js_trim(raw);
-                    if text.is_empty() { "." } else { text }
-                }
-                Some(_) => return None,
-            };
-            Some(vec![norm_path(root, cwd)?])
-        }
+        "code_graph" => Some(vec![norm_path(path_arg(args, "cwd")?.unwrap_or("."), cwd)?]),
         _ => None,
     }
 }
@@ -710,11 +679,11 @@ impl Barriers {
         let git_mutation = is_git_mutation(name, args);
         let mutation = is_mutation(name, args);
         let shell = is_shell(name);
-        let key = is_edit(name).then(|| edit_path_key(args, cwd));
+        let key = is_edit(name).then(|| edit_path_keys(args, cwd));
         let same_file = |s: &&Started| match (&s.edit, &key) {
             (None, _) | (_, None) => false,
             (Some(_), Some(None)) | (Some(None), _) => true,
-            (Some(theirs), Some(Some(ours))) => theirs.as_ref() == Some(ours),
+            (Some(Some(theirs)), Some(Some(ours))) => theirs.iter().any(|k| ours.contains(k)),
         };
         let edits = self.started.iter().filter(same_file).map(|s| s.done.clone()).collect();
         let git = if shell || mutation { self.started.iter().filter(|s| s.git_mutation).map(|s| s.done.clone()).collect() } else { Vec::new() };
@@ -741,7 +710,7 @@ impl Barriers {
     pub(crate) fn register(&mut self, id: &str, name: &str, args: &JsonValue, cwd: &Path, done: watch::Receiver<bool>, failed: Arc<AtomicBool>) {
         self.started.push(Started {
             id: id.to_owned(),
-            edit: is_edit(name).then(|| edit_path_key(args, cwd)),
+            edit: is_edit(name).then(|| edit_path_keys(args, cwd)),
             mutation: is_mutation(name, args),
             reuse_writes: invalidates_reuse(name, args).then(|| write_targets(name, args, cwd)),
             git_mutation: is_git_mutation(name, args),

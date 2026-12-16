@@ -22,6 +22,31 @@ test('git has a first-class completed action label', () => {
   assert.equal(formatToolActionHeader('git', args), 'Ran 1 Git command');
 });
 
+test('a worktree tool call is the git worktree unit, old rows unchanged', () => {
+  const old = { action: 'worktree', worktree_action: 'enter' };
+  assert.equal(classifyToolCategory('worktree', { action: 'enter' }), 'Git');
+  assert.deepEqual(toolWorkUnit('worktree', { action: 'snapshot' }), toolWorkUnit('git', old));
+  assert.equal(toolWorkUnit('git', old).noun, 'worktree');
+  assert.equal(toolWorkUnit('worktree', { action: 'list' }).effect, false);
+  assert.equal(toolWorkUnit('git', { action: 'worktree', worktree_action: 'list' }).effect, false);
+  assert.equal(formatToolActionHeader('worktree', { action: 'merge' }), formatToolActionHeader('git', old));
+  assert.equal(toolWorkUnit('git', { action: 'stage', change_ids: ['a'] }).done, 'Staged');
+  assert.equal(toolWorkUnit('git_stage', {}).done, 'Staged');
+});
+
+test("an edit that deletes a file is counted as a deleted file, as apply_patch's delete is", () => {
+  const patchDelete = { patch: '*** Begin Patch\n*** Delete File: a.txt\n*** End Patch' };
+  assert.equal(formatToolActionHeader('edit', { file_path: 'a.txt', op: 'delete' }), formatToolActionHeader('apply_patch', patchDelete));
+  assert.equal(formatToolActionHeader('edit', { file_path: 'a.txt', op: 'delete' }), 'Deleted 1 file');
+  assert.equal(formatToolActionHeader('edit', { file_path: 'a.txt', op: 'move', to: 'b.txt' }), 'Edited 1 file');
+});
+
+test('an edit by lines is one edited file, also when its text empties the lines', () => {
+  const byLines = (text) => ({ file_path: 'a.txt', view: 'ab12', edits: [{ lines: [2, 4], text }, { after: 9, text: 'x' }] });
+  assert.equal(formatToolActionHeader('edit', byLines('')), 'Edited 1 file');
+  assert.equal(formatToolActionHeader('edit', byLines('y')), 'Edited 1 file');
+});
+
 test('git batches aggregate without falling through to unknown tools', () => {
   const header = formatAggregateHeader(
     aggregateDoneCategories([
@@ -85,6 +110,9 @@ test('code_graph categories use the shared mode policy', () => {
   for (const args of [
     { mode: 'search' },
     { action: 'find_symbol' },
+    { mode: 'name_search' },
+    { mode: 'definition' },
+    { mode: 'outline' },
     { mode: 'prewarm' },
     { mode: 'index' },
     { mode: 'build' },

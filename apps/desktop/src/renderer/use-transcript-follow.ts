@@ -25,10 +25,9 @@ import {
   END_TOLERANCE_PX,
   transcriptScrollDeviation,
 } from './transcript-follow-rules';
-import { usePaneKey } from './pane-key-context';
 import { TRANSCRIPT_DISCLOSURE_TOGGLE_EVENT, type TranscriptDisclosureToggle } from './transcript-disclosure-toggle';
 import { useSurfaceActive } from './surface-activity';
-import { pendingReaderPlace } from './transcript-list-reader-place';
+import { owedReaderPlace, pendingReaderPlace, useReaderPane } from './transcript-list-reader-place';
 import { useFollowContentObserver } from './use-follow-content-observer';
 import { useJumpButtonState, useJumpPin } from './use-follow-jump';
 import { useProgrammaticWrites } from './use-follow-programmatic';
@@ -123,6 +122,60 @@ function awaitPointerRelease(onRelease: () => void): () => void {
   return unlisten;
 }
 
+/** A wheel's ramp and its run of notches: whether its native scroll is still moving, and which notches the transcript
+ *  takes. */
+function useFollowWheel({
+  markGesture,
+  signals,
+  followingRef,
+}: {
+  markGesture: () => void;
+  signals: ReturnType<typeof useFollowSignals>['signals'];
+  followingRef: MutableRefObject<boolean>;
+}) {
+  // A wheel that reached the transcript, and the last scroll of its ramp.
+  const wheelAt = useRef(0);
+  const wheelMotionAt = useRef(0);
+  // The run of notches a wheel is turning: its last notch and the scroller its first one reached.
+  const wheelRun = useRef<{ at: number; scroller: GestureScroller }>({ at: 0, scroller: null });
+  // A scrollTop write cancels Chromium's wheel-scroll animation, so a wheel ramp holds measured-size corrections until its scroll events go quiet.
+  const wheelScrolling = useCallback(() => {
+    const wheel = wheelAt.current;
+    if (!wheel) return false;
+    if (Date.now() - Math.max(wheel, wheelMotionAt.current) < GESTURE_WINDOW_MS) return true;
+    wheelAt.current = 0;
+    return false;
+  }, []);
+  const handleWheel = useCallback(
+    (event: WheelLike) => {
+      if (!wheelIsVerticalScroll(event)) return;
+      const root = event.currentTarget;
+      const delta = normalizeWheelDelta(event);
+      if (!delta) return;
+      // A notch within the gesture window of the last one continues its run, latched to the scroller its first notch
+      // reached. A scroller inside the transcript that takes the notch moves; the transcript does not.
+      const run = wheelRun.current;
+      const now = Date.now();
+      if (now - run.at >= GESTURE_WINDOW_MS) run.scroller = gestureScroller(root, event.target);
+      run.at = now;
+      if (scrollerTakes(run.scroller, delta)) return;
+      if (delta > 0) {
+        signals.current.wheelUpAt = 0;
+        // A notch down at the kept end moves nothing: the end goes on being kept.
+        if (followingRef.current) return;
+      } else {
+        // The notch vouches for the scroll it makes; that scroll, once it moves the view off the end, lets go.
+        signals.current.wheelUpAt = now;
+      }
+      markGesture();
+      wheelAt.current = now;
+      wheelMotionAt.current = 0;
+    },
+    [followingRef, markGesture, signals]
+  );
+  return { wheelAt, wheelMotionAt, wheelScrolling, handleWheel };
+}
+
 export function useTranscriptFollow({
   viewport,
   content,
@@ -150,14 +203,14 @@ export function useTranscriptFollow({
   const followingRef = useRef(true);
   const gestureAt = useRef(0);
   const readerMotionAt = useRef(0);
-  // A wheel that reached the transcript, and the last scroll of its ramp.
-  const wheelAt = useRef(0);
-  const wheelMotionAt = useRef(0);
-  // The run of notches a wheel is turning: its last notch and the scroller its first one reached.
-  const wheelRun = useRef<{ at: number; scroller: GestureScroller }>({ at: 0, scroller: null });
   const { lastTop, lastNativeTop, lastExtent, keptTop, reseedBaselines } = useScrollBaselines();
-  const { markProgrammaticScroll: markWrite, attributeScroll, settleWrites, lastWriteAt, forgetWrites } =
-    useProgrammaticWrites();
+  const {
+    markProgrammaticScroll: markWrite,
+    attributeScroll,
+    settleWrites,
+    lastWriteAt,
+    forgetWrites,
+  } = useProgrammaticWrites();
   // A write while following is where follow holds the view from now on: what the reader moves before the write's
   // own scroll event is judged from there, its direction too.
   const markProgrammaticScroll = useCallback(
@@ -208,6 +261,7 @@ export function useTranscriptFollow({
   const { cancelJumpPin, startJumpPin } = useJumpPin({ viewport, followingRef, scrollToEndRef });
   const publish = useCallback(
     (next: boolean) => {
+      const heldForDisclosure = disclosureHold.current !== null;
       disclosureHold.current = null;
       openedOverEnd.current = null;
       followingRef.current = next;
@@ -226,7 +280,8 @@ export function useTranscriptFollow({
       // The timeline anchor is part of the same decision, not a consequence of
       // the re-render that follows it. A held selection or scrollbar press keeps the end unwritten, and follow says so with it.
       const kept = next && !endHeld();
-      setAnchorBottomRef?.current?.(kept, next && !kept);
+      // A disclosure already released the end and chose its row. Releasing again would replace that anchor.
+      if (next || !heldForDisclosure) setAnchorBottomRef?.current?.(kept, next && !kept);
       setFollowing((current) => (current === kept ? current : kept));
       // The jump control follows the pinned flag.
       if (viewport.current) scheduleScrollState(viewport.current);
@@ -243,14 +298,11 @@ export function useTranscriptFollow({
   }, [cancelJumpPin]);
 
   const hasGesture = useCallback(() => Date.now() - gestureAt.current < GESTURE_WINDOW_MS, []);
-  // A scrollTop write cancels Chromium's wheel-scroll animation, so a wheel ramp holds measured-size corrections until its scroll events go quiet.
-  const wheelScrolling = useCallback(() => {
-    const wheel = wheelAt.current;
-    if (!wheel) return false;
-    if (Date.now() - Math.max(wheel, wheelMotionAt.current) < GESTURE_WINDOW_MS) return true;
-    wheelAt.current = 0;
-    return false;
-  }, []);
+  const { wheelAt, wheelMotionAt, wheelScrolling, handleWheel } = useFollowWheel({
+    markGesture,
+    signals,
+    followingRef,
+  });
   // A scroll key or the scrollbar moves the viewport natively too: a scrollTop write under it fights a key's smooth
   // scroll and a dragged thumb, so corrections are held through it as through a wheel ramp, until its scrolls go quiet.
   const nativeAt = useRef(0);
@@ -321,6 +373,7 @@ export function useTranscriptFollow({
       // A thumb let go near the end is the reader coming back: judge release without the press in flight.
       judgeRef.current();
       if (wasArmed && followingRef.current && heldBefore && !endHeld()) {
+        nativeAt.current = 0;
         setAnchorBottomRef?.current?.(true);
         setFollowing(true);
         restore();
@@ -338,7 +391,7 @@ export function useTranscriptFollow({
     readerMotionAt.current = now;
     if (wheelScrolling()) wheelMotionAt.current = now;
     if (nativeScrolling()) nativeMotionAt.current = now;
-  }, [nativeScrolling, wheelScrolling]);
+  }, [nativeScrolling, wheelMotionAt, wheelScrolling]);
 
   const stop = useCallback(
     (reason = 'gesture', previousTop = 0, observed?: ReleaseObservation) => {
@@ -463,7 +516,7 @@ export function useTranscriptFollow({
     nativeAt.current = 0;
     resetSignals();
     resetTouch();
-  }, [resetSignals, resetTouch]);
+  }, [resetSignals, resetTouch, wheelAt]);
   // On a phone the compositor scrolls from the first move past the slop before the main thread handles touchmove.
   const hasReaderScroll = useCallback(
     () =>
@@ -549,34 +602,6 @@ export function useTranscriptFollow({
     }
     restore();
   };
-
-  const handleWheel = useCallback(
-    (event: WheelLike) => {
-      if (!wheelIsVerticalScroll(event)) return;
-      const root = event.currentTarget;
-      const delta = normalizeWheelDelta(event);
-      if (!delta) return;
-      // A notch within the gesture window of the last one continues its run, latched to the scroller its first notch
-      // reached. A scroller inside the transcript that takes the notch moves; the transcript does not.
-      const run = wheelRun.current;
-      const now = Date.now();
-      if (now - run.at >= GESTURE_WINDOW_MS) run.scroller = gestureScroller(root, event.target);
-      run.at = now;
-      if (scrollerTakes(run.scroller, delta)) return;
-      if (delta > 0) {
-        signals.current.wheelUpAt = 0;
-        // A notch down at the kept end moves nothing: the end goes on being kept.
-        if (followingRef.current) return;
-      } else {
-        // The notch vouches for the scroll it makes; that scroll, once it moves the view off the end, lets go.
-        signals.current.wheelUpAt = now;
-      }
-      markGesture();
-      wheelAt.current = now;
-      wheelMotionAt.current = 0;
-    },
-    [markGesture, signals]
-  );
 
   // A selection drag's press ends where its pointer is released, wherever that is.
   const selectionPress = useRef<(() => void) | null>(null);
@@ -671,8 +696,9 @@ export function useTranscriptFollow({
   }, [cancelJumpPin, clearReaderGesture, rearm, scheduleScrollState, viewport]);
 
   // Standing at the end is following: with nothing of the reader's in flight (a gesture, a press, a place the pane is
-  // being opened at), a view with follow off that stands at the end takes follow back. A surface off screen waits.
-  const pane = usePaneKey();
+  // being opened at or still owes), a view with follow off that stands at the end takes follow back. A surface off
+  // screen waits.
+  const pane = useReaderPane();
   const active = useSurfaceActive();
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -682,7 +708,8 @@ export function useTranscriptFollow({
       hasReaderScroll() ||
       pressHeld() ||
       togglesLanding.current.size > 0 ||
-      pendingReaderPlace(pane, sessionKeyRef.current)
+      pendingReaderPlace(pane, sessionKeyRef.current) ||
+      owedReaderPlace(pane, sessionKeyRef.current)
     ) {
       return true;
     }

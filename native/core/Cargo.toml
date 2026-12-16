@@ -58,9 +58,11 @@ members = [
     "crates/mixdog-core-agents",
     "crates/mixdog-core-session",
     "crates/mixdog-core-session-replays",
+    "crates/mixdog-core-session-input",
     "crates/mixdog-acp",
     "crates/mixdog-core-prompt",
     "crates/mixdog-core-host-media",
+    "crates/mixdog-core-host-adapters",
     "crates/mixdog-core",
     "crates/mixdog-core-replays",
     "crates/mixdog-app-server",
@@ -124,12 +126,16 @@ exclude = [
     "vendor/regress",
     "vendor/rtc",
     "vendor/rtc-ice",
+    "vendor/rtc-sctp",
     "vendor/rtc-turn",
     "vendor/webrtc",
 ]
 
 [workspace.package]
-version = "1.5.5" # == root package.json version; scripts/check-release-version.mjs enforces it
+# == root package.json version; scripts/check-release-version.mjs enforces it.
+# Only the version-bearing binaries (mixdog-cli, mixdog-entry) inherit this; library crates pin
+# `version = "0.0.0"` so a version-only release commit does not re-key and recompile the workspace.
+version = "1.5.6"
 edition = "2024"
 publish = false
 
@@ -171,7 +177,7 @@ codegen-units = 16
 panic = "abort"
 
 # The build `update:dev:fast` installs on the PC that builds it (apps/desktop/scripts/dev-update-windows.ps1): release
-# with opt-level 1 for workspace crates and more codegen units, for a shorter build, while keeping dependencies at
+# with opt-level 1 by default for workspace crates and more codegen units, while keeping dependencies at
 # opt-level 3. Never CI or a published build. Cargo sets a build script's PROFILE to `release` for any profile
 # inheriting it, so build-support/dev_only.rs refuses the development-only features here as in `release`.
 [profile.release-local]
@@ -181,6 +187,17 @@ codegen-units = 64
 
 [profile.release-local.package."*"]
 opt-level = 3
+
+# These three hosts compile nearly end to end. Keep the release feature boundary but skip LLVM optimisation
+# on this path through a local refresh. The libraries doing the work keep their normal optimisation.
+[profile.release-local.package.mixdog-core-session]
+opt-level = 0
+
+[profile.release-local.package.mixdog-core]
+opt-level = 0
+
+[profile.release-local.package.mixdog-app-server-daemon]
+opt-level = 0
 
 # The relay is one server for every user: a panic in one connection's handler is answered (500, a dead socket, a logged
 # frame) and the others go on, so it unwinds. Every build of the shipped relay names this profile
@@ -218,6 +235,10 @@ debug-assertions = false
 
 # The statistical functions are certified interval arithmetic: unoptimised, their suite runs 4-8 times slower.
 [profile.dev.package.mixdog-xlsx-formula]
+opt-level = 3
+
+# Pixel loops (Lanczos3 resampling, AVIF 10-bit YCbCr conversion) run over 12-16.7 MP canvases in tests; unoptimised, they time out at 120 s on 4-core CI runners.
+[profile.dev.package.mixdog-imaging]
 opt-level = 3
 
 [workspace.dependencies]
@@ -272,9 +293,11 @@ mixdog-core-domains = { path = "crates/mixdog-core-domains" }
 mixdog-core-run = { path = "crates/mixdog-core-run" }
 mixdog-core-agents = { path = "crates/mixdog-core-agents" }
 mixdog-core-session = { path = "crates/mixdog-core-session" }
+mixdog-core-session-input = { path = "crates/mixdog-core-session-input" }
 mixdog-acp = { path = "crates/mixdog-acp" }
 mixdog-core-prompt = { path = "crates/mixdog-core-prompt" }
 mixdog-core-host-media = { path = "crates/mixdog-core-host-media" }
+mixdog-core-host-adapters = { path = "crates/mixdog-core-host-adapters" }
 mixdog-core = { path = "crates/mixdog-core" }
 mixdog-app-server = { path = "crates/mixdog-app-server" }
 mixdog-app-server-transport = { path = "crates/mixdog-app-server-transport" }
@@ -434,6 +457,7 @@ which = "8"
 windows-sys = "0.61.2"
 wiremock = "0.6"
 zstd = "0.13"
+zlib-rs = "0.6" # already in the tree as flate2's backend; strategies flate2 does not expose
 zip = { version = "9", default-features = false, features = ["deflate"] } # WP-SVC-MISC: tidy engine archives
 oem_cp = { version = "2", default-features = false, features = ["alloc"] } # CP437 entry names of ZIPs without the UTF-8 flag, as zip 2 decoded them
 zeroize = "1" # s2b-scaffold: mixdog-ssh (1.9.1 already in the lock and the workspace-hack)
@@ -479,3 +503,6 @@ rtc = { path = "vendor/rtc" }
 rtc-turn = { path = "vendor/rtc-turn" }
 # rtc-ice 0.21.1 whose agent can take back a local candidate whose transport is gone (native/core/vendor/rtc-ice/MIXDOG.md).
 rtc-ice = { path = "vendor/rtc-ice" }
+# rtc-sctp 0.21.1 whose association reports its counters and congestion state, with a 400 ms RTO floor and fair queueing
+# across streams (native/core/vendor/rtc-sctp/MIXDOG.md).
+rtc-sctp = { path = "vendor/rtc-sctp" }

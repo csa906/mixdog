@@ -1,15 +1,11 @@
 // The provider accounts behind "Expand all accounts": one `getProviderAccounts`
 // roster per provider — the same read Settings › Providers renders its account
 // usage from — shared by the sidebar usage panel and the pinned rail.
-import { useEffect, useMemo, useSyncExternalStore } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
+import { parseQuotaLimitScope, type QuotaLimitScope } from './quota-continue';
 import { record } from './record-utils';
 import { invokeOrHeld } from './section-capabilities';
-import {
-  getUsageDashboardSnapshot,
-  subscribeUsageDashboard,
-  type UsageApi,
-  type UsageRecord,
-} from './usage-dashboard-store';
+import { getUsageDashboardSnapshot, subscribeUsageDashboardCache, type UsageApi } from './usage-dashboard-store';
 
 export const PROVIDER_ACCOUNTS_CHANGED = 'mixdog:provider-accounts-changed';
 
@@ -20,8 +16,26 @@ export interface UsageAccount {
   blockedUntil: number | null;
   /** Held by a limit (account-wide, or one model family's meter). */
   limited: boolean;
+  /** Every limit holding the account now, each with the models it covers. */
+  holds: UsageAccountHold[];
   /** Quota windows last read for this account, as the roster carries them. */
   windows: Record<string, unknown>[];
+}
+
+/** One limit holding an account: the models it covers, whether it is the user's usage cap, and when it lifts. */
+export interface UsageAccountHold {
+  scope: QuotaLimitScope;
+  cap: boolean;
+  resetAt: number | null;
+}
+
+function parseHolds(raw: unknown): UsageAccountHold[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map(record).flatMap((hold): UsageAccountHold[] => {
+    const scope = parseQuotaLimitScope(hold.scope);
+    const resetAt = Number(hold.resetAt);
+    return scope ? [{ scope, cap: hold.cap === true, resetAt: Number.isFinite(resetAt) && resetAt > 0 ? resetAt : null }] : [];
+  });
 }
 
 export interface UsageAccountPool {
@@ -55,6 +69,7 @@ function parsePool(value: unknown): UsageAccountPool | null {
         email: typeof row.email === 'string' ? row.email : '',
         blockedUntil: Number.isFinite(blockedUntil) && blockedUntil > 0 ? blockedUntil : null,
         limited: Boolean(row.limit),
+        holds: parseHolds(row.holds),
         windows: Array.isArray(usage.windows) ? usage.windows.map(record) : [],
       },
     ];
@@ -133,7 +148,7 @@ function dashboardRow(provider: string): string {
 }
 
 function attachShared(): void {
-  const unsubscribe = subscribeUsageDashboard(() => {
+  const unsubscribe = subscribeUsageDashboardCache(() => {
     for (const [provider, watch] of watches) {
       const row = dashboardRow(provider);
       if (row === watch.row && Date.now() - watch.readAt < ACCOUNT_REREAD_WINDOW_MS) continue;
@@ -177,66 +192,25 @@ function watchProviders(api: UsageApi, providers: readonly string[]): () => void
   };
 }
 
-/** Only OAuth subscriptions keep an account roster. */
-const supportsAccounts = (provider: string) => provider.endsWith('-oauth');
-
-/** The roster an agent started from an account pool names on its own dashboard row. */
-const rosterOf = (row: UsageRecord) => String(row.accountPool || '');
-
-/** The accounts a dashboard row lists itself, each with its own reading: an agent started from an account pool.
- *  `roster`, the pool the row names, says which account is selected. */
-function listedPool(row: UsageRecord, roster: UsageAccountPool | undefined): UsageAccountPool {
-  const listed = Array.isArray(row.accounts) ? row.accounts.map(record) : [];
-  const accounts = listed.flatMap((account): UsageAccount[] => {
-    if (typeof account.id !== 'string' || !account.id) return [];
-    return [
-      {
-        id: account.id,
-        label: typeof account.label === 'string' ? account.label : '',
-        email: '',
-        blockedUntil: null,
-        limited: false,
-        windows: Array.isArray(account.windows) ? account.windows.map(record) : [],
-      },
-    ];
-  });
-  const selectedId = roster?.selectedId ?? null;
-  return { accounts, selectedId: accounts.some((account) => account.id === selectedId) ? selectedId : null };
-}
+/** OAuth subscriptions (including the unified `acp-antigravity` provider) keep an account roster. */
+export const supportsProviderAccounts = (provider: string): boolean =>
+  provider.endsWith('-oauth') || provider === 'acp-antigravity';
 
 /** The account rosters of `providers` while `enabled`; reread when the account
- *  list changes or a new quota result lands. A provider whose dashboard row
- *  lists its own accounts is read from that row. */
+ *  list changes or a new quota result lands. */
 export function useUsageAccountPools(
   api: UsageApi | undefined,
   providers: readonly string[],
   enabled: boolean
 ): ReadonlyMap<string, UsageAccountPool> {
   const current = useSyncExternalStore(subscribe, () => pools);
-  const { dashboard } = useSyncExternalStore(subscribeUsageDashboard, getUsageDashboardSnapshot);
-  const asked = providers.join('|');
-  const listed = useMemo(() => {
-    const rows = (Array.isArray(dashboard.rows) ? dashboard.rows : []).map(record);
-    return (asked ? asked.split('|') : []).flatMap((provider) => {
-      const row = rows.find((candidate) => candidate.id === provider);
-      return row && Array.isArray(row.accounts) ? [{ provider, row }] : [];
-    });
-  }, [dashboard, asked]);
-  const key = [...new Set([...providers, ...listed.map(({ row }) => rosterOf(row))])]
-    .filter(supportsAccounts)
-    .join('|');
+  const key = providers.filter(supportsProviderAccounts).join('|');
   useEffect(() => {
     const wanted = key ? key.split('|') : [];
     if (!enabled || !api?.invokeCapability || wanted.length === 0) return undefined;
     return watchProviders(api, wanted);
   }, [api, enabled, key]);
-  return useMemo(() => {
-    if (!enabled) return EMPTY;
-    if (listed.length === 0) return current;
-    const merged = new Map(current);
-    for (const { provider, row } of listed) merged.set(provider, listedPool(row, current.get(rosterOf(row))));
-    return merged;
-  }, [enabled, current, listed]);
+  return enabled ? current : EMPTY;
 }
 
 /** Providers listing every account: only a roster of two or more expands. */

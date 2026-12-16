@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { isRemoteHostRenderer } from './remote-ui-projection';
 import { defaultSessionLaneStore } from './session-lane-store';
+import { reportSessionEntry } from './session-read-diagnostics';
 import { useWorkspaceCovered } from './workspace-cover';
 
 /** Until startup settles, an empty set is the boot's provisional New Task frame, not a view. */
@@ -13,17 +14,39 @@ function provisionalBootFrame(sessionIds: readonly string[]): boolean {
 }
 
 let shownSessionIds: readonly string[] = [];
+let shownSessionSet: ReadonlySet<string> = new Set();
+const visibleSessionListeners = new Set<(sessionIds: ReadonlySet<string>) => void>();
 
 /** The lane store learns the registration too: a shown session's lane is its
  *  current state once a frame arrives (session-attention-index). */
 function setShownSessionIds(sessionIds: readonly string[]): void {
   shownSessionIds = sessionIds;
+  shownSessionSet = new Set(sessionIds);
   defaultSessionLaneStore.setShownSessionIds(sessionIds);
+  for (const listener of [...visibleSessionListeners]) listener(shownSessionSet);
 }
 
 /** The sessions this window currently shows (last registration). */
 export function currentVisibleSessionIds(): readonly string[] {
   return shownSessionIds;
+}
+
+/** Whether a mounted surface currently owns the window's visible session registration. */
+export function hasVisibleSessionRegistration(): boolean {
+  return visibleRegistration.active();
+}
+
+/** Whether `sessionId` is in the window's current visible session registration. */
+export function isVisibleSession(sessionId: string): boolean {
+  return shownSessionSet.has(sessionId);
+}
+
+/** Hears every visible-session registration update with the newly active session set. */
+export function subscribeVisibleSessionIds(listener: (sessionIds: ReadonlySet<string>) => void): () => void {
+  visibleSessionListeners.add(listener);
+  return () => {
+    visibleSessionListeners.delete(listener);
+  };
 }
 
 interface RegistrationHolder {
@@ -36,6 +59,9 @@ function createSharedRegistration(apply: (ids: readonly string[]) => void) {
   // Mounted holders in registration order, the newest last.
   const holders: RegistrationHolder[] = [];
   return {
+    active(): boolean {
+      return holders.length > 0;
+    },
     hold(holder: RegistrationHolder, ids: readonly string[]): void {
       const index = holders.indexOf(holder);
       if (index >= 0) holders.splice(index, 1);
@@ -80,6 +106,7 @@ function registerVisibleSessions(sessionIds: readonly string[]): void {
   let attempt = 0;
   const run = async (): Promise<void> => {
     let accepted = false;
+    for (const id of ids) reportSessionEntry(id, 'visible-register', { attempt: attempt + 1 });
     try {
       accepted = (await register(ids)) === true;
     } catch {
@@ -87,6 +114,7 @@ function registerVisibleSessions(sessionIds: readonly string[]): void {
     }
     if (cancelled || accepted) return;
     const delay = Math.min(1_000, 80 * 2 ** Math.min(attempt++, 4));
+    for (const id of ids) reportSessionEntry(id, 'visible-retry', { attempt, retryMs: delay });
     timer = window.setTimeout(() => {
       void run();
     }, delay);

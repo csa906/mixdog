@@ -28,7 +28,7 @@ export function useAppNavigationShell(shell: AppWorkspaceShell) {
     focusedLeafIdRef,
   } = shell;
   const { projectCatalogValidated, preferredDraftProjectPath, effectiveDraftProjectPath } = projectCatalog;
-  const { applySidebarOpen, setSettingsOpen, sidebarOpen, trackSidebarPanelModule } = shellPanels;
+  const { applySidebarOpen, setSettingsOpen, sidebarOpen } = shellPanels;
   const { paneSideDocks } = sideDocks;
 
   const {
@@ -89,7 +89,7 @@ export function useAppNavigationShell(shell: AppWorkspaceShell) {
   );
   const [composerFocusRequest, setComposerFocusRequest] = useState(0);
   usePaneTypingFocus(paneWorkspace.focusedLeafId, focusedPaneSelection?.kind);
-  useAppFrameBootEffects(startupSettled, trackSidebarPanelModule);
+  useAppFrameBootEffects(startupSettled);
   const { onboardingOpen, setOnboardingOpen, onboardingReady } = useAppOnboarding(setSettingsOpen);
   useSidebarFocusRestore(sidebarOpen);
 
@@ -172,7 +172,8 @@ export function useAppNavigationShell(shell: AppWorkspaceShell) {
 /** Unread-session dots and the sidebar session catalog they reconcile against. */
 function useUnreadSessionCatalog(unreadViewedSessionRef: Parameters<typeof useUnreadSessions>[0]['viewedSessionRef']) {
   const unreadScreenSessionIdsRef = useRef<readonly string[]>([]);
-  const { unreadSessionIds, reconcileUnreadSessions, promoteUnreadSessions, consumeUnread } = useUnreadSessions({
+  const { unreadSessionIds, reconcileUnreadSessions, promoteUnreadSessions, consumeUnread, forgetUnreadSession } =
+    useUnreadSessions({
     viewedSessionRef: unreadViewedSessionRef,
     screenSessionIdsRef: unreadScreenSessionIdsRef,
   });
@@ -189,7 +190,7 @@ function useUnreadSessionCatalog(unreadViewedSessionRef: Parameters<typeof useUn
     pendingDeletes: pendingSessionDeletes,
     invalidateInFlight: invalidateSessionListings,
     subscribeRemoved: subscribeSessionsRemoved,
-  } = useSessionCatalog(reconcileUnreadSessions, promoteUnreadSessions);
+  } = useSessionCatalog(reconcileUnreadSessions, promoteUnreadSessions, forgetUnreadSession);
 
   return {
     unreadSessionIds,

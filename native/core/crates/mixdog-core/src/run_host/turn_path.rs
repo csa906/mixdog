@@ -1,6 +1,3 @@
-// Transparent callback/state names; existing ownership and call signatures are unchanged.
-type HopFactoryBuilder = dyn FnOnce(&Arc<SessionDirectory>, &Arc<dyn RouteFacts>) -> HopFactory;
-
 use std::sync::Arc;
 
 use mixdog_agent::compact::blob_reads::BlobReads;
@@ -45,13 +42,14 @@ use mixdog_core_session::session::SessionDeps;
 use mixdog_core_session::session::SessionDirectory;
 use mixdog_mcp::McpHub;
 
+type HopFactoryBuilder = dyn FnOnce(&Arc<SessionDirectory>, &Arc<dyn RouteFacts>) -> HopFactory;
+
 /// Everything the turn path is built from.
 pub struct TurnPathParts {
     pub tokens: LaneTokens,
     pub clock: Arc<dyn Clock>,
     /// `Paths::from_process`, built once at boot.
     pub paths: Paths,
-    // The model side.
     /// What a route's provider is, an agent's route included: the process's route facts over its one provider registry
     /// (`compose_parts::provider_registry`). The turns reach a route's provider through these only.
     pub facts: Arc<dyn RouteFacts>,
@@ -61,7 +59,6 @@ pub struct TurnPathParts {
     pub side: super::side_requests::SideRequests,
     /// The source of a thread's next request: the one SideQuestionService (in deps) is built over; bound here.
     pub next: Arc<super::next_request_source::NextRequestSource>,
-    // The tool side.
     pub files: Arc<dyn FileService>,
     pub processes: Arc<dyn ProcessManager>,
     pub policy: Arc<ToolPolicy>,
@@ -92,7 +89,6 @@ pub struct TurnPathParts {
     pub ext_pool: Arc<dyn ExtPool>,
     pub hook_bus: Arc<HookBus>,
     pub hook_common: CommonOf,
-    // The session side.
     pub goals: Arc<GoalRuntime>,
     pub todos: Arc<dyn TodoStore>,
     pub work: Arc<dyn RunningWork>,
@@ -151,6 +147,9 @@ pub struct TurnPath {
     /// The env every tool gate of the runtime reads (the turn's own, a sub-agent's, the `call_tool` bridge's): bind the live
     /// settings gates here once the workflow surface exists (`bind_feature_gates`), or no setting refuses a call mid-turn.
     pub gate_env: Arc<HostGateEnv>,
+    /// The route hop the directory's turns move their session with: what reads a session's next turn without a run asks it
+    /// ([`HopFactory::peek_host`]).
+    pub hops: Option<Arc<HopFactory>>,
 }
 
 impl TurnPath {
@@ -252,7 +251,11 @@ impl TurnPath {
             search_usage,
             outside,
         };
-        let directory = build_directory(host, deps, move |directory, facts| DirectoryParts { hops: Arc::new(hops(directory, facts)), compactors });
-        Ok(Self { directory, reaction_targets, reuses, unattended, contacts, exclusions, turn_settings, liveness, gate_env: live_gate_env })
+        let mut built = None;
+        let directory = build_directory(host, deps, |directory, facts| {
+            let hops = built.insert(Arc::new(hops(directory, facts))).clone();
+            DirectoryParts { hops, compactors }
+        });
+        Ok(Self { directory, reaction_targets, reuses, unattended, contacts, exclusions, turn_settings, liveness, gate_env: live_gate_env, hops: built })
     }
 }

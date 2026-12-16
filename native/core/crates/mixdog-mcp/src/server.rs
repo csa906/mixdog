@@ -993,7 +993,7 @@ impl McpServer {
                 generation = self.restart_locked();
             }
             if let Some(cause) = &self.config.blocked {
-                let cause = scrub(cause, &self.secrets);
+                let cause = self.scrub(cause);
                 crate::config::daemon_line(&format!("[mcp-server] name={} connect failed (blocked by config): {cause}", self.name()));
                 self.died.store(None);
                 self.end_attempt(generation, ServerState::Failed { cause: cause.clone() }, || false).await;
@@ -1173,7 +1173,7 @@ impl McpServer {
             client.close().await;
             message = append_stderr_tail(&message, &client.transport().stderr_tail());
         }
-        scrub(&message, &self.secrets)
+        self.scrub(&message)
     }
 
     async fn open_transport(&self) -> Result<(Arc<dyn Transport>, IncomingRx), TransportError> {
@@ -1183,11 +1183,7 @@ impl McpServer {
         if !self.config.accounts.is_empty() {
             return Err(TransportError::Other("connector account runtime is not configured".into()));
         }
-        #[cfg(feature = "test-support")]
-        let transport = self.stand_in.as_ref().unwrap_or(&self.config.transport);
-        #[cfg(not(feature = "test-support"))]
-        let transport = &self.config.transport;
-        match transport {
+        match self.transport() {
             TransportConfig::Stdio { command, args, env, cwd, stderr } => {
                 let (transport, rx) = StdioTransport::spawn(
                     self.io.spawn,
@@ -1276,7 +1272,7 @@ impl McpServer {
                 json!({
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": capabilities,
-                    "clientInfo": {"name": "mixdog", "version": env!("CARGO_PKG_VERSION")},
+                    "clientInfo": {"name": "mixdog", "version": mixdog_rt::app_version()},
                 }),
                 RequestOptions::default(),
             )
@@ -1315,7 +1311,7 @@ impl McpServer {
             // `getMcpServerStatus`: a dead connection reads `MCP server "<name>" closed` and the stderr tail.
             let tail = closed.borrow().as_ref().map(|c| c.stderr_tail.clone()).unwrap_or_default();
             let cause = append_stderr_tail(&format!("MCP server \"{}\" closed", server.name()), &tail);
-            let cause = scrub(&cause, &server.secrets);
+            let cause = server.scrub(&cause);
             // One step with the check: the connection still the state's (same generation, same client) is the one that
             // died, and its end is published; one a claim retired meanwhile is no longer the state's.
             let ended = {
@@ -1360,7 +1356,7 @@ impl McpServer {
                 }
                 // `runToolRefresh` keeps the listing it had and logs this line.
                 Err(PageError::Shape(text)) => {
-                    crate::config::mcp_log(&format!("[mcp-client] Failed to refresh tools for \"{}\": {}", self.name(), scrub(&text, &self.secrets)));
+                    crate::config::mcp_log(&format!("[mcp-client] Failed to refresh tools for \"{}\": {}", self.name(), self.scrub(&text)));
                     return None;
                 }
                 Err(PageError::Rpc(error)) => {
@@ -1421,12 +1417,17 @@ impl McpServer {
         self.attempt(None, Retire::Any).await
     }
 
-    fn runs_a_process(&self) -> bool {
+    /// The transport the server is dialled over.
+    fn transport(&self) -> &TransportConfig {
         #[cfg(feature = "test-support")]
         let transport = self.stand_in.as_ref().unwrap_or(&self.config.transport);
         #[cfg(not(feature = "test-support"))]
         let transport = &self.config.transport;
-        self.accounts.get().is_none() && matches!(transport, TransportConfig::Stdio { .. })
+        transport
+    }
+
+    fn runs_a_process(&self) -> bool {
+        self.accounts.get().is_none() && matches!(self.transport(), TransportConfig::Stdio { .. })
     }
 
     pub async fn close(&self) {
@@ -1643,6 +1644,7 @@ impl McpServer {
         cancel: &CancellationToken,
         deadline: Option<Instant>,
     ) -> Result<ToolOutput, CallError> {
+        let _secrets = self.hold_secrets();
         let result = self.call_raw_through(gate, owner, tool, arguments, cancel, deadline, &CallDelivery::default()).await?;
         self.map_output(&result).await
     }
@@ -1758,7 +1760,7 @@ impl McpServer {
     }
 
     fn recovery_error(&self, message: &str, outcome_unknown: bool) -> CallError {
-        CallError::Recovery { message: scrub(message, &self.secrets), outcome_unknown }
+        CallError::Recovery { message: self.scrub(message), outcome_unknown }
     }
 
     fn request_of<'a>(&self, ready: &Ready, tool: &'a str, delivery: &CallDelivery) -> Result<Request<'a>, CallError> {
@@ -1814,6 +1816,7 @@ impl McpServer {
         deadline: Option<Instant>,
         account: Option<&mixdog_core_api::domain::tool::ConnectorAccountBinding>,
     ) -> Result<ToolOutput, CallError> {
+        let _secrets = self.hold_secrets();
         let ready = self.ready()?;
         let delivery = CallDelivery { account: account.cloned(), ..Default::default() };
         let result = self.settle(&self.gate, &ready, owner, Request::Tool(tool), arguments, cancel, deadline, &delivery).await?;
@@ -1849,8 +1852,13 @@ impl McpServer {
     }
 
     async fn map_output(&self, result: &Value) -> Result<ToolOutput, CallError> {
-        map_call_result(result, self.policy, &self.spiller).await.map_err(|mut reported| {
-            reported.text = scrub(&reported.text, &self.secrets);
+        let scrubbed = is_reported(result).then(|| {
+            let mut copy = result.clone();
+            self.scrub_reported(&mut copy);
+            copy
+        });
+        map_call_result(scrubbed.as_ref().unwrap_or(result), self.policy, &self.spiller).await.map_err(|mut reported| {
+            reported.text = self.scrub(&reported.text);
             CallError::Reported(reported)
         })
     }
@@ -1921,10 +1929,11 @@ impl McpServer {
             Request::Tool(tool) => ("tool", "tool", tool),
             Request::Feature(feature) => ("feature", "operation", feature.operation()),
         };
-        CallError::TimedOut(scrub(
-            &format!("MCP {kind} call timed out after {}ms without progress (server=\"{}\", {field}=\"{name}\")", limit.as_millis(), self.name()),
-            &self.secrets,
-        ))
+        CallError::TimedOut(self.scrub(&format!(
+            "MCP {kind} call timed out after {}ms without progress (server=\"{}\", {field}=\"{name}\")",
+            limit.as_millis(),
+            self.name()
+        )))
     }
 
     /// `callTool`'s check of `result` against `tool`'s output schema, as a cpu-bulk lane job: a pattern may backtrack for
@@ -1967,6 +1976,67 @@ impl McpServer {
 
     /// Removes model-visible secrets from a message about this server.
     pub fn scrub(&self, text: &str) -> String {
-        scrub(text, &self.secrets)
+        scrub(text, &self.secret_values())
+    }
+
+    /// Scrubs every string of an `isError` result (its content, `structuredContent` and `_meta` alike), whichever form
+    /// shows it: a refused call may echo the credentials it was sent with. Only encoded payloads stay as they are.
+    pub(crate) fn scrub_reported(&self, result: &mut Value) {
+        if !is_reported(result) {
+            return;
+        }
+        let secrets = self.secret_values();
+        let Some(fields) = result.as_object_mut() else { return };
+        for (key, field) in fields.iter_mut() {
+            match (key.as_str(), field) {
+                ("content", Value::Array(blocks)) => blocks.iter_mut().for_each(|block| scrub_block(block, &secrets)),
+                (_, field) => scrub_all(field, &secrets),
+            }
+        }
+    }
+
+    /// Its configured secrets and the tokens its sign-in may see echoed now ([`Authorizer::secrets`]).
+    fn secret_values(&self) -> std::borrow::Cow<'_, [String]> {
+        match self.authorizer.as_ref().map(|authorizer| authorizer.secrets()).filter(|tokens| !tokens.is_empty()) {
+            Some(tokens) => std::borrow::Cow::Owned(self.secrets.iter().cloned().chain(tokens).collect()),
+            None => std::borrow::Cow::Borrowed(&self.secrets),
+        }
+    }
+
+    /// Held by a call for as long as what it answers is still being scrubbed ([`Authorizer::hold_secrets`]).
+    pub(crate) fn hold_secrets(&self) -> Option<crate::transport::SecretHold> {
+        self.authorizer.as_ref()?.hold_secrets()
+    }
+}
+
+fn is_reported(result: &Value) -> bool {
+    result.get("isError").and_then(Value::as_bool) == Some(true)
+}
+
+fn scrub_all(value: &mut Value, secrets: &[String]) {
+    match value {
+        Value::String(text) => *text = scrub(text, secrets),
+        Value::Array(items) => items.iter_mut().for_each(|item| scrub_all(item, secrets)),
+        Value::Object(fields) => fields.values_mut().for_each(|field| scrub_all(field, secrets)),
+        _ => {}
+    }
+}
+
+/// A content block scrubbed but for its kind and the encoded payload of a media block or an embedded resource.
+fn scrub_block(block: &mut Value, secrets: &[String]) {
+    let kind = block.get("type").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let Some(fields) = block.as_object_mut() else { return scrub_all(block, secrets) };
+    for (key, field) in fields.iter_mut() {
+        match (key.as_str(), kind.as_str()) {
+            ("type" | "mimeType", _) | ("data", "image" | "audio") => {}
+            ("resource", "resource") if field.is_object() => {
+                for (key, field) in field.as_object_mut().into_iter().flatten() {
+                    if !matches!(key.as_str(), "blob" | "data" | "mimeType") {
+                        scrub_all(field, secrets);
+                    }
+                }
+            }
+            _ => scrub_all(field, secrets),
+        }
     }
 }

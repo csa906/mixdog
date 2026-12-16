@@ -207,6 +207,26 @@
   flex: 0 0 130px;
   min-width: 130px;
 }
+.schedules-frequency input.schedules-cron {
+  font-family: var(--mx-font-mono);
+  font-size: var(--mx-font-meta);
+}
+.schedules-frequency input[aria-invalid="true"] {
+  box-shadow: 0 0 0 var(--mx-hairline) var(--mx-danger);
+}
+.schedules-field-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  color: var(--mx-danger);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.schedules-field-error > svg {
+  flex: none;
+  margin-top: 1px;
+}
 /* Webhook editor "Connection" field: a settings-style card under the field
    title — one row each for the endpoint URL, signing secret and test send,
    split by hairlines. */
@@ -651,6 +671,11 @@
   .workflows-dialog-route .workflows-route-controls .model-trigger {
     max-width: 100%;
   }
+}
+/* The field's grid track otherwise sizes to the chain's longest chip, pushing the chain, its + and its × past the
+   screen edge on a 375dp phone. */
+html[data-mixdog-mobile-tabs] .workflows-dialog-route {
+  min-width: 0;
 }
 /* The Projects dialogs ride the Extensions card (extension-dialog.css):
    compact width for Add, editor width for the per-project editor. */
@@ -1308,12 +1333,6 @@ html[data-mixdog-mobile-tabs] .settings-oauth-code button {
 }
 .workflows-dialog-check:has(> input:disabled) {
   cursor: default;
-}
-/* The agent row's "Read-only" mark, right after its name. */
-.workflows-agent-no-edits {
-  flex: none;
-  display: inline-flex;
-  color: var(--mx-text-muted);
 }
 
 /* New agent (the Agents pane "+"): the face and name on top, then the model

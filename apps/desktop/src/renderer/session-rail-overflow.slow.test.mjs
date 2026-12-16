@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
+import { build } from './test-support/cached-build.mjs';
 import puppeteer from 'puppeteer-core';
 import { SESSION_RAIL_DEFAULT_WIDTH, SESSION_RAIL_MAX_WIDTH, SESSION_RAIL_MIN_WIDTH } from './session-rail-layout.ts';
 import { PANEL_TYPE_ROLES, typeOffTier } from './test-support/panel-type-roles.mjs';
@@ -86,6 +86,7 @@ const HARNESS = `
       }
       // What the window holds: MCP tools load nothing.
       if (capability === 'contextStatus') {
+        if (window.contextGate) await window.contextGate.promise;
         return { value: {
           messages: { semantic: { system: { tokens: 20000 }, chat: { tokens: 150000 } } },
           request: { toolSchemaBreakdown: { code: { tokens: 4000 } } },
@@ -200,9 +201,9 @@ const HARNESS = `
     return null;
   }
 
-  function Rail({ width, folded = [], height }) {
+  function Rail({ width, folded = [], height, goalSnapshot = snapshot }) {
     const folds = useSessionRailFolds(SESSION);
-    const goal = useSessionGoal(snapshot);
+    const goal = useSessionGoal(goalSnapshot);
     const fold = (category) => ({ open: !folded.includes(category), onToggle: noop });
     return <aside className="session-rail" style={{ width, height }}>
       <OpenKinds />
@@ -225,7 +226,7 @@ const HARNESS = `
       </div>
     </aside>;
   }
-  // A quiet session: its usage as wide as the worded line gets ("123.4M tokens · ~000 tok/s · Cache hit 100.0%", no
+  // A quiet session: its usage as wide as the worded line gets ("123.4M tokens · 000 tok/s · Cache hit 100.0%", no
   // cost), and a window 40% full, a gauge with no tone.
   const quietSession = {
     sessionId: 'quiet-session',
@@ -235,12 +236,13 @@ const HARNESS = `
       currentContextTokens: 80000, currentContextSource: 'last_api_request',
     },
   };
-  function Quiet({ width, readout }) {
-    const quiet = readout ? { ...quietSession, stats: { ...quietSession.stats, usageReadout: readout } } : quietSession;
+  function Quiet({ width, readout, entering }) {
+    const session = entering ? { sessionId: 'entering-session', contextTokens: quietSession.contextTokens } : quietSession;
+    const quiet = readout ? { ...session, stats: { ...session.stats, usageReadout: readout } } : session;
     return <aside className="session-rail" style={{ width }}>
       <div className="session-rail-body">
         <div className="session-rail-content">
-          <InfoSection open onToggle={noop} snapshot={quiet} sessionId={quiet.sessionId} workspace={null} projectPath=""
+          <InfoSection open onToggle={noop} snapshot={quiet} sessionId={quiet.sessionId} workspace={null} projectPath={entering ? PROJECT : ''}
             projectLabel="app" projects={[]} locked={false} agentMode={false} answersModelPickerRequests={false} model={model}
             sessionChoices={[]} onFlash={noop} onOpenCommandSurface={noop} />
           <ContextSection open onToggle={noop} snapshot={quiet} onViewDetails={noop} />
@@ -248,10 +250,10 @@ const HARNESS = `
       </div>
     </aside>;
   }
-  window.mountQuiet = (width, readout) => {
+  window.mountQuiet = (width, readout, entering) => {
     installScrollbarMetrics();
     root ??= createRoot(document.getElementById('root'));
-    flushSync(() => root.render(<Quiet width={width} readout={readout} />));
+    flushSync(() => root.render(<Quiet width={width} readout={readout} entering={entering} />));
   };
   // Info's usage row: its line's form (worded, or icons) and whether it stands whole on one line after the mark.
   window.usageLine = () => {
@@ -439,12 +441,12 @@ const HARNESS = `
       shellActions: [...shellRows].map(actions),
     };
   };
-  window.mountFixture = (width, folded, height) => {
+  window.mountFixture = (width, folded, height, goalSnapshot) => {
     openedKinds.clear();
     // The app measures the scrollbar's reserve at start; the lists pay their inset with it.
     installScrollbarMetrics();
     root ??= createRoot(document.getElementById('root'));
-    root.render(<Rail width={width} folded={folded} height={height} />);
+    root.render(<Rail width={width} folded={folded} height={height} goalSnapshot={goalSnapshot} />);
   };
   // The panel's column binds its position as SessionRailCard binds it.
   let unbindBody = null;
@@ -680,7 +682,8 @@ const HARNESS = `
       headLeft: box(document.querySelector('[data-category="info"] .session-rail-tt')).left,
       ink: {
         info: inkLeft(info.querySelector('.session-rail-ic')),
-        goal: goalLines.mark ? inkLeft(lead.firstElementChild) : null,
+        flagCentre: goalLines.mark ? (inkLeft(lead.firstElementChild) + inkRight(lead.firstElementChild)) / 2 : null,
+        todoCentre: (todo.glyph + inkRight(todoRows[0].querySelector(':scope > svg'))) / 2,
         files: [...document.querySelectorAll('[data-category="changes"] .session-rail-row > svg.session-rail-ic')].map(inkLeft),
         git: [...document.querySelectorAll('[data-category="git"] .composer-island-git-label > svg')].map(inkLeft),
       },
@@ -952,14 +955,22 @@ async function loadFixture() {
       write: false,
       format: 'iife',
       jsx: 'automatic',
-      define: { 'process.env.NODE_ENV': '"production"', 'import.meta.url': '"http://localhost/renderer/"' },
-      loader,
+      define: {
+        'process.env.NODE_ENV': '"production"',
+        'import.meta.url': '"http://localhost/renderer/"',
+        'import.meta.env.DEV': 'false',
+        'import.meta.glob': 'noGlob',
+      },
+      banner: { js: 'const noGlob = () => ({});' },
+      external: ['electron'],
+      loader: { ...loader, '.jpg': 'empty', '.webm': 'empty' },
       plugins: [
         {
-          name: 'worker-stub',
+          name: 'vite-suffix-stub',
           setup(builder) {
-            builder.onResolve({ filter: /\?worker$/ }, (args) => ({ path: args.path, namespace: 'worker-stub' }));
-            builder.onLoad({ filter: /.*/, namespace: 'worker-stub' }, () => ({
+            builder.onResolve({ filter: /\?(raw|worker)$/ }, (args) => ({ path: args.path, namespace: 'vite-suffix' }));
+            builder.onLoad({ filter: /\?raw$/, namespace: 'vite-suffix' }, () => ({ contents: '', loader: 'text' }));
+            builder.onLoad({ filter: /\?worker$/, namespace: 'vite-suffix' }, () => ({
               contents: 'export default class {};',
               loader: 'js',
             }));
@@ -1038,8 +1049,8 @@ test('the panel at 400px and at its 300px minimum with a busy session: nothing o
     assert.ok(lines.goal.mark, `${width}px: the goal's mark leads its text`);
     near(lines.goal.mark.right - lines.goal.mark.left, 16, "the goal's mark column width");
     near(lines.goal.mark.bottom - lines.goal.mark.top, 14, "the goal's glyph");
-    // Every mark's ink starts on the heads' left line (a section's name), within a pixel: Info's, the Goal's flag,
-    // a changed file's and Git's.
+    near(lines.ink.flagCentre, lines.ink.todoCentre, "the Goal's flag centred over the To-do marks");
+    // Info, changed files and Git start on the heads' left line, within a pixel.
     // Every miss is listed together, after the rows' own checks.
     const inkOff = [];
     const onLine = (left, what) => {
@@ -1047,7 +1058,6 @@ test('the panel at 400px and at its 300px minimum with a busy session: nothing o
         inkOff.push(`${width}px, ${what}: ink at ${left.toFixed(2)} ≠ ${lines.headLeft}`);
     };
     onLine(lines.ink.info, "Info's mark");
-    onLine(lines.ink.goal, "the Goal's flag");
     const { agents } = lines;
     assert.ok(lines.ink.files.length > 0 && lines.ink.git.length > 0 && agents.folds.length > 0);
     for (const left of lines.ink.files) onLine(left, 'a file mark');
@@ -1188,6 +1198,72 @@ test('the panel at 400px and at its 300px minimum with a busy session: nothing o
     assert.ok(select.listed.box.top >= select.trigger.bottom, `${width}px: below the row`);
     assert.ok(select.closed, `${width}px: Escape closes the listbox`);
   }
+});
+
+test('on first entry the model and context stay in place as branch and usage arrive', async () => {
+  const { page, errors } = await openFixture();
+  const positions = () =>
+    page.evaluate(() => ({
+      model: document.querySelector('.session-rail-model').getBoundingClientRect().top,
+      context: document.querySelector('[data-category="context"]').getBoundingClientRect().top,
+    }));
+  await page.evaluate((width) => {
+    window.branchGate = Promise.withResolvers();
+    window.mountQuiet(width, undefined, true);
+  }, SESSION_RAIL_MIN_WIDTH);
+  try {
+    await page.evaluate(() => document.fonts.ready);
+    await frames(page);
+    const first = await positions();
+    await page.evaluate(() => window.branchGate.resolve());
+    await page.waitForSelector('[data-category="info"] button.session-rail-row:has(> svg.lucide-git-branch)');
+    const branch = await positions();
+    await page.evaluate(
+      (width) => window.mountQuiet(width, { input: 1200, output: 300 }, true),
+      SESSION_RAIL_MIN_WIDTH
+    );
+    await page.waitForSelector('.session-rail-usage .composer-usage-readout');
+    const usage = await positions();
+    assert.deepEqual({ branch, usage }, { branch: first, usage: first });
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.evaluate(() => {
+      window.branchGate.resolve();
+      delete window.branchGate;
+    });
+  }
+});
+
+test('a cold session shows its context meter and actions together with its breakdown', async () => {
+  const { page, errors } = await openFixture();
+  const visible = () =>
+    page.evaluate(() => {
+      const section = document.querySelector('[data-category="context"]');
+      const shown = (selector) =>
+        section.querySelector(selector)?.checkVisibility({ visibilityProperty: true }) ?? false;
+      return {
+        percent: shown('.session-rail-context-percent'),
+        meter: shown('.session-rail-meter'),
+        rows: shown('.session-rail-part'),
+        actions: shown('.session-rail-ft button'),
+      };
+    });
+  await page.evaluate((width) => {
+    window.contextGate = Promise.withResolvers();
+    window.mountQuiet(width);
+  }, SESSION_RAIL_MIN_WIDTH);
+  try {
+    await page.waitForSelector('.session-rail-context[aria-busy="true"]');
+    assert.deepEqual(await visible(), { percent: true, meter: false, rows: false, actions: false });
+  } finally {
+    await page.evaluate(() => {
+      window.contextGate.resolve();
+      delete window.contextGate;
+    });
+  }
+  await page.waitForSelector('.session-rail-meter-held');
+  assert.deepEqual(await visible(), { percent: true, meter: true, rows: true, actions: true });
+  assert.deepEqual(errors, []);
 });
 
 test("Info's usage line stands worded on one line at the panel's default (least) width, in icons only where the row is too narrow for its worded form; Context's figures", async () => {
@@ -1507,6 +1583,47 @@ test('a shell whose stop was not confirmed shows that state, its tooltip and its
   assert.deepEqual(errors, []);
 });
 
+test('a paused goal in a busy session at 300px keeps its Korean state and elapsed time on one line with icon actions in the head', async () => {
+  const { page, errors } = await openFixture();
+  try {
+    await page.evaluate(async (width) => {
+      await window.setLanguage('ko');
+      window.mountFixture(width, [], undefined, {
+        sessionId: 'busy-session',
+        busy: true,
+        goal: { id: 'paused', status: 'paused', objective: '빌드 성능 최적화', timeUsedMs: 3_335_000 },
+      });
+    }, SESSION_RAIL_MIN_WIDTH);
+    await page.waitForSelector('.session-rail-goal-line');
+    const { rows, actions, elapsed } = await page.evaluate(() => {
+      const section = document.querySelector('[data-category="goal"]');
+      const line = section.querySelector('.session-rail-goal-line');
+      const text = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+      const range = document.createRange();
+      const rows = new Set();
+      while (text.nextNode()) {
+        range.selectNodeContents(text.currentNode);
+        for (const rect of range.getClientRects()) rows.add(Math.round(rect.top));
+      }
+      const actions = [...section.querySelectorAll('.session-rail-hd .session-rail-icon')].map((button) => [
+        button.getAttribute('aria-label'),
+        button.textContent,
+        Boolean(button.querySelector('svg')),
+      ]);
+      return { rows: rows.size, actions, elapsed: line.textContent };
+    });
+    assert.match(elapsed, /^일시 중지됨\s*·\s*55분\s*35초 소요$/);
+    assert.equal(rows, 1, 'the state and elapsed time share a single line');
+    assert.deepEqual(
+      actions,
+      ['재개', '목표 수정', '중단', '목표 닫기'].map((label) => [label, '', true])
+    );
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.evaluate(() => window.setLanguage('en'));
+  }
+});
+
 test("each section's head at the panel's minimum: its name at the rows' left edge with no icon before it, the fold's chevron right after it, its figures ending on the rows' right edge, nothing else in it and nothing overlapping, open or folded", async () => {
   const { page, errors } = await openFixture();
   const all = ['info', 'context', 'goal', 'todo', 'agents', 'shells', 'changes', 'git'];
@@ -1526,12 +1643,9 @@ test("each section's head at the panel's minimum: its name at the rows' left edg
       const label = `${head.category} (${head.open ? 'open' : 'folded'})`;
       assert.equal(head.open, !folded.includes(head.category), label);
       assert.equal(head.marks, 0, `${label}: no icon before the name`);
-      // A head holds its fold control alone, but for a category's one action, folded or open: Git's Run.
-      assert.deepEqual(
-        head.extra,
-        head.category === 'git' ? ['composer-island-button composer-island-git-run'] : [],
-        `${label}: no other action or menu in the head`
-      );
+      const extra = head.category === 'git' ? ['composer-island-button composer-island-git-run'] : [];
+      if (head.category === 'goal' && head.open) extra.push('session-rail-goal-actions');
+      assert.deepEqual(head.extra, extra, `${label}: no other action or menu in the head`);
       assert.deepEqual(head.chevron, { size: 12, down: head.open }, `${label}: the fold's chevron`);
       const kinds = head.parts.map(([kind]) => kind);
       assert.deepEqual(kinds.slice(0, 2), ['name', 'chevron'], `${label}: the chevron right after the name`);

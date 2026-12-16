@@ -3,6 +3,7 @@ import { currentRemoteConnectionState, subscribeRemoteConnectionState } from './
 import { isRemoteHostRenderer } from './remote-ui-projection';
 import { TRANSCRIPT_READ_TIMEOUT_MS } from '../shared/transcript-read-policy';
 import { beginSessionReadTrace, reportSessionRead, settleSessionReadTrace } from './session-read-diagnostics';
+import { hasVisibleSessionRegistration, isVisibleSession, subscribeVisibleSessionIds } from './use-visible-sessions';
 
 // Coalesce reads only within their interactive deadline. Late frames remain
 // usable, but a hung IPC must not capture every subsequent Retry gesture.
@@ -21,28 +22,49 @@ const previewsInFlight = new Map<string, Promise<boolean>>();
 /** A preview can seed the paint cache, but must never fall back to a runtime-opening read. */
 export function previewSessionTranscript(sessionId: string): Promise<boolean> {
   if (!sessionId || !usesVisibleSessionActivation()) return Promise.resolve(false);
+  if (hasVisibleSessionRegistration() && !isVisibleSession(sessionId)) return Promise.resolve(false);
   if (defaultSessionLaneStore.get(sessionId)) return Promise.resolve(true);
   const pending = previewsInFlight.get(sessionId);
   if (pending) return pending;
   const read = window.mixdogDesktop?.previewSession;
   if (!read) return Promise.resolve(false);
   let timer = 0;
+  let cancelled = false;
+  let resolveCancel: ((value: null) => void) | null = null;
   const deadline = new Promise<null>((resolve) => {
     timer = window.setTimeout(() => resolve(null), TRANSCRIPT_READ_TIMEOUT_MS);
   });
-  const request = Promise.race([Promise.resolve().then(() => read(sessionId)), deadline])
+  const aborted = new Promise<null>((resolve) => {
+    resolveCancel = resolve;
+  });
+  let request: Promise<boolean> | null = null;
+  let stopWatchingVisibility: (() => void) | null = null;
+  const cleanup = (): void => {
+    window.clearTimeout(timer);
+    stopWatchingVisibility?.();
+    stopWatchingVisibility = null;
+    if (request && previewsInFlight.get(sessionId) === request) previewsInFlight.delete(sessionId);
+  };
+  const cancel = (): void => {
+    if (cancelled) return;
+    cancelled = true;
+    cleanup();
+    resolveCancel?.(null);
+  };
+  stopWatchingVisibility = subscribeVisibleSessionIds((visible) => {
+    if (!visible.has(sessionId)) cancel();
+  });
+  request = Promise.race([Promise.resolve().then(() => (cancelled ? null : read(sessionId))), deadline, aborted])
     .then(
       (snapshot) => {
-        if (!snapshot) return false;
+        if (cancelled || !snapshot) return false;
+        if (hasVisibleSessionRegistration() && !isVisibleSession(sessionId)) return false;
         defaultSessionLaneStore.seedPreview(sessionId, snapshot);
         return Boolean(defaultSessionLaneStore.get(sessionId));
       },
       () => false
     )
-    .finally(() => {
-      window.clearTimeout(timer);
-      previewsInFlight.delete(sessionId);
-    });
+    .finally(cleanup);
   previewsInFlight.set(sessionId, request);
   return request;
 }
@@ -57,9 +79,12 @@ function laneHasTranscript(sessionId: string): boolean {
   return Boolean(lane && Array.isArray(lane.items) && lane.items.length > 0);
 }
 
-/** A pane can open a session the Agents surface already observes, without changing the visible subscription set. */
+/** A pane can open a session the Agents surface already observes, without changing the visible subscription set. A lane
+ *  cached from before the session was shown is not current until a frame says so: the delivered frame is asked for too. */
 export function recoverCachedSessionFrame(sessionId: string): void {
-  if (!authoritativeLane(sessionId)) window.mixdogDesktop?.resyncSessionState?.(sessionId, { cachedOnly: true });
+  if (!defaultSessionLaneStore.liveSessionIds().has(sessionId)) {
+    window.mixdogDesktop?.resyncSessionState?.(sessionId, { cachedOnly: true });
+  }
 }
 
 function linkSyncPending(): boolean {

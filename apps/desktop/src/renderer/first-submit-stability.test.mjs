@@ -4,7 +4,6 @@ import {
   conversationCoverBasis,
   conversationCoverIdentity,
   conversationDraftPromotion,
-  conversationLaneIsEmpty,
   conversationPresentedSessionId,
   conversationSwitchPaintGate,
   nextConversationCoverId,
@@ -75,17 +74,53 @@ test("a draft's own first submit still promotes without a cover", () => {
   assert.equal(conversationCoverBasis('draft', 'session-b', false), 'session-b');
 });
 
-test('only a loaded lane without rows has no entry to wait for', () => {
-  assert.equal(conversationLaneIsEmpty(null), false, 'an unloaded lane is not empty');
-  assert.equal(conversationLaneIsEmpty({ items: [] }), true);
-  assert.equal(conversationLaneIsEmpty({}), true);
-  assert.equal(conversationLaneIsEmpty({ items: [{ id: 'u1' }] }), false);
-  assert.equal(conversationLaneIsEmpty({ items: [], streamingTail: { id: 't' } }), false);
-  assert.equal(conversationLaneIsEmpty({ items: [], transcriptPreview: true }), false, 'empty preview waits for live');
-  assert.equal(conversationLaneIsEmpty({ items: [], transcriptHasOlder: true }), false, 'empty window with older history waits for backfill');
-  assert.equal(conversationLaneIsEmpty({ items: [], transcriptHistory: 'older' }), false);
-  assert.equal(conversationLaneIsEmpty({ items: [], transcriptHistory: 'both' }), false);
-  assert.equal(conversationLaneIsEmpty({ items: [], transcriptHistoryBefore: 5 }), false);
+test('the first prompt has its date before the draft becomes a session', async (t) => {
+  const { act, createElement } = await import('react');
+  const { installPhonePaneDom } = await import('./test-support/phone-pane-dom.mjs');
+  const pane = await installPhonePaneDom(t, { mobile: false });
+  const { window } = pane.dom;
+  const doc = window.document;
+  let prompt;
+  const show = (id) =>
+    act(async () => {
+      pane.root.render(
+        createElement(pane.PaneConversation, {
+          ...pane.props(id),
+          draftMode: !id,
+          draftId: id ? '' : 'first',
+          draftModelSelection: id ? undefined : { provider: 'test', model: 'model' },
+          submit: async (text, { id, submittedAt }) => {
+            prompt = { kind: 'user', id, text, at: submittedAt };
+            return true;
+          },
+        })
+      );
+    });
+  await show('');
+  const input = doc.querySelector('.composer textarea');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set.call(input, 'First prompt');
+    input.dispatchEvent(new window.Event('input', { bubbles: true }));
+  });
+  await act(async () => {
+    input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  });
+  const bubble = doc.querySelector('.message.user');
+  assert.match(bubble.textContent, /First prompt/);
+  const day = () => doc.querySelector('.transcript-day-divider time')?.dateTime;
+  const date = day();
+  assert.ok(date, 'the optimistic prompt already has its date');
+  await show('created');
+  assert.equal(day(), date, 'the date stays while the first session state is on its way');
+  await act(async () => {
+    pane.defaultSessionLaneStore.apply({
+      sessionId: 'created',
+      frameSource: 'live',
+      snapshot: { sessionId: 'created', items: [prompt], busy: true, transcriptHistory: 'held' },
+    });
+  });
+  assert.equal(day(), date);
+  assert.equal(doc.querySelector('.message.user'), bubble);
 });
 
 test('a populated boot preview parses while hidden and holds reveal until the authoritative live frame lands', async (t) => {

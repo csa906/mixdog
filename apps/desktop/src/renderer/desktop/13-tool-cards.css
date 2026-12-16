@@ -648,7 +648,6 @@ html[data-mixdog-mobile-tabs]
 }
 .transcript-browser-page-copy > small {
   color: var(--mx-text-muted);
-  font-size: var(--mx-font-meta);
   line-height: var(--mx-line-meta);
 }
 /* The site icon the in-app browser recorded, in the glyph's slot. */
@@ -879,6 +878,75 @@ html[data-mixdog-mobile-tabs]
 .tool-activity[data-surface="desktop"] .tool-activity-title {
   gap: 6px;
 }
+.tool-summary-tail {
+  display: inline-flex;
+  flex: none;
+  margin-left: -6px;
+  overflow: hidden;
+}
+.tool-summary-tail > * {
+  margin-left: 6px;
+}
+.tool-number {
+  display: inline-block;
+  overflow: hidden;
+  vertical-align: top;
+  letter-spacing: normal;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .tool-summary-arrival {
+    interpolate-size: allow-keywords;
+    overflow: hidden;
+    vertical-align: top;
+    animation: tool-summary-arrival var(--mx-motion-slow) var(--mx-ease-emphasized);
+  }
+  .tool-number [data-previous] {
+    position: absolute;
+    inset: 0;
+    user-select: none;
+    opacity: 0;
+    animation: tool-count-out var(--mx-motion-slow) var(--mx-ease-emphasized);
+  }
+  .tool-number:has([data-previous]) {
+    position: relative;
+  }
+  .tool-number [data-previous]::before {
+    content: attr(data-previous);
+  }
+  .tool-number [data-previous] + span {
+    display: inline-block;
+    animation: tool-count-in var(--mx-motion-slow) var(--mx-ease-emphasized);
+  }
+}
+@keyframes tool-summary-arrival {
+  from {
+    display: inline-block;
+    width: 0;
+    opacity: 0;
+  }
+  to {
+    display: inline-block;
+    width: max-content;
+    opacity: 1;
+  }
+}
+@keyframes tool-count-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    transform: translateY(-85%);
+    opacity: 0;
+  }
+}
+@keyframes tool-count-in {
+  from {
+    transform: translateY(85%);
+    opacity: 0;
+  }
+}
 .tool-activity[data-surface="desktop"] .tool-activity-title b,
 .tool-activity[data-surface="desktop"] .tool-activity-title small {
   font-family: var(--mx-font-sans);
@@ -909,27 +977,23 @@ html[data-mixdog-mobile-tabs]
 }
 /* Level 2: the calls are one list card — a hairline frame with a divider
    between rows — instead of rows hanging off a rail.
-   The frame lives on the animating outer reveal box so top/bottom borders and
-   corners travel smoothly with the 0fr↔1fr track instead of being clipped. */
+   The reveal is the box whose height eases (transcript-height-motion.tsx): it
+   carries no margin, border or padding of its own, so it can ease from
+   nothing. The room above and below the card is the clip's padding, and the
+   frame is the list's own, inside it. */
 .tool-activity[data-surface="desktop"] > .tool-activity-reveal {
-  margin: 0;
   overflow: hidden;
-  border-radius: var(--mx-radius-lg);
-  background: transparent;
-  border: var(--mx-hairline) solid transparent;
-  box-shadow: none;
 }
-.tool-activity[data-surface="desktop"] > .tool-activity-reveal[data-expanded="true"] {
-  margin: 8px 0 2px;
-  border-color: var(--mx-border-muted);
+.tool-activity[data-surface="desktop"] .tool-activity-reveal-clip {
+  padding: 8px 0 2px;
 }
 .tool-activity[data-surface="desktop"] .tool-activity-content {
   gap: 0;
   margin: 0;
   padding: 0;
-  overflow: visible;
-  border: 0;
-  border-radius: 0;
+  overflow: hidden;
+  border: var(--mx-hairline) solid var(--mx-border-muted);
+  border-radius: var(--mx-radius-lg);
   background: transparent;
   box-shadow: none;
 }
@@ -1139,13 +1203,24 @@ html[data-mixdog-mobile-tabs]
   padding: 0 4px;
   font-style: normal;
 }
+/* A colour theme's guard may thin a wash so its count keeps 4.5:1 (appearance/reading-surfaces.ts WASHES). */
 .tool-diff-counts > i {
   color: var(--mx-success);
-  background: color-mix(in srgb, var(--mx-success) 20%, transparent);
+  background: var(--mx-diff-added-fill, color-mix(in srgb, var(--mx-success) 20%, transparent));
 }
 .tool-diff-counts > em {
   color: var(--mx-danger);
-  background: color-mix(in srgb, var(--mx-danger) 20%, transparent);
+  background: var(--mx-diff-removed-fill, color-mix(in srgb, var(--mx-danger) 20%, transparent));
+}
+/* Default light look: on their own washes the status inks fall short (4.25:1 and 3.99:1), so the counts take the
+   inks and washes the theme guard fits for them. A colour theme is fitted by that guard and a skin brings its own. */
+:root[data-mixdog-theme="light"]:not([data-mixdog-user-theme]):not([data-mixdog-skin]) .tool-diff-counts > i {
+  --mx-diff-added-fill: color-mix(in srgb, #077528 17%, transparent);
+  color: #066b25;
+}
+:root[data-mixdog-theme="light"]:not([data-mixdog-user-theme]):not([data-mixdog-skin]) .tool-diff-counts > em {
+  --mx-diff-removed-fill: color-mix(in srgb, #c8201f 14%, transparent);
+  color: #b61d1c;
 }
 /* A running call (or group) shows its elapsed time (from 5s) before the
    chevron; it leaves with the result. */
@@ -1180,29 +1255,11 @@ html[data-mixdog-mobile-tabs]
   width: 14px;
   height: 14px;
 }
-/* Disclosure animates on height instead of snapping: the card itself is the
-   two-row grid and its body row runs 0fr→1fr on the assistant-ui timing
-   (the shell's slow clock on the emphasized curve). No wrapper element is involved, so the
-   body's own box has to collapse with the row — its vertical spacing is
-   PADDING, never margin, because a grid item keeps margin through the
-   collapse and would leave a gap behind a closing card. */
-.tool-activity-item {
-  display: grid;
-  grid-template-rows: auto 0fr;
-  transition: grid-template-rows var(--mx-motion-slow) var(--mx-ease-emphasized);
-}
-.tool-activity-item[data-expanded="true"] {
-  grid-template-rows: auto 1fr;
-}
-@media (prefers-reduced-motion: reduce) {
-  .tool-activity-item {
-    transition: none;
-  }
-}
 /* Level 3: a call's detail opens inside its own row of the list card, at the
    row's text inset. Payloads sit on a panel; labels and arguments stay bare.
-   The collapsing box itself carries NO padding: a grid row cannot shrink a
-   box below its own padding, so the body would jump 14px in on open and
+   The body is the box whose height eases open and shut
+   (transcript-height-motion.tsx), so it carries NO padding: a box cannot
+   shrink below its own padding, so the body would jump 14px in on open and
    snap 14px shut at the end of the close. The inset lives one level down. */
 .tool-activity-item-body {
   min-width: 0;
@@ -1273,24 +1330,11 @@ html[data-mixdog-mobile-tabs]
   font-weight: var(--mx-weight-regular);
   line-height: var(--mx-line-ui);
 }
-/* The group's call list opens on the same height reveal as a call's detail,
+/* The group's call list opens on the same height motion as a call's detail,
    instead of the whole card appearing in one frame. */
-.tool-activity-reveal {
-  display: grid;
-  grid-template-rows: 0fr;
-  transition:
-    grid-template-rows var(--mx-motion-slow) var(--mx-ease-emphasized),
-    margin-top var(--mx-motion-slow) var(--mx-ease-emphasized),
-    margin-bottom var(--mx-motion-slow) var(--mx-ease-emphasized),
-    border-color var(--mx-motion-slow) var(--mx-ease-emphasized);
-}
-.tool-activity-reveal[data-expanded="true"] {
-  grid-template-rows: 1fr;
-}
 .tool-activity-reveal-clip {
   min-width: 0;
-  min-height: 0;
-  overflow: hidden;
+  display: flow-root;
 }
 /* The row's label answers the pointer: the verb comes up to full ink. The
    hit target is the text, so the text is what responds. */
@@ -1302,7 +1346,6 @@ html[data-mixdog-mobile-tabs]
   color: var(--mx-text);
 }
 @media (prefers-reduced-motion: reduce) {
-  .tool-activity-reveal,
   .tool-title.tool-activity-item-title b {
     transition: none;
   }

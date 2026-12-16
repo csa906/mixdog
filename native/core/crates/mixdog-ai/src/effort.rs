@@ -19,32 +19,18 @@ use crate::service::admin_route::clean;
 use crate::service::admin_route::truthy;
 
 /// Every effort name a session may carry, weakest first (`ALL_EFFORT_LEVELS`,
-/// and the rejection store's `EFFORT_ORDER`).
+/// and the rejection store's `EFFORT_ORDER`). `persistent` is last: it names a deadline
+/// for the model to work toward rather than a reasoning depth.
 pub const ALL_EFFORT_LEVELS: [&str; 9] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", PERSISTENT_EFFORT];
 
-/// Keeps a turn working toward its deadline in place of a fixed reasoning depth. Only the ChatGPT-subscription
-/// Responses route serves it, and its wire calls it [`PERSISTENT_WIRE_EFFORT`].
+/// Persistent reasoning (OpenAI Responses): offered only where the model's catalog row, or its documentation, names it.
 pub const PERSISTENT_EFFORT: &str = "persistent";
-pub const PERSISTENT_WIRE_EFFORT: &str = "disabled";
 
-/// Whether `provider`'s route serves [`PERSISTENT_EFFORT`].
-pub fn serves_persistent(provider: &str) -> bool {
-    provider == "openai-oauth"
-}
-
-/// A session effort as a route that serves [`PERSISTENT_EFFORT`] sends it.
-pub fn persistent_wire(effort: &str) -> &str {
-    if effort == PERSISTENT_EFFORT { PERSISTENT_WIRE_EFFORT } else { effort }
-}
-
-/// The session name of a wire effort `provider`'s route sent.
-pub fn session_effort<'a>(provider: &str, wire: &'a str) -> &'a str {
-    if wire == PERSISTENT_WIRE_EFFORT && serves_persistent(provider) { PERSISTENT_EFFORT } else { wire }
-}
-
-/// `effort` as `provider`'s route can take it: one that does not serve [`PERSISTENT_EFFORT`] runs the level below it.
-pub fn served_effort<'a>(provider: &str, effort: &'a str) -> &'a str {
-    if mixdog_js::js_trim(effort).eq_ignore_ascii_case(PERSISTENT_EFFORT) && !serves_persistent(provider) { "ultra" } else { effort }
+/// Models the public API documents persistent reasoning for; its model list states no effort levels.
+fn api_documents_persistent(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    id.strip_prefix("gpt-6.3-astra")
+        .is_some_and(|rest| rest.is_empty() || rest.strip_prefix('-').is_some_and(|date| date.starts_with(|c: char| c.is_ascii_digit())))
 }
 
 /// Names a remote decision model (`typesafe/jev-1.14.0`) as the effort judge in place of the local
@@ -90,6 +76,25 @@ fn provider_options(provider: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// The ladder of a DeepSeek model whose thinking switch and effort levels its endpoint documents.
+pub fn deepseek_effort_ladder(model: &str) -> Option<&'static [&'static str]> {
+    match model {
+        "deepseek-flash" | "deepseek-v4-flash" | "deepseek-v4-pro" => Some(&["none", "low", "high", "max"]),
+        _ => None,
+    }
+}
+
+/// The DeepSeek thinking level a lowercase effort runs at: `ultra` is its alias for max, `minimal` for low,
+/// `medium`/`xhigh` for high; `low` is never promoted.
+pub fn deepseek_effort_level(effort: &str) -> Option<&'static str> {
+    match effort {
+        "max" | "ultra" => Some("max"),
+        "low" | "minimal" => Some("low"),
+        "medium" | "high" | "xhigh" => Some("high"),
+        _ => None,
+    }
+}
+
 /// The ladder of a model family when its catalog row declares none.
 fn family_options(family: &str) -> Option<&'static [&'static str]> {
     Some(match family {
@@ -107,7 +112,7 @@ fn family_options(family: &str) -> Option<&'static [&'static str]> {
 /// The levels to try, in order, when the requested one is not offered.
 fn fallbacks(effort: &str) -> &'static [&'static str] {
     match effort {
-        PERSISTENT_EFFORT => &[PERSISTENT_EFFORT, "ultra", "max", "xhigh", "high", "medium", "low", "minimal"],
+        "persistent" => &["persistent", "max", "xhigh", "high", "medium", "low", "minimal"],
         "ultra" => &["ultra", "max", "xhigh", "high", "medium", "low", "minimal"],
         "max" => &["max", "xhigh", "high", "medium", "low", "minimal"],
         "xhigh" => &["xhigh", "high", "medium", "low", "minimal"],
@@ -130,7 +135,7 @@ fn label(level: &str) -> Option<&'static str> {
         "xhigh" => "Extra High",
         "max" => "Max",
         "ultra" => "Ultra",
-        PERSISTENT_EFFORT => "Persistent",
+        "persistent" => "Persistent",
         _ => return None,
     })
 }
@@ -237,17 +242,6 @@ impl EffortAuto {
         Self::from_legacy(None, legacy_switch_on)
     }
 
-    /// Read `effortAuto` on an already-converted route without consulting legacy `autoEffort`
-    /// or the legacy switch; fails closed to `Manual` if absent.
-    pub fn read_converted(map: &serde_json::Map<String, Value>) -> Self {
-        Self::read_explicit(map).unwrap_or(Self::Manual)
-    }
-
-    /// Read `effortAuto` on an already-converted JSON value; fails closed to `Manual` if absent.
-    pub fn read_converted_value(value: &Value) -> Self {
-        Self::read_explicit_value(value).unwrap_or(Self::Manual)
-    }
-
     /// Write `"effortAuto": true|false` and strip legacy `"autoEffort"`.
     pub fn write_to(self, map: &mut serde_json::Map<String, Value>) {
         map.shift_remove(Self::LEGACY_KEY);
@@ -322,14 +316,6 @@ impl EffortAuto {
             return Some(Self::from_legacy(Some(legacy), legacy_switch_on));
         }
         Self::implied_auto_only(map.get("effort"))
-    }
-
-    /// Resolve from a `ModelSelection`'s explicit `effort_auto` or legacy `auto_effort`.
-    pub fn from_selection(effort_auto: Option<bool>, legacy_auto_effort: Option<bool>, legacy_switch_on: bool) -> Option<Self> {
-        if let Some(flag) = effort_auto {
-            return Some(Self::from_bool(flag));
-        }
-        legacy_auto_effort.map(|legacy| Self::from_legacy(Some(&Value::Bool(legacy)), legacy_switch_on))
     }
 }
 
@@ -468,14 +454,14 @@ fn lower_clean(v: &Value) -> String {
     clean(Some(v)).to_lowercase()
 }
 
-fn catalog_values(provider: &str, values: Vec<String>) -> Vec<String> {
+fn catalog_values(values: Vec<String>) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for v in values {
         if v.is_empty() || !seen.insert(v.clone()) {
             continue;
         }
-        if ALL_EFFORT_LEVELS.contains(&v.as_str()) && (v != PERSISTENT_EFFORT || serves_persistent(provider)) {
+        if ALL_EFFORT_LEVELS.contains(&v.as_str()) {
             out.push(v);
         }
     }
@@ -483,6 +469,20 @@ fn catalog_values(provider: &str, values: Vec<String>) -> Vec<String> {
 }
 
 fn catalog_effort_options(provider: &str, model: &Value) -> Vec<String> {
+    let mut options = declared_effort_options(provider, model);
+    if provider == "openai" && !options.is_empty() && !options.iter().any(|l| l == PERSISTENT_EFFORT) && api_documents_persistent(&clean(model.get("id"))) {
+        options.push(PERSISTENT_EFFORT.to_owned());
+    }
+    // The subscription roster's levels are native; enriched options can be inherited from an older listing.
+    let subscription = provider == "openai-oauth"
+        && model.get("reasoningLevels").and_then(Value::as_array).is_some_and(|levels| levels.iter().any(|level| lower_clean(level) == PERSISTENT_EFFORT));
+    if provider != "openai" && !subscription {
+        options.retain(|l| l != PERSISTENT_EFFORT);
+    }
+    options
+}
+
+fn declared_effort_options(provider: &str, model: &Value) -> Vec<String> {
     // Custom-provider rows declare their levels authoritatively: no
     // family/provider fallback.
     if truthy(model.get("customReasoning")) {
@@ -507,13 +507,18 @@ fn catalog_effort_options(provider: &str, model: &Value) -> Vec<String> {
     // Catalog first: declared values are trusted as they are; the provider and
     // family lists are fallbacks for catalog-empty models.
     if !option_values.is_empty() {
-        return catalog_values(provider, option_values);
+        return catalog_values(option_values);
     }
     if !declared.is_empty() {
-        return catalog_values(provider, declared);
+        return catalog_values(declared);
     }
     if model.get("supportsReasoning") == Some(&Value::Bool(false)) {
         return Vec::new();
+    }
+    if provider == "deepseek"
+        && let Some(list) = deepseek_effort_ladder(&clean(model.get("id")))
+    {
+        return list.iter().map(|s| (*s).to_owned()).collect();
     }
     if matches!(provider, "anthropic" | "anthropic-oauth")
         && crate::claude_floors::claude_generation(&clean(model.get("id"))).is_some_and(|g| g < crate::claude_floors::ADAPTIVE_FLOOR)
@@ -692,12 +697,16 @@ pub fn resolve_route_effort(input: &EffortResolveInput<'_>) -> Option<String> {
     if matches!(input.provider, "xai" | "xai-api") && crate::providers::compat::profile::xai_rejects_effort(input.model) {
         return None;
     }
-    let resolved_meta = input.model_meta.filter(|meta| meta_resolved_for_effort(input.provider, Some(*meta)));
+    // A documented DeepSeek model's ladder is known from its id alone, so a cold row coerces as the wire will.
+    let known_ladder = (input.provider == "deepseek" && deepseek_effort_ladder(input.model).is_some()).then(|| serde_json::json!({ "id": input.model }));
+    let resolved_meta = input.model_meta.filter(|meta| meta_resolved_for_effort(input.provider, Some(*meta))).or(known_ladder.as_ref());
     let coerce_or_keep = |raw: &str| -> Option<String> {
         let level = raw.to_lowercase();
-        let level = served_effort(input.provider, &level).to_owned();
         if let Some(meta) = resolved_meta {
             coerce_effort_for(input.provider, meta, &level, input.rejected).or_else(|| manual_anthropic_effort(input.provider, input.model, Some(meta), &level))
+        } else if level == PERSISTENT_EFFORT {
+            // Kept only where the model id alone shows the model takes it; otherwise it steps down along that ladder.
+            coerce_effort_for(input.provider, &serde_json::json!({ "id": input.model }), &level, input.rejected)
         } else {
             Some(level)
         }
@@ -708,13 +717,10 @@ pub fn resolve_route_effort(input: &EffortResolveInput<'_>) -> Option<String> {
     if let Some(route_effort) = clean_opt(input.route_effort) {
         return coerce_or_keep(route_effort);
     }
-    let param_thinking_level =
-        input.model_parameters.and_then(|params| params.get("thinkingLevel")).and_then(Value::as_str).map(mixdog_js::js_trim).filter(|s| !s.is_empty());
-    if let Some(level) = param_thinking_level {
+    if let Some(level) = clean_opt(input.model_parameters.and_then(|params| params.get("thinkingLevel")).and_then(Value::as_str)) {
         return coerce_or_keep(level);
     }
-    let saved_tier = clean_opt(input.saved_tier)
-        .or_else(|| input.model_meta.and_then(|meta| meta.get("savedTier")).and_then(Value::as_str).map(mixdog_js::js_trim).filter(|s| !s.is_empty()));
+    let saved_tier = clean_opt(input.saved_tier).or_else(|| clean_opt(input.model_meta.and_then(|meta| meta.get("savedTier")).and_then(Value::as_str)));
     if let Some(tier) = saved_tier {
         return coerce_or_keep(tier);
     }
@@ -756,7 +762,6 @@ pub fn coerce_effort_for(provider: &str, model: &Value, effort: &str, rejected: 
     if effort.is_empty() {
         return None;
     }
-    let effort = served_effort(provider, effort);
     if truthy(model.get("customReasoning")) {
         return snap_effort(custom_levels(model).as_deref(), effort).map(str::to_owned);
     }
@@ -766,6 +771,12 @@ pub fn coerce_effort_for(provider: &str, model: &Value, effort: &str, rejected: 
     }
     if allowed.iter().any(|l| l == effort) {
         return Some(effort.to_owned());
+    }
+    if provider == "deepseek"
+        && deepseek_effort_ladder(&clean(model.get("id"))).is_some()
+        && let Some(level) = deepseek_effort_level(effort).filter(|level| allowed.iter().any(|l| l == level))
+    {
+        return Some(level.to_owned());
     }
     fallbacks(effort).iter().find(|c| allowed.iter().any(|l| l == **c)).map(|c| (*c).to_owned())
 }

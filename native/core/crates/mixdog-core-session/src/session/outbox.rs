@@ -160,6 +160,12 @@ pub(crate) enum Effect {
         qid: String,
         task_id: Option<String>,
     },
+    /// The turn's hop and bot chain moved from `before` to `after` with this unit's message: a failure that withdraws the unit
+    /// puts them back.
+    ChainUndo {
+        before: super::delegation::TurnChain,
+        after: super::delegation::TurnChain,
+    },
 }
 
 pub(crate) struct Entry {
@@ -172,7 +178,7 @@ pub(crate) struct Entry {
     pub effects: Vec<Effect>,
     /// The rows a page of the record reads once it is stored, as the log holds it: the record's unit for the positioned
     /// subscriptions. Empty for a record that shows none and for a view-only entry.
-    pub unit: Vec<mixdog_protocol::ThreadItem>,
+    pub unit: Vec<Arc<mixdog_protocol::ThreadItem>>,
     /// The entry this view-only one stands on: it is dropped with that entry when the record fails to encode.
     pub needs: Option<u64>,
     /// Released before it was durable (its barrier failed, [`Outbox::hold`]): its change is in the acked state and its
@@ -181,6 +187,23 @@ pub(crate) struct Entry {
     /// Shown before it was settled (the show rule): its change is in the acked state and its notes are published; it
     /// stays, with its effects, until it settles.
     pub shown: bool,
+}
+
+impl Entry {
+    /// A view-only copy of this entry to show: its change and the notes it holds, which it gives up.
+    fn view_copy(&mut self) -> Entry {
+        Entry {
+            id: self.id,
+            durable: None,
+            change: self.change.clone(),
+            notes: std::mem::take(&mut self.notes),
+            effects: Vec::new(),
+            unit: Vec::new(),
+            needs: None,
+            held: false,
+            shown: false,
+        }
+    }
 }
 
 /// An outbox entry whose failure a client hears: a request's own record, a close's mark, a toast its caller waits on, or
@@ -264,12 +287,7 @@ impl Outbox {
     /// item (a drained prompt's or wake's start unit, or an atomic steer commit): releasing it waits for the line to drain
     /// so the item's unit follows `thread/queue/changed` before any other frame.
     pub fn dequeue_unit_next(&self) -> bool {
-        let acked = |entry: &Entry| matches!(entry.durable, Some(Durable { stage: Stage::Acked(_), .. }));
-        let next = match self.entries.front() {
-            Some(front) if acked(front) => Some(front),
-            _ => self.entries.iter().find(|entry| !entry.held).filter(|entry| acked(entry)),
-        };
-        let Some(entry) = next else { return false };
+        let Some(entry) = self.acked_next() else { return false };
         let Some(durable) = entry.durable.as_ref() else { return false };
         if !matches!(&*durable.record, Record::Queue(queue) if queue.action == QueueAction::Dequeue) {
             return false;
@@ -390,22 +408,10 @@ impl Outbox {
             return None;
         }
         let (class, bytes, counted) = (durable.class, durable.bytes, std::mem::replace(&mut durable.counted, false));
-        let unshown = (!entry.shown).then(|| Entry {
-            id: entry.id,
-            durable: None,
-            change: entry.change.clone(),
-            notes: std::mem::take(&mut entry.notes),
-            effects: Vec::new(),
-            unit: Vec::new(),
-            needs: None,
-            held: false,
-            shown: false,
-        });
+        let unshown = (!entry.shown).then(|| entry.view_copy());
         let released = (unshown, std::mem::take(&mut entry.effects));
         if counted {
-            let usage = self.usage(class);
-            usage.records -= 1;
-            usage.bytes -= bytes;
+            self.uncount(class, bytes);
         }
         Some(released)
     }
@@ -420,9 +426,7 @@ impl Outbox {
         }
         if std::mem::replace(&mut durable.counted, false) {
             let (class, bytes) = (durable.class, durable.bytes);
-            let usage = self.usage(class);
-            usage.records -= 1;
-            usage.bytes -= bytes;
+            self.uncount(class, bytes);
         }
     }
 
@@ -441,6 +445,13 @@ impl Outbox {
             Class::Normal => &mut self.normal,
             Class::Control => &mut self.reserve,
         }
+    }
+
+    /// A record of `class` and `bytes` leaves the window.
+    fn uncount(&mut self, class: Class, bytes: usize) {
+        let usage = self.usage(class);
+        usage.records -= 1;
+        usage.bytes -= bytes;
     }
 
     /// Appends an entry; a durable one must fit ([`Self::has_room`]).
@@ -512,7 +523,7 @@ impl Outbox {
 
     /// Records an encode result; the bytes now count in the window. `stored`: the record as the log holds it when that
     /// differs from the one accepted, which the log is then handed. `unit`: [`Entry::unit`].
-    pub fn encoded(&mut self, id: u64, encoded: EncodedRecord, stored: Option<Record>, unit: Vec<mixdog_protocol::ThreadItem>) {
+    pub fn encoded(&mut self, id: u64, encoded: EncodedRecord, stored: Option<Record>, unit: Vec<Arc<mixdog_protocol::ThreadItem>>) {
         let bytes = encoded.bytes();
         let Some(entry) = self.get_mut(id) else {
             return;
@@ -628,9 +639,7 @@ impl Outbox {
         #[cfg(any(test, feature = "test-support"))]
         self.marks.written(mark);
         if counted {
-            let usage = self.usage(class);
-            usage.records -= 1;
-            usage.bytes -= bytes;
+            self.uncount(class, bytes);
         }
     }
 
@@ -675,28 +684,22 @@ impl Outbox {
         }
         let entry = &mut self.entries[index];
         entry.shown = true;
-        Some(Ready::Show(Entry {
-            id: entry.id,
-            durable: None,
-            change: entry.change.clone(),
-            notes: std::mem::take(&mut entry.notes),
-            effects: Vec::new(),
-            unit: Vec::new(),
-            needs: None,
-            held: false,
-            shown: false,
-        }))
+        Some(Ready::Show(entry.view_copy()))
     }
 
     /// The entry [`Self::pop_ready`] gives next, when it is a turn's terminal record, stored. An entry's id is never
     /// given to another, so what was noted of one terminal record is never read as noted of a later one.
     pub fn closes_turn_next(&self) -> Option<u64> {
+        self.acked_next().filter(|entry| closes_turn(entry)).map(|entry| entry.id)
+    }
+
+    /// The entry [`Self::pop_ready`] settles next, when it holds a stored record: the front one, else the first not held.
+    fn acked_next(&self) -> Option<&Entry> {
         let acked = |entry: &Entry| matches!(entry.durable, Some(Durable { stage: Stage::Acked(_), .. }));
-        let next = match self.entries.front() {
+        match self.entries.front() {
             Some(front) if acked(front) => Some(front),
             _ => self.entries.iter().find(|entry| !entry.held).filter(|entry| acked(entry)),
-        };
-        next.filter(|entry| closes_turn(entry)).map(|entry| entry.id)
+        }
     }
 
     /// The entry at `index` exists in its final form and no failure would withdraw it: it is view-only, or every record of its
@@ -734,10 +737,7 @@ impl Outbox {
         if let Some(durable) = &entry.durable
             && durable.counted
         {
-            let (class, bytes) = (durable.class, durable.bytes);
-            let usage = self.usage(class);
-            usage.records -= 1;
-            usage.bytes -= bytes;
+            self.uncount(durable.class, durable.bytes);
         }
         Some(entry)
     }

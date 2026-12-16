@@ -49,6 +49,18 @@ use crate::run::ContextOverflow;
 use crate::run::RetryStates;
 use crate::run::Run;
 
+#[cfg(test)]
+mod stream_gate_tests;
+mod tool_cards;
+
+use tool_cards::InFlightToolStart;
+use tool_cards::ObservedToolCard;
+use tool_cards::provisional_tool_call;
+use tool_cards::reconcile_returned_calls;
+use tool_cards::record_in_flight_args_delta;
+use tool_cards::record_in_flight_id_rename;
+use tool_cards::sync_provisional_ids_on_done;
+
 /// Runtime notice for the model after a stream was cut while a tool call's
 /// arguments were still streaming: that call never ran, and the same large
 /// arguments would likely be cut again.
@@ -130,6 +142,15 @@ fn strip_thinking_only_replay(response: &mut ModelResponse) {
     if response.server_blocks.iter().all(is_thinking_or_blank_block) {
         response.server_blocks.clear();
     }
+}
+
+/// What a failed attempt showed its owner, and what of it the owner keeps or may withdraw.
+struct Exposure {
+    reasoning_only: bool,
+    exposed: bool,
+    kept: bool,
+    retractable: bool,
+    keep_shown: bool,
 }
 
 /// What the session's fallback chain did with a failure.
@@ -366,8 +387,12 @@ pub fn with_tail_reminder(request: &ModelRequest, text: Option<&str>) -> ModelRe
 impl Run {
     fn build_request(&mut self) -> ModelRequest {
         let mut options = self.config.options.clone();
+        if let Some(transport) = &mut self.question_transport {
+            options.transport_scope = transport.scope_for(&self.provider);
+        }
         // One identity per send, shared by its attempts: the run's options would hand every send of the run the same one.
         options.send_identity = self.send_identity.clone();
+        options.send_identity.turn_cancel = Some(self.cancel.clone());
         options.provider_state = self.provider_state.clone();
         let provider = Arc::clone(&self.provider);
         options.send_group = Some(self.send_group.get_or_insert_with(|| SendGroup::new(provider)).id.clone());
@@ -378,11 +403,7 @@ impl Run {
         if let Some(wiring) = &self.config.effort {
             options.effort_projection = wiring.carried(&self.messages);
         }
-        let mut messages: Vec<Message> =
-            if self.unprojected { self.messages.iter().map(AgentMessage::wire).collect() } else { crate::project::project_for_wire(&self.messages) };
-        // After the transcript, as the rows they become once this request's reply begins.
-        let carried = crate::project::project_for_wire(self.carry_persistent_rows());
-        messages.extend(carried);
+        let messages = if self.unprojected { self.messages.iter().map(AgentMessage::wire).collect() } else { crate::project::project_for_wire(&self.messages) };
         let messages = self.with_image_choices(messages);
         // The tail reminder rides on this request only; the assistant turn it
         // produces keeps its text.
@@ -503,7 +524,6 @@ impl Run {
         self.send_started_ms = self.request_started_ms;
         self.send_identity = Default::default();
         self.reissue = None;
-        self.begin_persistent_round();
         self.emit(RunEvent::ProviderSendStarted);
         // A new logical request: nothing the previous one owned is current.
         self.emit(RunEvent::SubmissionStarted { id: mixdog_core_api::domain::provider::next_submission_id() });
@@ -554,11 +574,10 @@ impl Run {
                 Err(failure) => failure,
             };
             if let Some(refusal) = failure.error.tail_refusal {
-                use mixdog_core_api::domain::cache_tail::TailRefusal;
+                use mixdog_core_api::domain::cache_tail::{Claimed, TailRefusal};
                 if let Some(ticket) = self.side_ticket.take() {
                     ticket.discard();
                 }
-                use mixdog_core_api::domain::cache_tail::Claimed;
                 let Some(gate) = self.config.options.tail_gate.clone() else { return Err(AgentError::Provider(Box::new(failure.error))) };
                 let wait = match refusal {
                     TailRefusal::Rebuild(cold) => match gate.claim(cold) {
@@ -581,7 +600,7 @@ impl Run {
                     TailRefusal::Wait(ticket) => Some(ticket),
                     TailRefusal::Stale => {
                         let Some(history) = self.config.history.clone() else { return Err(AgentError::Provider(Box::new(failure.error))) };
-                        let reloaded = crate::env::or_cancelled(&self.cancel, history.reload()).await.ok_or(AgentError::Aborted)?;
+                        let reloaded = or_cancelled(&self.cancel, history.reload()).await.ok_or(AgentError::Aborted)?;
                         match reloaded {
                             Ok((conversation, generation)) if Some(generation) != self.config.options.tail_generation => {
                                 self.adopt_reloaded(conversation, generation);
@@ -597,7 +616,7 @@ impl Run {
                     TailRefusal::Skip(_) | TailRefusal::Unjudged => return Err(AgentError::Provider(Box::new(failure.error))),
                 };
                 if let Some(ticket) = wait
-                    && crate::env::or_cancelled(&self.cancel, gate.0.wait_for(ticket)).await.is_none()
+                    && or_cancelled(&self.cancel, gate.0.wait_for(ticket)).await.is_none()
                 {
                     return Err(AgentError::Aborted);
                 }
@@ -707,13 +726,16 @@ impl Run {
     /// `settleSendResult` for a completed send: the request becomes the session's prefix baseline, the usage-based cache
     /// miss check runs (`traceActualCacheMiss`), and the one-shot intent is spent.
     fn settle_prefix(&mut self, response: &ModelResponse) {
-        let previous_guard = std::mem::replace(&mut self.carry.prefix_guard, self.guard_candidate.take());
-        self.prefix_guard_cache.remember_settled();
-        self.trace_actual_cache_miss(response, previous_guard.as_ref());
+        let had_previous_guard = self.carry.prefix_guard.is_some();
+        self.carry.prefix_guard = self.guard_candidate.take();
+        if let Some(guard) = self.carry.prefix_guard.as_mut() {
+            guard.settled_cache = self.prefix_guard_cache.remember_settled();
+        }
+        self.trace_actual_cache_miss(response, had_previous_guard);
         self.cache_break_intent = None;
     }
 
-    fn trace_actual_cache_miss(&mut self, response: &ModelResponse, previous_guard: Option<&crate::prefix_guard::Snapshot>) {
+    fn trace_actual_cache_miss(&mut self, response: &ModelResponse, had_previous_guard: bool) {
         use crate::cache_observation::{self, Request};
         use mixdog_core_api::domain::cache_tail::Counters;
 
@@ -774,7 +796,7 @@ impl Run {
             }
             record.insert("previousCachedPrefixTokens".into(), serde_json::json!(miss.previous_prefix));
             record.insert("idleMs".into(), serde_json::json!(miss.idle_ms));
-            record.insert("missingPrefixGuardBaseline".into(), serde_json::json!(previous_guard.is_none()));
+            record.insert("missingPrefixGuardBaseline".into(), serde_json::json!(!had_previous_guard));
             // These wire details compare adjacent requests, not necessarily the last measured observation.
             if let Some(changes) = mixdog_ai::providers::anthropic::prefix_trace::changes(thread) {
                 record.extend(changes);
@@ -909,13 +931,9 @@ impl Run {
         Ok(Ok(request))
     }
 
-    /// The provider request and the fold of its stream.
-    async fn exchange(&mut self, request: Arc<ModelRequest>, mut builder: ResponseBuilder) -> Result<Result<ModelResponse, Box<Failure>>, AgentError> {
-        let provider = Arc::clone(&self.provider);
-        self.trace("request-prepared", format_args!("provider={} model={} messages={}", provider.id().as_str(), self.model, request.messages.len()));
-        // The provider's own `requesting` stages (`onStageChange`): those it raises before a send's first attempt and
-        // before every attempt, here; those it raises from inside the attempt, once the attempt is over.
-        let stages = provider.send_stages_of(&request);
+    /// The provider's own `requesting` stages (`onStageChange`): those it raises before a send's first attempt and
+    /// before every attempt, here; those it raises from inside the attempt, once the attempt is over.
+    fn show_attempt_stages(&mut self, stages: &mixdog_core_api::domain::provider::SendStages) {
         let first_attempt = self.retry.get(RetryClass::Request).count(None).retries == 0 && self.retry.get(RetryClass::Midstream).count(None).retries == 0;
         if !std::mem::take(&mut self.readmitting) {
             if first_attempt {
@@ -930,6 +948,44 @@ impl Run {
         if stages.model_thinking {
             self.emit(RunEvent::Stage(Stage::ModelThinking));
         }
+    }
+
+    /// The attempt's request going out, told to the observer with the effort it carries: the route's projection over the
+    /// transcript when the run has effort wiring, the request's own otherwise.
+    async fn start_attempt(
+        &self,
+        provider: &dyn ProviderAdapter,
+        request: Arc<ModelRequest>,
+        reissued: bool,
+    ) -> Result<Box<dyn mixdog_core_api::domain::provider::ModelStream>, ProviderError> {
+        let wiring = self.config.effort.as_ref();
+        let projection = wiring.and_then(|wiring| wiring.route.project(&self.messages));
+        let effort = if wiring.is_some() {
+            projection.as_ref().map(|p| p.updates.last_key_value().map_or(p.initial_effort.as_str(), |(_, e)| e.as_str()))
+        } else {
+            request.options.effort_projection.as_ref().map(|p| p.updates.last_key_value().map_or(p.initial_effort.as_str(), |(_, e)| e.as_str()))
+        };
+        self.env.observer.request_started(provider.id().as_str(), &request, effort.or(request.options.effort.as_deref()));
+        match wiring {
+            // The provider's re-issue carries the same projection as a normal attempt.
+            _ if reissued => {
+                let mut request = Arc::unwrap_or_clone(request);
+                if wiring.is_some() {
+                    request.options.effort_projection = projection.map(Into::into);
+                }
+                provider.recover_spent(Arc::new(request)).await
+            }
+            Some(wiring) => wiring.adapter.attempt_with(request, projection).await,
+            None => provider.attempt(request).await,
+        }
+    }
+
+    /// The provider request and the fold of its stream.
+    async fn exchange(&mut self, request: Arc<ModelRequest>, mut builder: ResponseBuilder) -> Result<Result<ModelResponse, Box<Failure>>, AgentError> {
+        let provider = Arc::clone(&self.provider);
+        self.trace("request-prepared", format_args!("provider={} model={} messages={}", provider.id().as_str(), self.model, request.messages.len()));
+        let stages = provider.send_stages_of(&request);
+        self.show_attempt_stages(&stages);
         let reissued = self.reissue.as_mut().is_some_and(|reissue| {
             reissue.ran = std::mem::take(&mut reissue.pending);
             reissue.ran
@@ -950,29 +1006,7 @@ impl Run {
         // an earlier submission's attempt stops being current before any provider work begins.
         self.emit(RunEvent::SubmissionStarted { id: identity.begin_submission() });
         let deliver = |stage: &'static str, payload: Option<serde_json::Value>| self.deliver_raised(stage, payload);
-        let send = async {
-            let wiring = self.config.effort.as_ref();
-            let projection = wiring.and_then(|wiring| wiring.route.project(&self.messages));
-            let effort = if wiring.is_some() {
-                projection.as_ref().map(|p| p.updates.last_key_value().map_or(p.initial_effort.as_str(), |(_, e)| e.as_str()))
-            } else {
-                request.options.effort_projection.as_ref().map(|p| p.updates.last_key_value().map_or(p.initial_effort.as_str(), |(_, e)| e.as_str()))
-            };
-            let shown = effort.or(request.options.effort.as_deref()).map(|effort| mixdog_ai::effort::session_effort(provider.id().as_str(), effort));
-            self.env.observer.request_started(provider.id().as_str(), &request, shown);
-            match wiring {
-                // The provider's re-issue carries the same projection as a normal attempt.
-                _ if reissued => {
-                    let mut request = Arc::unwrap_or_clone(request);
-                    if wiring.is_some() {
-                        request.options.effort_projection = projection.map(Into::into);
-                    }
-                    provider.recover_spent(Arc::new(request)).await
-                }
-                Some(wiring) => wiring.adapter.attempt_with(request, projection).await,
-                None => provider.attempt(request).await,
-            }
-        };
+        let send = self.start_attempt(provider.as_ref(), request, reissued);
         let attempt = identity.deliver_stages(or_cancelled(&self.cancel, send), deliver).await;
         // The attempt continued the waiting run or left it: the turn holds it no longer.
         *self.open_run.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -997,22 +1031,25 @@ impl Run {
         let mut in_flight_starts = Vec::<InFlightToolStart>::new();
         let mut observed_cards = Vec::<ObservedToolCard>::new();
         let mut observed_done_ids = std::collections::HashSet::<String>::new();
-        self.settle_gate.send_replace(false);
-        // Invariant (`crate::batch::settle_gate`): the gate is open only while a pending `next` waits for the wire. It is
-        // opened here, between polls of `next`, and closed by the stream itself inside the poll in which the wire's
-        // terminal event arrives, before that `next` goes on to the ledger's write: both run on this task, so a waiter
-        // never finds it open from the instant the response ended, whether the `next` that ends it began on the wire or not.
-        let wire_left = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        {
-            let (gate, left) = (self.settle_gate.clone(), Arc::clone(&wire_left));
-            stream.on_wire_left(Arc::new(move || {
-                left.store(true, std::sync::atomic::Ordering::Release);
-                gate.send_replace(false);
-            }));
-        }
+        let gate = WireGate::arm(&self.settle_gate, &mut *stream);
         let mut streamed_step = crate::batch::StepCalls::default();
+        let steer = self.env.steer.clone();
+        let mut send_now = std::pin::pin!(steer.wait_for_send_now());
+        let preemptible = provider.id().as_str() == mixdog_ai::providers::antigravity_cli::PROVIDER_ID;
+        let turn_cancel = self.cancel.clone();
         loop {
-            let mut pending = std::pin::pin!(stream.next());
+            let watch = preemptible && !builder.completed() && builder.so_far().tool_calls.is_empty();
+            let mut pending = std::pin::pin!(async {
+                if !watch {
+                    return stream.next().await;
+                }
+                tokio::select! {
+                    biased;
+                    () = turn_cancel.cancelled() => None,
+                    () = &mut send_now => None,
+                    next = stream.next() => next,
+                }
+            });
             // The stages an open stream raises (a WebSocket resume's retry) are delivered with each poll that raised them,
             // as an attempt's are.
             let ready = std::future::poll_fn(|cx| {
@@ -1024,18 +1061,19 @@ impl Run {
             let next = match ready {
                 std::task::Poll::Ready(next) => next,
                 std::task::Poll::Pending => {
-                    // Every byte received is handled and the response is still open.
-                    if !builder.completed() && !wire_left.load(std::sync::atomic::Ordering::Acquire) {
-                        self.settle_gate.send_replace(true);
-                    }
+                    gate.open_while_waiting(builder.completed());
                     let next = identity
                         .deliver_stages(or_cancelled(&self.cancel, pending), |stage, payload| self.deliver_raised(stage, payload))
                         .await
                         .ok_or(AgentError::Aborted)?;
-                    self.settle_gate.send_replace(false);
+                    gate.close();
                     next
                 }
             };
+            if watch && self.cancel.is_cancelled() {
+                gate.close();
+                return Err(AgentError::Aborted);
+            }
             let event = match next {
                 None => break,
                 Some(Err(error)) => {
@@ -1048,6 +1086,12 @@ impl Run {
                 }
                 Some(Ok(event)) => event,
             };
+            if let StreamEvent::Usage(usage) = &event
+                && usage.is_context_only()
+            {
+                self.env.observer.context_update(self.iterations, &self.model, usage.clone(), self.send_started_ms);
+                continue;
+            }
             // The boundaries the stream's events are: a whole protocol payload, and the first output among them. An adapter that
             // publishes its own has already moved the attempt; the same boundary is then a no-op.
             if is_protocol_payload(&event) {
@@ -1055,9 +1099,6 @@ impl Run {
             }
             if is_semantic_output(&event) {
                 identity.observe(mixdog_core_api::domain::provider::Boundary::FirstSemanticOutput);
-                // Whatever is kept of this reply, by the run or by a stop's or a crash's finalization, follows the rows its
-                // request carried.
-                self.keep_persistent_rows().await?;
             }
             identity.deliver_pending(|stage, payload| self.deliver_raised(stage, payload));
             if let StreamEvent::ChunkProgress(kind) = &event {
@@ -1128,7 +1169,9 @@ impl Run {
                     record_in_flight_id_rename(&mut in_flight_starts, from, to);
                 }
                 StreamEvent::ToolCallArgsDelta { id, delta } => {
-                    record_in_flight_args_delta(&mut in_flight_starts, id, delta);
+                    if let Some((call_id, preview)) = record_in_flight_args_delta(&mut in_flight_starts, id, delta) {
+                        self.emit(RunEvent::ToolCallArgsPreview { id: call_id, preview });
+                    }
                 }
                 _ => {}
             }
@@ -1263,8 +1306,8 @@ impl Run {
         }
     }
 
-    async fn recover(&mut self, fail: Failure) -> Result<Recovery, AgentError> {
-        let Failure { mut error, mut partial, midstream, shown_chars, reasoning_shown, reasoning_marked, provisional_tool_shown } = fail;
+    /// The daemon log's line for an attempt that failed on its transport.
+    fn log_attempt_error(&self, error: &ProviderError, midstream: bool, shown_chars: usize, reasoning_shown: bool) {
         if let Some(fault) = &error.transport {
             mixdog_rt::node_stderr!(
                 "[attempt-error] session={} provider={} model={} phase={} code={} delivery={:?} fault={fault:?} connection={} text_emitted={} shown_chars={shown_chars} reasoning_shown={reasoning_shown} tool_input_cut={} tool_dispatched={}",
@@ -1280,6 +1323,28 @@ impl Run {
                 error.exposure.tool_dispatched,
             );
         }
+    }
+
+    fn exposure(&self, error: &ProviderError, partial: &ModelResponse, shown_chars: usize, reasoning_shown: bool) -> Exposure {
+        // A provider's exposure flag also covers reasoning text; what the owner saw as text is `shown_chars`.
+        let reasoning_only = shown_chars == 0 && reasoning_shown;
+        let text_shown = shown_chars > 0 || (error.exposure.text_emitted && !reasoning_only);
+        let exposed = text_shown || reasoning_shown;
+        // What an owner that cannot withdraw keeps of the attempt: shown text with more than whitespace in it. Blank text,
+        // progress and reasoning are shown and kept by no one: the attempt is settled for display and replayed.
+        let kept = text_shown && partial.has_content();
+        // Withdrawing shown text makes a replay safe; it is asked only once a
+        // replay is decided. A dispatched tool call can never be replayed.
+        let retractable = exposed && !error.exposure.tool_dispatched && self.eager.is_empty() && partial.tool_calls.is_empty();
+        // With no reset channel, shown output is never withdrawn: kept text before a cut call is committed and the call alone
+        // is replayed, and an attempt that kept nothing is replayed after its output settles for display.
+        let keep_shown = retractable && (!kept || error.exposure.tool_input_cut) && !self.env.observer.can_retract();
+        Exposure { reasoning_only, exposed, kept, retractable, keep_shown }
+    }
+
+    async fn recover(&mut self, fail: Failure) -> Result<Recovery, AgentError> {
+        let Failure { mut error, mut partial, midstream, shown_chars, reasoning_shown, reasoning_marked, provisional_tool_shown } = fail;
+        self.log_attempt_error(&error, midstream, shown_chars, reasoning_shown);
         // A terminal unary refusal is the answer, not another failed way to get the stream's answer. The send group
         // settles the unary error's usage; opening the unary attempt already moved the stream's bill to abandoned usage.
         let mut reissue_failed = false;
@@ -1308,19 +1373,7 @@ impl Run {
             let recovery_notice = input_cut.then(|| AgentMessage::sourced(Source::StreamCutRecovery, TOOL_INPUT_CUT_NOTICE));
             return Ok(Recovery::Proceed(Box::new(ModelResponse { stop: Some(StopReason::ToolUse), recovery_notice, ..partial })));
         }
-        // A provider's exposure flag also covers reasoning text; what the owner saw as text is `shown_chars`.
-        let reasoning_only = shown_chars == 0 && reasoning_shown;
-        let text_shown = shown_chars > 0 || (error.exposure.text_emitted && !reasoning_only);
-        let exposed = text_shown || reasoning_shown;
-        // What an owner that cannot withdraw keeps of the attempt: shown text with more than whitespace in it. Blank text,
-        // progress and reasoning are shown and kept by no one: the attempt is settled for display and replayed.
-        let kept = text_shown && partial.has_content();
-        // Withdrawing shown text makes a replay safe; it is asked only once a
-        // replay is decided. A dispatched tool call can never be replayed.
-        let retractable = exposed && !error.exposure.tool_dispatched && self.eager.is_empty() && partial.tool_calls.is_empty();
-        // With no reset channel, shown output is never withdrawn: kept text before a cut call is committed and the call alone
-        // is replayed, and an attempt that kept nothing is replayed after its output settles for display.
-        let keep_shown = retractable && (!kept || error.exposure.tool_input_cut) && !self.env.observer.can_retract();
+        let Exposure { reasoning_only, exposed, kept, retractable, keep_shown } = self.exposure(&error, &partial, shown_chars, reasoning_shown);
         // An attempt that kept nothing is dead whatever follows (a wait and its replay, a stop in the wait, an ended ladder,
         // another route): what it showed settles now, so no draft or uncommitted provisional tool card outlives the decision.
         let settle_provisional_tools = provisional_tool_shown && !kept && partial.tool_calls.is_empty() && self.eager.is_empty();
@@ -1440,22 +1493,16 @@ impl Run {
                 Verdict::Surface => break None,
             }
         };
+        for state in spent {
+            self.retry.store(state);
+        }
         let Some((next, wait, fallback)) = committed else {
-            for state in spent {
-                self.retry.store(state);
-            }
             return if replay_safe { self.surface(error).await } else { Err(AgentError::Provider(Box::new(error))) };
         };
         // Where the owner has no reset channel, what it keeps of the shown output is not withdrawn at all; a channel that
         // exists and refuses ends the send.
         if retractable && !keep_shown && self.retraction(shown_chars, reasoning_shown) != Retracted::Withdrawn {
-            for state in spent {
-                self.retry.store(state);
-            }
             return Err(AgentError::Provider(Box::new(error)));
-        }
-        for state in spent {
-            self.retry.store(state);
         }
         self.retry.store(next.clone());
         // Escalation changes which retry schedule applies. It does not refill the provider schedules.
@@ -1486,33 +1533,36 @@ impl Run {
             self.emit(RunEvent::Stage(Stage::Reconnecting { attempt: used, max, delay, reason, payload: Some(payload) }));
             self.retry_wait(delay).await?;
         }
-        // Kept text from the dead attempt commits as its own finished segment.
         if keep_shown && kept {
-            strip_thinking_only_replay(&mut partial);
-            let text = partial.content.clone();
-            if let Some(mut message) = crate::response::intermediate_message(&partial) {
-                message.turn_reminder = self.last_reminder.clone();
-                self.keep_persistent_rows().await?;
-                self.push(message).await?;
-                self.record_segment(&text, true);
-                if partial.tool_calls.is_empty() && !mixdog_js::js_trim(&text).is_empty() {
-                    self.compaction_guard.record_progress();
-                }
-            }
-            if provisional_tool_shown && !error.exposure.tool_dispatched && self.eager.is_empty() {
-                self.emit(RunEvent::AttemptDisplaySettled);
-            }
+            self.commit_kept(partial, provisional_tool_shown && !error.exposure.tool_dispatched).await?;
         }
         if split_notice {
             // A notice already at the tail is not repeated.
             let tail_is_notice = self.messages.last().is_some_and(|m| m.source == Some(Source::StreamCutRecovery));
             if !tail_is_notice {
-                // The notice follows the rows the cut request carried, whether its reply had begun or not.
-                self.keep_persistent_rows().await?;
                 self.push(AgentMessage::sourced(Source::StreamCutRecovery, TOOL_INPUT_CUT_NOTICE)).await?;
             }
         }
         Ok(if loop_replay || retractable || split_notice { Recovery::LoopReplay } else { Recovery::Replay })
+    }
+
+    /// Kept text from the dead attempt commits as its own finished segment; the cards it showed (`cards_shown`, none
+    /// dispatched) settle for display unless a started call holds them.
+    async fn commit_kept(&mut self, mut partial: ModelResponse, cards_shown: bool) -> Result<(), AgentError> {
+        strip_thinking_only_replay(&mut partial);
+        let text = partial.content.clone();
+        if let Some(mut message) = crate::response::intermediate_message(&partial) {
+            message.turn_reminder = self.last_reminder.clone();
+            self.push(message).await?;
+            self.record_segment(&text, true);
+            if partial.tool_calls.is_empty() && !mixdog_js::js_trim(&text).is_empty() {
+                self.compaction_guard.record_progress();
+            }
+        }
+        if cards_shown && self.eager.is_empty() {
+            self.emit(RunEvent::AttemptDisplaySettled);
+        }
+        Ok(())
     }
 
     /// Whether the provider re-issues this send now that its ladder ended on `error` (`canFallbackNonStreaming`): once
@@ -1619,8 +1669,6 @@ impl Run {
         // `appendRecoveryNotice`: a repeated refusal keeps the single notice already at the tail.
         let tail_is_notice = self.messages.last().is_some_and(|m| m.source == Some(Source::ContentFilterRecovery));
         if !tail_is_notice {
-            // The notice follows the rows the refused request carried.
-            self.keep_persistent_rows().await?;
             self.push(AgentMessage::sourced(Source::ContentFilterRecovery, CONTENT_FILTER_NOTICE)).await?;
         }
         // `scheduleTransportReplay`: the loop's replay, a new round.
@@ -1667,11 +1715,7 @@ impl Run {
                     self.compaction_guard.restore_model_notice();
                     self.model_notice_injected_this_iteration = false;
                 }
-                let stage = match outside.notice_payload.clone() {
-                    Some(notice) => Stage::CodedNotice { message: outside.notice.clone(), tone: Tone::Info, notice },
-                    None => Stage::Notice { message: outside.notice.clone(), tone: Tone::Info },
-                };
-                self.emit(RunEvent::Stage(stage));
+                self.show_notice(&outside.notice, false, outside.notice_payload.clone());
                 return Err(AgentError::Outside(outside));
             }
             // The error as given: after a chain that ran out it names every model tried.
@@ -1728,6 +1772,7 @@ impl Run {
         options.effort_projection = None;
         options.fast = next.fast;
         options.model_parameters = next.model_parameters;
+        options.account_pin = next.account_pin;
         // The adapter's own per-model output ceiling belongs to the destination model, never the departing one.
         options.model_max_output_tokens = next.model_max_output_tokens;
         // The prompt cache key and scope are the session's, whatever route it stands on: only the wire identity follows the
@@ -1736,6 +1781,7 @@ impl Run {
         if next.thread.is_some() {
             options.thread = next.thread;
             options.session_id = next.session_id;
+            options.parent_session_id = next.parent_session_id;
         }
         self.config.escalated_max_output_tokens = switch.request.escalated_max_output_tokens;
         let mut compact = switch.request.compact;
@@ -1773,11 +1819,7 @@ impl Run {
         self.carry.prefix_guard = None;
         self.carry.cache.changed |= self.carry.cache.observation.take().is_some();
         self.cache_break_keys.clear();
-        let stage = match switch.notice_payload {
-            Some(notice) => Stage::CodedNotice { message: switch.notice, tone: Tone::Info, notice },
-            None => Stage::Notice { message: switch.notice, tone: Tone::Info },
-        };
-        self.emit(RunEvent::Stage(stage));
+        self.show_notice(&switch.notice, false, switch.notice_payload);
     }
 
     /// A failure no retry covers ends the ask unless the route changes.
@@ -1828,6 +1870,43 @@ impl Run {
     }
 }
 
+/// One attempt's hold on the settle gate (`crate::batch::settle_gate`): the gate is open only while a pending `next` waits
+/// for the wire. It is opened between polls of `next`, and closed by the stream itself inside the poll in which the wire's
+/// terminal event arrives, before that `next` goes on to the ledger's write: both run on the exchange's task, so a waiter
+/// never finds it open from the instant the response ended, whether the `next` that ends it began on the wire or not.
+struct WireGate {
+    gate: tokio::sync::watch::Sender<bool>,
+    wire_left: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl WireGate {
+    /// Closes `gate` and has `stream` close it again when its wire's terminal event arrives.
+    fn arm(gate: &tokio::sync::watch::Sender<bool>, stream: &mut dyn mixdog_core_api::domain::provider::ModelStream) -> Self {
+        gate.send_replace(false);
+        let wire_left = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let (gate, left) = (gate.clone(), Arc::clone(&wire_left));
+            stream.on_wire_left(Arc::new(move || {
+                left.store(true, std::sync::atomic::Ordering::Release);
+                gate.send_replace(false);
+            }));
+        }
+        Self { gate: gate.clone(), wire_left }
+    }
+
+    /// A `next` waits with every byte received handled: the gate opens while the response is still open.
+    fn open_while_waiting(&self, completed: bool) {
+        if !completed && !self.wire_left.load(std::sync::atomic::Ordering::Acquire) {
+            self.gate.send_replace(true);
+        }
+    }
+
+    /// The `next` that waited returned.
+    fn close(&self) {
+        self.gate.send_replace(false);
+    }
+}
+
 /// A decoded protocol record of the response, output or not (a role-only delta, a usage-only chunk). Keepalives and the
 /// facts an adapter queues about the request itself (a served-model announcement, session state) are not.
 fn is_protocol_payload(event: &StreamEvent) -> bool {
@@ -1862,1237 +1941,6 @@ fn is_semantic_output(event: &StreamEvent) -> bool {
             | StreamEvent::Progress(ProgressKind::Text | ProgressKind::Reasoning | ProgressKind::Tool)
             | StreamEvent::ChunkProgress(Some(ProgressKind::Text | ProgressKind::Reasoning | ProgressKind::Tool))
     )
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct InFlightToolStart {
-    raw_id: String,
-    renamed_raw_id: Option<String>,
-    resolved_id: String,
-    name: String,
-    compat_synthesized: bool,
-    raw_args: String,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct ObservedToolCard {
-    resolved_id: String,
-    name: String,
-    arguments: serde_json::Value,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct ObservedToolDone {
-    call: mixdog_core_api::domain::provider::ToolCall,
-    replaces: Option<String>,
-}
-
-fn is_leaked_tool_call_id(id: &str) -> bool {
-    id.contains("_leaked_")
-}
-
-fn is_compat_synthesized_id(id: &str) -> bool {
-    id.strip_prefix("call_").is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-}
-
-fn parse_in_flight_args(raw: &str) -> Option<serde_json::Value> {
-    if raw.is_empty() {
-        return Some(serde_json::json!({}));
-    }
-    mixdog_js::json_parse(raw).ok().or_else(|| serde_json::from_str(raw).ok())
-}
-
-fn in_flight_args_match(raw_args: &str, done_args: &serde_json::Value) -> bool {
-    if let Some(parsed) = parse_in_flight_args(raw_args) {
-        return &parsed == done_args;
-    }
-    done_args.get("__invalidToolArgs").and_then(serde_json::Value::as_bool) == Some(true)
-        && done_args.get("__rawArguments").and_then(serde_json::Value::as_str) == Some(raw_args)
-}
-
-/// Records an explicit compat indexed call rename (`from -> to`) against the exact in-flight start.
-fn record_in_flight_id_rename(in_flight: &mut [InFlightToolStart], from: &str, to: &str) {
-    if from.is_empty() || to.is_empty() {
-        return;
-    }
-    if let Some(entry) = in_flight.iter_mut().find(|entry| entry.raw_id == from || entry.renamed_raw_id.as_deref() == Some(from)) {
-        entry.renamed_raw_id = Some(to.to_owned());
-    }
-}
-
-/// Tracks streamed argument fragments against their exact in-flight start id without heuristic guessing.
-fn record_in_flight_args_delta(in_flight: &mut [InFlightToolStart], id: &str, delta: &str) {
-    if id.is_empty() {
-        return;
-    }
-    if let Some(entry) = in_flight.iter_mut().find(|entry| entry.raw_id == id || entry.renamed_raw_id.as_deref() == Some(id)) {
-        entry.raw_args.push_str(delta);
-    }
-}
-
-/// Builds a provisional `ToolCall` for `StreamEvent::ToolCallStart`,
-/// deduplicating repeated in-flight starts BEFORE allocating an id so `provisional_ids` never
-/// drifts ahead of `ResponseBuilder`'s `ToolCallIds`.
-fn provisional_tool_call(
-    ids: &mut ToolCallIds,
-    in_flight: &mut Vec<InFlightToolStart>,
-    id: &str,
-    name: &str,
-) -> Option<mixdog_core_api::domain::provider::ToolCall> {
-    if id.is_empty() || name.is_empty() || in_flight.iter().any(|entry| entry.raw_id == id) {
-        return None;
-    }
-    let mut provisional =
-        mixdog_core_api::domain::provider::ToolCall { id: id.to_owned(), name: name.to_owned(), arguments: serde_json::Value::Null, native_type: None };
-    ids.resolve(&mut provisional);
-    if provisional.id.is_empty() {
-        return None;
-    }
-    in_flight.push(InFlightToolStart {
-        raw_id: id.to_owned(),
-        renamed_raw_id: None,
-        resolved_id: provisional.id.clone(),
-        name: name.to_owned(),
-        compat_synthesized: is_compat_synthesized_id(id),
-        raw_args: String::new(),
-    });
-    Some(provisional)
-}
-
-/// Keeps `provisional_ids` aligned with `ResponseBuilder`'s `ToolCallIds` when `ToolCallDone`
-/// arrives, handling both compat synthesized-ID renames and text-recovered (`_leaked_`) calls
-/// that deduplicate an in-flight native call without hijacking unrelated native starts.
-fn sync_provisional_ids_on_done(
-    ids: &mut ToolCallIds,
-    in_flight: &mut Vec<InFlightToolStart>,
-    raw_id: &str,
-    resolved_done: &mixdog_core_api::domain::provider::ToolCall,
-) -> ObservedToolDone {
-    if !raw_id.is_empty()
-        && let Some(pos) = in_flight.iter().position(|entry| entry.raw_id == raw_id)
-    {
-        let matched = in_flight.remove(pos);
-        let replaces = (matched.resolved_id != resolved_done.id && !matched.resolved_id.is_empty()).then_some(matched.resolved_id);
-        return ObservedToolDone { call: resolved_done.clone(), replaces };
-    }
-    let mut dummy =
-        mixdog_core_api::domain::provider::ToolCall { id: raw_id.to_owned(), name: String::new(), arguments: serde_json::Value::Null, native_type: None };
-    ids.resolve(&mut dummy);
-
-    if !raw_id.is_empty()
-        && let Some(pos) = in_flight.iter().position(|entry| entry.renamed_raw_id.as_deref() == Some(raw_id))
-    {
-        let matched = in_flight.remove(pos);
-        let replaces = (matched.resolved_id != resolved_done.id && !matched.resolved_id.is_empty()).then_some(matched.resolved_id);
-        return ObservedToolDone { call: resolved_done.clone(), replaces };
-    }
-
-    if is_leaked_tool_call_id(raw_id) {
-        if let Some(pos) =
-            in_flight.iter().position(|entry| entry.name == resolved_done.name && in_flight_args_match(&entry.raw_args, &resolved_done.arguments))
-        {
-            let matched = in_flight.remove(pos);
-            let mut call = resolved_done.clone();
-            call.id = matched.resolved_id;
-            return ObservedToolDone { call, replaces: None };
-        }
-        return ObservedToolDone { call: resolved_done.clone(), replaces: None };
-    }
-
-    if !resolved_done.name.is_empty() {
-        let pos = in_flight
-            .iter()
-            .position(|entry| {
-                entry.compat_synthesized
-                    && entry.renamed_raw_id.is_none()
-                    && entry.name == resolved_done.name
-                    && in_flight_args_match(&entry.raw_args, &resolved_done.arguments)
-            })
-            .or_else(|| {
-                in_flight.iter().position(|entry| {
-                    entry.compat_synthesized && entry.renamed_raw_id.is_none() && entry.raw_args.is_empty() && entry.name == resolved_done.name
-                })
-            });
-        if let Some(pos) = pos {
-            let replaced = in_flight.remove(pos);
-            let replaces = (replaced.resolved_id != resolved_done.id && !replaced.resolved_id.is_empty()).then_some(replaced.resolved_id);
-            return ObservedToolDone { call: resolved_done.clone(), replaces };
-        }
-    }
-    ObservedToolDone { call: resolved_done.clone(), replaces: None }
-}
-
-/// Reconciles provisional starts and already-observed leaked/synthesized cards against the final
-/// `StreamEvent::ReturnedCalls` list so compat ID-only renames and Cursor leaked-before-native
-/// duplicates collapse onto a single card matching the committed native call id.
-fn reconcile_returned_calls(
-    in_flight: &mut Vec<InFlightToolStart>,
-    observed_cards: &mut Vec<ObservedToolCard>,
-    observed_done_ids: &mut std::collections::HashSet<String>,
-    final_calls: &[mixdog_core_api::domain::provider::ToolCall],
-) -> Vec<ObservedToolDone> {
-    let final_ids: std::collections::HashSet<&str> = final_calls.iter().map(|call| call.id.as_str()).collect();
-    let mut out = Vec::new();
-    for call in final_calls {
-        if call.id.is_empty() || observed_done_ids.contains(&call.id) {
-            continue;
-        }
-        if let Some(pos) = in_flight
-            .iter()
-            .position(|entry| entry.resolved_id == call.id || entry.raw_id == call.id || entry.renamed_raw_id.as_deref() == Some(call.id.as_str()))
-            .or_else(|| {
-                in_flight.iter().position(|entry| {
-                    entry.compat_synthesized
-                        && entry.renamed_raw_id.is_none()
-                        && entry.name == call.name
-                        && in_flight_args_match(&entry.raw_args, &call.arguments)
-                })
-            })
-            .or_else(|| {
-                in_flight
-                    .iter()
-                    .position(|entry| entry.compat_synthesized && entry.renamed_raw_id.is_none() && entry.raw_args.is_empty() && entry.name == call.name)
-            })
-        {
-            let matched = in_flight.remove(pos);
-            let replaces = (matched.resolved_id != call.id && !matched.resolved_id.is_empty()).then_some(matched.resolved_id);
-            observed_done_ids.insert(call.id.clone());
-            out.push(ObservedToolDone { call: call.clone(), replaces });
-            continue;
-        }
-        if let Some(pos) =
-            observed_cards.iter().position(|card| !final_ids.contains(card.resolved_id.as_str()) && card.name == call.name && card.arguments == call.arguments)
-        {
-            let matched = observed_cards.remove(pos);
-            let replaces = (matched.resolved_id != call.id && !matched.resolved_id.is_empty()).then_some(matched.resolved_id);
-            observed_done_ids.insert(call.id.clone());
-            out.push(ObservedToolDone { call: call.clone(), replaces });
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod provisional_tool_call_tests {
-    use std::collections::HashSet;
-    use std::collections::VecDeque;
-    use std::sync::Arc;
-    use std::sync::Mutex;
-    use std::sync::atomic::AtomicU64;
-    use std::sync::atomic::Ordering;
-    use std::time::Duration;
-
-    use async_trait::async_trait;
-    use mixdog_ai::providers::compat::chat::ChatDecoder;
-    use mixdog_ai::providers::compat::profile::CompatProfile;
-    use mixdog_ai::providers::compat::profile::CredentialKind;
-    use mixdog_core_api::domain::keepalive::KeepaliveSchedule;
-    use mixdog_core_api::domain::mock::MockApprovalGate;
-    use mixdog_core_api::domain::mock::MockCodec;
-    use mixdog_core_api::domain::mock::MockFileService;
-    use mixdog_core_api::domain::mock::MockProcessManager;
-    use mixdog_core_api::domain::mock::MockProgress;
-    use mixdog_core_api::domain::provider::ModelRequest;
-    use mixdog_core_api::domain::provider::ModelStream;
-    use mixdog_core_api::domain::provider::ProviderAdapter;
-    use mixdog_core_api::domain::provider::ProviderError;
-    use mixdog_core_api::domain::provider::StopReason;
-    use mixdog_core_api::domain::provider::StreamEvent;
-    use mixdog_core_api::domain::provider::ToolCall;
-    use mixdog_core_api::domain::provider::WireCodec;
-    use mixdog_core_api::domain::provider::WireDecoder;
-    use mixdog_core_api::domain::retry::RetryPolicy;
-    use mixdog_core_api::domain::tool::SurfaceKind;
-    use mixdog_core_api::domain::tool::ToolIo;
-    use mixdog_protocol::ProviderId;
-    use mixdog_protocol::ThreadId;
-    use mixdog_protocol::TurnId;
-    use serde_json::json;
-    use tokio_util::sync::CancellationToken;
-
-    use super::*;
-    use crate::Run;
-    use crate::RunCarry;
-    use crate::RunConfig;
-    use crate::env::AllowAll;
-    use crate::env::Clock;
-    use crate::env::CommitError;
-    use crate::env::DrainRequest;
-    use crate::env::JitterSource;
-    use crate::env::NoGuards;
-    use crate::env::Retracted;
-    use crate::env::RetryWait;
-    use crate::env::Rewrite;
-    use crate::env::RunEnv;
-    use crate::env::RunEvent;
-    use crate::env::RunObserver;
-    use crate::env::SteerEntry;
-    use crate::env::SteerSource;
-    use crate::env::TextRetraction;
-    use crate::env::Ticket;
-    use crate::env::TranscriptSink;
-    use crate::tools::ToolEnv;
-    use crate::tools::ToolSet;
-
-    #[test]
-    fn provisional_start_matches_builder_resolved_id_and_skips_empty_or_duplicate() {
-        let existing = vec![AgentMessage::assistant("", vec![ToolCall { id: "call_0".into(), name: "read".into(), arguments: json!({}), native_type: None }])];
-        let mut provisional_ids = ToolCallIds::new(&existing).in_session(1);
-        let mut builder = ResponseBuilder::new("m", ToolCallIds::new(&existing).in_session(1));
-        let mut in_flight = Vec::new();
-
-        assert!(provisional_tool_call(&mut provisional_ids, &mut in_flight, "", "read").is_none());
-        assert!(provisional_tool_call(&mut provisional_ids, &mut in_flight, "call_0", "").is_none());
-
-        let first = provisional_tool_call(&mut provisional_ids, &mut in_flight, "call_0", "read").expect("provisional call");
-        assert!(first.arguments.is_null());
-        assert_eq!(first.name, "read");
-
-        // Duplicate start on the SAME provisional_ids MUST be suppressed without allocating/drifting ids.
-        assert!(
-            provisional_tool_call(&mut provisional_ids, &mut in_flight, "call_0", "read").is_none(),
-            "duplicate in-flight start must be suppressed before resolving an id"
-        );
-
-        builder.push(StreamEvent::ToolCallDone(ToolCall {
-            id: "call_0".into(),
-            name: "read".into(),
-            arguments: json!({ "file_path": "a.rs" }),
-            native_type: None,
-        }));
-        let done = builder.so_far().tool_calls.last().expect("done call").clone();
-        let observed = sync_provisional_ids_on_done(&mut provisional_ids, &mut in_flight, "call_0", &done);
-        assert_eq!(observed.replaces, None);
-        assert_eq!(first.id, observed.call.id, "provisional id matches ToolCallDone resolved id even after collision/epoch");
-        assert_eq!(observed.call.arguments, json!({ "file_path": "a.rs" }));
-
-        // A second distinct call reusing the same raw provider id after ToolCallDone must stay aligned.
-        let second = provisional_tool_call(&mut provisional_ids, &mut in_flight, "call_0", "edit").expect("second provisional");
-        assert_ne!(second.id, first.id);
-        builder.push(StreamEvent::ToolCallDone(ToolCall {
-            id: "call_0".into(),
-            name: "edit".into(),
-            arguments: json!({ "file_path": "b.rs" }),
-            native_type: None,
-        }));
-        let done_second = builder.so_far().tool_calls.last().expect("second done call").clone();
-        let observed_second = sync_provisional_ids_on_done(&mut provisional_ids, &mut in_flight, "call_0", &done_second);
-        assert_eq!(observed_second.replaces, None);
-        assert_eq!(second.id, observed_second.call.id, "reused raw id after completion stays aligned with ResponseBuilder");
-
-        // Compat-style unmatched ToolCallDone (synthesized 16-hex start id replaced by real provider id) returns alias and syncs resolver.
-        let compat_start = provisional_tool_call(&mut provisional_ids, &mut in_flight, "call_0123456789abcdef", "grep").expect("compat start");
-        builder.push(StreamEvent::ToolCallDone(ToolCall {
-            id: "call_real".into(),
-            name: "grep".into(),
-            arguments: json!({ "pattern": "foo" }),
-            native_type: None,
-        }));
-        let done_compat = builder.so_far().tool_calls.last().expect("compat done call").clone();
-        let observed_compat = sync_provisional_ids_on_done(&mut provisional_ids, &mut in_flight, "call_real", &done_compat);
-        assert_eq!(observed_compat.replaces.as_deref(), Some(compat_start.id.as_str()), "compat rename must carry replaced provisional id");
-        assert!(in_flight.is_empty(), "consumed synthesized start must not remain orphaned in flight");
-
-        let next_real = provisional_tool_call(&mut provisional_ids, &mut in_flight, "call_real", "read").expect("next real start");
-        builder.push(StreamEvent::ToolCallDone(ToolCall {
-            id: "call_real".into(),
-            name: "read".into(),
-            arguments: json!({ "file_path": "c.rs" }),
-            native_type: None,
-        }));
-        let done_next_real = builder.so_far().tool_calls.last().expect("next real done").clone();
-        let observed_next = sync_provisional_ids_on_done(&mut provisional_ids, &mut in_flight, "call_real", &done_next_real);
-        assert_eq!(observed_next.replaces, None);
-        assert_eq!(next_real.id, observed_next.call.id, "subsequent call after compat rename stays in lockstep");
-    }
-
-    #[test]
-    fn provisional_tool_compat_indexed_rename_carries_alias_without_orphan() {
-        let profile = CompatProfile::plain("gateway", "https://gateway.invalid/v1", CredentialKind::StaticKey { reauth_on_401: false });
-        let mut decoder = ChatDecoder::new(profile, ProviderId::from("gateway"));
-        let wire = [
-            format!(
-                "data: {}\n\n",
-                json!({
-                    "choices": [{
-                        "delta": {
-                            "tool_calls": [{
-                                "index": 0,
-                                "type": "function",
-                                "function": { "name": "grep", "arguments": "{\"pat" }
-                            }]
-                        },
-                        "finish_reason": null
-                    }]
-                })
-            ),
-            format!(
-                "data: {}\n\n",
-                json!({
-                    "choices": [{
-                        "delta": {
-                            "tool_calls": [{
-                                "index": 0,
-                                "id": "call_real_0",
-                                "function": { "arguments": "tern\":\"foo\"}" }
-                            }]
-                        },
-                        "finish_reason": null
-                    }]
-                })
-            ),
-            format!("data: {}\n\n", json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] })),
-            "data: [DONE]\n\n".to_owned(),
-        ];
-
-        let mut events = Vec::new();
-        for chunk in &wire {
-            events.extend(decoder.feed(chunk.as_bytes()).expect("decode compat chunk"));
-        }
-        events.extend(decoder.finish().expect("decode compat finish"));
-
-        let mut provisional_ids = ToolCallIds::new(&[]).in_session(0);
-        let mut builder = ResponseBuilder::new("m", ToolCallIds::new(&[]).in_session(0));
-        let mut in_flight = Vec::new();
-        let mut observed = Vec::new();
-
-        for event in events {
-            match &event {
-                StreamEvent::ToolCallStart { id, name } => {
-                    if let Some(provisional) = provisional_tool_call(&mut provisional_ids, &mut in_flight, id, name) {
-                        observed.push((provisional, true, None));
-                    }
-                }
-                StreamEvent::ToolCallArgsDelta { id, delta } => {
-                    record_in_flight_args_delta(&mut in_flight, id, delta);
-                }
-                _ => {}
-            }
-            let raw_done_id = match &event {
-                StreamEvent::ToolCallDone(call) => Some(call.id.clone()),
-                _ => None,
-            };
-            builder.push(event);
-            if let Some(raw_id) = raw_done_id
-                && let Some(call) = builder.so_far().tool_calls.last().cloned()
-            {
-                let done = sync_provisional_ids_on_done(&mut provisional_ids, &mut in_flight, &raw_id, &call);
-                observed.push((done.call, false, done.replaces));
-            }
-        }
-
-        assert_eq!(observed.len(), 2, "expected provisional start followed by completed call");
-        let (start_call, start_provisional, start_replaces) = &observed[0];
-        let (done_call, done_provisional, done_replaces) = &observed[1];
-        assert!(*start_provisional);
-        assert_eq!(*start_replaces, None);
-        assert_eq!(start_call.name, "grep");
-        assert_ne!(start_call.id, "call_real_0", "compat start without id must synthesize a distinct provisional id");
-
-        assert!(!*done_provisional);
-        assert_eq!(done_call.id, "call_real_0");
-        assert_eq!(done_call.arguments, json!({ "pattern": "foo" }));
-        assert_eq!(
-            done_replaces.as_deref(),
-            Some(start_call.id.as_str()),
-            "renamed compat ToolCallDone must alias the synthesized start id so only one card exists"
-        );
-        assert!(in_flight.is_empty(), "synthesized compat start must not stay orphaned in flight");
-    }
-
-    #[test]
-    fn provisional_tool_leaked_and_native_duplicate_keeps_single_card_and_distinct_native_unhijacked() {
-        let drive = |wire: &[String]| {
-            let profile = CompatProfile::plain("gateway", "https://gateway.invalid/v1", CredentialKind::StaticKey { reauth_on_401: false });
-            let mut decoder = ChatDecoder::new(profile, ProviderId::from("gateway")).with_known_tools(HashSet::from(["grep".into()]));
-            let mut events = Vec::new();
-            for chunk in wire {
-                events.extend(decoder.feed(chunk.as_bytes()).expect("decode compat chunk"));
-            }
-            events.extend(decoder.finish().expect("decode compat finish"));
-
-            let mut provisional_ids = ToolCallIds::new(&[]).in_session(0);
-            let mut builder = ResponseBuilder::new("m", ToolCallIds::new(&[]).in_session(0));
-            let mut in_flight = Vec::new();
-            let mut observed = Vec::new();
-            let mut saw_leaked_done = false;
-
-            for event in events {
-                match &event {
-                    StreamEvent::ToolCallStart { id, name } => {
-                        if let Some(provisional) = provisional_tool_call(&mut provisional_ids, &mut in_flight, id, name) {
-                            observed.push((provisional, true, None));
-                        }
-                    }
-                    StreamEvent::ToolCallArgsDelta { id, delta } => {
-                        record_in_flight_args_delta(&mut in_flight, id, delta);
-                    }
-                    StreamEvent::ToolCallDone(call) if is_leaked_tool_call_id(&call.id) => {
-                        saw_leaked_done = true;
-                    }
-                    _ => {}
-                }
-                let raw_done_id = match &event {
-                    StreamEvent::ToolCallDone(call) => Some(call.id.clone()),
-                    _ => None,
-                };
-                builder.push(event);
-                if let Some(raw_id) = raw_done_id
-                    && let Some(call) = builder.so_far().tool_calls.last().cloned()
-                {
-                    let done = sync_provisional_ids_on_done(&mut provisional_ids, &mut in_flight, &raw_id, &call);
-                    observed.push((done.call, false, done.replaces));
-                }
-            }
-            (observed, builder.finish().tool_calls, in_flight, saw_leaked_done)
-        };
-
-        // Case 1: Leaked text call duplicates native call (same name + args). ChatDecoder dispatches
-        // leaked Done first, suppresses native Done, and returns native ID in ReturnedCalls for commit.
-        let duplicate_wire = [
-            format!(
-                "data: {}\n\n",
-                json!({
-                    "choices": [{
-                        "delta": {
-                            "content": "<function_calls><invoke name=\"grep\"><parameter name=\"pattern\">foo</parameter></invoke></function_calls>"
-                        },
-                        "finish_reason": null
-                    }]
-                })
-            ),
-            format!(
-                "data: {}\n\n",
-                json!({
-                    "choices": [{
-                        "delta": {
-                            "tool_calls": [{
-                                "index": 0,
-                                "id": "call_native_dup",
-                                "type": "function",
-                                "function": { "name": "grep", "arguments": "{\"pattern\":\"foo\"}" }
-                            }]
-                        },
-                        "finish_reason": null
-                    }]
-                })
-            ),
-            format!("data: {}\n\n", json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] })),
-            "data: [DONE]\n\n".to_owned(),
-        ];
-        let (observed, committed, in_flight, saw_leaked_done) = drive(&duplicate_wire);
-        assert!(saw_leaked_done, "decoder must have dispatched the text-recovered duplicate call");
-        assert!(in_flight.is_empty(), "native start must be consumed when matched by its leaked duplicate");
-        assert_eq!(committed.len(), 1, "deduped commit keeps only the native call");
-        assert_eq!(committed[0].id, "call_native_dup");
-        assert_eq!(observed.len(), 2, "only start + done for the single call");
-        assert!(observed[0].1);
-        assert_eq!(observed[0].0.id, "call_native_dup");
-        assert!(!observed[1].1);
-        assert_eq!(observed[1].0.id, "call_native_dup", "leaked duplicate must re-attribute onto the live native card so commit updates the single card");
-        assert_eq!(observed[1].2, None);
-
-        // Case 2: Leaked text call has the SAME tool name as a native call, but DIFFERENT arguments.
-        // Leaked Done MUST NOT hijack the native start; both calls remain distinct through commit.
-        let distinct_wire = [
-            format!(
-                "data: {}\n\n",
-                json!({
-                    "choices": [{
-                        "delta": {
-                            "content": "<function_calls><invoke name=\"grep\"><parameter name=\"pattern\">leaked_arg</parameter></invoke></function_calls>"
-                        },
-                        "finish_reason": null
-                    }]
-                })
-            ),
-            format!(
-                "data: {}\n\n",
-                json!({
-                    "choices": [{
-                        "delta": {
-                            "tool_calls": [{
-                                "index": 0,
-                                "id": "call_native_distinct",
-                                "type": "function",
-                                "function": { "name": "grep", "arguments": "{\"pattern\":\"native_arg\"}" }
-                            }]
-                        },
-                        "finish_reason": null
-                    }]
-                })
-            ),
-            format!("data: {}\n\n", json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] })),
-            "data: [DONE]\n\n".to_owned(),
-        ];
-        let (observed2, committed2, in_flight2, saw_leaked_done2) = drive(&distinct_wire);
-        assert!(saw_leaked_done2);
-        assert!(in_flight2.is_empty());
-        assert_eq!(committed2.len(), 2, "distinct native and leaked calls both commit");
-        assert_eq!(observed2.len(), 3, "native start + leaked done + native done");
-        assert_eq!(observed2[0].0.id, "call_native_distinct");
-        assert!(is_leaked_tool_call_id(&observed2[1].0.id), "distinct leaked call keeps its own id");
-        assert_eq!(observed2[1].2, None, "distinct leaked call must not hijack native start");
-        assert_eq!(observed2[2].0.id, "call_native_distinct");
-        assert_eq!(observed2[2].2, None);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn provisional_tool_only_stream_cut_retry_emits_attempt_display_settled() {
-        struct FixedClock;
-        impl Clock for FixedClock {
-            fn now_ms(&self) -> i64 {
-                1_000
-            }
-        }
-        struct HalfJitter;
-        impl JitterSource for HalfJitter {
-            fn draw(&self) -> f64 {
-                0.5
-            }
-        }
-        struct InstantWait;
-        #[async_trait]
-        impl RetryWait for InstantWait {
-            async fn wait(&self, _delay: Duration) {}
-        }
-        struct EmptySteer;
-        #[async_trait]
-        impl SteerSource for EmptySteer {
-            async fn drain(&self, _request: DrainRequest) -> Vec<SteerEntry> {
-                Vec::new()
-            }
-        }
-        #[derive(Default)]
-        struct NoRetractObserver {
-            events: Mutex<Vec<RunEvent>>,
-        }
-        impl RunObserver for NoRetractObserver {
-            fn event(&self, event: RunEvent) {
-                self.events.lock().unwrap().push(event);
-            }
-            fn can_retract(&self) -> bool {
-                false
-            }
-            fn retract_text(&self, _retraction: TextRetraction) -> Retracted {
-                Retracted::Refused
-            }
-        }
-        #[derive(Default)]
-        struct MemorySink {
-            ids: AtomicU64,
-        }
-        #[async_trait]
-        impl TranscriptSink for MemorySink {
-            async fn commit(&self, _message: &AgentMessage) -> Result<Ticket, CommitError> {
-                Ok(Ticket(self.ids.fetch_add(1, Ordering::Relaxed) + 1))
-            }
-            fn replace(&self, _messages: &[AgentMessage], _rewrite: &Rewrite) {}
-            fn message_id(&self) -> String {
-                format!("m{}", self.ids.fetch_add(1, Ordering::Relaxed) + 1)
-            }
-            async fn durable(&self, _ticket: Ticket) {}
-        }
-        struct VecStream(VecDeque<StreamEvent>);
-        #[async_trait]
-        impl ModelStream for VecStream {
-            async fn next(&mut self) -> Option<Result<StreamEvent, ProviderError>> {
-                self.0.pop_front().map(Ok)
-            }
-            fn delivery(&self) -> mixdog_core_api::domain::provider::DeliveryState {
-                mixdog_core_api::domain::provider::DeliveryState::Accepted
-            }
-            fn on_wire_left(&mut self, _left: Arc<dyn Fn() + Send + Sync>) {}
-        }
-        struct TwoAttemptProvider {
-            id: ProviderId,
-            codec: MockCodec,
-            policy: RetryPolicy,
-            keepalive: KeepaliveSchedule,
-            attempts: Mutex<VecDeque<Vec<StreamEvent>>>,
-            calls: AtomicU64,
-        }
-        #[async_trait]
-        impl ProviderAdapter for TwoAttemptProvider {
-            fn id(&self) -> &ProviderId {
-                &self.id
-            }
-            fn codec(&self) -> &dyn WireCodec {
-                &self.codec
-            }
-            fn retry_policy(&self) -> &RetryPolicy {
-                &self.policy
-            }
-            fn keepalive(&self) -> &KeepaliveSchedule {
-                &self.keepalive
-            }
-            async fn attempt(&self, _request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                let events = self.attempts.lock().unwrap().pop_front().expect("scripted attempt");
-                Ok(Box::new(VecStream(events.into())))
-            }
-            fn release_send(&self, _group: &str) {}
-        }
-
-        let observer = Arc::new(NoRetractObserver::default());
-        let provider = Arc::new(TwoAttemptProvider {
-            id: ProviderId::from("test-provider"),
-            codec: MockCodec,
-            policy: RetryPolicy::codex_default(),
-            keepalive: KeepaliveSchedule::SPEC,
-            attempts: Mutex::new(VecDeque::from([
-                // Attempt 1: tool-only stream that emits ToolCallStart and cuts (EOF without Completed -> TruncatedStream).
-                vec![StreamEvent::ToolCallStart { id: "call_cut_1".into(), name: "read".into() }],
-                // Attempt 2: clean retry completion.
-                vec![
-                    StreamEvent::TextDelta("recovered".into()),
-                    StreamEvent::Completed { stop: Some(StopReason::EndTurn), pricing_model: None, request_ms: None },
-                ],
-            ])),
-            calls: AtomicU64::new(0),
-        });
-
-        let env = RunEnv {
-            clock: Arc::new(FixedClock),
-            jitter: Arc::new(HalfJitter),
-            waiter: Arc::new(InstantWait),
-            decider: Arc::new(mixdog_ai::retry::StandardRetryDecider),
-            steer: Arc::new(EmptySteer),
-            observer: observer.clone(),
-            sink: Arc::new(MemorySink::default()),
-            gate: Arc::new(AllowAll),
-            guards: Arc::new(NoGuards),
-            compactor: None,
-            route: None,
-            skills: None,
-            hooks: None,
-            reuse: None,
-            reactions: None,
-            tail: None,
-            mcp: None,
-            side: None,
-            step_judge: None,
-            artifacts: None,
-            images: None,
-            failures: None,
-        };
-        let tokens = mixdog_rt::testing::tokens();
-        let tool_env = ToolEnv {
-            thread_id: ThreadId::from("t-cut"),
-            turn_id: TurnId::from("r-cut"),
-            cwd: mixdog_core_api::domain::common::AbsPath::new(std::env::temp_dir()).expect("temp cwd"),
-            surface: SurfaceKind::Lead,
-            io: ToolIo { interactive: tokens.interactive_io, durability: tokens.durability_io, maintenance: tokens.maintenance_io },
-            approvals: Arc::new(MockApprovalGate::default()),
-            files: Arc::new(MockFileService::default()),
-            processes: Arc::new(MockProcessManager::default()),
-            progress: Arc::new(MockProgress::default()),
-            deadline_of: None,
-            notify: None,
-            review: None,
-        };
-        let config = RunConfig::new(ThreadId::from("t-cut"), TurnId::from("r-cut"), "test-model");
-        let run = Run::new(
-            env,
-            CancellationToken::new(),
-            provider.clone(),
-            ToolSet::with_builtins(Vec::new(), Vec::new()),
-            tool_env,
-            config,
-            vec![AgentMessage::user("go")],
-            RunCarry::default(),
-        );
-
-        let output = run.run().await.expect("retry after tool-only stream cut succeeds");
-        assert_eq!(output.response.content, "recovered");
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 2, "production retry path must issue second attempt");
-
-        let events = observer.events.lock().unwrap().clone();
-        let start_idx = events
-            .iter()
-            .position(|e| matches!(e, RunEvent::ToolCallObserved { call, provisional: true, .. } if call.id == "call_cut_1"))
-            .expect("attempt 1 emitted provisional ToolCallObserved");
-        let settle_idx = events
-            .iter()
-            .position(|e| matches!(e, RunEvent::AttemptDisplaySettled))
-            .expect("tool-only cut retry must emit AttemptDisplaySettled to withdraw stale provisional card");
-        let retry_text_idx = events.iter().position(|e| matches!(e, RunEvent::TextDelta(t) if t == "recovered")).expect("attempt 2 emitted recovered text");
-        assert!(start_idx < settle_idx && settle_idx < retry_text_idx, "AttemptDisplaySettled must fire between attempt 1 cut and attempt 2 output");
-    }
-
-    #[test]
-    fn provisional_tool_interleaved_compat_renames_bind_exact_starts() {
-        let profile = CompatProfile::plain("gateway", "https://gateway.invalid/v1", CredentialKind::StaticKey { reauth_on_401: false });
-        let mut decoder = ChatDecoder::new(profile, ProviderId::from("gateway"));
-        let wire = [
-            format!(
-                "data: {}\n\n",
-                json!({
-                    "choices": [{
-                        "delta": { "tool_calls": [{ "index": 0, "type": "function", "function": { "name": "grep", "arguments": "{\"path\":\"a\"" } }] },
-                        "finish_reason": null
-                    }]
-                })
-            ),
-            format!(
-                "data: {}\n\n",
-                json!({
-                    "choices": [{
-                        "delta": { "tool_calls": [{ "index": 1, "type": "function", "function": { "name": "grep", "arguments": "{\"path\":\"b\"" } }] },
-                        "finish_reason": null
-                    }]
-                })
-            ),
-            format!(
-                "data: {}\n\n",
-                json!({
-                    "choices": [{
-                        "delta": { "tool_calls": [{ "index": 1, "id": "call_real_1", "function": { "arguments": "}" } }] },
-                        "finish_reason": null
-                    }]
-                })
-            ),
-            format!(
-                "data: {}\n\n",
-                json!({
-                    "choices": [{
-                        "delta": { "tool_calls": [{ "index": 0, "id": "call_real_0", "function": { "arguments": "}" } }] },
-                        "finish_reason": null
-                    }]
-                })
-            ),
-            format!("data: {}\n\n", json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] })),
-            "data: [DONE]\n\n".to_owned(),
-        ];
-
-        let mut events = Vec::new();
-        for chunk in &wire {
-            events.extend(decoder.feed(chunk.as_bytes()).expect("decode chunk"));
-        }
-        events.extend(decoder.finish().expect("finish"));
-
-        let mut provisional_ids = ToolCallIds::new(&[]).in_session(0);
-        let mut builder = ResponseBuilder::new("m", ToolCallIds::new(&[]).in_session(0));
-        let mut in_flight = Vec::new();
-        let mut observed_cards = Vec::new();
-        let mut observed_done_ids = HashSet::new();
-        let mut observed = Vec::new();
-
-        for event in events {
-            match &event {
-                StreamEvent::ToolCallStart { id, name } => {
-                    if let Some(provisional) = provisional_tool_call(&mut provisional_ids, &mut in_flight, id, name) {
-                        observed.push((provisional, true, None));
-                    }
-                }
-                StreamEvent::ToolCallArgsDelta { id, delta } => {
-                    record_in_flight_args_delta(&mut in_flight, id, delta);
-                }
-                _ => {}
-            }
-            let raw_done_id = match &event {
-                StreamEvent::ToolCallDone(call) => Some(call.id.clone()),
-                _ => None,
-            };
-            let is_returned_calls = matches!(&event, StreamEvent::ReturnedCalls(_));
-            builder.push(event);
-            if let Some(raw_id) = raw_done_id
-                && let Some(call) = builder.so_far().tool_calls.last().cloned()
-            {
-                let done = sync_provisional_ids_on_done(&mut provisional_ids, &mut in_flight, &raw_id, &call);
-                observed_done_ids.insert(done.call.id.clone());
-                observed_cards.push(ObservedToolCard {
-                    resolved_id: done.call.id.clone(),
-                    name: done.call.name.clone(),
-                    arguments: done.call.arguments.clone(),
-                });
-                observed.push((done.call, false, done.replaces));
-            }
-            if is_returned_calls {
-                let final_calls = builder.so_far().tool_calls.clone();
-                for done in reconcile_returned_calls(&mut in_flight, &mut observed_cards, &mut observed_done_ids, &final_calls) {
-                    observed.push((done.call, false, done.replaces));
-                }
-            }
-        }
-
-        assert!(in_flight.is_empty());
-        assert_eq!(observed.len(), 4, "two starts and two completions: {observed:?}");
-        let start_0 = observed[0].0.id.clone();
-        let start_1 = observed[1].0.id.clone();
-        assert_ne!(start_0, start_1);
-        let done_0 = observed.iter().find(|(c, prov, _)| !prov && c.id == "call_real_0").expect("done 0");
-        let done_1 = observed.iter().find(|(c, prov, _)| !prov && c.id == "call_real_1").expect("done 1");
-        assert_eq!(done_0.0.arguments, json!({ "path": "a" }));
-        assert_eq!(done_0.2.as_deref(), Some(start_0.as_str()), "index 0 must stay bound to index 0's synthesized start");
-        assert_eq!(done_1.0.arguments, json!({ "path": "b" }));
-        assert_eq!(done_1.2.as_deref(), Some(start_1.as_str()), "index 1 must stay bound to index 1's synthesized start");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn provisional_tool_compat_id_only_rename_with_leaked_duplicate_keeps_single_card() {
-        let profile = CompatProfile::plain("gateway", "https://gateway.invalid/v1", CredentialKind::StaticKey { reauth_on_401: false });
-        let mut decoder = ChatDecoder::new(profile, ProviderId::from("gateway")).with_known_tools(HashSet::from(["grep".into()]));
-        let wire = [
-            format!(
-                "data: {}\n\n",
-                json!({
-                    "choices": [{
-                        "delta": { "content": "<function_calls><invoke name=\"grep\"><parameter name=\"pattern\">foo</parameter></invoke></function_calls>" },
-                        "finish_reason": null
-                    }]
-                })
-            ),
-            format!(
-                "data: {}\n\n",
-                json!({
-                    "choices": [{
-                        "delta": { "tool_calls": [{ "index": 0, "type": "function", "function": { "name": "grep", "arguments": "{\"pattern\":\"foo\"}" } }] },
-                        "finish_reason": null
-                    }]
-                })
-            ),
-            // ID-only rename chunk with no argument fragments after arguments finished streaming.
-            format!(
-                "data: {}\n\n",
-                json!({
-                    "choices": [{
-                        "delta": { "tool_calls": [{ "index": 0, "id": "call_real_id_only" }] },
-                        "finish_reason": null
-                    }]
-                })
-            ),
-            format!("data: {}\n\n", json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] })),
-            "data: [DONE]\n\n".to_owned(),
-        ];
-        let mut attempt_1 = Vec::new();
-        for chunk in &wire {
-            attempt_1.extend(decoder.feed(chunk.as_bytes()).expect("decode chunk"));
-        }
-        attempt_1.extend(decoder.finish().expect("finish"));
-        let synth_id = attempt_1
-            .iter()
-            .find_map(|e| match e {
-                StreamEvent::ToolCallStart { id, .. } => Some(id.clone()),
-                _ => None,
-            })
-            .expect("compat synthesized start id");
-        assert_ne!(synth_id, "call_real_id_only");
-
-        let (events, committed) = run_scripted_attempts(vec![
-            attempt_1,
-            vec![StreamEvent::TextDelta("all done".into()), StreamEvent::Completed { stop: Some(StopReason::EndTurn), pricing_model: None, request_ms: None }],
-        ])
-        .await;
-
-        let tool_events: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e {
-                RunEvent::ToolCallObserved { call, provisional, replaces } => Some((call.id.clone(), *provisional, replaces.clone())),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            tool_events.iter().any(|(id, prov, replaces)| id == "call_real_id_only" && !prov && replaces.as_deref() == Some(synth_id.as_str())),
-            "ReturnedCalls must collapse the compat ID-only rename + leaked duplicate onto the single card: {tool_events:?}"
-        );
-        assert!(tool_events.iter().all(|(id, _, _)| !is_leaked_tool_call_id(id)), "no orphan leaked card may be emitted: {tool_events:?}");
-        let assistant_call_ids: Vec<String> = committed.iter().flat_map(|msg| msg.tool_calls().iter().map(|c| c.id.clone())).collect();
-        assert_eq!(assistant_call_ids, vec!["call_real_id_only".to_owned()]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn provisional_tool_cursor_leaked_before_native_reconciles_single_card() {
-        let attempt_1 = vec![
-            StreamEvent::ToolCallDone(ToolCall {
-                id: "call_leaked_cursor_1".into(),
-                name: "lookup".into(),
-                arguments: json!({ "key": "a" }),
-                native_type: None,
-            }),
-            StreamEvent::ReturnedCalls(vec![ToolCall {
-                id: "call_native_cursor_1".into(),
-                name: "lookup".into(),
-                arguments: json!({ "key": "a" }),
-                native_type: None,
-            }]),
-            StreamEvent::Completed { stop: Some(StopReason::ToolUse), pricing_model: None, request_ms: None },
-        ];
-
-        let (events, committed) = run_scripted_attempts(vec![
-            attempt_1,
-            vec![StreamEvent::TextDelta("done".into()), StreamEvent::Completed { stop: Some(StopReason::EndTurn), pricing_model: None, request_ms: None }],
-        ])
-        .await;
-
-        let tool_events: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e {
-                RunEvent::ToolCallObserved { call, provisional, replaces } => Some((call.id.clone(), *provisional, replaces.clone())),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            tool_events,
-            vec![("call_leaked_cursor_1".to_owned(), false, None), ("call_native_cursor_1".to_owned(), false, Some("call_leaked_cursor_1".to_owned())),],
-            "Cursor leaked-before-native must replace the leaked card in place via ReturnedCalls"
-        );
-        let assistant_call_ids: Vec<String> = committed.iter().flat_map(|msg| msg.tool_calls().iter().map(|c| c.id.clone())).collect();
-        assert_eq!(assistant_call_ids, vec!["call_native_cursor_1".to_owned()]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn provisional_tool_partial_recovery_after_done_a_and_start_b_proceeds_with_a_only() {
-        let attempt_1 = vec![
-            StreamEvent::ToolCallStart { id: "call_a".into(), name: "read".into() },
-            StreamEvent::ToolCallDone(ToolCall { id: "call_a".into(), name: "read".into(), arguments: json!({ "file_path": "a.rs" }), native_type: None }),
-            StreamEvent::ToolCallStart { id: "call_b".into(), name: "grep".into() },
-            // EOF without Completed -> TruncatedStream after Done(A) + Start(B).
-        ];
-
-        let (events, committed) = run_scripted_attempts(vec![
-            attempt_1,
-            vec![
-                StreamEvent::TextDelta("after partial recovery".into()),
-                StreamEvent::Completed { stop: Some(StopReason::EndTurn), pricing_model: None, request_ms: None },
-            ],
-        ])
-        .await;
-
-        assert!(
-            events.iter().any(|e| matches!(e, RunEvent::PartialToolRecovery(r) if r.tool_calls == 1)),
-            "partial recovery must proceed with completed call A: {events:?}"
-        );
-        let assistant_call_ids: Vec<String> = committed.iter().flat_map(|msg| msg.tool_calls().iter().map(|c| c.id.clone())).collect();
-        assert_eq!(assistant_call_ids, vec!["call_a".to_owned()], "only completed call A commits; unfinished call B is omitted");
-    }
-
-    async fn run_scripted_attempts(attempts: Vec<Vec<StreamEvent>>) -> (Vec<RunEvent>, Vec<AgentMessage>) {
-        struct FixedClock;
-        impl Clock for FixedClock {
-            fn now_ms(&self) -> i64 {
-                1_000
-            }
-        }
-        struct HalfJitter;
-        impl JitterSource for HalfJitter {
-            fn draw(&self) -> f64 {
-                0.5
-            }
-        }
-        struct InstantWait;
-        #[async_trait]
-        impl RetryWait for InstantWait {
-            async fn wait(&self, _delay: Duration) {}
-        }
-        struct EmptySteer;
-        #[async_trait]
-        impl SteerSource for EmptySteer {
-            async fn drain(&self, _request: DrainRequest) -> Vec<SteerEntry> {
-                Vec::new()
-            }
-        }
-        #[derive(Default)]
-        struct RecordingObserver {
-            events: Mutex<Vec<RunEvent>>,
-        }
-        impl RunObserver for RecordingObserver {
-            fn event(&self, event: RunEvent) {
-                self.events.lock().unwrap().push(event);
-            }
-            fn can_retract(&self) -> bool {
-                false
-            }
-            fn retract_text(&self, _retraction: TextRetraction) -> Retracted {
-                Retracted::Refused
-            }
-        }
-        #[derive(Default)]
-        struct RecordingSink {
-            ids: AtomicU64,
-            committed: Mutex<Vec<AgentMessage>>,
-        }
-        #[async_trait]
-        impl TranscriptSink for RecordingSink {
-            async fn commit(&self, message: &AgentMessage) -> Result<Ticket, CommitError> {
-                self.committed.lock().unwrap().push(message.clone());
-                Ok(Ticket(self.ids.fetch_add(1, Ordering::Relaxed) + 1))
-            }
-            fn replace(&self, _messages: &[AgentMessage], _rewrite: &Rewrite) {}
-            fn message_id(&self) -> String {
-                format!("m{}", self.ids.fetch_add(1, Ordering::Relaxed) + 1)
-            }
-            async fn durable(&self, _ticket: Ticket) {}
-        }
-        struct VecStream(VecDeque<StreamEvent>);
-        #[async_trait]
-        impl ModelStream for VecStream {
-            async fn next(&mut self) -> Option<Result<StreamEvent, ProviderError>> {
-                self.0.pop_front().map(Ok)
-            }
-            fn delivery(&self) -> mixdog_core_api::domain::provider::DeliveryState {
-                mixdog_core_api::domain::provider::DeliveryState::Accepted
-            }
-            fn on_wire_left(&mut self, _left: Arc<dyn Fn() + Send + Sync>) {}
-        }
-        struct ScriptedProvider {
-            id: ProviderId,
-            codec: MockCodec,
-            policy: RetryPolicy,
-            keepalive: KeepaliveSchedule,
-            attempts: Mutex<VecDeque<Vec<StreamEvent>>>,
-        }
-        #[async_trait]
-        impl ProviderAdapter for ScriptedProvider {
-            fn id(&self) -> &ProviderId {
-                &self.id
-            }
-            fn codec(&self) -> &dyn WireCodec {
-                &self.codec
-            }
-            fn retry_policy(&self) -> &RetryPolicy {
-                &self.policy
-            }
-            fn keepalive(&self) -> &KeepaliveSchedule {
-                &self.keepalive
-            }
-            async fn attempt(&self, _request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
-                let events = self.attempts.lock().unwrap().pop_front().expect("scripted attempt");
-                Ok(Box::new(VecStream(events.into())))
-            }
-            fn release_send(&self, _group: &str) {}
-        }
-
-        let observer = Arc::new(RecordingObserver::default());
-        let sink = Arc::new(RecordingSink::default());
-        let provider = Arc::new(ScriptedProvider {
-            id: ProviderId::from("test-provider"),
-            codec: MockCodec,
-            policy: RetryPolicy::codex_default(),
-            keepalive: KeepaliveSchedule::SPEC,
-            attempts: Mutex::new(attempts.into()),
-        });
-        let env = RunEnv {
-            clock: Arc::new(FixedClock),
-            jitter: Arc::new(HalfJitter),
-            waiter: Arc::new(InstantWait),
-            decider: Arc::new(mixdog_ai::retry::StandardRetryDecider),
-            steer: Arc::new(EmptySteer),
-            observer: observer.clone(),
-            sink: sink.clone(),
-            gate: Arc::new(AllowAll),
-            guards: Arc::new(NoGuards),
-            compactor: None,
-            route: None,
-            skills: None,
-            hooks: None,
-            reuse: None,
-            reactions: None,
-            tail: None,
-            mcp: None,
-            side: None,
-            step_judge: None,
-            artifacts: None,
-            images: None,
-            failures: None,
-        };
-        let tokens = mixdog_rt::testing::tokens();
-        let tool_env = ToolEnv {
-            thread_id: ThreadId::from("t-prov"),
-            turn_id: TurnId::from("r-prov"),
-            cwd: mixdog_core_api::domain::common::AbsPath::new(std::env::temp_dir()).expect("temp cwd"),
-            surface: SurfaceKind::Lead,
-            io: ToolIo { interactive: tokens.interactive_io, durability: tokens.durability_io, maintenance: tokens.maintenance_io },
-            approvals: Arc::new(MockApprovalGate::default()),
-            files: Arc::new(MockFileService::default()),
-            processes: Arc::new(MockProcessManager::default()),
-            progress: Arc::new(MockProgress::default()),
-            deadline_of: None,
-            notify: None,
-            review: None,
-        };
-        let config = RunConfig::new(ThreadId::from("t-prov"), TurnId::from("r-prov"), "test-model");
-        let run = Run::new(
-            env,
-            CancellationToken::new(),
-            provider,
-            ToolSet::with_builtins(Vec::new(), Vec::new()),
-            tool_env,
-            config,
-            vec![AgentMessage::user("go")],
-            RunCarry::default(),
-        );
-        run.run().await.expect("scripted run completes");
-        (observer.events.lock().unwrap().clone(), sink.committed.lock().unwrap().clone())
-    }
-
-    #[tokio::test]
-    async fn provisional_tool_interleaved_identical_args_starts_1_0_completions_0_1_no_swap() {
-        let profile = CompatProfile::plain("gateway", "https://gateway.invalid/v1", CredentialKind::StaticKey { reauth_on_401: false });
-        let mut decoder = ChatDecoder::new(profile, ProviderId::from("gateway"));
-        let chunks = [
-            serde_json::json!({
-                "choices": [{
-                    "delta": { "tool_calls": [{ "index": 0, "type": "function" }] },
-                    "finish_reason": null
-                }]
-            }),
-            serde_json::json!({
-                "choices": [{
-                    "delta": { "tool_calls": [{ "index": 1, "type": "function", "function": { "name": "lookup", "arguments": "{}" } }] },
-                    "finish_reason": null
-                }]
-            }),
-            serde_json::json!({
-                "choices": [{
-                    "delta": { "tool_calls": [{ "index": 0, "function": { "name": "lookup", "arguments": "{}" } }] },
-                    "finish_reason": null
-                }]
-            }),
-            serde_json::json!({
-                "choices": [{
-                    "delta": { "tool_calls": [{ "index": 0, "id": "call_real_0" }] },
-                    "finish_reason": null
-                }]
-            }),
-            serde_json::json!({
-                "choices": [{
-                    "delta": { "tool_calls": [{ "index": 1, "id": "call_real_1" }] },
-                    "finish_reason": null
-                }]
-            }),
-            serde_json::json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] }),
-        ];
-        let mut attempt1 = Vec::new();
-        for chunk in &chunks {
-            let line = format!("data: {chunk}\n\n");
-            attempt1.extend(decoder.feed(line.as_bytes()).expect("decode chunk"));
-        }
-        attempt1.extend(decoder.feed(b"data: [DONE]\n\n").expect("decode done"));
-        attempt1.extend(decoder.finish().expect("finish"));
-        let attempt2 =
-            vec![StreamEvent::TextDelta("done".into()), StreamEvent::Completed { stop: Some(StopReason::EndTurn), pricing_model: None, request_ms: Some(1) }];
-
-        let (events, _) = run_scripted_attempts(vec![attempt1, attempt2]).await;
-        let observed: Vec<(String, bool, Option<String>)> = events
-            .iter()
-            .filter_map(|e| match e {
-                RunEvent::ToolCallObserved { call, provisional, replaces } => Some((call.id.clone(), *provisional, replaces.clone())),
-                _ => None,
-            })
-            .collect();
-        let starts: Vec<&str> = observed.iter().filter(|(_, p, _)| *p).map(|(id, _, _)| id.as_str()).collect();
-        assert_eq!(starts.len(), 2, "two provisional starts: {observed:?}");
-        let started_index_1 = starts[0];
-        let started_index_0 = starts[1];
-
-        let dones: Vec<(&str, Option<&str>)> = observed.iter().filter(|(_, p, _)| !*p).map(|(id, _, r)| (id.as_str(), r.as_deref())).collect();
-        assert_eq!(
-            dones,
-            vec![("call_real_0", Some(started_index_0)), ("call_real_1", Some(started_index_1))],
-            "completions [0, 1] must bind to [started_0, started_1] without swapping despite identical (name, args)"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -3803,5 +2651,144 @@ mod retry_escalation_tests {
         )
         .await;
         assert_eq!(native_gemini_bridged, vec![(CoordinateSpace::Normalized1000, false)]);
+    }
+
+    #[tokio::test]
+    async fn cross_turn_run_reuses_prefix_digests_through_carry_snapshot_and_releases_on_drop() {
+        use std::collections::VecDeque;
+
+        use mixdog_core_api::domain::provider::Content;
+        use mixdog_core_api::domain::provider::Message;
+        use mixdog_core_api::domain::provider::Role;
+        use mixdog_core_api::domain::provider::StopReason;
+        use mixdog_core_api::domain::provider::StreamEvent;
+
+        struct SimpleStream(VecDeque<StreamEvent>);
+
+        #[async_trait]
+        impl ModelStream for SimpleStream {
+            async fn next(&mut self) -> Option<Result<StreamEvent, ProviderError>> {
+                self.0.pop_front().map(Ok)
+            }
+            fn delivery(&self) -> DeliveryState {
+                DeliveryState::Accepted
+            }
+            fn on_wire_left(&mut self, _left: Arc<dyn Fn() + Send + Sync>) {}
+        }
+
+        struct OkProvider {
+            id: ProviderId,
+            codec: MockCodec,
+            policy: RetryPolicy,
+            keepalive: KeepaliveSchedule,
+        }
+
+        #[async_trait]
+        impl ProviderAdapter for OkProvider {
+            fn id(&self) -> &ProviderId {
+                &self.id
+            }
+            fn codec(&self) -> &dyn WireCodec {
+                &self.codec
+            }
+            fn retry_policy(&self) -> &RetryPolicy {
+                &self.policy
+            }
+            fn keepalive(&self) -> &KeepaliveSchedule {
+                &self.keepalive
+            }
+            async fn attempt(&self, _request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
+                Ok(Box::new(SimpleStream(
+                    vec![
+                        StreamEvent::TextDelta("ok".into()),
+                        StreamEvent::Completed { stop: Some(StopReason::EndTurn), pricing_model: None, request_ms: None },
+                    ]
+                    .into(),
+                )))
+            }
+            fn release_send(&self, _group: &str) {}
+        }
+
+        let make_run = |messages: Vec<AgentMessage>, carry: RunCarry| {
+            let provider = Arc::new(OkProvider {
+                id: ProviderId::from("anthropic"),
+                codec: MockCodec,
+                policy: RetryPolicy::codex_default(),
+                keepalive: KeepaliveSchedule::SPEC,
+            });
+            let env = RunEnv {
+                clock: Arc::new(FixedClock),
+                jitter: Arc::new(HalfJitter),
+                waiter: Arc::new(RecordingWait::default()),
+                decider: Arc::new(StandardRetryDecider),
+                steer: Arc::new(EmptySteer),
+                observer: Arc::new(RecordingObserver::default()),
+                sink: Arc::new(NullSink),
+                gate: Arc::new(AllowAll),
+                guards: Arc::new(NoGuards),
+                compactor: None,
+                route: None,
+                skills: None,
+                hooks: None,
+                reuse: None,
+                reactions: None,
+                tail: None,
+                mcp: None,
+                side: None,
+                step_judge: None,
+                artifacts: None,
+                images: None,
+                failures: None,
+            };
+            let tokens = mixdog_rt::testing::tokens();
+            let tool_env = ToolEnv {
+                thread_id: ThreadId::from("t-prefix"),
+                turn_id: TurnId::from("r-prefix"),
+                cwd: mixdog_core_api::domain::common::AbsPath::new(std::env::temp_dir()).expect("temp cwd"),
+                surface: SurfaceKind::Lead,
+                io: ToolIo { interactive: tokens.interactive_io, durability: tokens.durability_io, maintenance: tokens.maintenance_io },
+                approvals: Arc::new(MockApprovalGate::default()),
+                files: Arc::new(MockFileService::default()),
+                processes: Arc::new(MockProcessManager::default()),
+                progress: Arc::new(MockProgress::default()),
+                deadline_of: None,
+                notify: None,
+                review: None,
+            };
+            let config = RunConfig::new(ThreadId::from("t-prefix"), TurnId::from("r-prefix"), "claude-sonnet-4-6");
+            Run::new(env, CancellationToken::new(), provider, ToolSet::with_builtins(Vec::new(), Vec::new()), tool_env, config, messages, carry)
+        };
+
+        let body = format!("standalone-carry-prefix-body: {}", "item ".repeat(120));
+        let turn1_messages = vec![
+            AgentMessage::new(Message::new(Role::System, Content::Text("rules".into()))),
+            AgentMessage::new(Message::new(Role::User, Content::Text(body.as_str().into()))),
+        ];
+        crate::prefix_guard::reset_test_digest_calls();
+        let out1 = make_run(turn1_messages, RunCarry::default()).run().await.expect("turn 1 completes");
+        assert_eq!(crate::prefix_guard::test_digest_calls(), 2, "turn 1 digests both prefix messages");
+
+        let turn2_messages = vec![
+            AgentMessage::new(Message::new(Role::System, Content::Text("rules".into()))),
+            AgentMessage::new(Message::new(Role::User, Content::Text(body.as_str().into()))),
+            AgentMessage::assistant("ok", Vec::new()),
+            AgentMessage::user("follow-up"),
+        ];
+        let carry2 = RunCarry { prefix_guard: out1.carry.prefix_guard.clone(), ..RunCarry::default() };
+        drop(out1);
+        crate::prefix_guard::reset_test_digest_calls();
+        let out2 = make_run(turn2_messages, carry2).run().await.expect("turn 2 completes");
+        assert_eq!(crate::prefix_guard::test_digest_calls(), 2, "turn 2 carrying previous Snapshot reuses settled prefix digests and hashes only new messages");
+
+        let guard2 = out2.carry.prefix_guard.clone().expect("turn 2 settled guard");
+        drop(out2);
+        let mut probe = crate::prefix_guard::SnapshotCache::default();
+        probe.seed_from_settled(&guard2);
+        let weak_msg = probe.entry_weak(1).expect("settled message cached while Snapshot lives");
+        drop(probe);
+        assert!(weak_msg.upgrade().is_some(), "held settled Snapshot retains cached Arc<Message>");
+
+        drop(guard2);
+        assert!(weak_msg.upgrade().is_none(), "dropping last settled Snapshot releases Arc<Message> immediately");
     }
 }

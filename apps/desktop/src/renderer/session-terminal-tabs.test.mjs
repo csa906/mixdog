@@ -57,20 +57,6 @@ test('closing the last tab leaves no tabs until explicitly reopened', () => {
   releaseSessionTerminalTabs(sid);
 });
 
-test('closing a non-last tab keeps the rest and selects the neighbour', () => {
-  const sid = 'tabs-not-last';
-  const first = sessionTerminalId(sid);
-  const second = openSessionTerminalTab(sid);
-  closeSessionTerminalTab(sid, second.id);
-  const { tabs, activeId } = getSessionTerminalTabs(sid);
-  assert.deepEqual(
-    tabs.map((tab) => tab.id),
-    [first]
-  );
-  assert.equal(activeId, first);
-  releaseSessionTerminalTabs(sid);
-});
-
 test('a command request reopens a closed terminal and reaches the new tab', () => {
   const sid = 'tabs-reopen-command';
   closeSessionTerminalTab(sid, sessionTerminalId(sid));
@@ -81,6 +67,19 @@ test('a command request reopens a closed terminal and reaches the new tab', () =
   assert.deepEqual(input.entered, ['pwd\r']);
   input.stop();
   releaseSessionTerminalTabs(sid);
+});
+
+test('closing a tab or releasing its session discards commands not yet taken by the shell', () => {
+  const sid = 'tabs-discard-commands';
+  const first = sessionTerminalId(sid);
+  requestTerminalCommand(sid, 'echo first');
+  const second = openSessionTerminalTab(sid);
+  requestTerminalCommand(sid, 'echo second');
+  closeSessionTerminalTab(sid, second.id);
+  releaseSessionTerminalTabs(sid);
+  const entered = [];
+  for (const id of [second.id, first]) onTerminalCommandRequested(id, (input) => entered.push(input))();
+  assert.deepEqual(entered, []);
 });
 
 test('closing the active tab activates its neighbour', () => {

@@ -23,6 +23,8 @@ use crate::results::aggregate_detail::format_aggregate_detail_steps;
 use crate::results::classification::is_read_only_navigation_miss;
 use crate::results::git_media::git_result_error;
 use crate::results::git_media::git_result_exit_code;
+use crate::results::git_media::is_git_result_tool;
+use crate::results::git_media::worktree_refusal;
 use crate::results::read_rows::read_rows_for_display;
 use crate::results::text::ErrorPresenter;
 use crate::results::text::strip_shell_exit_header;
@@ -35,6 +37,7 @@ use crate::tool_primitives::text_of;
 use crate::tool_primitives::text_or_empty;
 use crate::tool_primitives::truthy;
 use crate::tool_status::has_benign_exit_outcome;
+use crate::tool_status::has_shell_exit_outcome;
 use crate::tool_status::normalize_tool_terminal_status;
 use crate::tool_status::tool_result_terminal_status;
 use crate::tool_surface::AggregateEntry;
@@ -45,7 +48,7 @@ const CANCELLED_RESULT_STATUS_LINE: &str = "[status: cancelled]";
 
 static OFFLOADED_SHELL: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^\[tool output offloaded:\s*shell\b", "i"));
 static NOT_A_PLAIN_EXIT: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"\[timeout:|\[signal:|timed out|aborted|interrupted", "i"));
-static RUN_MARKER_LINE: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^\[lines \d+-\d+\]$", "m"));
+static READ_ROWS_LINE: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^(?:\[lines \d+-\d+\]$|\d+\t)", "m"));
 static MEMBER_HEADER: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^\d+\. (.+)$", ""));
 static EXIT_HEADER: LazyLock<JsRegex> =
     LazyLock::new(|| JsRegex::new_static(r"^\s*(?:\[session:[^\n]*\]\s*\n)?(?:Error:\s*)?(?:\[shell-run-failed\]\s*)?\[exit code:\s*(\d+)\]", "i"));
@@ -100,7 +103,13 @@ pub fn tool_call_outcome(message: &Value, raw_text: &str) -> ToolCallOutcome {
         return ToolCallOutcome { is_call_error: false, is_exit_error: false, exit_code: None };
     }
     let tool_name = picked_text(message, &["toolName", "name"]);
-    if normalize_tool_name(&tool_name) == "git" {
+    let normalized = normalize_tool_name(&tool_name);
+    if is_git_result_tool(&normalized) {
+        if normalized == "worktree"
+            && let Some(refusal) = worktree_refusal(raw_text)
+        {
+            return ToolCallOutcome { is_call_error: !refusal.question, is_exit_error: false, exit_code: None };
+        }
         if let Some(exit) = git_result_exit_code(raw_text) {
             return ToolCallOutcome { is_call_error: false, is_exit_error: !has_benign_exit_outcome(raw_text), exit_code: Some(exit) };
         }
@@ -111,7 +120,7 @@ pub fn tool_call_outcome(message: &Value, raw_text: &str) -> ToolCallOutcome {
     if let Some(exit) = shell_command_exit_code(raw_text) {
         // Every completed shell result carries `[exit code: N]`, 0 included. A non-zero code is a command failure unless
         // execution marked a known successful no-match or no-change outcome.
-        let benign = exit != 0.0 && has_benign_exit_outcome(raw_text);
+        let benign = exit != 0.0 && has_shell_exit_outcome(raw_text);
         return ToolCallOutcome { is_call_error: false, is_exit_error: exit != 0.0 && !benign, exit_code: Some(exit) };
     }
     if is_read_only_navigation_miss(&tool_name, raw_text) {
@@ -196,7 +205,7 @@ pub fn aggregate_raw_result_steps(calls: &[Value], mut yield_point: impl FnMut()
             continue;
         }
         let text = text_of(coalesce(rec, &["rawResultText", "resultText"]));
-        let text = js_trim_end(&text);
+        let text = with_empty_numbered_row(&text, js_trim_end(&text));
         if js_trim(text).is_empty() {
             continue;
         }
@@ -211,6 +220,13 @@ pub fn aggregate_raw_result_steps(calls: &[Value], mut yield_point: impl FnMut()
         joined.push_str(text);
     }
     joined
+}
+
+/// `trimmed` (a trimmed-end prefix of `text`) with the tab back on a final empty numbered row (`9\t`), which would
+/// otherwise read as a bare number.
+fn with_empty_numbered_row<'a>(text: &'a str, trimmed: &'a str) -> &'a str {
+    let last = trimmed.rsplit('\n').next().unwrap_or_default();
+    if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) && text[trimmed.len()..].starts_with('\t') { &text[..trimmed.len() + 1] } else { trimmed }
 }
 
 /// `stringUiDiffPatch`: stored and member records only copy a string `uiDiff`; other types stay omitted.
@@ -228,15 +244,6 @@ pub fn ui_diff_from_message(source: &Value) -> Option<String> {
     Some(diff.as_str().unwrap_or_default().to_owned())
 }
 
-/// `uiDiffPatchFromMessage`.
-pub fn ui_diff_patch_from_message(source: &Value) -> Map<String, Value> {
-    let mut patch = Map::new();
-    if let Some(diff) = ui_diff_from_message(source) {
-        patch.insert("uiDiff".to_owned(), Value::String(diff));
-    }
-    patch
-}
-
 /// `assignUiDiffFromMessage`: copies the message's `uiDiff` onto `target` (an object) when it has one.
 pub fn assign_ui_diff_from_message(target: &mut Value, source: &Value) {
     if let (Some(diff), Some(map)) = (ui_diff_from_message(source), target.as_object_mut()) {
@@ -244,10 +251,11 @@ pub fn assign_ui_diff_from_message(target: &mut Value, source: &Value) {
     }
 }
 
-/// `aggregateRawResultForDisplay`: the expanded aggregate text with the numbered rows of its read members rebuilt (the
-/// model-facing rows carry no numbers and would otherwise lose their gutter). A member opens with its `N. name` header line
-/// (the first line, or one after a blank line); only a member whose tool is `read` is renumbered. It runs at display time, so
-/// an aggregate that is never expanded is never rebuilt.
+/// `aggregateRawResultForDisplay`: the expanded aggregate text with the numbered rows of its source members shown as
+/// `<n>→` rows (model-facing `<n>\t` rows, or the bare rows under `[lines a-b]` of a result stored before them, would
+/// otherwise lose their gutter). A member opens with its `N. name` header line (the first line, or one after a blank
+/// line); only a member whose tool is `read`, `grep` or `code_graph` is renumbered. It runs at display time, so an
+/// aggregate that is never expanded is never rebuilt.
 pub fn aggregate_raw_result_for_display(text: &str) -> String {
     fn flush(member: &mut Vec<&str>, in_read: bool, out: &mut Vec<String>) {
         if member.is_empty() {
@@ -257,7 +265,7 @@ pub fn aggregate_raw_result_for_display(text: &str) -> String {
         out.push(if in_read { read_rows_for_display(&joined) } else { joined });
         member.clear();
     }
-    if !RUN_MARKER_LINE.is_match(text) {
+    if !READ_ROWS_LINE.is_match(text) {
         return text.to_owned();
     }
     let lines: Vec<&str> = text.split('\n').collect();
@@ -272,7 +280,7 @@ pub fn aggregate_raw_result_for_display(text: &str) -> String {
         };
         flush(&mut member, in_read, &mut out);
         out.push((*line).to_owned());
-        in_read = normalize_tool_name(name) == "read";
+        in_read = matches!(normalize_tool_name(name).as_str(), "read" | "grep" | "code_graph");
     }
     flush(&mut member, in_read, &mut out);
     out.join("\n")
@@ -362,7 +370,7 @@ pub fn merge_aggregate_category_entries(categories: &mut Vec<AggregateEntry>, en
     }
 }
 
-/// `aggregateLoadingTargets`.
+/// The union of the calls' targets in first-seen order, or none when any call has none, without yield points.
 pub fn aggregate_loading_targets(calls: &[Value]) -> Vec<String> {
     aggregate_loading_targets_steps(calls, || {})
 }
@@ -513,6 +521,12 @@ mod tests {
         let git = tool_call_outcome(&json!({ "name": "git" }), "## main\nexit 1\nx");
         assert_eq!((git.is_exit_error, git.exit_code), (true, Some(1.0)));
         assert!(tool_call_outcome(&json!({ "name": "git" }), "error: command failed: git x").is_call_error);
+        assert!(tool_call_outcome(&json!({ "name": "worktree" }), "error: not the Lead").is_call_error);
+        let unmerged = r#"{"ok":false,"code":"WORKTREE_UNMERGED","error":"not merged"}"#;
+        assert!(tool_call_outcome(&json!({ "name": "worktree" }), unmerged).is_call_error, "a coded refusal is a failed call");
+        assert!(!tool_call_outcome(&json!({ "name": "git" }), unmerged).is_call_error, "an old git worktree row reads as it did");
+        let choice = r#"{"ok":false,"code":"WORKTREE_DIRTY_CHOICE","error":"choose"}"#;
+        assert!(!tool_call_outcome(&json!({ "name": "worktree" }), choice).is_call_error, "a question for the user is no failure");
         assert_eq!(outcome.to_value()["exitCode"], json!(1));
     }
 
@@ -568,13 +582,29 @@ mod tests {
     }
 
     #[test]
-    fn an_expanded_aggregate_renumbers_its_read_members_only() {
+    fn an_expanded_aggregate_renumbers_its_source_members_only() {
         let joined = aggregate_raw_result(&[
             json!({ "resolved": true, "name": "read", "rawResultText": "a.js [ok]\n[lines 1-2]\nconst a = 1;\n  b();" }),
             json!({ "resolved": true, "name": "git", "rawResultText": "[lines 1-1]\n12\t3\tsrc/a.js" }),
         ]);
         assert_eq!(aggregate_raw_result_for_display(&joined), "1. read\na.js [ok]\n1→const a = 1;\n2→  b();\n\n2. git\n[lines 1-1]\n12\t3\tsrc/a.js");
         assert_eq!(aggregate_raw_result_for_display("1. read\nno markers"), "1. read\nno markers");
+        let numbered = aggregate_raw_result(&[
+            json!({ "resolved": true, "name": "read", "rawResultText": "a.js [ok]\n1\tconst a = 1;\n2\t  b();" }),
+            json!({ "resolved": true, "name": "grep", "rawResultText": "# a.js:2 [lines 1-2]\n1\tconst a = 1;\n2\t  b();" }),
+            json!({ "resolved": true, "name": "git", "rawResultText": "12\t3\tsrc/a.js" }),
+        ]);
+        assert_eq!(
+            aggregate_raw_result_for_display(&numbered),
+            "1. read\na.js [ok]\n1→const a = 1;\n2→  b();\n\n2. grep\n# a.js:2 [lines 1-2]\n1→const a = 1;\n2→  b();\n\n3. git\n12\t3\tsrc/a.js"
+        );
+    }
+
+    /// Defect caught: trimming the member's end left a final empty row `9\t` as a bare `9`.
+    #[test]
+    fn a_final_empty_numbered_row_stays_a_row() {
+        let joined = aggregate_raw_result(&[json!({ "resolved": true, "name": "read", "rawResultText": "8\tx\n9\t\n" })]);
+        assert_eq!(aggregate_raw_result_for_display(&joined), "1. read\n8→x\n9→");
     }
 
     #[test]

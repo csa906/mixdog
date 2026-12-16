@@ -10,8 +10,9 @@ use mixdog_js::JsRegex;
 use mixdog_js::js_to_lowercase;
 use mixdog_js::js_trim_start;
 
-/// Exact zero-result prefixes of the documented tool formatters.
-const ZERO_MATCH_PREFIXES: [&str; 11] = [
+/// Exact zero-result prefixes of the documented tool formatters; `(no dependents)` is the one `code_graph` gave before its
+/// `importers` mode was renamed, for results recorded then.
+const ZERO_MATCH_PREFIXES: [&str; 12] = [
     "(no matches)",
     "(no files found)",
     "(no symbol matches",
@@ -20,6 +21,7 @@ const ZERO_MATCH_PREFIXES: [&str; 11] = [
     "(no callers)",
     "(no call sites)",
     "(no imports)",
+    "(no importers)",
     "(no dependents)",
     "(no entries match filter)",
     "(no lines in range",
@@ -73,7 +75,7 @@ pub fn is_read_only_navigation_miss(tool_name: &str, result: &str) -> bool {
     NAVIGATION_MISS.is_match(result)
 }
 
-/// `classifyResultKind` of a string result (a non-string result is `normal`, which a caller without a string never asks).
+/// The kind of a string result (a non-string result is `normal`, which a caller without a string never asks).
 pub fn classify_result_kind(result: &str, explicit_success: bool, tool_name: &str) -> ResultKind {
     if explicit_success {
         return ResultKind::Normal;
@@ -91,7 +93,7 @@ pub fn classify_result_kind(result: &str, explicit_success: bool, tool_name: &st
     ResultKind::Normal
 }
 
-/// `isShellFailureResult`: the shell TOOL or control-plane failed. A completed process exit is not a tool failure whatever
+/// Whether the shell TOOL or control-plane failed. A completed process exit is not a tool failure whatever
 /// its code or output; only the tool markers and an interrupted execution (timeout, signal, abort) count.
 pub fn is_shell_failure_result(result: &str) -> bool {
     let mut body = result;
@@ -132,6 +134,9 @@ mod tests {
         assert_eq!(classify_result_kind("ENOENT: no such file", false, "shell"), ResultKind::Normal);
         assert_eq!(classify_result_kind("EACCES: permission denied, ENOENT", false, "read"), ResultKind::Normal);
         assert_eq!(ResultKind::ZeroMatch.as_str(), "zero-match");
+        // `code_graph importers`, and the `dependents` answer recorded before that mode was renamed.
+        assert_eq!(classify_result_kind("(no importers)", false, "code_graph"), ResultKind::ZeroMatch);
+        assert_eq!(classify_result_kind("(no dependents)", false, "code_graph"), ResultKind::ZeroMatch);
     }
 
     #[test]

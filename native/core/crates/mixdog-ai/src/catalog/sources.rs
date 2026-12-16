@@ -650,6 +650,13 @@ fn catalog_record_row(provider: &ProviderId, listed: mixdog_core_api::domain::pr
     record.manual = listed.manual;
     record.supports_reasoning_effort_updates = listed.supports_reasoning_effort_updates;
     record.supports_reasoning_summaries = listed.supports_reasoning_summaries;
+    if provider.as_str() == "openai-oauth" {
+        record.persistent_turn_budget = raw
+            .as_ref()
+            .and_then(|row| row.pointer("/model_messages/persistent_turn_budget"))
+            .or_else(|| listed.enriched.0.as_ref()?.get("persistentTurnBudget"))
+            .and_then(crate::providers::openai::config::CodexPersistent::from_budget);
+    }
     record.thinking_adaptive = listed.thinking_adaptive;
     record.thinking_enabled = listed.thinking_enabled;
     record.efforts_stated = listed.efforts_stated;
@@ -676,7 +683,6 @@ fn catalog_record_row(provider: &ProviderId, listed: mixdog_core_api::domain::pr
     record.wire = listed.wire;
     record.picker = listed.picker;
     record.family = listed.family;
-    record.persistent_messages = listed.persistent_messages;
     record.effective = listed.raw.as_ref().is_some_and(|raw| raw.get("inherited").is_some());
     let row = if record.effective {
         Some(effective_row_of(&record, display.as_deref(), images, reasoning, raw.as_ref(), listed.enriched.0.as_ref()))

@@ -6,6 +6,7 @@ import { createSessionLane, type SessionLane } from '../../shared/core-lanes/ses
 import { modelRouteWrite } from '../../shared/model-route-write';
 import { reissuedOnceIfNotApplied } from '../../shared/outcome-unknown';
 import { createSnapshotDeltaEncoder, isNoDelta } from '../../main/state-delta';
+import { reportSessionEntry } from '../session-read-diagnostics';
 import type { DirectContext } from './context.ts';
 import { withDirectErrors } from './errors.ts';
 import { createSessionStates } from './session-states.ts';
@@ -61,6 +62,7 @@ export function sessionLanesOf(ctx: DirectContext): SessionLanes {
       protocol: ctx.connection,
       snapshot: () => shell.get() ?? ({ remoteSessionId: remoteSessionIdOfWindow(ctx) } as unknown as SessionSnapshot),
       onAttached: (id) => attached?.(id),
+      onFollow: reportSessionEntry,
     }),
     session: createSessionLane({ protocol: ctx.connection }),
     shell,
@@ -72,7 +74,7 @@ export function sessionLanesOf(ctx: DirectContext): SessionLanes {
   return made;
 }
 
-/** ipc-validation.ts TRANSCRIPT_WINDOW_MAX_ITEMS: a read past it is held there. */
+/** The most rows a session's transcript window retains: a read past it is held there. */
 const TRANSCRIPT_WINDOW_MAX_ITEMS = 8_192;
 /** The name a window's own actions carry when the core names none (session-device.ts `hostDeviceName`'s blank case). */
 const DEFAULT_DEVICE_NAME = 'Main PC';
@@ -96,6 +98,7 @@ export function createSessionsApi(ctx: DirectContext): SessionsApi {
     // ── the lists ──
     listSessions: () => withDirectErrors(session.listSessions()),
     subscribeSessions: (listener) => session.subscribeSessions(listener),
+    subscribeSessionDeleted: (listener) => session.subscribeSessionDeleted(listener),
     listAgentPool: () => svc('listAgentPool'),
     // The core pushes the pool as the `agentPool` section; a change is the section's whole row list.
     subscribeAgentPool: (listener) =>
@@ -208,6 +211,7 @@ export function createSessionsApi(ctx: DirectContext): SessionsApi {
 
     // ── the transcript ──
     previewSession: (sessionId) => withDirectErrors(session.previewSession(trimmed(sessionId))),
+    readSessionRecord: (sessionId) => withDirectErrors(session.readSessionRecord(trimmed(sessionId))),
     prefetchSession(sessionId, transcriptItemLimit, readTraceId, options) {
       const id = trimmed(sessionId);
       const limit =

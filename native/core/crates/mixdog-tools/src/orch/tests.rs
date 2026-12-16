@@ -282,7 +282,7 @@ mod agent_calls {
         let tool = AgentTool::new(Arc::new(Scripted), Arc::new(Stub), Arc::new(Facts));
         assert_eq!(
             text_of_call(json!({"agent":"coder","prompt":"do it"})).await,
-            "agent task: job_1\nstatus: running\ntype: spawn\ntarget: worker-a sess_a\nnotification: completion will be delivered; end the turn."
+            "agent task: job_1\nstatus: running\ntype: spawn\ntarget: worker-a sess_a\nnotification: completion will be delivered automatically."
         );
         for malformed in [
             json!({}),
@@ -301,7 +301,7 @@ mod agent_calls {
     async fn legacy_type_argument_still_resolves_for_resumed_sessions() {
         assert_eq!(
             text_of_call(json!({"type":"spawn","agent":"coder","prompt":"do it"})).await,
-            "agent task: job_1\nstatus: running\ntype: spawn\ntarget: worker-a sess_a\nnotification: completion will be delivered; end the turn."
+            "agent task: job_1\nstatus: running\ntype: spawn\ntarget: worker-a sess_a\nnotification: completion will be delivered automatically."
         );
         assert_eq!(
             text_of_call(json!({"type":"list"})).await,
@@ -313,7 +313,7 @@ mod agent_calls {
     async fn a_spawn_reads_as_its_task_text() {
         assert_eq!(
             text_of_call(json!({"action":"spawn","agent":"coder","prompt":"do it"})).await,
-            "agent task: job_1\nstatus: running\ntype: spawn\ntarget: worker-a sess_a\nnotification: completion will be delivered; end the turn."
+            "agent task: job_1\nstatus: running\ntype: spawn\ntarget: worker-a sess_a\nnotification: completion will be delivered automatically."
         );
     }
 
@@ -321,7 +321,7 @@ mod agent_calls {
     async fn a_status_reads_as_its_task_text_with_diagnostics() {
         assert_eq!(
             text_of_call(json!({"action":"status","tag":"worker-a"})).await,
-            "agent task: job_1\nstatus: running\ntype: spawn\ntarget: worker-a sess_a\nagent: coder\nmodel: p/m\nworker: running/streaming\nnotification: completion will be delivered; end the turn."
+            "agent task: job_1\nstatus: running\ntype: spawn\ntarget: worker-a sess_a\nagent: coder\nmodel: p/m\nworker: running/streaming\nnotification: completion will be delivered automatically."
         );
     }
 
@@ -523,5 +523,9 @@ fn recall_spec_documents_markers_and_include_raw_window_expansion() {
     let props = &spec.input_schema["properties"];
     assert_eq!(props["includeRaw"]["type"], json!("boolean"));
     assert_eq!(spec.input_schema["additionalProperties"], json!(false));
-    assert!(!spec.description.is_empty());
+    for marker in ["[pending]=unsummarized", "[event: \u{2026}]=parent summary", "#id=entry id"] {
+        assert!(spec.description.contains(marker), "the description documents the marker {marker}: {}", spec.description);
+    }
+    let include_raw = props["includeRaw"]["description"].as_str().unwrap_or_default();
+    assert!(include_raw.contains("in window") && include_raw.contains("expand event context"), "{include_raw}");
 }

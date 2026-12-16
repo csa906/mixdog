@@ -8,6 +8,7 @@
 
 use std::convert::Infallible;
 use std::io;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -28,6 +29,7 @@ use crate::publish::Published;
 use crate::publish::Step;
 use crate::publish::backup_path;
 use crate::publish::publish;
+use crate::publish::publish_with;
 use crate::publish::read_or_null;
 
 /// Why `validate` rejects a parsed value.
@@ -104,6 +106,33 @@ pub fn parse_json_text(content: &[u8]) -> Result<Value, mixdog_js::JsonSyntaxErr
 /// [`parse_json_text`] decodes it), in V8's words; `None` when it parses.
 pub fn json_text_problem(content: &[u8]) -> Option<String> {
     as_json_source(content, mixdog_js::v8_json_parse_error)
+}
+
+/// Why and where `JSON.parse` refuses a text, in words that quote none of it: V8's message quotes the text around the
+/// place, which can hold a credential.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JsonDamage {
+    pub reason: &'static str,
+    /// 1-based, of the text as [`parse_json_text`] decodes it.
+    pub line: usize,
+    /// 1-based, in characters.
+    pub column: usize,
+}
+
+impl std::fmt::Display for JsonDamage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} at line {} column {}", self.reason, self.line, self.column)
+    }
+}
+
+/// [`JsonDamage`] of `content`; `None` when it parses.
+pub fn json_text_damage(content: &[u8]) -> Option<JsonDamage> {
+    as_json_source(content, |text| {
+        let error = mixdog_js::json_parse(text).err()?;
+        let before = text.get(..error.at).unwrap_or(text);
+        let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+        Some(JsonDamage { reason: error.message, line: before.matches('\n').count() + 1, column: before[line_start..].chars().count() + 1 })
+    })
 }
 
 fn as_json_source<T>(content: &[u8], read: impl FnOnce(&str) -> T) -> T {
@@ -184,6 +213,11 @@ fn report_damaged(path: &Path, reason: &str, outcome: &str) {
     mixdog_rt::node_stderr!("[state] {} is damaged ({reason}); {outcome}", path.display());
 }
 
+/// The last good copy `<file>.bak` a recovery would restore; absent while `opts.restore_backup` is off.
+fn restorable_backup<P: ReadProof>(lane: &P, path: &Path, validate: Option<Validate>, opts: &Opts) -> io::Result<Parsed> {
+    Ok(if opts.restore_backup { parse(read_or_null(lane, &backup_path(path))?, validate) } else { Parsed::Absent })
+}
+
 /// Caller holds the file's lock. The file is read again, so one another process has repaired
 /// meanwhile is kept. `keep_without_backup` leaves a damaged file in place when there is no
 /// good copy: for a file other readers treat "missing" as permissive (a deny list), moving it
@@ -194,7 +228,7 @@ fn recover<P: WriteProof>(lane: &P, path: &Path, validate: Option<Validate>, opt
         Parsed::Absent | Parsed::Unsupported => return Ok(None),
         Parsed::Damaged(reason) => reason,
     };
-    let backup = if opts.restore_backup { parse(read_or_null(lane, &backup_path(path))?, validate) } else { Parsed::Absent };
+    let backup = restorable_backup(lane, path, validate, opts)?;
     if !matches!(backup, Parsed::Ok { .. }) && opts.keep_without_backup {
         report_damaged(path, &reason, "left in place: no good copy to restore");
         return Ok(None);
@@ -224,6 +258,20 @@ pub fn peek<P: ReadProof>(lane: &P, path: &Path, validate: Option<Validate>) -> 
     })
 }
 
+/// What [`read_json`] would answer for the file, touching nothing: a damaged file is answered with what its recovery would
+/// leave in its place (the last good copy `<file>.bak` while `opts.restore_backup`, else nothing), and is neither moved aside
+/// nor restored; the flag says it is damaged. A status read that must not repair reads so.
+pub fn peek_recovered<P: ReadProof>(lane: &P, path: &Path, validate: Option<Validate>, opts: &Opts) -> io::Result<(Option<Value>, bool)> {
+    match parse(read_or_null(lane, path)?, validate) {
+        Parsed::Ok { value, .. } => Ok((Some(value), false)),
+        Parsed::Absent | Parsed::Unsupported => Ok((None, false)),
+        Parsed::Damaged(_) => {
+            let backup = restorable_backup(lane, path, validate, opts)?;
+            Ok((if let Parsed::Ok { value, .. } = backup { Some(value) } else { None }, true))
+        }
+    }
+}
+
 /// `readJsonStateSync`: the validated value, or `None` (the caller's fallback) when the file is
 /// missing, a newer build's, or damaged with no good backup. A damaged file is recovered under
 /// its lock; while another holder keeps the lock for the whole wait the file is left in place.
@@ -249,14 +297,39 @@ pub fn write_file<P: WriteProof>(lane: &P, path: &Path, data: &[u8], opts: &Opts
     write_file_stepped(lane, path, data, opts).map_err(|failure| StateError::Io(failure.error))
 }
 
+/// Streams bytes into a buffered temp file and publishes it atomically as [`write_file`] does
+/// (same lock, backup, create-only, fsync and retry semantics, without buffering the full payload).
+pub fn write_file_with<P: WriteProof>(
+    lane: &P,
+    path: &Path,
+    opts: &Opts,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> Result<Published, StateError> {
+    write_file_with_stepped(lane, path, opts, |file| {
+        let mut writer = io::BufWriter::with_capacity(64 * 1024, file);
+        write(&mut writer)?;
+        writer.flush()
+    })
+    .map_err(|failure| StateError::Io(failure.error))
+}
+
 /// [`write_file`] that names the call that failed, for a caller that words the error as Node
 /// does (`<errno>: <description>, rename '<from>' -> '<to>'`). A lock that stays busy is a
 /// failure at no particular step.
 pub fn write_file_stepped<P: WriteProof>(lane: &P, path: &Path, data: &[u8], opts: &Opts) -> Result<Published, PublishFailure> {
+    write_file_with_stepped(lane, path, opts, |file| file.write_all(data))
+}
+
+fn write_file_with_stepped<P: WriteProof>(
+    lane: &P,
+    path: &Path,
+    opts: &Opts,
+    write: impl FnOnce(&mut mixdog_fsio::File) -> io::Result<()>,
+) -> Result<Published, PublishFailure> {
     if !opts.lock {
-        return publish(lane, path, data, opts);
+        return publish_with(lane, path, opts, write);
     }
-    locked(lane, &lock_path(path), &opts.lock_opts(), || publish(lane, path, data, opts)).map_err(|error| PublishFailure {
+    locked(lane, &lock_path(path), &opts.lock_opts(), || publish_with(lane, path, opts, write)).map_err(|error| PublishFailure {
         step: Step::Other,
         error: match error {
             LockError::Io(error) => error,

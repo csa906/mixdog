@@ -85,6 +85,11 @@ export type TranscriptItem = RecordValue & {
   tone?: string;
   verb?: string;
   elapsedMs?: number;
+  /** `turndone` and `loopdone` rows: when the first turn of the row's loop started (absent on ends stored before loops were
+   *  recorded). */
+  loopStartedAt?: number;
+  /** The row that closed its loop (a `turndone`, or a `loopdone` when the loop closed between turns): when it settled. */
+  loopSettledAt?: number;
   startedAt?: number;
   completedAt?: number;
   liveOutput?: string;
@@ -198,6 +203,8 @@ export type Snapshot = RecordValue & {
    *  generation (DesktopSessionState). */
   transcriptHistory?: 'held' | 'older';
   transcriptWindowStart?: string;
+  /** The stored records a positioned window holds, whatever rows they draw. */
+  transcriptHeldRecords?: number;
   transcriptGeneration?: number;
   /** Monotonic authoritative sync revision (fresh `thread/snapshot` or reconnect replay completion). */
   snapshotRevision?: number;
@@ -246,6 +253,8 @@ export type Snapshot = RecordValue & {
   sessionId?: string;
   provider?: string;
   model?: string;
+  /** The account the selected route's primary model is pinned to; absent when unpinned. */
+  accountPin?: string | null;
   sessionProvider?: string | null;
   sessionModel?: string | null;
   effort?: string;
@@ -263,6 +272,15 @@ export type Snapshot = RecordValue & {
   selectedContextWindow?: number;
   thinking?: unknown;
   spinner?: RecordValue | null;
+  /** The session's open turn loop (the core's runtime `turnLoop`), absent while none is open: its start and what holds it. */
+  turnLoop?: {
+    startedAt?: number;
+    turnId?: string;
+    running?: number;
+    queued?: number;
+    shells?: number;
+    reports?: number;
+  } | null;
   commandStatus?: RecordValue | null;
   goal?: GoalSnapshot | null;
   todo?: TodoSnapshot | null;

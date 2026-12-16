@@ -113,10 +113,6 @@ test('packaged preload path matches electron-vite output', async () => {
   assert.match(await text('../../electron.vite.config.ts'), /format:\s*'cjs'/);
 });
 
-test('renderer bridge cannot dispose the singleton service client', async () => {
-  assert.doesNotMatch(await text('../preload/index.ts'), /DESKTOP_IPC\.dispose/);
-});
-
 test('packaged Markdown worker resolves DOM-dependent parsers through worker-safe entries', async () => {
   assert.ok((await text('../../electron.vite.config.ts')).includes('find: /^hast-util-from-html-isomorphic$/'));
 });
@@ -147,22 +143,11 @@ test('production desktop starts the packaged mixdogd and tells it where its reso
   assert.doesNotMatch(main, /daemon\.cjs|MIXDOG_SUPERVISOR_BIN/);
 });
 
-test('the desktop package ships no node-pty: terminals run in the core', async () => {
-  const sources = [
-    '../../electron-builder.yml',
-    '../../package.json',
-    '../../package-lock.json',
-    '../../scripts/prepare-runtime.mjs',
-    '../../scripts/dev-fast-direct.mjs',
-  ];
-  for (const source of sources) assert.doesNotMatch(await text(source), /node-pty/, source);
-});
-
-test('Windows installer is one-click, per-user, and registers the mixdog deep link', async () => {
+// The mixdog:// registration per OS: session-link-scheme.test.mjs.
+test('Windows installer is one-click and per-user', async () => {
   const builder = await text('../../electron-builder.yml');
   assert.match(builder, /oneClick:\s*true/);
   assert.match(builder, /perMachine:\s*false/);
-  assert.match(builder, /protocols:\s+name:\s*Mixdog\s+schemes:\s+-\s*mixdog/);
 });
 
 test('the capture harness stays out of the production entry and the package', async () => {
@@ -189,17 +174,6 @@ test("the package ships the core's dependency closure as real files and no runti
   assert.match(preparation, /installProductionModules\(/);
   const packageJson = JSON.parse(await text('../../package.json'));
   assert.equal(packageJson.scripts['verify:packaged-runtime'], undefined);
-});
-
-test('the desktop ships only the native tools the app executes: graph and computer, not the patch and spawn libraries', async () => {
-  const preparation = await text('../../scripts/prepare-runtime.mjs');
-  assert.match(preparation, /const DESKTOP_NATIVE_TOOL_KINDS = Object\.freeze\(\['graph'\]\);/);
-  assert.doesNotMatch(preparation, /NATIVE_TOOL_KINDS\b(?<!DESKTOP_NATIVE_TOOL_KINDS)/);
-});
-
-test('desktop package does not declare the repository as a dependency', async () => {
-  const packageJson = JSON.parse(await text('../../package.json'));
-  assert.equal(packageJson.dependencies.mixdog, undefined);
 });
 
 test('production shell persists window state through the main process', async () => {

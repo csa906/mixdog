@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test, { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
+import { build } from './test-support/cached-build.mjs';
 import puppeteer from 'puppeteer-core';
 import React, { act } from 'react';
 import { _runIdleReclaimForTest } from './idle-reclaim';
@@ -152,8 +152,9 @@ test('a draft keeps its context bar; a session mounts the island slot even when 
   const slot = document.querySelector('.composer-island-slot');
   assert.ok(slot);
   assert.equal(document.querySelectorAll('.composer-island-seg').length, 0, 'nothing to carry, no segment');
-  // Order: the slot sits right above the input; no tray between them.
-  const children = [...document.querySelector('.composer-region').children].map((node) => node.className);
+  const children = [...document.querySelector('.composer-region').children]
+    .filter((node) => !node.querySelector('.composer-tray-body:empty'))
+    .map((node) => node.className);
   assert.deepEqual(children, ['composer-island-slot', 'composer']);
 });
 
@@ -269,7 +270,7 @@ test('a continued agent times its current turn, not its session creation', async
   ]);
   await act(async () => document.querySelector('.composer-island-seg').click());
   const row = document.querySelector('.agent-pool-row');
-  assert.match(row.textContent, /[0-9]s$/);
+  assert.match(row.textContent, /0:0[0-9]$/);
   assert.doesNotMatch(row.textContent, /7h/);
 });
 
@@ -443,7 +444,7 @@ test('a clean exit, like a failed one, stays past a minute while its report is c
   const [running, ...ended] = status();
   // A running row shows its clock in the right column, like an agent row.
   assert.equal(running[0], 'npm run dev');
-  assert.match(running[1], /^\d+s$/);
+  assert.match(running[1], /^0:0\d$/);
   assert.deepEqual(ended, [
     ['run auto-ok', translate('Island: Exited')],
     ['run auto-fail', translate('Failed')],
@@ -653,7 +654,7 @@ test('Stop calls stopShellJob once; a refused stop keeps the row running with a 
   await act(async () => root.render(React.createElement(ComposerDock, dockProps())));
   await act(async () => document.querySelector('.composer-island-seg-shell').click());
   assert.equal(document.querySelector('.composer-island-shell-command').title, 'npm test\n/work/cart-service');
-  assert.match(document.querySelector('.composer-island-row .agent-activity-elapsed').textContent, /^\d+s$/);
+  assert.match(document.querySelector('.composer-island-row .agent-activity-elapsed').textContent, /^0:0\d$/);
   await act(async () => document.querySelector('.composer-island-row button').click());
   assert.deepEqual(calls, [['island-session', 'j1']]);
   assert.equal(document.querySelector('.composer-island-row-error').textContent, translate("Island: Couldn't stop"));
@@ -1294,8 +1295,10 @@ const renderDock = (root, session, approval) =>
   );
 // Past the mount's first frame: from here on changes animate.
 const firstFrame = () => act(() => sleep(40));
+const elapse = (t, ms) => act(async () => t.mock.timers.tick(ms));
 
 test('the island slot opens with its content, holds through the grace, then closes cleanly with no motion and keeps no footprint', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const { root, document, window } = mount(t);
   const { slot, presence, display, moving } = slotFixture(t, window, document);
   const { ComposerIsland, ISLAND_COLLAPSE_GRACE_MS } = await import('./ComposerIsland.tsx');
@@ -1324,7 +1327,7 @@ test('the island slot opens with its content, holds through the grace, then clos
   const rendersBefore = islandRenders;
   assert.equal(presence(), 'closed');
   assert.equal(display(), 'none', 'an empty slot has no box');
-  await firstFrame();
+  await elapse(t, 40);
   await act(async () => controls.files(true));
   assert.equal(presence(), 'open', 'a visible segment opens the slot at once');
   assert.notEqual(display(), 'none');
@@ -1341,10 +1344,10 @@ test('the island slot opens with its content, holds through the grace, then clos
   assert.equal(presence(), 'grace', 'the last segment leaving holds the slot');
   assert.equal(slot().style.getPropertyValue('--island-slot-height'), '46px', 'at its current height');
   assert.notEqual(display(), 'none');
-  await sleep(ISLAND_COLLAPSE_GRACE_MS - 150);
+  await elapse(t, ISLAND_COLLAPSE_GRACE_MS - 150);
   assert.equal(presence(), 'grace');
   assert.equal(slot().style.getPropertyValue('--island-slot-height'), '46px');
-  await sleep(250);
+  await elapse(t, 250);
   assert.equal(presence(), 'closed', 'after the grace the slot closes directly');
   assert.equal(slot().style.getPropertyValue('--island-slot-height'), '0px');
   assert.equal(moving(), false);
@@ -1360,6 +1363,7 @@ test('the island slot opens with its content, holds through the grace, then clos
 });
 
 test('content returning within the grace cancels the collapse: the slot never moves', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const { root, document, window } = mount(t);
   const { slot, presence, moving } = slotFixture(t, window, document);
   const { ComposerIsland, ISLAND_COLLAPSE_GRACE_MS } = await import('./ComposerIsland.tsx');
@@ -1375,34 +1379,35 @@ test('content returning within the grace cancels the collapse: the slot never mo
   assert.equal(presence(), 'open', 'content present at mount opens the slot');
   assert.equal(slot().style.getPropertyValue('--island-slot-height'), '46px');
   assert.equal(moving(), false, 'the mount draws at its true state');
-  await firstFrame();
+  await elapse(t, 40);
   await act(async () => setShown(false));
   assert.equal(presence(), 'grace');
-  await sleep(ISLAND_COLLAPSE_GRACE_MS - 200);
+  await elapse(t, ISLAND_COLLAPSE_GRACE_MS - 200);
   await act(async () => setShown(true));
   assert.equal(presence(), 'open', 'the returning segment cancels the collapse');
   assert.equal(slot().style.getPropertyValue('--island-slot-height'), '46px');
   assert.equal(moving(), false, 'nothing moved');
-  await sleep(400);
+  await elapse(t, 400);
   assert.equal(presence(), 'open', 'the cancelled collapse never fires');
   assert.equal(slot().style.getPropertyValue('--island-slot-height'), '46px');
 });
 
 test('an approval opens the slot without delay and is held no longer than the grace once resolved', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const { root, document, window } = mount(t);
   const { slot, presence, moving } = slotFixture(t, window, document);
   const { ISLAND_COLLAPSE_GRACE_MS } = await import('./ComposerIsland.tsx');
   const render = (approval) => renderDock(root, 'approval-session', approval);
   await render(false);
   assert.equal(presence(), 'closed');
-  await firstFrame();
+  await elapse(t, 40);
   await render(true);
   assert.equal(presence(), 'open', 'the approval opens the slot in the same commit');
   assert.equal(slot().style.getPropertyValue('--island-slot-height'), '212px', 'straight to the card’s height');
   assert.equal(moving(), false);
   await render(false);
   assert.equal(presence(), 'grace');
-  await sleep(ISLAND_COLLAPSE_GRACE_MS + 50);
+  await elapse(t, ISLAND_COLLAPSE_GRACE_MS + 50);
   assert.equal(presence(), 'closed', 'the resolved card holds no longer than the grace');
   assert.equal(slot().style.getPropertyValue('--island-slot-height'), '0px');
 });
@@ -1426,6 +1431,7 @@ test('a session switch remounts the slot at its true state, with no grace and no
 });
 
 test('a revisited session reserves its resting island height until its segments arrive', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const { root, document, window } = mount(t);
   const { slot, presence, moving } = slotFixture(t, window, document);
   const { ComposerIsland, ISLAND_COLLAPSE_GRACE_MS } = await import('./ComposerIsland.tsx');
@@ -1436,7 +1442,7 @@ test('a revisited session reserves its resting island height until its segments 
   const render = (sessionId, files) =>
     act(async () => root.render(React.createElement(ComposerIsland, { key: sessionId, sessionId, files })));
   await render('reserve-a', segment);
-  await firstFrame();
+  await elapse(t, 40);
   assert.equal(presence(), 'open');
   await render('reserve-b', null);
   assert.equal(presence(), 'closed', 'a session never shown mounts at its true state');
@@ -1444,9 +1450,9 @@ test('a revisited session reserves its resting island height until its segments 
   await render('reserve-a', pending);
   assert.equal(presence(), 'grace', 'the slot holds the session’s resting height');
   assert.equal(slot().style.getPropertyValue('--island-slot-height'), '46px');
-  await firstFrame();
+  await elapse(t, 40);
   // A cold read outlasts the ordinary grace; the reservation still holds.
-  await sleep(ISLAND_COLLAPSE_GRACE_MS + 100);
+  await elapse(t, ISLAND_COLLAPSE_GRACE_MS + 100);
   assert.equal(presence(), 'grace', 'the reserved height outlasts the ordinary grace');
   await render('reserve-a', segment);
   assert.equal(presence(), 'open');
@@ -1604,6 +1610,7 @@ test('a dock awaiting its session’s lane keeps the island slot at the reserved
 });
 
 test('opening and closing the slot snap at once without motion or reduced-motion listeners', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const { root, window, document } = mount(t);
   const { slot, presence, moving } = slotFixture(t, window, document);
   const { ComposerIsland, ISLAND_COLLAPSE_GRACE_MS } = await import('./ComposerIsland.tsx');
@@ -1627,14 +1634,14 @@ test('opening and closing the slot snap at once without motion or reduced-motion
     );
   await render(false);
   assert.equal(listeners.size, 0, 'no reduced-motion listener is registered');
-  await firstFrame();
+  await elapse(t, 40);
   await render(true);
   assert.equal(moving(), false, 'opening does not animate');
   assert.equal(presence(), 'open');
   assert.equal(slot().style.getPropertyValue('--island-slot-height'), '46px', 'at its target height');
   await render(false);
   assert.equal(presence(), 'grace', 'the grace is a hold, not motion');
-  await sleep(ISLAND_COLLAPSE_GRACE_MS + 50);
+  await elapse(t, ISLAND_COLLAPSE_GRACE_MS + 50);
   assert.equal(presence(), 'closed', 'the collapse closes cleanly without motion');
   assert.equal(moving(), false);
   await act(async () => root.render(null));
@@ -3832,6 +3839,28 @@ function petSwitchPage(t) {
   );
 }
 
+/** In the page: resolves once the island shows its session's segments (the reads landed), its fit is applied, none of
+ *  it animates, and a frame passes with no new pet report (the publisher reports at most once a frame). */
+function defineIslandSettled(page) {
+  return page.evaluate(() => {
+    window.__islandSettled = async () => {
+      const segments = ['.composer-island-seg-branch', '.composer-island-seg-agents', '.turn-review-segment'];
+      for (let quiet = false; !quiet; ) {
+        const island = document.querySelector('.composer-island');
+        const ready =
+          island?.hasAttribute('data-fit') &&
+          segments.every((selector) => island.querySelector(selector)) &&
+          !document
+            .getAnimations()
+            .some((a) => a.playState === 'running' && Number.isFinite(a.effect?.getComputedTiming().endTime));
+        const sent = window.__sent.length;
+        await window.__frame();
+        quiet = ready && window.__sent.length === sent;
+      }
+    };
+  });
+}
+
 function resolvedImports(url) {
   return readFileSync(url, 'utf8').replace(/@import "(.+?)";/g, (_, spec) =>
     spec.endsWith('.css') ? resolvedImports(new URL(spec, url)) : ''
@@ -3842,10 +3871,10 @@ for (const width of [1100, 560, 480]) {
   test(`a session switch publishes the pinned pet only the island's fitted span (${width}px)`, async (t) => {
     const page = await petSwitchPage(t);
     await page.setViewport({ width, height: 800 });
+    await defineIslandSettled(page);
     const { sent } = await page.evaluate(async () => {
       window.__render('sw-a');
-      for (let i = 0; i < 60; i += 1) await window.__frame();
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await window.__islandSettled();
       const before = window.__sent.length;
       window.__render('sw-b');
       for (let i = 0; i < 40; i += 1) await window.__frame();
@@ -3866,6 +3895,7 @@ for (const width of [440, 480]) {
   test(`a switched-to island's first committed state is the fit of the island it replaced (${width}px)`, async (t) => {
     const page = await petSwitchPage(t);
     await page.setViewport({ width, height: 800 });
+    await defineIslandSettled(page);
     const result = await page.evaluate(async () => {
       const state = () => {
         const island = document.querySelector('.composer-island');
@@ -3882,8 +3912,7 @@ for (const width of [440, 480]) {
         };
       };
       window.__render('sw-a');
-      for (let i = 0; i < 60; i += 1) await window.__frame();
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await window.__islandSettled();
       const before = state();
       window.__render('sw-c');
       // The commit itself, before any frame or observer delivery.

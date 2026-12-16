@@ -20,10 +20,12 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::consts::BUFFER_HIGH_BYTES;
+use super::consts::BUFFER_LOW_BYTES;
 use super::consts::CHUNK_BYTES;
 use super::consts::CHUNK_HEADER_BYTES;
 use super::consts::CONTROL_RESERVE_BYTES;
 use super::consts::MAX_APPLICATION_MESSAGE_BYTES;
+use super::consts::MAX_RECORD_PLAINTEXT_BYTES;
 use super::consts::MAX_RECORDS_IN_FLIGHT;
 use super::consts::NEGOTIATION_TIMEOUT_MS;
 use super::consts::PING_MS;
@@ -52,9 +54,10 @@ use super::signal::SignalRef;
 use super::signal::parse_signal;
 use super::split::Assembly;
 use super::split::AssemblyPool;
-use super::split::FRAGMENT_TYPE;
 use super::split::MessageAssembler;
-use super::split::split_payload;
+use super::split::Prepared;
+use super::split::RecordFormat;
+use super::split::prepare;
 use crate::e2ee::ControlLane;
 use crate::e2ee::ControlOpen;
 use crate::webrtc::config::Candidate;
@@ -63,13 +66,12 @@ use crate::webrtc::config::CandidatePath;
 use crate::webrtc::config::CandidateType;
 use crate::webrtc::config::IceServer;
 use crate::webrtc::config::RelayProtocol;
+use crate::webrtc::config::SctpStats;
 use crate::webrtc::config::TransportProtocol;
 use crate::webrtc::signal::Fingerprint;
 use crate::webrtc::signal::candidate_json;
 use crate::webrtc::signal::ice_servers_json;
 use crate::webrtc::signal::parse_ice_servers;
-
-// ---- what the host provides -------------------------------------------------------------------
 
 /// The result of a host operation: done now, or reported later through a `complete_*` method.
 pub enum Settle<T> {
@@ -118,38 +120,23 @@ pub enum SealFault {
 }
 
 /// The E2EE channel operations the stream needs.
+#[allow(
+    clippy::result_unit_err,
+    reason = "This existing boundary intentionally returns an opaque refusal; the coordinator supplies the stable end reason without exposing a new public error type"
+)]
 pub trait StreamChannel {
-    fn encrypt_binary(&mut self, plaintext: &str) -> Result<Vec<u8>, SealFault>;
+    /// Seals one record whose plaintext is already packed (`split::prepare`).
+    fn encrypt_binary(&mut self, packed: &[u8]) -> Result<Vec<u8>, SealFault>;
+    /// How this session's records carry messages, as its handshake settled.
+    fn record_format(&self) -> RecordFormat {
+        RecordFormat::default()
+    }
     /// The plaintext of one application box (a JSON document).
-    #[allow(
-        clippy::result_unit_err,
-        reason = "This existing boundary intentionally returns an opaque refusal; the coordinator supplies the stable end reason without exposing a new public error type"
-    )]
     fn decrypt_json(&mut self, box_bytes: &[u8]) -> Result<Vec<u8>, ()>;
-    #[allow(
-        clippy::result_unit_err,
-        reason = "This existing boundary intentionally returns an opaque refusal; the coordinator supplies the stable end reason without exposing a new public error type"
-    )]
     fn seal_control(&mut self, message: &Value, lane: &ControlLane) -> Result<Vec<u8>, ()>;
-    #[allow(
-        clippy::result_unit_err,
-        reason = "This existing boundary intentionally returns an opaque refusal; the coordinator supplies the stable end reason without exposing a new public error type"
-    )]
     fn open_control(&mut self, raw: &[u8], lane: &ControlLane) -> Result<ControlOpen, ()>;
-    #[allow(
-        clippy::result_unit_err,
-        reason = "This existing boundary intentionally returns an opaque refusal; the coordinator supplies the stable end reason without exposing a new public error type"
-    )]
     fn register_control_lane(&mut self, lane: &ControlLane) -> Result<(), ()>;
-    #[allow(
-        clippy::result_unit_err,
-        reason = "This existing boundary intentionally returns an opaque refusal; the coordinator supplies the stable end reason without exposing a new public error type"
-    )]
     fn activate_control_lane(&mut self, lane: &ControlLane) -> Result<(), ()>;
-    #[allow(
-        clippy::result_unit_err,
-        reason = "This existing boundary intentionally returns an opaque refusal; the coordinator supplies the stable end reason without exposing a new public error type"
-    )]
     fn retire_control_lane(&mut self, lane: &ControlLane) -> Result<(), ()>;
 }
 
@@ -194,6 +181,11 @@ pub trait Host {
     fn peer_send(&mut self, connection_id: &str, channel: PeerChannel, message: &[u8]) -> bool;
     /// The connection's aggregate load over both channels.
     fn peer_buffered(&mut self, connection_id: &str) -> usize;
+    /// The app channel's share of that load: what a record sealed now waits behind on its stream, and what the channel's
+    /// drain signal counts.
+    fn peer_app_buffered(&mut self, connection_id: &str) -> usize {
+        self.peer_buffered(connection_id)
+    }
     fn peer_close(&mut self, connection_id: &str, reason: CloseReason);
     /// A `send` that was queued is settled.
     fn send_settled(&mut self, ticket: u64, result: SendResult);
@@ -207,8 +199,6 @@ pub trait MediaAdapter {
     fn writable(&mut self);
     fn close(&mut self);
 }
-
-// ---- results ---------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndReason {
@@ -266,6 +256,16 @@ pub struct SendOptions {
     /// A write the phone may be refused at (the live view's, `DeviceRegistry::write_view`): all its records are sealed in one step
     /// under the gate, or none, and the sealed ones enter the stream as the window admits them.
     pub gate: Option<WriteGate>,
+}
+
+/// A message's place in what the session holds, from its hand-over until its records are queued ([`Coordinator::hand_over`]):
+/// given back by [`Coordinator::send_handed`] or [`Coordinator::unhand`], exactly once.
+#[must_use]
+#[derive(Debug)]
+pub struct Handed {
+    bytes: usize,
+    /// Handed over while the session was kept without a leg: never dropped ([`Coordinator::drops_forbidden`]).
+    kept: bool,
 }
 
 /// Runs a write (its argument) only while it is allowed, in one step with what ends the permission; false when it refused.
@@ -369,8 +369,6 @@ impl Diagnostics {
     }
 }
 
-// ---- state ------------------------------------------------------------------------------------
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Carrier {
     Relay,
@@ -405,6 +403,13 @@ struct Direct {
     local_relay: RelayTally,
     /// The pair selected when the path opened; `None` until it opens.
     selected_at_open: Option<String>,
+    /// The selected candidate pair's latest round trip the peer reported, in milliseconds.
+    pair_rtt_ms: Option<f64>,
+    /// The SCTP association's counters the peer last reported.
+    sctp: Option<SctpStats>,
+    /// What bulk may leave queued on the connection, as the peer last reported it from the drain it measured
+    /// (`PathDrain::bound`); `None` until the first report.
+    bulk_bound: Option<usize>,
     steps: Steps,
 }
 
@@ -517,17 +522,21 @@ const fn relay_protocol_name(relay_protocol: RelayProtocol) -> &'static str {
     }
 }
 
+const fn candidate_type_name(candidate_type: CandidateType) -> &'static str {
+    match candidate_type {
+        CandidateType::Host => "host",
+        CandidateType::Srflx => "srflx",
+        CandidateType::Prflx => "prflx",
+        CandidateType::Relay => "relay",
+    }
+}
+
 /// The pair selected at open as the close line names it: this side's candidate type and transport and, for a relay
 /// candidate, the transport of its TURN allocation. `unknown` is a report that named no pair, or no relay transport.
 /// The remote candidate is left out: it does not say how the peer reaches its own TURN server.
 fn selected_at_open(pair: Option<&CandidatePair>) -> String {
     let Some(pair) = pair else { return "unknown".to_owned() };
-    let kind = match pair.local_type {
-        CandidateType::Host => "host",
-        CandidateType::Srflx => "srflx",
-        CandidateType::Prflx => "prflx",
-        CandidateType::Relay => "relay",
-    };
+    let kind = candidate_type_name(pair.local_type);
     let protocol = match pair.protocol {
         Some(TransportProtocol::Udp) => "udp",
         Some(TransportProtocol::Tcp) => "tcp",
@@ -538,6 +547,16 @@ fn selected_at_open(pair: Option<&CandidatePair>) -> String {
     } else {
         format!("{kind}/{protocol}")
     }
+}
+
+/// A round trip in milliseconds as a close line names it: `-` when none was measured.
+fn rtt_field(ms: Option<f64>) -> String {
+    ms.map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1}"))
+}
+
+/// ` detail=<detail>` for a log line, or nothing for an absent or empty detail.
+fn detail_field(detail: Option<&str>) -> String {
+    detail.filter(|detail| !detail.is_empty()).map(|detail| format!(" detail={detail}")).unwrap_or_default()
 }
 
 /// An ended attempt's close line up to its retry fields, and when it ended.
@@ -563,10 +582,14 @@ struct OfferRef {
 }
 
 struct Outgoing {
-    pieces: Vec<String>,
+    /// Each record's packed plaintext; taken as it is sealed.
+    pieces: Vec<Vec<u8>>,
     index: usize,
     stream: Option<String>,
     droppable: bool,
+    /// Handed over while the session was kept without a leg, or waiting when it was kept: never dropped, and its last record is
+    /// one the phone must acknowledge before anything is dropped again.
+    kept: bool,
     call_id: Option<u64>,
     wire_bytes: usize,
     meter: Option<u64>,
@@ -574,6 +597,22 @@ struct Outgoing {
     gate: Option<WriteGate>,
     /// A gated message's records, all sealed once its gate allowed it; they enter the stream as the window admits them.
     sealed: Vec<Vec<u8>>,
+    /// One-record messages queued behind it are sealed ahead of its records (`Prepared::overtakable`).
+    overtakable: bool,
+}
+
+/// An [`Admission`] that owns its stream id, so it outlives the read of the queue it came from.
+struct Wanted {
+    stream: Option<String>,
+    large: bool,
+    buffered_amount: usize,
+    bulk_bound: usize,
+}
+
+impl Wanted {
+    fn admission(&self) -> Admission<'_> {
+        Admission { stream: self.stream.as_deref(), large: self.large, buffered_amount: self.buffered_amount, bulk_bound: self.bulk_bound }
+    }
 }
 
 struct Held {
@@ -651,6 +690,15 @@ pub struct Coordinator<C: StreamChannel, H: Host> {
     attempt_started_at: u64,
     direct_unfit: bool,
     suspended: bool,
+    /// The phone's relay leg is gone and the session is kept for its return (`relay_detached`): nothing is sealed or written to the
+    /// relay, and no timer runs until a new leg carries it (`relay_attached`).
+    relay_parked: bool,
+    /// Bytes of the messages handed over and not yet queued: packed, or waiting to be ([`Handed`]).
+    transit: usize,
+    /// Of those, the messages handed over while the session was kept without a leg.
+    kept_in_transit: usize,
+    /// The last record of a message handed over while the session was kept: nothing is dropped until the phone acknowledged it.
+    kept_through: u64,
     /// Records wait for the session's first offer to be on the relay. The phone asks for nothing
     /// before record 1, so every reply is a round trip behind the offer and the host candidates
     /// gathered with it, in each first-in first-out queue between here and the phone. Only while
@@ -660,6 +708,9 @@ pub struct Coordinator<C: StreamChannel, H: Host> {
     reason: Option<PathReason>,
     turn_allocations: u64,
     fragment_id: u64,
+    format: RecordFormat,
+    /// The ticket of the message whose record is being sealed.
+    sealing: Option<u64>,
     relay_in_flight: usize,
     /// Relay writes the host has not settled, per lane (indexed by `PeerChannel`), oldest first,
     /// with their meters.
@@ -682,7 +733,6 @@ pub struct Coordinator<C: StreamChannel, H: Host> {
     relay_writers: BTreeMap<u64, u64>,
     arrived_on: BTreeMap<u64, String>,
     held: Option<Held>,
-    assembling_bytes: usize,
     woken: bool,
     pumping: bool,
     draining: bool,
@@ -690,24 +740,17 @@ pub struct Coordinator<C: StreamChannel, H: Host> {
     next_ticket: u64,
 }
 
-fn call_id_of(payload: &str) -> Option<u64> {
-    let value: Value = serde_json::from_str(payload).ok()?;
-    let number = value.as_object()?.get("id")?.as_f64()?;
-    (number >= 0.0 && number.fract() == 0.0 && number <= 9_007_199_254_740_991.0).then_some(number as u64)
+/// The records of one message to send, or why it cannot be sent: [`prepare`] with the send's errors.
+pub fn prepare_send(payload: &str, format: RecordFormat, fragment_id: u64) -> Result<Prepared, SendError> {
+    prepare(payload, format, fragment_id).map_err(|error| {
+        let bytes = payload.len();
+        if bytes > MAX_APPLICATION_MESSAGE_BYTES { SendError::Oversize(bytes) } else { SendError::Other(error.to_string()) }
+    })
 }
 
 /// Wire bytes of one sealed box once framed (`encodeRemoteTransportRecord`).
 fn record_wire_bytes(box_bytes: usize) -> usize {
     if box_bytes <= CHUNK_BYTES { PREFIX_BYTES + box_bytes } else { box_bytes + box_bytes.div_ceil(CHUNK_BYTES) * CHUNK_HEADER_BYTES }
-}
-
-/// Serialized bytes a fragment carries (base64url without padding).
-fn fragment_bytes(value: &Value) -> usize {
-    value.get("data").and_then(Value::as_str).map_or(0, |data| data.encode_utf16().count() * 3 / 4)
-}
-
-fn is_fragment(value: &Value) -> bool {
-    value.get("type").and_then(Value::as_str) == Some(FRAGMENT_TYPE)
 }
 
 fn is_control_tag(value: &Value) -> bool {
@@ -729,6 +772,7 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         let now = host.now();
         let offer_first = host.peer_host_attached() && host.ice_in_hand();
         let session: String = session_id.chars().take(8).collect();
+        let format = channel.record_format();
         Self {
             session_id: session_id.to_owned(),
             channel,
@@ -737,7 +781,7 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             label: format!("[mixdog-remote-transport] session={session}"),
             sender: Sender::new(),
             receiver: Receiver::new(),
-            assembler: MessageAssembler::new(pool),
+            assembler: MessageAssembler::with_format(pool, format.binary),
             relay_monitor: PathMonitor::new(now),
             jobs: VecDeque::new(),
             closed: false,
@@ -750,10 +794,16 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             attempt_started_at: now,
             direct_unfit: false,
             suspended: false,
+            relay_parked: false,
+            transit: 0,
+            kept_in_transit: 0,
+            kept_through: 0,
             offer_first,
             reason: None,
             turn_allocations: 0,
             fragment_id: 0,
+            format,
+            sealing: None,
             relay_in_flight: 0,
             relay_pending: [VecDeque::new(), VecDeque::new()],
             bytes_sent: 0,
@@ -774,7 +824,6 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             relay_writers: BTreeMap::new(),
             arrived_on: BTreeMap::new(),
             held: None,
-            assembling_bytes: 0,
             woken: false,
             pumping: false,
             draining: false,
@@ -806,8 +855,6 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
     pub fn is_closed(&self) -> bool {
         self.closed
     }
-
-    // ---- the job queue --------------------------------------------------------------------------
 
     /// Runs queued continuations until none is left (a microtask drain).
     pub fn settle(&mut self) {
@@ -879,8 +926,6 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         self.wake();
     }
 
-    // ---- completions of operations the host reported `Later` -----------------------------------
-
     /// The relay socket took (or lost) the oldest write on `channel`'s lane the host reported `Later`.
     pub fn complete_relay_send(&mut self, channel: PeerChannel, ok: bool) {
         if let Some((bytes, meter)) = self.relay_pending[channel as usize].pop_front() {
@@ -905,8 +950,6 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             self.jobs.push_back(Job::AnswerFailed { connection_id: connection_id.to_owned() });
         }
     }
-
-    // ---- carriers -------------------------------------------------------------------------------
 
     fn current_carrier(&self) -> Carrier {
         match (&self.direct, self.current_direct) {
@@ -941,13 +984,17 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
     fn buffered_of(&mut self, carrier: &Carrier) -> usize {
         match carrier {
             Carrier::Relay => self.relay_in_flight,
-            Carrier::Direct(connection) => {
-                if self.direct.as_ref().is_some_and(|direct| &direct.connection_id == connection && direct.peer) {
-                    self.host.peer_buffered(connection)
-                } else {
-                    0
-                }
-            }
+            Carrier::Direct(connection) if self.carrier_usable(carrier) => self.host.peer_buffered(connection),
+            Carrier::Direct(_) => 0,
+        }
+    }
+
+    /// What bulk sealed now waits behind on `carrier`: [`buffered_of`](Self::buffered_of) of the relay, the app channel's
+    /// share of a direct peer's, which its drain signal counts.
+    fn bulk_buffered_of(&mut self, carrier: &Carrier) -> usize {
+        match carrier {
+            Carrier::Direct(connection) if self.carrier_usable(carrier) => self.host.peer_app_buffered(connection),
+            _ => self.buffered_of(carrier),
         }
     }
 
@@ -1020,7 +1067,7 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
     /// records take at most HIGH − CONTROL_RESERVE of the connection's aggregate load, so control
     /// boxes always find room; a record that does not fit whole waits for a drain.
     fn flush_carrier(&mut self) {
-        if self.closed || self.offer_first {
+        if self.closed || self.offer_first || self.relay_parked {
             return;
         }
         let at = self.host.now();
@@ -1052,7 +1099,8 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
     }
 
     fn send_control(&mut self, message: &Value, carrier: &Carrier) {
-        if self.closed || (*carrier != Carrier::Relay && !self.carrier_present(carrier)) {
+        let parked = *carrier == Carrier::Relay && self.relay_parked;
+        if self.closed || parked || (*carrier != Carrier::Relay && !self.carrier_present(carrier)) {
             return;
         }
         let lane = self.lane_of(carrier);
@@ -1096,8 +1144,6 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         let message = parse_text(&ping_json(self.ping_id, Some(sent)));
         self.send_control(&message, carrier);
     }
-
-    // ---- path changes ---------------------------------------------------------------------------
 
     /// The live attempt reached a step now.
     fn reached(&mut self, step: impl FnOnce(&mut Steps) -> &mut Option<u64>) {
@@ -1150,13 +1196,74 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         self.relay_monitor.reset(at);
         self.clear_pings(RELAY_ID);
         self.reason = Some(why);
-        let tail = detail.filter(|detail| !detail.is_empty()).map(|detail| format!(" detail={detail}")).unwrap_or_default();
+        let tail = detail_field(detail);
         let line = format!("{} path=relay reason={}{tail}", self.label, why.wire_name());
         self.host.log(&line);
         self.receiver.carrier_changed(at);
         self.flush_ack(at);
         self.note_outstanding(at);
         self.wake();
+    }
+
+    /// The phone's relay leg ended and the session is kept for its return: the direct carrier (the phone dropped its own) is
+    /// closed, what the relay held unacknowledged stays retained, and nothing is sealed, written or timed until
+    /// [`Self::relay_attached`] but a large message assembling, which ends the session on its own clock ([`Self::tick`]). A
+    /// message handed over meanwhile waits unsealed, so nothing joins the records a resume must replay. Nothing waiting or handed
+    /// over while kept is dropped, and nothing at all until the phone acknowledged the last record of those
+    /// ([`Self::drops_forbidden`]): that phone resyncs nothing, so a message it is never sent would be a hole it cannot see.
+    pub fn relay_detached(&mut self) {
+        if self.closed || self.relay_parked {
+            return;
+        }
+        self.relay_parked = true;
+        self.suspended = true;
+        for item in &mut self.queue {
+            item.droppable = false;
+            item.kept = true;
+        }
+        if let Some(connection) = self.direct.as_ref().map(|direct| direct.connection_id.clone()) {
+            self.close_direct(&connection, CloseReason::Suspended, false, Some(PathReason::Suspended), None);
+        }
+        let line = format!("{} relay=parked", self.label);
+        self.host.log(&line);
+    }
+
+    /// A new relay leg of the same phone carries the kept session: as at any carrier change, the receiver sends its resume point at
+    /// once and what is unacknowledged goes again from the phone's resume ack (or one relay PTO); the timers count from now (but a
+    /// large message assembling keeps its own clock), and a direct path is negotiated again in the background.
+    pub fn relay_attached(&mut self) {
+        if self.closed || !self.relay_parked {
+            return;
+        }
+        self.relay_parked = false;
+        self.suspended = false;
+        let at = self.host.now();
+        let hold = self.relay_monitor.pto_ms();
+        self.sender.carrier_failed(RELAY_ID, at, hold);
+        self.sender.restart_progress(at);
+        self.relay_monitor.reset(at);
+        self.clear_pings(RELAY_ID);
+        self.last_ping_at.remove(RELAY_ID);
+        self.direct_failures = 0;
+        self.next_attempt_at = at;
+        let line = format!("{} path=relay reason=resumed", self.label);
+        self.host.log(&line);
+        self.receiver.carrier_changed(at);
+        self.flush_ack(at);
+        self.note_outstanding(at);
+        self.maybe_start_peer(at);
+        self.wake();
+    }
+
+    /// Whether the session is kept without a relay leg.
+    pub fn relay_parked(&self) -> bool {
+        self.relay_parked
+    }
+
+    /// Whether [`Self::tick`] has nothing to time until [`Self::relay_attached`]: the session is kept with no large message
+    /// assembling, and none can begin without a carrier.
+    pub fn timers_idle(&self) -> bool {
+        self.relay_parked && !self.assembler.assembling()
     }
 
     fn signal_ref(&self, direct: &Direct) -> SignalRef {
@@ -1211,9 +1318,9 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         // path that keeps failing is tried less and less often. Only a restart the client asks
         // for shortens this deadline, and never below one window.
         self.next_attempt_at = at.max(state.started_at + retry_window(self.direct_failures));
-        let tail = detail.filter(|detail| !detail.is_empty()).map(|detail| format!(" detail={detail}")).unwrap_or_default();
+        let tail = detail_field(detail);
         let summary = format!(
-            "{} direct-closed reason={}{tail} generation={} opened={} local={} remote={} local-relay={} selected-at-open={} steps-ms={}",
+            "{} direct-closed reason={}{tail} generation={} opened={} local={} remote={} local-relay={} selected-at-open={} steps-ms={} {} srtt-ms={} pair-rtt-ms={}",
             self.label,
             close_reason.wire_name(),
             state.generation,
@@ -1222,7 +1329,10 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             state.remote,
             state.local_relay,
             state.selected_at_open.as_deref().unwrap_or("none"),
-            state.steps
+            state.steps,
+            SctpStats::field(state.sctp.as_ref()),
+            rtt_field(state.monitor.measured_rtt_ms()),
+            rtt_field(state.pair_rtt_ms)
         );
         if let Some(offer) = self.last_offer.as_mut().filter(|offer| offer.connection_id == state.connection_id) {
             offer.closed_at = Some(at);
@@ -1242,8 +1352,6 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         }
         Some(EndedAttempt { summary, at })
     }
-
-    // ---- peer events ----------------------------------------------------------------------------
 
     /// A local ICE candidate (`None`: gathering complete), signaled as is. `relay_protocol` is how a relay candidate's
     /// TURN server is reached; it is counted for the close line and never signaled.
@@ -1281,13 +1389,9 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             direct.open = true;
             direct.relayed = relayed;
             // The peer's end as this side's stack classed it: a `prflx` one was learned from the peer's own check.
-            let remote = pair.as_ref().map_or("unknown", |pair| match pair.remote_type {
-                CandidateType::Host => "host",
-                CandidateType::Srflx => "srflx",
-                CandidateType::Prflx => "prflx",
-                CandidateType::Relay => "relay",
-            });
+            let remote = pair.as_ref().map_or("unknown", |pair| candidate_type_name(pair.remote_type));
             direct.selected_at_open = Some(format!("{} remote-at-open={remote}", selected_at_open(pair.as_ref())));
+            direct.pair_rtt_ms = pair.as_ref().and_then(|pair| pair.current_round_trip_time_ms);
         }
         if relayed {
             self.turn_allocations += 1;
@@ -1303,6 +1407,37 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         }
         self.clear_pings(&key);
         self.ping(&Carrier::Direct(connection_id.to_owned()), at);
+    }
+
+    /// The selected pair's latest round trip, for the close line; `None` (no check answered yet) keeps the last one.
+    pub fn peer_pair_rtt(&mut self, connection_id: &str, rtt_ms: Option<f64>) {
+        if self.live(connection_id)
+            && let Some(direct) = self.direct.as_mut()
+            && rtt_ms.is_some()
+        {
+            direct.pair_rtt_ms = rtt_ms;
+        }
+    }
+
+    /// The SCTP association's counters, for the close lines; `None` (no association yet) keeps the last ones.
+    pub fn peer_sctp_stats(&mut self, connection_id: &str, sctp: Option<SctpStats>) {
+        if self.live(connection_id)
+            && let Some(direct) = self.direct.as_mut()
+            && sctp.is_some()
+        {
+            direct.sctp = sctp;
+        }
+    }
+
+    /// What bulk may now leave queued on the connection, from the drain the carrier measured (its `Window` report).
+    pub fn peer_window(&mut self, connection_id: &str, bulk_bound: usize) {
+        if self.live(connection_id)
+            && let Some(direct) = self.direct.as_mut()
+        {
+            direct.bulk_bound = Some(bulk_bound);
+            // A bound that rose may admit what waits.
+            self.wake();
+        }
     }
 
     pub fn peer_message(&mut self, connection_id: &str, message: &[u8]) {
@@ -1330,8 +1465,6 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         }
     }
 
-    // ---- starting a peer ------------------------------------------------------------------------
-
     fn start_peer(&mut self, at: u64) {
         if !self.host.peer_host_attached() {
             return;
@@ -1356,6 +1489,9 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             remote: Tally::default(),
             local_relay: RelayTally::default(),
             selected_at_open: None,
+            pair_rtt_ms: None,
+            sctp: None,
+            bulk_bound: None,
             steps: Steps::default(),
         });
         self.attempt_started_at = at;
@@ -1441,8 +1577,6 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             self.release_records();
         }
     }
-
-    // ---- signals --------------------------------------------------------------------------------
 
     fn names_offer(offer: &Option<OfferRef>, connection_id: &str, generation: u64) -> bool {
         offer.as_ref().is_some_and(|offer| offer.connection_id == connection_id && offer.generation == generation)
@@ -1530,8 +1664,6 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             Signal::Offer { .. } => {}
         }
     }
-
-    // ---- control inbound ------------------------------------------------------------------------
 
     fn match_pong(&mut self, key: &str, id: u64, at: u64) {
         // Only a pong for a locally timed ping still outstanding on THIS carrier, consumed once.
@@ -1648,8 +1780,6 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         self.jobs.push_back(Job::ControlOpened { key: key.to_owned(), result });
     }
 
-    // ---- application inbound --------------------------------------------------------------------
-
     /// Offers one opened payload to the assembler and, when whole, to the application. The
     /// result reaches `drain_run` as `Job::Assembled` (Node awaits this).
     fn assemble(&mut self, plaintext: Vec<u8>, record_bytes: usize) {
@@ -1672,22 +1802,20 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             Assembly::Complete(payload) => Some(payload),
         };
         self.held = None;
-        let parsed: Value = serde_json::from_slice(&plaintext).unwrap_or(Value::Null);
-        let fragment = is_fragment(&parsed);
-        if fragment {
-            self.assembling_bytes += fragment_bytes(&parsed);
-        }
         let Some(payload) = payload else {
             self.jobs.push_back(Job::Assembled(true));
             return;
         };
-        let bytes = if fragment { self.assembling_bytes } else { record_bytes };
-        self.assembling_bytes = 0;
-        let whole: Value = serde_json::from_slice(&payload).unwrap_or(Value::Null);
-        let consumed = self.media.as_mut().is_some_and(|media| media.receive(&whole));
-        if consumed {
-            self.jobs.push_back(Job::Assembled(!self.closed));
-            return;
+        // Only a message larger than one record came in pieces: it counts its serialized bytes, and it is never a media message
+        // (those fit one record), so it is handed on unparsed.
+        let pieced = payload.len() > MAX_RECORD_PLAINTEXT_BYTES;
+        let bytes = if pieced { payload.len() } else { record_bytes };
+        if !pieced {
+            let whole: Value = serde_json::from_slice(&payload).unwrap_or(Value::Null);
+            if self.media.as_mut().is_some_and(|media| media.receive(&whole)) {
+                self.jobs.push_back(Job::Assembled(!self.closed));
+                return;
+            }
         }
         // The application answers its own failures; the stream goes on.
         if let Settle::Now(()) = self.host.deliver(&payload, bytes) {
@@ -1816,8 +1944,6 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         self.drain_inbound();
     }
 
-    // ---- application outbound -------------------------------------------------------------------
-
     fn pump_outbound(&mut self) {
         if self.pumping {
             return;
@@ -1829,24 +1955,22 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
     /// The loop up to its next await (the seal), or to its end.
     fn pump_loop(&mut self) {
         loop {
-            if self.closed || self.queue.is_empty() {
+            if self.closed || self.relay_parked || self.queue.is_empty() {
                 self.pumping = false;
                 return;
             }
-            let (stream, buffered_needed) = {
-                let item = &self.queue[0];
-                (item.stream.clone(), item.stream.is_some())
+            let at = match self.overtaking() {
+                Some(at) => {
+                    let wanted = self.admission_of(at);
+                    if self.sender.can_admit(&wanted.admission()) { at } else { 0 }
+                }
+                None => 0,
             };
-            let buffered = if buffered_needed {
-                let carrier = self.current_carrier();
-                self.buffered_of(&carrier)
-            } else {
-                0
-            };
-            let admission = Admission { stream: stream.as_deref(), buffered_amount: buffered };
+            let wanted = self.admission_of(at);
+            let admission = wanted.admission();
             if !self.sender.can_admit(&admission) {
                 // Dropping happens here, BEFORE sealing, never after.
-                let droppable = {
+                let droppable = !self.drops_forbidden() && {
                     let item = &self.queue[0];
                     item.index == 0 && item.sealed.is_empty() && (item.droppable || item.stream.is_some())
                 };
@@ -1859,20 +1983,62 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
                 self.pumping = false;
                 return;
             }
-            if self.queue[0].gate.is_some() {
+            if self.queue[at].gate.is_some() {
                 if self.write_gated(&admission) {
                     continue;
                 }
                 self.pumping = false;
                 return;
             }
-            let piece = {
-                let item = &self.queue[0];
-                item.pieces[item.index].clone()
-            };
+            let item = &mut self.queue[at];
+            let piece = std::mem::take(&mut item.pieces[item.index]);
+            self.sealing = Some(item.ticket);
             let result = self.channel.encrypt_binary(&piece);
             self.jobs.push_back(Job::Encrypted(result));
             return;
+        }
+    }
+
+    /// Where a binary-record session seals next instead of the head, when the head is a message others may overtake: the first
+    /// one-record message queued behind it that may not be overtaken itself, unless a large message that keeps its place stands
+    /// between them or a write gate holds that message. Those one-record messages keep their order among themselves, and so do
+    /// the messages that may be overtaken.
+    fn overtaking(&self) -> Option<usize> {
+        let head = self.queue.front()?;
+        if !head.overtakable {
+            return None;
+        }
+        for (at, item) in self.queue.iter().enumerate().skip(1) {
+            if item.pieces.len() == 1 && !item.overtakable {
+                return item.gate.is_none().then_some(at);
+            }
+            if !item.overtakable {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// How the next record of the message at `at` is admitted: a media record and a record of a message others may overtake
+    /// both wait for the carrier's queue.
+    fn admission_of(&mut self, at: usize) -> Wanted {
+        let item = &self.queue[at];
+        let (stream, large) = (item.stream.clone(), item.overtakable);
+        let (buffered_amount, bulk_bound) = if stream.is_some() || large {
+            let carrier = self.current_carrier();
+            (self.bulk_buffered_of(&carrier), self.bulk_bound_of(&carrier))
+        } else {
+            (0, 0)
+        };
+        Wanted { stream, large, buffered_amount, bulk_bound }
+    }
+
+    /// What bulk may leave in `carrier`'s queue: the relay's low-water mark, or what a direct peer reported from its
+    /// congestion window (the low-water mark until it reports).
+    fn bulk_bound_of(&self, carrier: &Carrier) -> usize {
+        match carrier {
+            Carrier::Relay => BUFFER_LOW_BYTES,
+            Carrier::Direct(_) => self.direct.as_ref().and_then(|direct| direct.bulk_bound).unwrap_or(BUFFER_LOW_BYTES),
         }
     }
 
@@ -1916,7 +2082,7 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
                 true
             }
             (true, None, Some(Ok((sequence, length)))) => {
-                self.entered(sequence, length);
+                self.entered(0, sequence, length);
                 true
             }
             _ => {
@@ -1957,28 +2123,32 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         }
     }
 
-    /// The head message's next record is in the stream as `sequence`.
-    fn entered(&mut self, sequence: u64, box_len: usize) {
-        let Some(item) = self.queue.front_mut() else { return };
+    /// The next record of the message at `at` is in the stream as `sequence`.
+    fn entered(&mut self, at: usize, sequence: u64, box_len: usize) {
+        let Some(item) = self.queue.get_mut(at) else { return };
         if let Some(token) = item.meter {
             self.relay_writers.insert(sequence, token);
+        }
+        if item.kept {
+            self.kept_through = self.kept_through.max(sequence);
         }
         item.wire_bytes += record_wire_bytes(box_len);
         item.index += 1;
         if item.index == item.pieces.len()
-            && let Some(item) = self.queue.pop_front()
+            && let Some(item) = self.queue.remove(at)
         {
             if let Some(call_id) = item.call_id {
                 self.call_ids.insert(sequence, call_id);
             }
             self.host.send_settled(item.ticket, Ok(Some(item.wire_bytes)));
         }
-        let at = self.host.now();
-        self.note_outstanding(at);
+        let now = self.host.now();
+        self.note_outstanding(now);
         self.flush_carrier();
     }
 
     fn on_encrypted(&mut self, result: Result<Vec<u8>, SealFault>) {
+        let sealing = self.sealing.take().and_then(|ticket| self.queue.iter().position(|item| item.ticket == ticket));
         let box_bytes = match result {
             Ok(box_bytes) => box_bytes,
             Err(fault) => {
@@ -1988,8 +2158,10 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
                 }
                 // A size refusal runs before the sequence is assigned: nothing was consumed.
                 // Anything else broke the stream.
-                if fault == SealFault::Oversize && self.queue.front().is_some_and(|item| item.index == 0) {
-                    if let Some(item) = self.queue.pop_front() {
+                if fault == SealFault::Oversize
+                    && let Some(at) = sealing.filter(|at| self.queue[*at].index == 0)
+                {
+                    if let Some(item) = self.queue.remove(at) {
                         self.host.send_settled(item.ticket, Err(SendError::Range));
                     }
                     self.pump_loop();
@@ -2004,9 +2176,10 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             self.pumping = false;
             return;
         }
-        let stream = self.queue.front().and_then(|item| item.stream.clone());
-        let admission = Admission { stream: stream.as_deref(), buffered_amount: 0 };
-        let sequence = match self.sender.push(box_bytes.clone(), &admission) {
+        let stream = sealing.and_then(|at| self.queue[at].stream.clone());
+        let admission = Admission { stream: stream.as_deref(), ..Admission::default() };
+        let length = box_bytes.len();
+        let sequence = match self.sender.push(box_bytes, &admission) {
             Ok(sequence) => sequence,
             Err(_) => {
                 self.pumping = false;
@@ -2014,52 +2187,86 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
                 return;
             }
         };
-        if self.queue.is_empty() {
+        let Some(at) = sealing else {
             self.pumping = false;
             return;
-        }
-        self.entered(sequence, box_bytes.len());
+        };
+        self.entered(at, sequence, length);
         self.pump_loop();
     }
 
     /// Seals one application message (its JSON text, byte for byte) and hands it to the stream.
     pub fn send(&mut self, payload: &str, options: SendOptions) -> Sent {
-        self.send_inner(payload, options)
-    }
-
-    fn send_inner(&mut self, payload: &str, options: SendOptions) -> Sent {
         if self.closed {
-            return Sent::Settled(Err(SendError::Ended(self.ended.as_ref().map_or(EndReason::SessionEnded, |ended| ended.reason))));
+            return self.ended_send();
         }
-        let pieces = match split_payload(payload, self.fragment_id + 1) {
-            Ok(pieces) => pieces,
-            Err(error) => {
-                let bytes = payload.len();
-                return Sent::Settled(Err(if bytes > MAX_APPLICATION_MESSAGE_BYTES {
-                    SendError::Oversize(bytes)
-                } else {
-                    SendError::Other(error.to_string())
-                }));
-            }
+        let prepared = match prepare_send(payload, self.format, self.fragment_id + 1) {
+            Ok(prepared) => prepared,
+            Err(error) => return Sent::Settled(Err(error)),
         };
-        if pieces.len() > 1 {
+        if prepared.records.len() > 1 {
             self.fragment_id += 1;
         }
-        let droppable = options.droppable;
+        self.send_prepared(prepared, options)
+    }
+
+    /// [`send`](Self::send) of a message whose records the caller prepared (`prepare_send`, with this session's
+    /// [`record_format`](Self::record_format)), so its compression ran outside whatever holds this coordinator.
+    pub fn send_prepared(&mut self, prepared: Prepared, options: SendOptions) -> Sent {
+        self.queue_prepared(prepared, options, false)
+    }
+
+    /// A message of `bytes` is handed over: from now until its records are queued ([`send_handed`](Self::send_handed)) or it is
+    /// given up ([`unhand`](Self::unhand)) the session holds it ([`held_bytes`](Self::held_bytes)). Handed over while the session is
+    /// kept without a leg, or while its caller has it kept (`parked`: the table's word, which can come before
+    /// [`relay_detached`](Self::relay_detached)), it is never dropped.
+    pub fn hand_over(&mut self, bytes: usize, parked: bool) -> Handed {
+        let kept = parked || self.relay_parked;
+        self.transit += bytes;
+        self.kept_in_transit += usize::from(kept);
+        Handed { bytes, kept }
+    }
+
+    /// A message handed over and not queued (its packing failed): the session holds it no more.
+    pub fn unhand(&mut self, handed: Handed) {
+        self.transit -= handed.bytes;
+        self.kept_in_transit -= usize::from(handed.kept);
+    }
+
+    /// [`send_prepared`](Self::send_prepared) of the message `handed` over: it leaves the hand-over's count in the step that queues it.
+    pub fn send_handed(&mut self, prepared: Prepared, options: SendOptions, handed: Handed) -> Sent {
+        let kept = handed.kept;
+        self.unhand(handed);
+        self.queue_prepared(prepared, options, kept)
+    }
+
+    /// Whether a message may be dropped now: not while the session is kept without a leg, nor while a message handed over while it
+    /// was kept is unqueued, waiting, or unacknowledged by the phone that took it up.
+    fn drops_forbidden(&self) -> bool {
+        self.relay_parked || self.kept_in_transit > 0 || self.queue.iter().any(|item| item.kept) || self.sender.stats().acked_through < self.kept_through
+    }
+
+    fn queue_prepared(&mut self, prepared: Prepared, options: SendOptions, kept: bool) -> Sent {
+        if self.closed {
+            return self.ended_send();
+        }
+        let droppable = options.droppable && !kept && !self.drops_forbidden();
         if droppable && !self.sender.can_admit(&Admission::default()) {
             return Sent::Settled(Ok(None));
         }
         self.next_ticket += 1;
         let ticket = self.next_ticket;
         self.queue.push_back(Outgoing {
-            pieces,
+            pieces: prepared.records,
             index: 0,
             stream: options.stream,
             droppable,
-            call_id: call_id_of(payload),
+            kept,
+            call_id: prepared.call_id,
             wire_bytes: 0,
             meter: options.meter,
             ticket,
+            overtakable: prepared.overtakable && options.gate.is_none(),
             gate: options.gate,
             sealed: Vec::new(),
         });
@@ -2067,19 +2274,29 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         Sent::Queued(ticket)
     }
 
+    fn ended_send(&self) -> Sent {
+        Sent::Settled(Err(SendError::Ended(self.ended.as_ref().map_or(EndReason::SessionEnded, |ended| ended.reason))))
+    }
+
+    /// How this session's records carry messages: what [`send_prepared`](Self::send_prepared)'s records are prepared for.
+    pub fn record_format(&self) -> RecordFormat {
+        self.format
+    }
+
     /// Whether a (non-bulk) record would be admitted now.
     pub fn can_admit(&self) -> bool {
         !self.closed && self.sender.can_admit(&Admission::default())
     }
 
-    /// The media adapter's view: whether a media record of `stream` may be sealed now.
+    /// The media adapter's view: whether a media record of `stream` may be sealed now. Not while the session is kept without a leg,
+    /// nor while a message waits in the queue, unless every one waiting is a message the media record may overtake.
     pub fn media_can_admit(&mut self, stream: &str) -> bool {
-        if self.closed || !self.queue.is_empty() {
+        if self.closed || self.relay_parked || self.queue.iter().any(|item| !item.overtakable) {
             return false;
         }
         let carrier = self.current_carrier();
-        let buffered = self.buffered_of(&carrier);
-        self.sender.can_admit(&Admission { stream: Some(stream), buffered_amount: buffered })
+        let (buffered_amount, bulk_bound) = (self.bulk_buffered_of(&carrier), self.bulk_bound_of(&carrier));
+        self.sender.can_admit(&Admission { stream: Some(stream), buffered_amount, bulk_bound, large: false })
     }
 
     /// The phone broke the media bound: the session ends as for any other protocol violation.
@@ -2091,7 +2308,18 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         self.sender.next_sequence()
     }
 
-    // ---- lifecycle ------------------------------------------------------------------------------
+    /// The bytes this session holds for its peer: the records retained until acknowledged (as the window counts them), the
+    /// messages queued and not yet in the stream, those handed over and not yet queued, and the peer's records held out of order.
+    /// Each message counts in exactly one of these at a time.
+    pub fn held_bytes(&self) -> usize {
+        let queued: usize = self.queue.iter().map(|item| item.pieces.iter().chain(&item.sealed).map(Vec::len).sum::<usize>()).sum();
+        self.sender.stats().outstanding_bytes + queued + self.transit + self.receiver.stats().buffered_bytes
+    }
+
+    /// The head of this session's log lines.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
 
     fn check_direct_health(&mut self, at: u64) {
         let Some((connection, started_at, open)) = self.direct.as_ref().map(|direct| (direct.connection_id.clone(), direct.started_at, direct.open)) else {
@@ -2117,18 +2345,22 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         }
     }
 
-    /// Timers: delayed acks, loss recovery, probes, keep-alive, path health.
+    /// Timers: delayed acks, loss recovery, probes, keep-alive, path health. A kept session runs only the assembly clock: what it
+    /// holds of the shared pool is released on the same clock as a carried session's.
     pub fn tick(&mut self) {
         if self.closed {
             return;
         }
         let at = self.host.now();
-        if self.sender.expired(at) {
+        if !self.relay_parked && self.sender.expired(at) {
             self.fail(EndReason::RecordExpiry);
             return;
         }
         if self.assembler.stalled(at) {
             self.fail(EndReason::AssemblyStalled);
+            return;
+        }
+        if self.relay_parked {
             return;
         }
         self.check_direct_health(at);
@@ -2176,11 +2408,7 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
     }
 
     /// Ends the session from outside (client removed, revoked, replaced).
-    pub fn close(&mut self, reason: EndReason) -> Ended {
-        self.close_inner(reason)
-    }
-
-    fn close_inner(&mut self, end_reason: EndReason) -> Ended {
+    pub fn close(&mut self, end_reason: EndReason) -> Ended {
         if let Some(ended) = &self.ended {
             return ended.clone();
         }
@@ -2215,14 +2443,18 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             media.close();
         }
         let line = format!(
-            "{} ended reason={} ambiguous-calls={} tx={} rx={} direct-tx={} direct-rx={}",
+            "{} ended reason={} ambiguous-calls={} tx={} rx={} direct-tx={} direct-rx={} {} relay-srtt-ms={} direct-srtt-ms={} pair-rtt-ms={}",
             self.label,
             end_reason.wire_name(),
             ended.ambiguous_call_ids.len(),
             self.bytes_sent,
             self.bytes_received,
             self.direct_bytes_sent,
-            self.direct_bytes_received
+            self.direct_bytes_received,
+            SctpStats::field(state.as_ref().and_then(|state| state.sctp.as_ref())),
+            rtt_field(self.relay_monitor.measured_rtt_ms()),
+            rtt_field(state.as_ref().and_then(|state| state.monitor.measured_rtt_ms())),
+            rtt_field(state.as_ref().and_then(|state| state.pair_rtt_ms))
         );
         self.host.log(&line);
         ended
@@ -2232,7 +2464,7 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         if self.closed {
             return;
         }
-        let ended = self.close_inner(end_reason);
+        let ended = self.close(end_reason);
         self.host.ended(&ended);
     }
 

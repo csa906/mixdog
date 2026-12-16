@@ -7,6 +7,7 @@ use mixdog_core::run_host::late::Bound;
 use mixdog_core_agents::setup::SetupUiSurface;
 use mixdog_core_api::CoreError;
 use mixdog_core_api::ids::ConnectionId;
+use mixdog_core_session::session::thread_list::ListRooms;
 use mixdog_protocol::ThreadId;
 use serde_json::{Map, Value};
 
@@ -243,6 +244,18 @@ impl mixdog_core::run_host::handoff_env::TurnAborts for LateAborts {
     }
 }
 
+/// The visualize opens a session drew in the panel of the conversation it works for, recorded for that conversation by the live
+/// directory. A tool runs only inside a turn, so the directory is bound by then.
+pub struct LateOwnerOpens(pub Arc<LateDirectory>);
+
+#[async_trait]
+impl mixdog_tools::desktop::visualize::OwnerOpens for LateOwnerOpens {
+    async fn opened(&self, open: mixdog_tools::desktop::visualize::OwnerOpen) -> Result<(), String> {
+        let directory = self.0.directory().ok_or_else(|| "no session directory is bound".to_owned())?;
+        mixdog_tools::desktop::visualize::OwnerOpens::opened(&*directory, open).await
+    }
+}
+
 /// The computer helper pool as the secret fill and the handoff env read it. TRUE CYCLE: the pool wraps each session's backend with the fill's redaction, and the fill
 /// types its Computer Use commands on the pool's helper: the pool is built second and bound here. `None` inside is "no helper binary on this machine" (the tool is then
 /// not registered, and a fill finds "no desktop control is attached").
@@ -268,6 +281,14 @@ impl LateComputerHosts {
     pub async fn probe(&self) -> bool {
         match self.pool() {
             Some(pool) => pool.probe().await,
+            None => false,
+        }
+    }
+
+    /// Whether the helper is found now, without keeping the answer; unbound has nothing to look for.
+    pub async fn helper_found_now(&self) -> bool {
+        match self.pool() {
+            Some(pool) => pool.helper_found_now().await,
             None => false,
         }
     }
@@ -494,8 +515,9 @@ impl mixdog_tools::orch::skill::SkillPort for LateSkills {
         thread: &ThreadId,
         name: &str,
         cwd: &mixdog_core_api::domain::common::AbsPath,
+        by_user: Option<&mixdog_protocol::TurnId>,
     ) -> Result<mixdog_tools::orch::skill::SkillLookup, mixdog_tools::orch::util::PortError> {
-        self.port()?.load(thread, name, cwd).await
+        self.port()?.load(thread, name, cwd, by_user).await
     }
 
     async fn body_present(&self, thread: &ThreadId, body: &str) -> Result<bool, mixdog_tools::orch::util::PortError> {
@@ -652,7 +674,7 @@ mod tests {
     }
 }
 
-/// The `git` tool's `SessionWorktrees`, bound once the session workspaces exist. The tool pool is built before the directory and `SessionWorkspaces`
+/// The `worktree` tool's `SessionWorktrees`, bound once the session workspaces exist. The tool pool is built before the directory and `SessionWorkspaces`
 /// needs the directory (its `SessionWorkspaceHost`), a true cycle; this cell is bound right after the workspaces are built and listed in
 /// `verify_bound`, so an unbound call is unreachable once the server accepts. If it ever happened, the tool answers a typed failure.
 #[derive(Default)]
@@ -683,16 +705,20 @@ impl LateNewPlace {
     pub fn bind(&self, place: Arc<dyn mixdog_core_session::session::NewThreadPlace>) -> Result<(), &'static str> {
         self.0.set(place).map_err(|_| "new thread place")
     }
+
+    fn place(&self) -> &Arc<dyn mixdog_core_session::session::NewThreadPlace> {
+        self.0.get().expect("new thread place bound (compose::verify_bound)")
+    }
 }
 
 #[async_trait]
 impl mixdog_core_session::session::NewThreadPlace for LateNewPlace {
     async fn projects(&self) -> Result<Vec<String>, String> {
-        self.0.get().expect("new thread place bound (compose::verify_bound)").projects().await
+        self.place().projects().await
     }
 
     async fn touch_project(&self, path: &str) -> Result<(), String> {
-        self.0.get().expect("new thread place bound (compose::verify_bound)").touch_project(path).await
+        self.place().touch_project(path).await
     }
 
     async fn enter_worktree(
@@ -702,7 +728,7 @@ impl mixdog_core_session::session::NewThreadPlace for LateNewPlace {
         input: Option<&Value>,
         cancel: &mixdog_rt::CancellationToken,
     ) -> Result<(), mixdog_core_api::CoreError> {
-        self.0.get().expect("new thread place bound (compose::verify_bound)").enter_worktree(thread, worktree, input, cancel).await
+        self.place().enter_worktree(thread, worktree, input, cancel).await
     }
 }
 
@@ -851,6 +877,10 @@ impl LateTurnAdmission {
     pub fn bind(&self, admission: Arc<dyn mixdog_core_session::session::worktree::TurnAdmission>) -> Result<(), &'static str> {
         self.0.set(admission).map_err(|_| "turn admission")
     }
+
+    fn admission(&self) -> &Arc<dyn mixdog_core_session::session::worktree::TurnAdmission> {
+        self.0.get().expect("turn admission bound (compose::verify_bound)")
+    }
 }
 
 impl Bound for LateTurnAdmission {
@@ -905,7 +935,7 @@ impl mixdog_core_session::session::worktree::TurnAdmission for LateTurnAdmission
         cwd: mixdog_core_session::session::worktree::Cwd,
         cancel: &mixdog_rt::CancellationToken,
     ) -> Result<Box<dyn Send>, mixdog_scm::error::ScmFailure> {
-        self.0.get().expect("turn admission bound (compose::verify_bound)").admit(thread, cwd, cancel).await
+        self.admission().admit(thread, cwd, cancel).await
     }
 
     async fn prepare(
@@ -914,7 +944,7 @@ impl mixdog_core_session::session::worktree::TurnAdmission for LateTurnAdmission
         start: mixdog_core_session::session::worktree::TurnStart,
         cancel: &mixdog_rt::CancellationToken,
     ) -> Result<(), mixdog_scm::error::ScmFailure> {
-        self.0.get().expect("turn admission bound (compose::verify_bound)").prepare(thread, start, cancel).await
+        self.admission().prepare(thread, start, cancel).await
     }
 
     fn settled_move(&self, thread: &str, pending: serde_json::Value) -> Option<futures::future::BoxFuture<'static, Result<(), mixdog_core_api::CoreError>>> {
@@ -939,12 +969,6 @@ impl LateRoomSummaries {
     /// Every room's log row, published (`republish_catalog`).
     pub fn republish(&self) {
         self.summaries().republish();
-    }
-
-    /// One room log's row, published again (`republish(session)`), off the caller's thread.
-    pub fn republish_session(&self, session_id: &str) {
-        let (summaries, thread) = (self.summaries().clone(), ThreadId::from(session_id));
-        drop(mixdog_rt::spawn("room-publish", mixdog_rt::TaskClass::Work, async move { summaries.publish_room(&thread, None).await }));
     }
 }
 impl Bound for LateRoomSummaries {
@@ -1064,6 +1088,41 @@ impl Bound for LateListCatalog {
         self.0.get().is_some()
     }
 }
+/// `SessionDeps.rooms`: the rooms' side of the listing, built after the session deps.
+#[derive(Default)]
+pub struct LateListRooms(OnceLock<Arc<dyn ListRooms>>);
+impl LateListRooms {
+    pub fn bind(&self, rooms: Arc<dyn ListRooms>) -> Result<(), &'static str> {
+        self.0.set(rooms).map_err(|_| "list rooms")
+    }
+
+    fn rooms(&self) -> Result<&Arc<dyn ListRooms>, String> {
+        self.0.get().ok_or_else(|| "the rooms are not bound".to_owned())
+    }
+}
+#[async_trait]
+impl ListRooms for LateListRooms {
+    async fn with_rooms(&self, rows: Vec<mixdog_protocol::ThreadSummary>) -> Result<Vec<mixdog_protocol::ThreadSummary>, String> {
+        self.rooms()?.with_rooms(rows).await
+    }
+
+    async fn room_threads(&self) -> Result<Vec<ThreadId>, String> {
+        self.rooms()?.room_threads().await
+    }
+
+    async fn unlisted(&self, logs: &[ThreadId]) -> Result<Vec<mixdog_protocol::ThreadSummary>, String> {
+        self.rooms()?.unlisted(logs).await
+    }
+}
+impl Bound for LateListRooms {
+    fn cell(&self) -> &'static str {
+        "list rooms"
+    }
+
+    fn is_bound(&self) -> bool {
+        self.0.get().is_some()
+    }
+}
 /// `ThreadRequests` of the `session` tool's port over the live directory (the port is built with the pool, before the directory).
 /// Bound with the thread settings service (`SettingsRequests`), which answers the methods the thread actor does not.
 #[derive(Default)]
@@ -1076,21 +1135,19 @@ impl LateRequests {
     fn bound(&self) -> &Arc<dyn mixdog_core::run_host::tool_pool::session_port::ThreadRequests> {
         self.0.get().expect("session tool requests bound (compose::verify_bound)")
     }
+
+    fn requests(&self) -> Result<&Arc<dyn mixdog_core::run_host::tool_pool::session_port::ThreadRequests>, mixdog_core_api::CoreError> {
+        self.0.get().ok_or_else(|| mixdog_core_base::support::failed("session", "the session directory is not bound"))
+    }
 }
 #[async_trait]
 impl mixdog_core::run_host::tool_pool::session_port::ThreadRequests for LateRequests {
     async fn request(&self, thread: &ThreadId, method: &'static str, params: Value) -> Result<Value, mixdog_core_api::CoreError> {
-        match self.0.get() {
-            Some(requests) => requests.request(thread, method, params).await,
-            None => Err(mixdog_core_base::support::failed("session", "the session directory is not bound")),
-        }
+        self.requests()?.request(thread, method, params).await
     }
 
     async fn set_caller_cwd(&self, thread: &ThreadId, path: &str) -> Result<String, mixdog_core_api::CoreError> {
-        match self.0.get() {
-            Some(requests) => requests.set_caller_cwd(thread, path).await,
-            None => Err(mixdog_core_base::support::failed("session", "the session directory is not bound")),
-        }
+        self.requests()?.set_caller_cwd(thread, path).await
     }
 
     fn interrupt(&self, thread: &ThreadId) -> Result<bool, mixdog_core_api::CoreError> {

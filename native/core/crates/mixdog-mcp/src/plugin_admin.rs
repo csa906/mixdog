@@ -35,17 +35,42 @@ use mixdog_workspace::watcher::hold_root;
 
 const REGISTRY_VERSION: u64 = 1;
 
+fn has_list(value: &Value) -> std::result::Result<(), Invalid> {
+    if value.get("plugins").is_some_and(Value::is_array) { Ok(()) } else { Err(Invalid::Damaged("plugin registry has no plugin list".to_owned())) }
+}
+
+fn registry_opts() -> Opts {
+    Opts { secret: true, ..Opts::default() }
+}
+
+fn entries_of(registry: Option<Value>) -> Vec<Value> {
+    registry.and_then(|v| v.get("plugins").and_then(Value::as_array).cloned()).unwrap_or_default()
+}
+
 /// `loadRegistry` (`plugin-admin.mjs:40`): the registry's plugin entries; a damaged `registry.json` is set aside and
 /// `registry.json.bak` restored as [`mixdog_statefile::read_json`] describes, a missing or unrecoverable one is empty.
-/// The one reader of the admin path and of the hook bus.
+/// The reader of the runtime's plugin loads and of the hook bus.
 pub(crate) fn read_registry_entries(lane: &InLane<MaintenanceIo>, path: &Path) -> std::io::Result<Vec<Value>> {
-    let has_list = |v: &Value| {
-        if v.get("plugins").is_some_and(Value::is_array) { Ok(()) } else { Err(Invalid::Damaged("plugin registry has no plugin list".to_owned())) }
-    };
-    let opts = Opts { secret: true, ..Opts::default() };
-    let value = read_json(lane, path, Some(&has_list), &opts)?;
-    Ok(value.and_then(|v| v.get("plugins").and_then(Value::as_array).cloned()).unwrap_or_default())
+    Ok(entries_of(read_json(lane, path, Some(&has_list), &registry_opts())?))
 }
+
+/// What a damaged registry is read as while it stays in place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RegistryDamage {
+    /// Its last good copy `registry.json.bak` is read; the next load restores it.
+    Backup,
+    /// No good copy: no plugin is read, and the next load starts the registry empty.
+    NoCopy,
+}
+
+/// The registry's plugin entries as [`read_registry_entries`] would find them, touching nothing: a damaged `registry.json`
+/// is read from its last good copy, neither moved aside nor restored.
+fn peek_registry_entries(lane: &InLane<MaintenanceIo>, path: &Path) -> std::io::Result<(Vec<Value>, Option<RegistryDamage>)> {
+    let (registry, damaged) = mixdog_statefile::peek_recovered(lane, path, Some(&has_list), &registry_opts())?;
+    let damage = damaged.then_some(if registry.is_some() { RegistryDamage::Backup } else { RegistryDamage::NoCopy });
+    Ok((entries_of(registry), damage))
+}
+
 const MUTATION_LOCK_TIMEOUT: Duration = Duration::from_millis(130_000);
 const REGISTRY_LOCK_TIMEOUT: Duration = Duration::from_millis(2_000);
 const MUTATION_LOCK_STALE: Duration = Duration::from_millis(10 * 60_000);
@@ -63,6 +88,10 @@ fn fail<T>(message: impl Into<String>) -> Result<T> {
 
 fn io(error: std::io::Error) -> PluginAdminError {
     PluginAdminError(error.to_string())
+}
+
+fn not_registered(key: &str) -> PluginAdminError {
+    PluginAdminError(format!("plugin not registered: {key}"))
 }
 
 /// Runs `git` (the host owns process spawning): its trimmed stdout, or the failure text Node
@@ -241,10 +270,16 @@ impl PluginAdmin {
         self.base_dir().join("installed")
     }
 
-    /// The registry; a damaged one is handled as [`mixdog_statefile::read_json`] describes and a
+    /// The registry an admin change starts from; a damaged one is handled as [`mixdog_statefile::read_json`] describes and a
     /// missing or unrecoverable one starts empty. I/O errors are errors.
     fn load_registry(&self, lane: &InLane<MaintenanceIo>) -> Result<Vec<Value>> {
         read_registry_entries(lane, &self.registry_path()).map_err(io)
+    }
+
+    /// The registry as a load would find it, touching nothing ([`peek_registry_entries`]): the reader of the listings and
+    /// statuses. I/O errors are errors.
+    fn peek_registry(&self, lane: &InLane<MaintenanceIo>) -> Result<(Vec<Value>, Option<RegistryDamage>)> {
+        peek_registry_entries(lane, &self.registry_path()).map_err(io)
     }
 
     /// `mutateRegistry`: runs `mutate` on the registry under its lock and writes the result (with
@@ -312,16 +347,24 @@ impl PluginAdmin {
         Value::Object(out)
     }
 
+    /// The registered plugins as a load would find them, read without repairing anything.
     pub fn list_registered_plugins(&self, lane: &InLane<MaintenanceIo>) -> Result<Vec<Value>> {
-        Ok(self.load_registry(lane)?.iter().map(|entry| self.enrich_entry(lane, entry)).collect())
+        Ok(self.peek_registry(lane)?.0.iter().map(|entry| self.enrich_entry(lane, entry)).collect())
     }
 
+    /// The registered plugins, read without repairing anything; a damaged registry is said so (`registryDamaged`, with
+    /// whether its last good copy was read: `backup`).
     pub fn status(&self, lane: &InLane<MaintenanceIo>) -> Result<Value> {
-        Ok(json!({
+        let (entries, damage) = self.peek_registry(lane)?;
+        let mut status = json!({
             "registryPath": self.registry_path().to_string_lossy(),
             "installRoot": self.install_root().to_string_lossy(),
-            "plugins": self.list_registered_plugins(lane)?,
-        }))
+            "plugins": entries.iter().map(|entry| self.enrich_entry(lane, entry)).collect::<Vec<_>>(),
+        });
+        if let Some(damage) = damage {
+            status["registryDamaged"] = json!({ "backup": damage == RegistryDamage::Backup });
+        }
+        Ok(status)
     }
 
     fn run_git(&self, args: &[&str]) -> Result<String> {
@@ -405,9 +448,7 @@ impl PluginAdmin {
 
     fn update_locked(&self, lane: &InLane<MaintenanceIo>, current: &Value) -> Result<Value> {
         let id = clean_field(current, "id");
-        let position = |plugins: &[Value]| {
-            plugins.iter().position(|p| p.get("id") == current.get("id")).ok_or_else(|| PluginAdminError(format!("plugin not registered: {id}")))
-        };
+        let position = |plugins: &[Value]| plugins.iter().position(|p| p.get("id") == current.get("id")).ok_or_else(|| not_registered(&id));
         if current.get("sourceType").and_then(Value::as_str) == Some("local") || current.get("managed") == Some(&Value::Bool(false)) {
             return self.mutate_registry(lane, |plugins| {
                 let index = position(plugins)?;
@@ -437,13 +478,18 @@ impl PluginAdmin {
         if key.is_empty() { fail("plugin id/name is required") } else { Ok(key) }
     }
 
+    /// The id of the registered plugin `key` means (by id, name or title), as the registry reads before the plugin's lock.
+    fn registered_id(&self, lane: &InLane<MaintenanceIo>, key: &str) -> Result<Value> {
+        let initial = self.load_registry(lane)?;
+        plugin_index(&initial, key).map(|i| initial[i]["id"].clone()).ok_or_else(|| not_registered(key))
+    }
+
     pub fn update_plugin(&self, lane: &InLane<MaintenanceIo>, id_or_name: &Value) -> Result<Value> {
         let key = Self::require_key(id_or_name)?;
-        let initial = self.load_registry(lane)?;
-        let id = plugin_index(&initial, &key).map(|i| initial[i]["id"].clone()).ok_or_else(|| PluginAdminError(format!("plugin not registered: {key}")))?;
+        let id = self.registered_id(lane, &key)?;
         self.with_plugin_mutation(lane, &clean(&id), || {
             let registry = self.load_registry(lane)?;
-            let current = registry.iter().find(|p| p.get("id") == Some(&id)).ok_or_else(|| PluginAdminError(format!("plugin not registered: {key}")))?;
+            let current = registry.iter().find(|p| p.get("id") == Some(&id)).ok_or_else(|| not_registered(&key))?;
             self.update_locked(lane, current)
         })
     }
@@ -451,7 +497,7 @@ impl PluginAdmin {
     pub fn set_plugin_enabled(&self, lane: &InLane<MaintenanceIo>, id_or_name: &Value, enabled: &Value) -> Result<Value> {
         let key = Self::require_key(id_or_name)?;
         self.mutate_registry(lane, |plugins| {
-            let index = plugin_index(plugins, &key).ok_or_else(|| PluginAdminError(format!("plugin not registered: {key}")))?;
+            let index = plugin_index(plugins, &key).ok_or_else(|| not_registered(&key))?;
             plugins[index]["enabled"] = Value::Bool(enabled != &Value::Bool(false));
             let next = plugins[index].clone();
             Ok(self.enrich_entry(lane, &next))
@@ -460,11 +506,10 @@ impl PluginAdmin {
 
     pub fn remove_plugin(&self, lane: &InLane<MaintenanceIo>, id_or_name: &Value) -> Result<Value> {
         let key = Self::require_key(id_or_name)?;
-        let initial = self.load_registry(lane)?;
-        let id = plugin_index(&initial, &key).map(|i| initial[i]["id"].clone()).ok_or_else(|| PluginAdminError(format!("plugin not registered: {key}")))?;
+        let id = self.registered_id(lane, &key)?;
         self.with_plugin_mutation(lane, &clean(&id), || {
             let mut entry = self.mutate_registry(lane, |plugins| {
-                let index = plugins.iter().position(|p| p.get("id") == Some(&id)).ok_or_else(|| PluginAdminError(format!("plugin not registered: {key}")))?;
+                let index = plugins.iter().position(|p| p.get("id") == Some(&id)).ok_or_else(|| not_registered(&key))?;
                 Ok(plugins.remove(index))
             })?;
             let root = clean_field(&entry, "root");
@@ -480,16 +525,7 @@ impl PluginAdmin {
     }
 }
 
-/// JavaScript truthiness of a JSON value.
-pub(crate) fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
-        Value::String(s) => !s.is_empty(),
-        _ => true,
-    }
-}
+pub(crate) use mixdog_js::truthy;
 
 /// Which registered plugin a key means: by id, name or title.
 fn plugin_index(plugins: &[Value], key: &str) -> Option<usize> {

@@ -18,20 +18,23 @@ import {
   desktopConversationShellSnapshotsEqual,
   desktopDockSnapshotsEqual,
   desktopHeaderSnapshotsEqual,
-  desktopStreamingTailSnapshotsEqual,
+  liveAssistantItem,
   paneConversationView,
   paneHeaderView,
   usePaneSpinner,
   type DesktopSnapshotStore,
 } from './desktop-snapshot-store';
-import { EMPTY_SNAPSHOT, type Snapshot, type TranscriptItem } from './desktop-types';
+import { EMPTY_SNAPSHOT, type Snapshot } from './desktop-types';
 import { todoPresent } from './session-goal-presentation';
 import { draftModelSelectionFromSnapshot } from './draft-pane-prefs-store';
 import { focusedDraftModelSelection } from './use-focused-draft-route';
 import { createSurfaceHoldSignal, PaneSurfaceCover } from './PaneSurfaceGate';
+import { DesktopLoadingSurface } from './RendererRecovery';
+import { SessionUnavailableCover } from './session-unavailable-cover';
 import { usePanePresentation } from './pane-presentation';
-import { defaultSessionLaneStore, useSessionLane } from './session-lane-store';
+import { defaultSessionLaneStore, useSessionLane, useSessionLaneSelector } from './session-lane-store';
 import { useSessionLaneRead } from './use-session-lane-read';
+import { useSessionEntryTrace } from './use-session-entry-trace';
 import { requestSessionRead } from './session-read-request';
 export { requestSessionRead } from './session-read-request';
 import { t } from './i18n';
@@ -43,22 +46,16 @@ import {
   nextConversationCoverId,
   conversationPresentedSessionId,
   nextConversationOriginSessionId,
-  conversationMarkdownPending,
-  conversationLaneIsEmpty,
 } from './first-submit-stability';
-import { readTranscriptVirtualSnapshot } from './transcript-virtual-cache';
 import { contextMetrics, ContextUsageIndicator } from './transcript-status';
 import { agentIdOfHomeSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
 import { roomIdOfSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
 import { ComposerRoutineReadout } from './composer-routine-readout';
 import { ComposerUsageReadout, liveTokensPerSecond } from './composer-usage-readout';
-import { isSessionRailCategoryOpen } from './session-rail-folds';
 import {
   ContextPrefetchOwnerContext,
   contextRouteKey,
   hasDrawableContextStatus,
-  isContextStatusPrefetchSettled,
-  onContextStatusPrefetchSettled,
   prefetchContextStatus,
   recordContextPrefetchOwnerReading,
   useEffectiveCompactEpoch,
@@ -105,9 +102,10 @@ export function useDesktopSnapshotSelector<T>(
 type DraftConversationProps = Omit<
   React.ComponentProps<typeof Conversation>,
   'snapshot' | 'routeSnapshot' | 'transcriptPending'
-> & {
-  transcriptPending?: boolean;
-};
+>;
+
+/** The loading spinner's delay (18-surface-states.css): a switch not presentable by then shows its loading state. */
+const PANE_SWITCH_COVER_DELAY_MS = 400;
 
 const subscribeLaneLiveness = (listener: () => void): (() => void) =>
   defaultSessionLaneStore.subscribeApprovals(listener);
@@ -117,42 +115,32 @@ type PaneLaneProps = {
   hidden: boolean;
 };
 
-const PaneAssistantRow = memo(function PaneAssistantRow({
+export const PaneAssistantRow = memo(function PaneAssistantRow({
   sessionId,
   hidden,
   ...props
 }: PaneLaneProps & TranscriptAssistantRowProps) {
-  const lane = useSessionLane(
-    sessionId,
+  const itemId = props.item.id;
+  const selectLiveItem = useCallback((snapshot: Snapshot | null) => liveAssistantItem(snapshot, itemId), [itemId]);
+  const liveActive = props.live && !hidden && Boolean(sessionId);
+  // The conversation's find reads the same item (ConversationFindBar.tsx).
+  const incoming = useSessionLaneSelector(
+    liveActive ? sessionId : '',
+    selectLiveItem,
     defaultSessionLaneStore,
-    desktopStreamingTailSnapshotsEqual,
-    props.live && !hidden && Boolean(sessionId)
+    Object.is,
+    liveActive
   );
   const latest = useRef(props.item);
-  const tail = lane?.streamingTail as TranscriptItem | null | undefined;
-  if (!props.live || latest.current.id !== props.item.id) latest.current = props.item;
-  if (props.live) {
-    const incoming = tail?.id === props.item.id ? tail : lane?.items?.find((item) => item?.id === props.item.id);
-    if (incoming) latest.current = incoming;
-  }
+  if (!props.live || latest.current.id !== itemId) latest.current = props.item;
+  if (liveActive && incoming && incoming.id === itemId) latest.current = incoming;
   // A lane may clear its tail before the shell publishes the settled row.
   // Retain its last body instead of unmounting it during that handoff.
   return <TranscriptAssistantRow {...props} item={props.live ? latest.current : props.item} />;
 });
 
-export const DraftConversation = memo(function DraftConversation({
-  transcriptPending = false,
-  ...props
-}: DraftConversationProps) {
-  return (
-    <Conversation
-      snapshot={EMPTY_SNAPSHOT}
-      routeSnapshot={EMPTY_SNAPSHOT}
-      transcriptPending={transcriptPending}
-      {...props}
-      reviewActive
-    />
-  );
+export const DraftConversation = memo(function DraftConversation(props: DraftConversationProps) {
+  return <Conversation snapshot={EMPTY_SNAPSHOT} routeSnapshot={EMPTY_SNAPSHOT} {...props} reviewActive />;
 });
 
 // Every split-pane chat keeps ONE Conversation instance mounted for its whole
@@ -165,7 +153,6 @@ type PaneConversationProps = Omit<
   focused: boolean;
   sessionId: string;
   hidden: boolean;
-  transcriptPending?: boolean;
   reconcileOnMount?: boolean;
   /** The session's last snapshot, kept by its viewer after the live lane
    *  went away (a side-panel sub-agent that ended): shown in place of the
@@ -219,16 +206,51 @@ function useWarmDraftHandoff(bootKey: string, surfaceReady: boolean): boolean {
   return warmDraftHandoff;
 }
 
-// Hold handover briefly while a cold session's prefetched context breakdown finishes so the
-// side panel paints its bar and category rows on the first frame instead of flashing them in.
-const CONTEXT_PREFETCH_HANDOVER_CAP_MS = 250;
+const CONTEXT_PREFETCH_STATS_FIELDS = [
+  'currentContextTokens',
+  'currentEstimatedContextTokens',
+  'currentContextSource',
+  'currentContextUpdatedAt',
+] as const;
 
-function samePreparingContextMeasurement(left: Snapshot, right: Snapshot): boolean {
+function selectPreparingContextMeasurement(snapshot: Snapshot | null): Snapshot | null {
+  if (!snapshot) return null;
+  const rawStats =
+    snapshot.stats && typeof snapshot.stats === 'object' ? (snapshot.stats as Record<string, unknown>) : null;
+  let stats: Record<string, unknown> | undefined;
+  if (rawStats) {
+    for (const field of CONTEXT_PREFETCH_STATS_FIELDS) {
+      if (Object.hasOwn(rawStats, field)) {
+        stats ??= {};
+        stats[field] = rawStats[field];
+      }
+    }
+  }
+  return {
+    sessionId: snapshot.sessionId,
+    contextTokens: snapshot.contextTokens,
+    usedTokens: snapshot.usedTokens,
+    fallbackUsedTokens: snapshot.fallbackUsedTokens,
+    autoCompactTokenLimit: snapshot.autoCompactTokenLimit,
+    displayContextWindow: snapshot.displayContextWindow,
+    contextWindow: snapshot.contextWindow,
+    rawContextWindow: snapshot.rawContextWindow,
+    provider: snapshot.provider,
+    model: snapshot.model,
+    sessionProvider: snapshot.sessionProvider,
+    sessionModel: snapshot.sessionModel,
+    ...(stats ? { stats } : {}),
+  };
+}
+
+function samePreparingContextMeasurement(left: Snapshot | null, right: Snapshot | null): boolean {
   if (left === right) return true;
+  if (!left || !right) return false;
   if (
     left.sessionId !== right.sessionId ||
     left.contextTokens !== right.contextTokens ||
     left.usedTokens !== right.usedTokens ||
+    left.fallbackUsedTokens !== right.fallbackUsedTokens ||
     left.autoCompactTokenLimit !== right.autoCompactTokenLimit ||
     left.displayContextWindow !== right.displayContextWindow ||
     left.contextWindow !== right.contextWindow ||
@@ -242,75 +264,69 @@ function samePreparingContextMeasurement(left: Snapshot, right: Snapshot): boole
   }
   const a = left.stats && typeof left.stats === 'object' ? (left.stats as Record<string, unknown>) : null;
   const b = right.stats && typeof right.stats === 'object' ? (right.stats as Record<string, unknown>) : null;
-  return (
-    a?.currentContextTokens === b?.currentContextTokens &&
-    a?.currentEstimatedContextTokens === b?.currentEstimatedContextTokens &&
-    a?.currentContextSource === b?.currentContextSource &&
-    a?.currentContextUpdatedAt === b?.currentContextUpdatedAt
-  );
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  for (const field of CONTEXT_PREFETCH_STATS_FIELDS) {
+    if (Object.hasOwn(a, field) !== Object.hasOwn(b, field) || a[field] !== b[field]) return false;
+  }
+  return true;
 }
 
-export const PaneConversation = memo(function PaneConversation({
-  focused,
+/** Prefetches the side panel's Context breakdown for the session a conversation shows; returns the object that owns
+ *  those prefetches. */
+function usePaneContextPrefetch({
   sessionId,
   hidden,
-  transcriptPending = false,
-  reconcileOnMount = true,
-  draftMode = false,
-  onInheritSession,
-  heldSnapshot = null,
-  ...props
-}: PaneConversationProps) {
-  const liveLane = useSessionLane(
-    sessionId,
-    defaultSessionLaneStore,
-    desktopConversationShellSnapshotsEqual,
-    !hidden && !heldSnapshot
-  );
-  const presentation = usePanePresentation();
-  const live = useSyncExternalStore(
-    subscribeLaneLiveness,
-    () => sessionId !== '' && defaultSessionLaneStore.liveSessionIds().has(sessionId)
-  );
-  // A conversation being prepared (behind the one its pane still shows, or under the side dock's cover) is presented
-  // over the session's current state only: a lane kept from before the session was let go is what it showed then, and
-  // is not shown as now.
-  const lane = heldSnapshot ?? (presentation.preparing && !live ? null : liveLane);
-  const { readUnavailable, retryRead } = useSessionLaneRead({
-    sessionId,
-    visit: presentation.visit,
-    hasLane: lane !== null && lane.transcriptPreview !== true,
-    hidden,
-    reconcileOnMount,
-    read: requestSessionRead,
-  });
-  const mobileSurface = useMobileRemoteSurface();
-  const railOpen = useSessionRailOpen(props.paneLeafId ?? '');
-  const surfaceVisible = props.surfaceVisible !== false;
+  held,
+  lane,
+  live,
+  presentedFresh,
+  preparing,
+  paneLeafId,
+  surfaceVisible,
+  mobileSurface,
+}: {
+  sessionId: string;
+  hidden: boolean;
+  /** The conversation shows a held snapshot (`lane` is it), not the live lane. */
+  held: boolean;
+  lane: Snapshot | null;
+  live: boolean;
+  presentedFresh: boolean;
+  preparing: boolean;
+  paneLeafId: string;
+  surfaceVisible: boolean;
+  mobileSurface: boolean;
+}): object {
+  const railOpen = useSessionRailOpen(paneLeafId);
   const wantsContextPrefetch =
     !hidden &&
-    !heldSnapshot &&
+    !held &&
     surfaceVisible &&
     !mobileSurface &&
     railOpen &&
     Boolean(sessionId) &&
     !roomIdOfSession(sessionId);
-  const preparingContextLane = useSessionLane(
+  const preparingContextLane = useSessionLaneSelector(
     sessionId,
+    selectPreparingContextMeasurement,
     defaultSessionLaneStore,
     samePreparingContextMeasurement,
-    presentation.preparing && wantsContextPrefetch && !heldSnapshot
+    presentedFresh && wantsContextPrefetch && !held
   );
-  const contextLane = heldSnapshot
+  const contextLane = held
     ? lane
-    : presentation.preparing
+    : presentedFresh
       ? live
         ? preparingContextLane
         : null
       : ((sessionId ? defaultSessionLaneStore.get(sessionId) : null) ?? preparingContextLane ?? lane);
   const laneContext = contextLane && wantsContextPrefetch ? contextMetrics(contextLane) : null;
   const laneRouteKey = contextLane
-    ? contextRouteKey(contextLane.sessionProvider ?? contextLane.provider, contextLane.sessionModel ?? contextLane.model)
+    ? contextRouteKey(
+        contextLane.sessionProvider ?? contextLane.provider,
+        contextLane.sessionModel ?? contextLane.model
+      )
     : '';
   const laneCompactEpoch = useEffectiveCompactEpoch(wantsContextPrefetch ? sessionId : '');
   const laneReading = laneContext && laneContext.limit > 0 ? laneContext.used : undefined;
@@ -329,7 +345,7 @@ export const PaneConversation = memo(function PaneConversation({
   const armedTargetedKeyRef = useRef('');
   if (!targetedPrefetchKey) armedTargetedKeyRef.current = '';
   else if (
-    presentation.preparing &&
+    preparing &&
     !hasDrawableContextStatus(sessionId, laneReading, {
       source: laneSource,
       updatedAt: laneUpdatedAt,
@@ -341,8 +357,6 @@ export const PaneConversation = memo(function PaneConversation({
     armedTargetedKeyRef.current = targetedPrefetchKey;
   }
   const runTargetedPrefetch = Boolean(targetedPrefetchKey && armedTargetedKeyRef.current === targetedPrefetchKey);
-  const handoverWaitCancelRef = useRef<(() => void) | null>(null);
-  const handoverDeadlineRef = useRef(0);
   // Start a targeted prefetch first when the lane is already known so it carries the full
   // measurement, route, and epoch identity; the untargeted entry effect below shares a
   // same-owner targeted prefetch or warms cold sessions whose lane has not arrived yet.
@@ -358,58 +372,135 @@ export const PaneConversation = memo(function PaneConversation({
   }, [runTargetedPrefetch, sessionId, laneReading, laneRouteKey, laneCompactEpoch, laneSource, laneUpdatedAt]);
   useLayoutEffect(() => {
     if (!wantsContextPrefetch) return undefined;
-    const release = prefetchContextStatus(sessionId, undefined, { owner: prefetchOwnerRef.current });
-    return () => {
-      // Disarm this pane's own handover waiter before releasing the prefetch lease so
-      // unmounting or switching sessions cannot synchronously fire ready() during cleanup.
-      handoverDeadlineRef.current = 0;
-      handoverWaitCancelRef.current?.();
-      release();
-    };
+    return prefetchContextStatus(sessionId, undefined, { owner: prefetchOwnerRef.current });
   }, [wantsContextPrefetch, sessionId]);
+  return prefetchOwnerRef.current;
+}
+
+/** Keeps the current visit's shown lane outside PaneConversation's closure context so long-lived callbacks
+ *  (onEntryRevealed, presentation effects) cannot pin an outgoing snapshot after a cold handoff. */
+function useShownPaneLane(
+  sessionId: string,
+  visit: number,
+  liveLane: Snapshot | null,
+  heldSnapshot: Snapshot | null,
+  presentedFresh: boolean,
+  live: boolean
+): Snapshot | null {
+  const entryKey = `${sessionId}\n${visit}`;
+  const shownLaneRef = useRef<{ entry: string; lane: Snapshot } | null>(null);
+  const shownLane = shownLaneRef.current?.entry === entryKey ? shownLaneRef.current.lane : null;
+  const lane = heldSnapshot ?? (presentedFresh && !live && !shownLane ? null : (liveLane ?? shownLane));
+  useLayoutEffect(() => {
+    shownLaneRef.current = lane && !heldSnapshot && sessionId ? { entry: entryKey, lane } : null;
+  }, [entryKey, heldSnapshot, lane, sessionId]);
+  return lane;
+}
+
+/** Isolates the memoized route snapshot from PaneConversation's closure context for the same reason. */
+function usePresentedRouteSnapshot(laneView: Snapshot, presentedSessionId: string): Snapshot {
+  return useMemo(
+    () =>
+      laneView === EMPTY_SNAPSHOT || laneView.sessionId === presentedSessionId
+        ? laneView
+        : { ...laneView, sessionId: presentedSessionId },
+    [laneView, presentedSessionId]
+  );
+}
+
+export const PaneConversation = memo(function PaneConversation({
+  focused,
+  sessionId,
+  hidden,
+  reconcileOnMount = true,
+  draftMode = false,
+  onInheritSession,
+  heldSnapshot = null,
+  ...props
+}: PaneConversationProps) {
+  const liveLane = useSessionLane(
+    sessionId,
+    defaultSessionLaneStore,
+    desktopConversationShellSnapshotsEqual,
+    !hidden && !heldSnapshot
+  );
+  const presentation = usePanePresentation();
+  // The visit this conversation took its pane in by a switch (below): presented over the session's current state.
+  const [coveredVisit, setCoveredVisit] = useState(-1);
+  const presentedFresh = presentation.preparing || coveredVisit === presentation.visit;
+  const live = useSyncExternalStore(
+    subscribeLaneLiveness,
+    () => sessionId !== '' && defaultSessionLaneStore.liveSessionIds().has(sessionId)
+  );
+  // A conversation being prepared (behind the one its pane still shows, or under the side dock's cover) is presented
+  // over the session's current state only: a lane kept from before the session was let go is what it showed then, and
+  // is not shown as now. Once this visit has shown the session's lane, losing liveness (a snapshot-less update, the
+  // store cleared on a reconnect) leaves what it shows as it is until a newer frame comes: the cover is the entry's.
+  const lane = useShownPaneLane(sessionId, presentation.visit, liveLane, heldSnapshot, presentedFresh, live);
+  const hasLane = lane !== null && lane.transcriptPreview !== true;
+  const { readUnavailable, retryRead, reportRetry } = useSessionLaneRead({
+    sessionId,
+    visit: presentation.visit,
+    hasLane,
+    hidden,
+    reconcileOnMount,
+    read: requestSessionRead,
+  });
+  const mobileSurface = useMobileRemoteSurface();
+  const prefetchOwner = usePaneContextPrefetch({
+    sessionId,
+    hidden,
+    held: Boolean(heldSnapshot),
+    lane,
+    live,
+    presentedFresh,
+    preparing: presentation.preparing,
+    paneLeafId: props.paneLeafId ?? '',
+    surfaceVisible: props.surfaceVisible !== false,
+    mobileSurface,
+  });
   const holdsList = mobileSurface && !presentation.preparing && !hidden && sessionId !== '' && lane === null;
   const listHeld = useTranscriptListGate(sessionId, holdsList);
   const coverIdRef = useRef(sessionId || 'draft');
   const originSessionRef = useRef(sessionId || '');
   // Armed by this draft's own submit; only that submit promotes the draft.
-  const draftSubmittedRef = useRef(false);
+  const submittedDraftId = useRef('');
   const draftSubmit = props.submit;
   const submit = useCallback<typeof draftSubmit>(
     async (content, options) => {
       if (!sessionId) {
-        draftSubmittedRef.current = true;
+        submittedDraftId.current = props.draftId || 'default';
         presentation.keep();
       }
       try {
         return await draftSubmit(content, options);
       } catch (error) {
-        if (!sessionId) draftSubmittedRef.current = false;
+        if (!sessionId) submittedDraftId.current = '';
         throw error;
       }
     },
-    [draftSubmit, presentation, sessionId]
+    [draftSubmit, presentation, sessionId, props.draftId]
   );
-  const draftPromotion = conversationDraftPromotion(draftSubmittedRef.current, originSessionRef.current, sessionId);
+  const draftPromotion = conversationDraftPromotion(
+    Boolean(submittedDraftId.current),
+    originSessionRef.current,
+    sessionId
+  );
   const coverBasis = conversationCoverBasis(coverIdRef.current, sessionId, draftPromotion);
-  const markdownPending = conversationMarkdownPending({
-    transcriptPending,
-    coverId: coverBasis,
-    hasMeasurements: Boolean(readTranscriptVirtualSnapshot(sessionId)?.measurements?.length),
-  });
-  const laneReady = hidden || !sessionId || (!markdownPending && lane !== null);
+  const laneReady = hidden || !sessionId || lane !== null;
   const { coverKey, promotingFromDraft } = conversationCoverIdentity(coverBasis, sessionId, laneReady);
   useLayoutEffect(() => {
-    if (!sessionId) draftSubmittedRef.current = false;
+    if (!sessionId) submittedDraftId.current = '';
   }, [sessionId]);
   useLayoutEffect(() => {
     originSessionRef.current = nextConversationOriginSessionId(originSessionRef.current, sessionId);
-    if (sessionId && originSessionRef.current !== sessionId) draftSubmittedRef.current = false;
+    if (sessionId && originSessionRef.current !== sessionId) submittedDraftId.current = '';
     coverIdRef.current = nextConversationCoverId(coverIdRef.current, sessionId, laneReady, draftPromotion);
   }, [draftPromotion, laneReady, sessionId]);
   // A first-prompt promotion already painted this conversation as New Task.
   // Changing the cover key (or waiting on a one-frame-late lane) replayed
   // "Loading conversation…" over the live composer.
-  const contentReady = hidden || !sessionId || promotingFromDraft || (!markdownPending && lane !== null);
+  const contentReady = hidden || !sessionId || promotingFromDraft || lane !== null;
   const incomingPaintId = sessionId || 'draft';
   const switchArrivalRef = useRef({
     id: incomingPaintId,
@@ -434,8 +525,11 @@ export const PaneConversation = memo(function PaneConversation({
     !hidden && presentedSessionId !== sessionId
   );
   const presentedLaneSnapshot = presentedSessionId === sessionId ? lane : presentedLane;
-  const routeSnapshot =
+  const laneView =
     presentedSessionId && presentedLaneSnapshot ? paneConversationView(presentedLaneSnapshot) : EMPTY_SNAPSHOT;
+  // The conversation is addressed as the session whose lane the pane reads, whatever the frame calls itself: its entry
+  // is told under that name, which is the one the cover waits for.
+  const routeSnapshot = usePresentedRouteSnapshot(laneView, presentedSessionId);
   const paneSnapshot = hidden ? EMPTY_SNAPSHOT : routeSnapshot;
   const paintGate = conversationSwitchPaintGate(heldPaintId, incomingPaintId, {
     hidden,
@@ -455,9 +549,19 @@ export const PaneConversation = memo(function PaneConversation({
   // Entered per visit: each time the pane puts the conversation up, its rows are revealed anew.
   const [enteredSessions, setEnteredSessions] = useState<ReadonlySet<string>>(() => new Set());
   const { visit } = presentation;
+  // An entry that failed (the timeline waited past a read's bound with no read out): the pane offers Retry, as for a read,
+  // for as long as the conversation stays covered for it (not entered yet, or its rows hidden by their reveal again);
+  // shown, it is waited on anew if hidden again. Each Retry reads the session again and is an attempt of its own.
+  const [entryAttempt, setEntryAttempt] = useState(0);
+  const [stalledEntry, setStalledEntry] = useState('');
+  const onEntryStalled = useCallback(
+    (sessionKey: string) => setStalledEntry(`${sessionKey}\n${visit}\n${entryAttempt}`),
+    [visit, entryAttempt]
+  );
   const onEntryRevealed = useCallback(
     (sessionKey: string) => {
       const entry = `${sessionKey}\n${visit}`;
+      setStalledEntry('');
       // Within one visit a session shown before stays entered: a conversation that changes session in place is not
       // covered again.
       setEnteredSessions((current) =>
@@ -468,17 +572,12 @@ export const PaneConversation = memo(function PaneConversation({
   );
   const entryPending =
     !hidden && Boolean(sessionId) && !promotingFromDraft && !enteredSessions.has(`${sessionId}\n${visit}`);
-  // The timeline records an entry only after populated rows were revealed. A
-  // loaded lane with no rows has none to reveal, so it is entered as it lands.
-  const laneEmpty = !hidden && Boolean(sessionId) && !markdownPending && conversationLaneIsEmpty(lane);
-  useLayoutEffect(() => {
-    if (laneEmpty) onEntryRevealed(sessionId);
-  }, [laneEmpty, onEntryRevealed, sessionId]);
   const [transcriptHidden] = useState(createSurfaceHoldSignal);
+  const revealHidden = useSyncExternalStore(transcriptHidden.subscribe, transcriptHidden.get, transcriptHidden.get);
+  const entryStalled = (entryPending || revealHidden) && stalledEntry === `${sessionId}\n${visit}\n${entryAttempt}`;
   const surfaceReady = paintGate.reveal && !entryPending && !listHeld;
   const showingIncoming = presentedSessionId === sessionId;
-  const timelinePending =
-    showingIncoming && !promotingFromDraft && (markdownPending || Boolean(sessionId && !hidden && lane === null));
+  const timelinePending = showingIncoming && !promotingFromDraft && Boolean(sessionId && !hidden && lane === null);
   const bootKey = sessionId || 'new-task';
   const warmDraftHandoff = useWarmDraftHandoff(bootKey, surfaceReady);
   const contextIndicator = useMemo(
@@ -533,78 +632,50 @@ export const PaneConversation = memo(function PaneConversation({
     subscribeLaneLiveness,
     () => sessionId !== '' && defaultSessionLaneStore.sessionEnded(sessionId)
   );
-  const unavailable = (readUnavailable || ended) && !hidden;
-  // What the pane hands over to: a draft, a session whose rows are revealed where its reader is (or that has none),
-  // or the notice that it cannot be read.
-  const presentable = !sessionId || unavailable || (surfaceReady && lane !== null && showingIncoming);
-  const waitContextPrefetch =
-    presentation.preparing &&
-    wantsContextPrefetch &&
-    !unavailable &&
-    Boolean(laneContext && laneContext.limit > 0) &&
-    (isSessionRailCategoryOpen(sessionId, 'context') || laneContext?.used === null);
+  const unavailable = (readUnavailable || ended || entryStalled) && !hidden;
+  useSessionEntryTrace(
+    hidden || mobileSurface || heldSnapshot || promotingFromDraft ? '' : sessionId,
+    visit,
+    presentation.preparing,
+    hasLane,
+    surfaceReady && showingIncoming && hasLane && !revealHidden,
+    unavailable
+  );
+  const retry = () => {
+    reportRetry();
+    if (!entryStalled) return retryRead();
+    setEntryAttempt((attempt) => attempt + 1);
+    void requestSessionRead(sessionId, { retry: true });
+  };
+  const lanePending = !contentReady && !unavailable && !mobileSurface;
+  // What the pane can hand over to: a draft, a session shown where it rests (its rows revealed at their final boxes, its
+  // reader placed, its dock laid out), or the notice that it cannot be read. The phone hands over at once: its list is
+  // held under the cover until the lane lands (`holdsList`).
+  const presentable =
+    hidden || !sessionId || unavailable || mobileSurface || (surfaceReady && lane !== null && showingIncoming);
+  // A switch that is not presentable by the spinner's delay hands over to its loading state: the pane leaves the
+  // conversation it showed (kept unpainted) and shows the one it switches to under its covers, its composer usable once
+  // its lane is in hand. Never both: the conversation being prepared stays unpainted until it takes the pane.
+  const [delayedPresentation, setDelayedPresentation] = useState<typeof presentation | null>(null);
+  useEffect(() => {
+    if (!presentation.preparing || presentable) return undefined;
+    const timer = window.setTimeout(() => setDelayedPresentation(presentation), PANE_SWITCH_COVER_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [presentation, presentable]);
+  const handsOver = presentable || delayedPresentation === presentation;
+  // The presentation this conversation said was ready: once for each time it is put up.
+  const readied = useRef<typeof presentation | null>(null);
+  // The conversation a pane switches to takes the pane in the commit it can be shown where it rests; until then (or the
+  // spinner's delay) the pane keeps the conversation it shows, and the one it switches to is laid out unpainted behind
+  // it. The side panel's Context breakdown is not waited for.
   useLayoutEffect(() => {
-    if (!presentation.preparing || !presentable) {
-      handoverDeadlineRef.current = 0;
-      return undefined;
-    }
-    const targetOptions = {
-      source: laneSource,
-      updatedAt: laneUpdatedAt,
-      routeKey: laneRouteKey,
-      compactEpoch: laneCompactEpoch,
-      owner: prefetchOwnerRef.current,
-    };
-    if (!waitContextPrefetch || isContextStatusPrefetchSettled(sessionId, laneReading, targetOptions)) {
-      handoverDeadlineRef.current = 0;
-      presentation.ready();
-      return undefined;
-    }
-    const now = Date.now();
-    if (handoverDeadlineRef.current <= 0) {
-      handoverDeadlineRef.current = now + CONTEXT_PREFETCH_HANDOVER_CAP_MS;
-    }
-    const remainingMs = Math.max(0, handoverDeadlineRef.current - now);
-    let done = false;
-    const cancel = () => {
-      if (done) return;
-      done = true;
-      window.clearTimeout(timer);
-      unsub();
-      if (handoverWaitCancelRef.current === cancel) handoverWaitCancelRef.current = null;
-    };
-    const finish = () => {
-      if (done) return;
-      handoverDeadlineRef.current = 0;
-      cancel();
-      presentation.ready();
-    };
-    // Only a genuine settlement for this target releases handover; cancellation/invalidation
-    // retargets on the replacement prefetch while preserving the original handover cap deadline.
-    const unsub = onContextStatusPrefetchSettled(
-      sessionId,
-      (reason) => {
-        if (reason === 'settled') finish();
-      },
-      laneReading,
-      targetOptions
-    );
-    const timer = window.setTimeout(finish, remainingMs);
-    handoverWaitCancelRef.current = cancel;
-    return cancel;
-  }, [
-    presentable,
-    presentation,
-    sessionId,
-    waitContextPrefetch,
-    laneReading,
-    laneSource,
-    laneUpdatedAt,
-    laneRouteKey,
-    laneCompactEpoch,
-  ]);
+    if (!presentation.preparing || readied.current === presentation || !handsOver) return;
+    readied.current = presentation;
+    setCoveredVisit(presentation.visit);
+    presentation.ready();
+  }, [presentation, handsOver]);
   return (
-    <ContextPrefetchOwnerContext.Provider value={prefetchOwnerRef.current}>
+    <ContextPrefetchOwnerContext.Provider value={prefetchOwner}>
       <Conversation
         snapshot={paneSnapshot}
         routeSnapshot={routeSnapshot}
@@ -616,9 +687,11 @@ export const PaneConversation = memo(function PaneConversation({
         reviewActive={focused && !hidden}
         warmPaintHandoff={warmDraftHandoff}
         onEntryRevealed={onEntryRevealed}
+        onEntryStalled={onEntryStalled}
         onTranscriptHiddenChange={transcriptHidden.set}
         renderAssistantRow={renderAssistantRow}
         {...props}
+        promotedDraftId={draftPromotion && sessionId === presentedSessionId ? submittedDraftId.current : ''}
         onInheritSession={onInheritSession}
         submit={submit}
         goalIsland={goalIsland}
@@ -627,17 +700,14 @@ export const PaneConversation = memo(function PaneConversation({
         transcriptCover={unavailable ? undefined : surfaceCover}
         transcriptListHeld={listHeld && showingIncoming}
       />
-      {unavailable ? (
-        <div className="pane-surface-cover session-unavailable" role="alert">
-          <div className="session-unavailable-card">
-            <strong>{t('Session unavailable')}</strong>
-            <span>{t('The transcript could not be loaded.')}</span>
-            <button type="button" onClick={retryRead}>
-              {t('Retry')}
-            </button>
-          </div>
+      {/* Until the session's lane is in hand its composer can only be drawn for no session, or for the one the pane
+          leaves: the conversation is covered whole, composer included, and its own composer shows with its lane. */}
+      {lanePending ? (
+        <div className="pane-surface-cover" data-lane-pending="">
+          <DesktopLoadingSurface label={t('Loading conversation…')} brand delayed />
         </div>
       ) : null}
+      {unavailable ? <SessionUnavailableCover onRetry={retry} /> : null}
     </ContextPrefetchOwnerContext.Provider>
   );
 });
@@ -655,14 +725,19 @@ if (typeof window !== 'undefined') {
   window.addEventListener('mixdog:remote-state-gap', recoverSessionLanesFromRemoteGap);
 }
 
+function selectPaneIslandSnapshot(lane: Snapshot | null): Snapshot {
+  return lane ? paneHeaderView(lane) : EMPTY_SNAPSHOT;
+}
+
 function usePaneIslandSnapshot(sessionId: string, hidden: boolean): Snapshot {
-  const lane = useSessionLane(
-    sessionId,
+  const snapshot = useSessionLaneSelector(
+    hidden ? '' : sessionId,
+    selectPaneIslandSnapshot,
     defaultSessionLaneStore,
     desktopHeaderSnapshotsEqual,
     !hidden && Boolean(sessionId)
   );
-  return hidden || !sessionId || !lane ? EMPTY_SNAPSHOT : paneHeaderView(lane);
+  return hidden || !sessionId ? EMPTY_SNAPSHOT : snapshot;
 }
 
 let sessionGoalModuleLoaded = false;

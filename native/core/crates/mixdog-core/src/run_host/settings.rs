@@ -2,9 +2,6 @@
 //! route, the provider and the turn itself decide. One function, [`merge_settings`], so every field has
 //! one origin (`compose-seams.md`, "RunSettings: origins").
 
-// Transparent callback/state names; existing ownership and call signatures are unchanged.
-type MediaTextFactory = dyn Fn(&Value) -> Arc<dyn mixdog_agent::text_only::MediaText> + Send + Sync;
-
 use std::sync::Arc;
 
 use mixdog_agent::attachments::AttachmentText;
@@ -18,6 +15,7 @@ use serde_json::Value;
 use super::assemble::RunSettings;
 use mixdog_core_run::run_host::hop_host::HopWiring;
 
+type MediaTextFactory = dyn Fn(&Value) -> Arc<dyn mixdog_agent::text_only::MediaText> + Send + Sync;
 fn header_is_heartbeat(header: &Header) -> bool {
     header.get("heartbeat") == Some(&Value::Bool(true))
         || header.get("isHeartbeat") == Some(&Value::Bool(true))
@@ -92,9 +90,6 @@ pub struct SettingsSources {
     pub first_auto_effort: Option<Arc<super::auto_effort::TurnAutoEffort>>,
     /// Whether a route's model sees images (`pdfReadModes`); `None` takes every model as one that does.
     pub vision: Option<Arc<dyn mixdog_agent::env::ModelVision>>,
-    /// What the catalog states for a route's persistent effort (`CatalogService::persistent_facts`), read at each request
-    /// of a Lead turn; `None` gives no turn the persistent harness.
-    pub persistent: Option<mixdog_agent::persistent::FactsOf>,
 }
 
 /// The turn the settings are for.
@@ -269,7 +264,6 @@ mod tests {
             auto_effort: Arc::new(Auto),
             first_auto_effort: None,
             vision: None,
-            persistent: None,
         }
     }
 

@@ -349,6 +349,7 @@ async fn harness_with_keys(
             accounts: None,
             vertex_metadata_probe: Some(Arc::new(|| Box::pin(async { None }))),
             metadata_project: Arc::new(OnceCell::new()),
+            peek: None,
         },
         session,
         registry,
@@ -507,10 +508,10 @@ async fn acp_window_meta_guides_context_overflow_without_writing_guessed_selecte
         "presets": [{ "id": "lead-route", "provider": "openai", "model": "gpt-4o", "fallbacks": [{ "provider": AGENT, "model": "default" }] }],
     });
     let (host, session, _) = harness_with_config(Arc::new(Script::default()), header, config).await;
-    assert_eq!(host.raw_context_window(AGENT, "default", &json!({})), Some(1_048_576));
+    assert_eq!(host.raw_context_window(AGENT, "default", &json!({})), Some(500_000));
     let hop = RouteHop::new(Arc::new(host));
     let decision = hop.decide(ProviderError::new(ErrorKind::ContextOverflow, DeliveryState::NotSent), None).await;
-    assert!(matches!(decision, RouteDecision::Outside(_)), "1M ACP window outgrows 200K overflow");
+    assert!(matches!(decision, RouteDecision::Outside(_)), "500K ACP window outgrows 200K overflow");
     let written = session.routes.lock().unwrap().clone();
     assert_eq!(written.len(), 1);
     assert_eq!(written[0].get("selectedContextWindow"), Some(&Value::Null), "must not clamp ACP route with catalog guess: {:?}", written[0]);
@@ -952,6 +953,7 @@ async fn apply_hop_cancelled_mid_flight_rolls_back_session_header() {
             accounts: None,
             vertex_metadata_probe: Some(Arc::new(|| Box::pin(async { None }))),
             metadata_project: Arc::new(OnceCell::new()),
+            peek: None,
         };
 
         let cancelled = tokio::select! {
@@ -1104,4 +1106,75 @@ async fn vertex_authorized_user_adc_requires_resolvable_cloud_project_and_prefli
         matches!(host_with_project.runner("vertex-ai").await, Ok(Some(Runner::Loop(_)))),
         "authorized_user ADC with gcloud [core] project must be admitted"
     );
+}
+
+/// Facts whose agent route [`AGENT`] holds a quota stop resetting at the given time.
+struct Stopped(u64);
+#[async_trait]
+impl RouteFacts for Stopped {
+    fn is_known(&self, _: &str, _: &Obj) -> bool {
+        true
+    }
+    async fn ensure_ready(&self, _: &Obj, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn model_meta(&self, _: &str, _: &str) -> Value {
+        Value::Null
+    }
+    fn window_meta(&self, _: &str, _: &str, _: &Value) -> Option<Value> {
+        None
+    }
+    fn catalog_knows(&self, _: &str, _: &str) -> bool {
+        false
+    }
+    fn fast_capable(&self, _: &str, _: &Value, _: Option<&str>, _: &Value) -> bool {
+        false
+    }
+    fn ultrafast_capable(&self, _: &str, _: &Value) -> bool {
+        false
+    }
+    fn agent_quota_stop(&self, provider: &str, _: &str) -> Option<mixdog_core_ports::ports::route_facts::AgentQuotaStop> {
+        (provider == AGENT).then(|| mixdog_core_ports::ports::route_facts::AgentQuotaStop {
+            info: mixdog_core_api::domain::provider::QuotaExhaustionInfo { reset_at: Some(self.0), limit_scope: None, hold: None },
+            said: "Usage Limit Reached".to_owned(),
+        })
+    }
+}
+
+/// A route an agent serves is exhausted, with the reset, while the quota stop its agent reported has not reset, and
+/// eligible once that reset has passed; a route with no stop reported is read as before.
+#[tokio::test]
+async fn an_agent_routes_quota_stop_is_its_eligibility_until_the_reset() {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let ahead = RegisteredEligibility(Arc::new(Stopped(now + 3_600_000)));
+    assert_eq!(ahead.eligibility(AGENT, "default", None).await, RouteEligibility::Exhausted);
+    assert_eq!(ahead.exhaustion_info(AGENT, "default", None).await.and_then(|info| info.reset_at), Some(now + 3_600_000));
+    assert_eq!(ahead.exhaustion_notice(AGENT, "default").as_deref(), Some("Usage Limit Reached"), "the agent's words of the stop are kept");
+    assert_eq!(ahead.eligibility("openai", "gpt", None).await, RouteEligibility::Unknown, "a provider no agent serves has no stop");
+
+    let passed = RegisteredEligibility(Arc::new(Stopped(now - 60_000)));
+    assert_eq!(passed.eligibility(AGENT, "default", None).await, RouteEligibility::Eligible);
+    assert!(passed.exhaustion_info(AGENT, "default", None).await.is_none());
+    assert!(passed.exhaustion_notice(AGENT, "default").is_none());
+}
+
+/// A new session on an agent's route starts on its fallback while the quota stop the agent reported holds, and on the
+/// agent's route once that stop's reset has passed.
+#[tokio::test]
+async fn a_new_session_on_an_agent_route_starts_on_it_once_its_quota_stop_has_reset() {
+    use crate::run_host::route_fallback::RouteHop;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let config = json!({
+        "default": "lead-route",
+        "presets": [{ "id": "lead-route", "provider": AGENT, "model": "default", "fallbacks": [{ "provider": "openrouter", "model": "m2" }] }],
+        "providers": { "openrouter": { "enabled": true, "apiKey": "sk-test" } },
+    });
+    for (reset, started_on) in [(now + 3_600_000, "openrouter"), (now - 60_000, AGENT)] {
+        let header = json!({ "agent": "lead", "provider": AGENT, "model": "default" });
+        let (mut host, session, _) = harness_with_config(Arc::new(Script::default()), header, config.clone()).await;
+        host.eligibility = Some(Arc::new(RegisteredEligibility(Arc::new(Stopped(reset)))));
+        let moved = RouteHop::new(Arc::new(host)).start_on_ready_route().await.expect("the start runs");
+        assert_eq!(moved, started_on != AGENT, "reset {reset}");
+        assert_eq!(session.header.lock().unwrap().get("provider").and_then(Value::as_str), Some(started_on), "reset {reset}");
+    }
 }

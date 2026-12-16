@@ -9,7 +9,7 @@ import { editorPaneModule, type TerminalPane, terminalPaneModule, type EditorPan
 import { useMobileRemoteSurface } from './mobile-surface';
 import { PaneSurfaceGate } from './PaneSurfaceGate';
 import { PhoneDeferredMount } from './phone-deferred-mount';
-import { editorLoadKey, ensureEditorLoad } from './renderer-load-metrics';
+import { editorLoadKey, holdEditorLoad, reportEditorLoadStage } from './renderer-load-metrics';
 import type { StudioPane as StudioPaneComponent } from './StudioView';
 import { studioViewModule } from './studio-loader';
 import { t } from './i18n';
@@ -145,11 +145,15 @@ export const loadSidebarPanelModule = {
 /** A rail pane rendered from its deferred module: synchronous once loaded,
  *  the neutral first-read surface until then. A failed import throws to the
  *  panel boundary; its retry builds a fresh pane, whose load starts again. */
-function deferredSidebarPane<M, P extends object>(module: DeferredModule<M>, pick: (loaded: M) => ComponentType<P>) {
+function deferredSidebarPane<M, P extends object>(
+  module: DeferredModule<M>,
+  pick: (loaded: M) => ComponentType<P>,
+  placeholder: 'list' | 'rows' = 'list'
+) {
   // biome-ignore lint/correctness/noComponentHookFactories: callers keep each pane in state and build a fresh one only to retry a failed import
   return function DeferredSidebarPane(props: P) {
     const loaded = useDeferredModule(module);
-    if (!loaded) return <InitialSurface />;
+    if (!loaded) return <InitialSurface variant={placeholder} />;
     const Pane = pick(loaded);
     return <Pane {...props} />;
   };
@@ -158,7 +162,7 @@ function deferredSidebarPane<M, P extends object>(module: DeferredModule<M>, pic
 export const createSchedulesPane = () => deferredSidebarPane(sidebarPanelModules.schedules, (m) => m.SchedulesPane);
 export const createWebhooksPane = () => deferredSidebarPane(sidebarPanelModules.webhooks, (m) => m.WebhooksPane);
 export const createProjectsPane = () => deferredSidebarPane(sidebarPanelModules.projects, (m) => m.ProjectsPane);
-export const createWorkflowsPane = () => deferredSidebarPane(sidebarPanelModules.workflows, (m) => m.WorkflowsPane);
+export const createWorkflowsPane = () => deferredSidebarPane(sidebarPanelModules.workflows, (m) => m.WorkflowsPane, 'rows');
 export const createExtensionsPane = () => deferredSidebarPane(sidebarPanelModules.extensions, (m) => m.ExtensionsPane);
 export const createSkillsPane = () => deferredSidebarPane(sidebarPanelModules.skills, (m) => m.SkillsPane);
 
@@ -174,9 +178,14 @@ export function ReadyEditorPane(props: EditorPaneProps) {
   const editorModule = useDeferredModule(editorPaneModule);
   // The file's plain text covers the pane until the editor is ready.
   const textCover = useEditorTextPlaceholder(props.projectPath, props.relPath, props.accessToken, props.workspaceFile);
-  beginBootSurface('editor', metricKey);
-  ensureEditorLoad(props.projectPath, props.relPath, props.accessToken);
-  reportBootSurfaceStage('editor', metricKey, 'boundary');
+  useLayoutEffect(() => {
+    const release = holdEditorLoad(metricKey);
+    reportBootSurfaceStage('editor', metricKey, 'boundary');
+    return release;
+  }, [metricKey]);
+  useLayoutEffect(() => {
+    if (editorModule) reportEditorLoadStage(props.projectPath, props.relPath, props.accessToken, 'module');
+  }, [editorModule, props.projectPath, props.relPath, props.accessToken]);
   useEffect(() => {
     reportBootSurfaceReady('editor', metricKey, 'shell');
   }, [metricKey]);

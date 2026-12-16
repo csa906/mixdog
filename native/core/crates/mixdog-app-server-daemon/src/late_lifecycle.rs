@@ -80,15 +80,7 @@ fn client_kind(origin: Origin, kind: ConnectionKind) -> ClientKind {
     }
 }
 
-impl Bound for LateLifecycle {
-    fn cell(&self) -> &'static str {
-        "lifecycle"
-    }
-
-    fn is_bound(&self) -> bool {
-        self.0.get().is_some()
-    }
-}
+crate::late_seams::late_bound!(LateLifecycle, "lifecycle");
 
 /// `SessionDeps.core_work`: a busy session is a `Turn` of the lifecycle (Node's `busySessions`, `daemon.mjs:452`, which
 /// `maybeSelfShutdown` defers on, `:551-560`), listed by its thread.
@@ -147,7 +139,7 @@ impl LateLifecycle {
     /// while nothing publishes, cancels, exits or withdraws on its behalf: the process ends when the exec does.
     pub fn bind_in_process(&self) -> Result<(), &'static str> {
         let ports = Ports { core: Arc::new(Inert), discovery: Arc::new(Inert), exiter: Arc::new(Inert) };
-        let config = LifecycleConfig { instance_id: new_instance_id(), version: env!("CARGO_PKG_VERSION").to_owned(), runtime_root: std::path::PathBuf::new() };
+        let config = LifecycleConfig { instance_id: new_instance_id(), version: mixdog_rt::app_version().to_owned(), runtime_root: std::path::PathBuf::new() };
         self.bind(Lifecycle::new(config, ports))
     }
 

@@ -49,14 +49,35 @@ export function assertStill(frames, expected, label) {
   });
 }
 
-/** The frames of a switch from the view `from` to the session `to`: each paints rows; the pane shows `from` as it was
- *  until it shows `to`, and `to` from its first frame as `expected` has it (default: as it rests, the last entry).
- *  Returns the index of the first frame of `to`. */
+/** A frame of a conversation whose transcript is covered while it is read: its composer is painted and usable, or, while
+ *  its session's lane is still read, the conversation is covered whole (no composer is drawn for another session). */
+export function assertCovered(view, label) {
+  assert.ok(view.cover && view.shown === null, `${label}: the transcript is covered (${describe(view)})`);
+  assert.ok(view.composerUsable || view.laneCover, `${label}: the composer is usable (${describe(view)})`);
+}
+
+/** The spinner's delay (18-surface-states.css): a switch not presentable by then hands over to its loading state. */
+export const SWITCH_COVER_DELAY_MS = 400;
+
+/** The frames of a switch from the view `from` to the session `to`: the pane shows `from` as it was until it shows
+ *  `to` where it rests, or, once the switch outlasts the spinner's delay, `to` covered under its usable composer until
+ *  it is read; and `to` from its first painted frame as `expected` has it (default: as it rests, the last entry).
+ *  Returns the index of the first painted frame of `to`. */
 export function assertHandover(frames, from, to, label, expected = frames.at(-1)) {
-  assertPainted(frames, label);
-  const arrived = frames.findIndex((view) => view.session === to);
+  const arrived = frames.findIndex((view) => view.session === to && view.shown !== null);
   assert.ok(arrived >= 0, `${label}: ${to} is shown`);
-  assertStill(frames.slice(0, arrived), from, `${label}, before the handover`);
+  const covered = frames.findIndex((view) => view.shown === null);
+  const left = covered >= 0 && covered < arrived ? covered : arrived;
+  assertStill(frames.slice(0, left), from, `${label}, before the handover`);
+  for (const [index, view] of frames.slice(left, arrived).entries()) {
+    assertCovered(view, `${label}: frame ${left + index + 1}`);
+    if (view.time !== undefined)
+      assert.ok(
+        view.time - frames[0].time >= SWITCH_COVER_DELAY_MS - 20,
+        `${label}: frame ${left + index + 1} is covered ${Math.round(view.time - frames[0].time)} ms into the switch`
+      );
+  }
+  assertPainted(frames.slice(arrived), label);
   assert.equal(expected.session, to);
   // The viewport is as tall as it was when `expected` was taken, or the tab strip above it took a line since: then the
   // rows `expected` shows stand where they did, as far as the viewport reaches.

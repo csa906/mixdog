@@ -148,6 +148,8 @@ export interface BrowserHost {
   forgetSuspendedSession(sessionId: string): void;
   /** Ensures the browser partition is initialized and returns its session. */
   ensurePartitionSession(): Electron.Session;
+  /** Settles once the partition's saved cookies are restored (initializing it first). */
+  partitionReady(): Promise<void>;
   /** Every live page with what keeps it loaded, for the memory diagnostics: no URL or title. */
   pageRetention(now?: number): BrowserPageRetention[];
   /** Takeover `id` starts: the page it hands over (`tab` of the request, else
@@ -409,10 +411,25 @@ export function createBrowserHost(
       options.onGuest?.(guest);
       shown.remoteTabs.observe(guest);
       base.engineLane.guestAppeared(guest);
+      // An agent command waiting on this page ends unsent when it closes (the engine lane's lease does the same).
+      guest.once('destroyed', () => agent.releasePage(state.pageId(guest)));
     },
-    interruptForLocal: (command, reason) => {
-      if (base.engineLane.localPage.isEngineMode() && command.tab) {
-        base.engineLane.localPage.leases.onUserInput(command.tab, reason);
+    interruptForLocal: (command, reason, pointer) => {
+      const leases = base.engineLane.localPage.isEngineMode() ? base.engineLane.localPage.leases : undefined;
+      if (pointer !== undefined) {
+        // A press holds the page until its release, as a press in the pane does.
+        const ended = () => undefined;
+        if (leases && command.tab) {
+          void leases
+            .executeLocal(command.tab, async () => undefined, { takeover: true, held: pointer, reason })
+            .catch(ended);
+        } else {
+          void agent.executeLocal(command, async () => undefined, { takeover: true, held: pointer }).catch(ended);
+        }
+        return;
+      }
+      if (leases && command.tab) {
+        leases.onUserInput(command.tab, reason);
       } else {
         agent.interruptForLocal(command);
       }
@@ -554,6 +571,7 @@ export function createBrowserHost(
     }),
     forgetSuspendedSession: (sessionId) => lifecycle.forgetSuspendedSession(browserSessionId(sessionId)),
     ensurePartitionSession: () => base.partition.session,
+    partitionReady: () => base.ensurePartitionReady(),
     pageRetention: (now = Date.now()) => collectPageRetention(base, now),
     watchNewTab: newTabs.watch,
     remoteWebrtcSignal: async (clientId, signal, iceServers) => {

@@ -1,7 +1,7 @@
 // What stands around a turn's end, as the pane mounts it: the rows, the changed-files card and the reads the card makes.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import React, { act } from 'react';
+import { act } from 'react';
 import { mountTranscriptPane } from './test-support/transcript-pane.mjs';
 import { turnOf } from './conversation-turn-index.ts';
 import { isRowVisuallyStreaming } from './transcript-row.tsx';
@@ -9,7 +9,6 @@ import { preloadMarkdownBody } from './markdown-body-loader.ts';
 import { claimTurnPreviewEnd, turnPreviewOpenPending } from './turn-preview-model.ts';
 import { resyncVisualizeStates, setVisualizePanelOnScreen } from './visualize-store.ts';
 
-const h = React.createElement;
 const settle = (ms = 20) => act(async () => new Promise((resolve) => setTimeout(resolve, ms)));
 
 const prompt = { kind: 'user', id: 'prompt', text: 'Change a file', at: 1_000 };
@@ -369,8 +368,8 @@ test('frame-by-frame mid-turn progression shows zero visualize or diff cards unt
     startedAt: 1_400,
     completedAt: 1_500,
   };
-  // Start short (enters paced reveal with zero timer backlog), then grow by ~500 chars
-  // (> REVEAL_SETTLE_SNAP_MAX_CHARS=220, <= REVEAL_REJOIN_CHARS=600) so settling deterministically drains.
+  // Start short (enters paced reveal), then grow by ~500 chars (<= REVEAL_REJOIN_CHARS=600, so no rejoin):
+  // settling with text still waiting drains it.
   const initialLiveText = 'Opening update. ';
   const pacedFinalText =
     initialLiveText +

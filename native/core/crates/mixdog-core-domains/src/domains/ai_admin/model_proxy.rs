@@ -32,8 +32,6 @@ const MAX_DETAIL_TEXT: usize = 2_000;
 #[derive(Debug, PartialEq)]
 pub struct Invalid(pub String);
 
-// -- request: typed → wire ------------------------------------------------------------------
-
 fn replay_out(r: &p::ProviderReplay) -> w::ProxyReplay {
     w::ProxyReplay { owner: r.owner.to_string(), items: r.items.clone() }
 }
@@ -68,6 +66,13 @@ fn phase_out(ph: p::Phase) -> w::ProxyPhase {
     match ph {
         p::Phase::Commentary => w::ProxyPhase::Commentary,
         p::Phase::FinalAnswer => w::ProxyPhase::FinalAnswer,
+    }
+}
+
+fn phase_in(ph: w::ProxyPhase) -> p::Phase {
+    match ph {
+        w::ProxyPhase::Commentary => p::Phase::Commentary,
+        w::ProxyPhase::FinalAnswer => p::Phase::FinalAnswer,
     }
 }
 
@@ -193,6 +198,7 @@ fn options_out(o: &p::RequestOptions) -> w::ProxyOptions {
         shared_cache_prefix_count: o.shared_cache_prefix_count.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
         provider_state: o.provider_state.as_ref().map(p::ProviderState::to_json),
         forked_transport_scope: o.transport_scope.is_some(),
+        account_pin: o.account_pin.clone(),
     }
 }
 
@@ -213,8 +219,6 @@ pub fn request_out(r: &p::ModelRequest) -> w::ProxyRequest {
         options: options_out(&r.options),
     }
 }
-
-// -- request: wire → typed (the PC side) ----------------------------------------------------
 
 /// `[attachment unavailable: <name>]`, the text a stored attachment missing here lowers to
 /// (model-proxy-host.ts `unavailableAttachment`).
@@ -281,10 +285,7 @@ fn message_in(m: w::ProxyMessage) -> Result<p::Message, Invalid> {
         .collect::<Result<_, Invalid>>()?;
     out.tool_call_id = m.tool_call_id;
     out.is_error = m.is_error;
-    out.phase = m.phase.map(|ph| match ph {
-        w::ProxyPhase::Commentary => p::Phase::Commentary,
-        w::ProxyPhase::FinalAnswer => p::Phase::FinalAnswer,
-    });
+    out.phase = m.phase.map(phase_in);
     out.thinking_blocks = m.thinking_blocks.map(plain_json).transpose()?;
     out.assistant_blocks = m.assistant_blocks.map(plain_json).transpose()?;
     out.native_tool_search = m.native_tool_search.map(plain_json).transpose()?;
@@ -308,6 +309,7 @@ fn message_in(m: w::ProxyMessage) -> Result<p::Message, Invalid> {
 fn options_in(o: w::ProxyOptions) -> Result<p::RequestOptions, Invalid> {
     Ok(p::RequestOptions {
         session_id: o.session_id,
+        cwd: None,
         // The connection scope and the model's output ceiling are this PC's to derive.
         transport_scope: None,
         effort: o.effort,
@@ -315,14 +317,13 @@ fn options_in(o: w::ProxyOptions) -> Result<p::RequestOptions, Invalid> {
         // The proxy wire does not carry the session's wire pin (Node's `options.session.wireRoute`): this PC's
         // gateway routes the model afresh.
         wire_pin: None,
+        account_pin: o.account_pin,
         // No book of the server's session lives on this PC: a session send's owner judges each POST over the call's link
         // (`ProxyRunner::send` sets it), and a plain send goes out as Node 1.4.5 sent it.
         tail_gate: None,
         tail_purpose: Default::default(),
         tail_generation: None,
         tail_unreduced: None,
-        // The proxy wire names no account: this PC's pool chooses.
-        account_pin: None,
         max_output_tokens_override: o.max_output_tokens_override,
         max_output_tokens_at_most: o.max_output_tokens_at_most,
         fast: o.fast,
@@ -398,8 +399,6 @@ pub fn request_in(r: w::ProxyRequest) -> Result<p::ModelRequest, Invalid> {
         options: options_in(r.options)?,
     })
 }
-
-// -- events ---------------------------------------------------------------------------------
 
 fn usage_out(u: &p::Usage) -> w::ProxyUsage {
     w::ProxyUsage {
@@ -509,10 +508,7 @@ pub fn event_in(e: w::ProxyEvent) -> Result<Incoming, String> {
                 w::ProxyItemKind::Reasoning => p::ItemKind::Reasoning,
                 w::ProxyItemKind::Tool => p::ItemKind::Tool,
             },
-            phase: phase.map(|ph| match ph {
-                w::ProxyPhase::Commentary => p::Phase::Commentary,
-                w::ProxyPhase::FinalAnswer => p::Phase::FinalAnswer,
-            }),
+            phase: phase.map(phase_in),
         },
         w::ProxyEvent::TextDelta { text } => E::TextDelta(text),
         w::ProxyEvent::ReasoningDelta { text } => E::ReasoningDelta(text),
@@ -569,8 +565,6 @@ pub fn event_in(e: w::ProxyEvent) -> Result<Incoming, String> {
         w::ProxyEvent::AttemptAbandoned { usage, model } => return Ok(Incoming::Abandoned(usage_in(usage), model)),
     }))
 }
-
-// -- failures -------------------------------------------------------------------------------
 
 macro_rules! kinds {
     ($($v:ident),*) => {
@@ -662,6 +656,8 @@ pub fn failure_out(e: &p::ProviderError, outcome: w::ProxyOutcome) -> w::ProxyFa
             .iter()
             .map(|n| w::ProxyNotice { message: n.message.clone(), warn: n.warn, notice: n.notice.as_ref().map(notice_payload_out) })
             .collect(),
+        quota_limit_scope: e.quota_limit_scope.as_ref().and_then(|scope| serde_json::to_value(scope).ok()),
+        quota_hold: e.quota_hold.and_then(|hold| serde_json::to_value(hold).ok()),
     }
 }
 
@@ -716,6 +712,8 @@ pub fn failure_in(f: w::ProxyFailure) -> Result<(p::ProviderError, w::ProxyOutco
     e.account_blocked = f.account_blocked;
     e.unsafe_to_retry = f.unsafe_to_retry;
     e.quota_limit = f.quota_limit.map(String::into_boxed_str);
+    e.quota_limit_scope = f.quota_limit_scope.and_then(|scope| serde_json::from_value(scope).ok());
+    e.quota_hold = f.quota_hold.and_then(|hold| serde_json::from_value(hold).ok());
     e.notices = f.notices.into_iter().map(|n| p::ProviderNotice { message: n.message, warn: n.warn, notice: n.notice.map(notice_payload_in) }).collect();
     Ok((e, f.outcome))
 }
@@ -731,8 +729,6 @@ fn notice_payload_out(payload: &p::NoticePayload) -> w::ProxyNoticePayload {
 fn notice_payload_in(payload: w::ProxyNoticePayload) -> p::NoticePayload {
     p::NoticePayload { code: payload.code, params: payload.params, detail: payload.detail }
 }
-
-// -- models ---------------------------------------------------------------------------------
 
 fn picker_out(p: &p::PickerFields) -> w::ProxyPicker {
     w::ProxyPicker {
@@ -923,10 +919,8 @@ fn wire_in(w: w::ProxyWireIds) -> p::WireIds {
     }
 }
 
-// -- the session owner's checks of a session send ---------------------------------------------
-
 fn hex(digest: &Digest) -> String {
-    digest.0.iter().map(|b| format!("{b:02x}")).collect()
+    mixdog_js::hex_encode(&digest.0)
 }
 
 fn unhex(text: &str) -> Option<Digest> {
@@ -1216,8 +1210,6 @@ impl OwnerEnd {
         }
     }
 }
-
-// -- the PC end -----------------------------------------------------------------------------
 
 /// The PC's providers by name (`ProviderRegistry::get`).
 #[async_trait]
@@ -1554,8 +1546,6 @@ impl ProxyRunner {
             .ok_or_else(|| refusal("MODEL_PROXY_PROVIDER_UNAVAILABLE", format!("Provider \"{name}\" is not enabled on this PC."), p::ErrorKind::InvalidRequest))
     }
 }
-
-// -- the server end -------------------------------------------------------------------------
 
 pub(super) fn transient(message: &str, delivery: p::DeliveryState) -> p::ProviderError {
     let mut error = p::ProviderError::new(p::ErrorKind::Transient, delivery);

@@ -298,14 +298,7 @@ const ORIGIN_CHANNEL: &str = "channel";
 const ORIGIN_AGENT_REPORT: &str = "agent-report";
 const SYSTEM_TURN_SOURCES: [&str; 3] = ["goal-continuation", "goal-closeout", "task-notification"];
 
-fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null | Value::Bool(false)) => false,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(_) => true,
-    }
-}
+use mixdog_js::truthy_opt as truthy;
 
 /// `provenanceKind(source, origin)`.
 fn provenance_kind(source: Option<&Value>, origin: Option<&Value>) -> TurnKind {
@@ -321,11 +314,10 @@ fn provenance_kind(source: Option<&Value>, origin: Option<&Value>) -> TurnKind {
     }
 }
 
-/// `failedTurnMessage(messages, input)`: the input message of the failed turn a retry reruns. The developer rows a
-/// request of that turn carried answer nothing and are passed over.
+/// `failedTurnMessage(messages, input)`: the input message of the failed turn a retry reruns.
 fn failed_turn_message<'a>(messages: Option<&'a Value>, input: &Value) -> Option<&'a Value> {
     let list = messages.and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
-    let end_index = list.iter().rposition(|item| !matches!(item.get("role").and_then(Value::as_str), Some("system" | "developer")))?;
+    let end_index = list.iter().rposition(|item| item.get("role").and_then(Value::as_str) != Some("system"))?;
     let end = &list[end_index];
     let transcript_of = |item: &'a Value| item.get("meta").and_then(|m| m.get("transcript"));
     let completion = transcript_of(end).and_then(|t| t.get("completion"));

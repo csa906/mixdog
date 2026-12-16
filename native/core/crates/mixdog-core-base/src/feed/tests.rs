@@ -1089,6 +1089,7 @@ mod positioned {
         let resume = positioned_resume(&feed, 1, Window::Positioned(3), "a", v1);
         let decision = attach(&feed, &b, "b", Window::Positioned(3), Some(resume));
         assert_eq!((decision.mode, decision.start_seq, decision.live_seq), (AttachMode::Replay, 2, 4));
+        assert_eq!(decision.replay_tail, Some(2));
         assert_eq!(lanes(&b), ["b:insert#11@1", "b:insert#12@1", "b:replace#4@1", "b:progress@2", "b:evt@3", "b:insert#13@3", "b:replace#12@3"]);
 
         let continued = feed.grant(&sub("b")).expect("continued grant");
@@ -1333,5 +1334,21 @@ mod positioned {
         let b2 = MockConnection::new(ConnectionId(10), tight);
         let decision = attach(&budget_feed, &b2, "b2", Window::Positioned(3), Some(positioned_resume(&budget_feed, 0, Window::Positioned(3), "b1", 0)));
         assert_eq!(decision.mode, AttachMode::Snapshot);
+    }
+
+    #[test]
+    fn close_releases_ring_and_snapshot_memory() {
+        let limits = MockLimits::default();
+        let feed = feed(limits);
+        let conn = MockConnection::new(ConnectionId(1), limits);
+        attach(&feed, &conn, "a", Window::Positioned(3), None);
+        lanes(&conn);
+        feed.publish(&[row(1), row(2)], None).unwrap();
+        unit(&feed, 9);
+        assert!(feed.ring_held() > 0, "published frames and deliveries occupy the ring before close");
+
+        feed.close(CoreError::ConnectionClosed);
+        assert_eq!(feed.ring_held(), 0, "close must release all buffered ring frames and deliveries");
+        assert_eq!(feed.snapshots_held(), 0, "close must release cached snapshots");
     }
 }

@@ -1,4 +1,5 @@
 import type { NavigationSelection } from '../navigation';
+import { paneActiveSessionIds } from '../pane-layout';
 import { defaultSessionLaneStore, useSessionLane } from '../session-lane-store';
 import { navigationKey } from '../text-format';
 import { useAppSubmitRouting } from '../use-app-submit-routing';
@@ -7,7 +8,7 @@ import { useAppSessionTitle } from '../app-shell-session-title';
 import { useAppToolProject } from '../app-shell-tool-project';
 import { useLaunchTabMeasurements } from '../use-app-boot';
 import { seedCreatedSessionLane } from './use-app-task-lifecycle';
-import { useTranscriptRendererReadiness } from './use-transcript-renderer-readiness';
+import { useTranscriptRendererPreload } from './use-transcript-renderer-preload';
 import { useUnreadViewedSession } from './use-unread-viewed-session';
 import type { AppWorkspaceShell } from './use-app-workspace-shell';
 import type { AppNavigationShell } from './use-app-navigation-shell';
@@ -108,10 +109,7 @@ export function useAppSelectionContext(
   });
   const workbenchWorkspace = useWorkbenchWorkspace(toolProjectPath);
   const activeTabKey = navigationKey(navigationSelection);
-  const { paneTranscriptRendererPending, transcriptRendererPending } = useTranscriptRendererReadiness(
-    paneWorkspace.leaves,
-    navigationSelection
-  );
+  useTranscriptRendererPreload(paneActiveSessionIds(paneWorkspace.leaves, paneWorkspace.focusedLeafId).length > 0);
   // Subscribe to a requested session while its lane is being opened.
   useSessionLane(requestedSessionId, defaultSessionLaneStore, () => true);
 
@@ -129,8 +127,6 @@ export function useAppSelectionContext(
     selectedProjectPath,
     workbenchWorkspace,
     activeTabKey,
-    paneTranscriptRendererPending,
-    transcriptRendererPending,
   };
 }
 

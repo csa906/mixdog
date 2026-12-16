@@ -15,7 +15,11 @@ import {
 } from './action-approval.ts';
 import { approvalInspectRefFunction, inspectApprovalTargets, parseInspectedDomFacts } from './approval-inspect.ts';
 import { siteGrantAction } from './approval-dialog.ts';
+import { createBrowserCommandRunner } from './command-runner.ts';
 import { pageHasPayment, probePagePayment } from './payment-evidence.ts';
+import { createBrowserRefSet } from './ref-recovery.ts';
+import { createRefRecovery, refRecoveryFor } from './reply-ref-recovery.ts';
+import { BrowserSessionRegistry } from './session-registry.ts';
 
 const target = () => ({ url: 'https://fixture.example/', identity: 'session:p1:d1' });
 test('action policy denies before asking and rejects invalid policy names', async () => {
@@ -507,18 +511,18 @@ test('rules 1 & 2: Enter/newline always ask, opener exemption never applies to s
 test('a denial reaches the agent in the wording of every tool denial; a changed page is not called a denial', async () => {
   assert.equal(
     browserNotApproved(' use the other form.  '),
-    'tool "browser" was not approved: use the other form. Do not retry it or reach the same result another way; report it.'
+    'tool "browser" was not approved: use the other form. Do not retry it or reach the same result another way unless the user asks for it again after this refusal; report it.'
   );
   for (const none of [undefined, '', '   ', '.']) {
     assert.equal(
       browserNotApproved(none),
-      'tool "browser" was not approved. Do not retry it or reach the same result another way; report it.'
+      'tool "browser" was not approved. Do not retry it or reach the same result another way unless the user asks for it again after this refusal; report it.'
     );
   }
   const denied = createBrowserActionApproval({ ask: async () => false });
   await assert.rejects(
     denied.approve({ action: 'press', key: 'Enter', dom: { resolved: true } }, target),
-    /^Error: tool "browser" was not approved\. Do not retry it or reach the same result another way; report it\.$/
+    /^Error: tool "browser" was not approved\. Do not retry it or reach the same result another way unless the user asks for it again after this refusal; report it\.$/
   );
   let url = 'https://fixture.example/';
   const moved = createBrowserActionApproval({
@@ -1682,7 +1686,7 @@ test('two payment steps in one sequence get separate occurrences and separate ca
   assert.equal(asked[1].steps[0].label, 'Pay $20');
 });
 
-test('failed payment check fails closed on attended sending steps and refuses sending steps in unattended runs', async () => {
+test('failed payment check refuses probed steps as a read failure in attended and unattended runs', async () => {
   const asked = [];
   const approval = createBrowserActionApproval({
     ask: async (request) => {
@@ -1702,20 +1706,23 @@ test('failed payment check fails closed on attended sending steps and refuses se
       elementKey: 'k-sub',
     },
   ];
-  // Attended + throwing payment check on a sending step -> fails closed as payment: true.
-  await approval.approve(
-    submitCmd,
-    target,
-    undefined,
-    undefined,
-    undefined,
-    async () => {
-      throw new Error('eval failed');
-    },
-    inspectSubmit
+  const paymentCheckFailedPattern = new RegExp(PAYMENT_CHECK_FAILED.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  // Attended + throwing payment check on a sending step -> refuses BEFORE asking as a read failure (not a payment prompt).
+  await assert.rejects(
+    approval.approve(
+      submitCmd,
+      target,
+      undefined,
+      undefined,
+      undefined,
+      async () => {
+        throw new Error('eval failed');
+      },
+      inspectSubmit
+    ),
+    paymentCheckFailedPattern
   );
-  assert.equal(asked.length, 1);
-  assert.equal(asked[0].payment, true);
+  assert.equal(asked.length, 0);
 
   // Unattended + throwing payment check on a send step -> refused BEFORE asking (even with confirmSubmit: false).
   await assert.rejects(
@@ -1730,7 +1737,7 @@ test('failed payment check fails closed on attended sending steps and refuses se
       },
       inspectSubmit
     ),
-    /payment check failed in an unattended run/
+    paymentCheckFailedPattern
   );
   const confirmOff = createBrowserActionApproval({ confirmSubmit: false, ask: async () => true });
   await assert.rejects(
@@ -1743,7 +1750,7 @@ test('failed payment check fails closed on attended sending steps and refuses se
       async () => ({ payment: false, failed: true }),
       inspectSubmit
     ),
-    /payment check failed in an unattended run/
+    paymentCheckFailedPattern
   );
 
   // Unattended pre-dispatch re-check failure after ask allowed -> refused.
@@ -1761,7 +1768,7 @@ test('failed payment check fails closed on attended sending steps and refuses se
       },
       inspectSubmit
     ),
-    /payment check failed in an unattended run/
+    paymentCheckFailedPattern
   );
 
   // Unattended non-send button click -> failed payment check ALSO fails closed and refuses.
@@ -1792,7 +1799,7 @@ test('failed payment check fails closed on attended sending steps and refuses se
         },
       ]
     ),
-    /payment check failed in an unattended run/
+    paymentCheckFailedPattern
   );
   assert.equal(neutralAsked.length, 0);
 });
@@ -1884,7 +1891,7 @@ test('iframe and unresolved non-send clicks and Space presses do not ask as post
   assert.equal(asked[0].receiverUnconfirmed, true);
 });
 
-test('attended sending step treats a failed payment inspection as payment and refuses failed pre-dispatch re-check', async () => {
+test('attended sending step refuses failed payment inspection and pre-dispatch re-check as read failures', async () => {
   const asked = [];
   const approval = createBrowserActionApproval({
     ask: async (request) => {
@@ -1904,22 +1911,25 @@ test('attended sending step treats a failed payment inspection as payment and re
       elementKey: 'k-sub',
     },
   ];
-  // Attended submit + throwing payment check -> fails closed as payment: true.
-  await approval.approve(
-    submitCmd,
-    target,
-    undefined,
-    undefined,
-    undefined,
-    async () => {
-      throw new Error('eval failed');
-    },
-    inspectSubmit
+  const paymentCheckFailedPattern = new RegExp(PAYMENT_CHECK_FAILED.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  // Attended submit + throwing payment check -> refuses with read failure instead of asking as payment.
+  await assert.rejects(
+    approval.approve(
+      submitCmd,
+      target,
+      undefined,
+      undefined,
+      undefined,
+      async () => {
+        throw new Error('eval failed');
+      },
+      inspectSubmit
+    ),
+    paymentCheckFailedPattern
   );
-  assert.equal(asked.length, 1);
-  assert.equal(asked[0].payment, true, 'failed payment check on attended submit must fail closed as payment');
+  assert.equal(asked.length, 0, 'failed payment check must not raise a payment prompt');
 
-  // Attended submit with confirmSubmit: false + failed payment check -> still asks as payment.
+  // Attended submit with confirmSubmit: false + failed payment check -> still refuses with read failure.
   const confirmOffAsked = [];
   const confirmOff = createBrowserActionApproval({
     confirmSubmit: false,
@@ -1928,19 +1938,21 @@ test('attended sending step treats a failed payment inspection as payment and re
       return true;
     },
   });
-  await confirmOff.approve(
-    submitCmd,
-    target,
-    undefined,
-    undefined,
-    undefined,
-    async () => ({ payment: false, failed: true }),
-    inspectSubmit
+  await assert.rejects(
+    confirmOff.approve(
+      submitCmd,
+      target,
+      undefined,
+      undefined,
+      undefined,
+      async () => ({ payment: false, failed: true }),
+      inspectSubmit
+    ),
+    paymentCheckFailedPattern
   );
-  assert.equal(confirmOffAsked.length, 1);
-  assert.equal(confirmOffAsked[0].payment, true);
+  assert.equal(confirmOffAsked.length, 0);
 
-  // Attended pre-dispatch re-check failure after non-payment approval -> refuses dispatch.
+  // Attended pre-dispatch re-check failure after non-payment approval -> refuses dispatch as read failure.
   let probeCalls = 0;
   await assert.rejects(
     approval.approve(
@@ -1955,7 +1967,7 @@ test('attended sending step treats a failed payment inspection as payment and re
       },
       inspectSubmit
     ),
-    /target changed; nothing was dispatched/
+    paymentCheckFailedPattern
   );
 });
 
@@ -2156,17 +2168,20 @@ test('failed payment read fails closed on non-sending button clicks in attended 
       elementKey: 'k-pay-now',
     },
   ];
-  await approval.approve(
-    jsButton,
-    target,
-    undefined,
-    undefined,
-    undefined,
-    async () => ({ payment: false, failed: true }),
-    inspectJsButton
+  const paymentCheckFailedPattern = new RegExp(PAYMENT_CHECK_FAILED.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  await assert.rejects(
+    approval.approve(
+      jsButton,
+      target,
+      undefined,
+      undefined,
+      undefined,
+      async () => ({ payment: false, failed: true }),
+      inspectJsButton
+    ),
+    paymentCheckFailedPattern
   );
-  assert.equal(asked.length, 1, 'failed payment read on JS type=button must not dispatch unasked');
-  assert.equal(asked[0].payment, true);
+  assert.equal(asked.length, 0, 'failed payment read on JS type=button must report read failure instead of asking as payment');
 
   await assert.rejects(
     approval.approve(
@@ -2178,7 +2193,7 @@ test('failed payment read fails closed on non-sending button clicks in attended 
       async () => ({ payment: false, failed: true }),
       inspectJsButton
     ),
-    new RegExp(PAYMENT_CHECK_FAILED.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    paymentCheckFailedPattern
   );
 });
 
@@ -2222,4 +2237,574 @@ test('right click on a commit or send control does not probe payment or ask', as
     async () => assert.fail('right click must not inspect for activation')
   );
   assert.equal(asked.length, 0);
+});
+
+test('stale ref recovers during payment check for an ordinary toggle button while a recovered payment button still asks as payment', async () => {
+  const runCase = async ({ label, commitLabel }) => {
+    const sessions = new BrowserSessionRegistry();
+    const guest = {
+      id: 1,
+      isDestroyed: () => false,
+      getURL: () => 'http://127.0.0.1:4173/chart',
+    };
+    sessions.registerVisibleGuest(guest);
+    sessions.bindVisibleGuest('sess_home_bot', 1, true);
+    let snapshotSeq = 1;
+    const makePayload = (sid) => ({
+      snapshotId: sid,
+      url: 'http://127.0.0.1:4173/chart',
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      elements: [{ ref: `${sid}-e5`, role: 'button', name: label }],
+      totalElements: 1,
+    });
+    let currentRefSet = createBrowserRefSet(makePayload('p1-s1'));
+    const state = {
+      peek: () => ({ refSet: currentRefSet }),
+      for: () => ({ documentGeneration: 1, pendingDialog: null, cdpSessions: new Map() }),
+      pageId: () => 'p1',
+      redactText: (_guest, text) => text,
+      invalidateInteraction() {},
+    };
+    const asked = [];
+    const dispatched = [];
+    const guardedRefs = [];
+    const { withRefRecovery } = createRefRecovery(
+      {
+        state,
+        captureSnapshotPayload: async () => {
+          snapshotSeq += 1;
+          const payload = makePayload(`p1-s${snapshotSeq}`);
+          currentRefSet = createBrowserRefSet(payload);
+          return payload;
+        },
+      },
+      {
+        dialogResult: () => null,
+        reportSnapshot: () => 'snapshot',
+      }
+    );
+    const run = createBrowserCommandRunner({
+      state,
+      approvals: createBrowserActionApproval({
+        ask: async (request) => {
+          asked.push(request);
+          return false;
+        },
+      }),
+      browserSessions: sessions,
+      lifecycle: {
+        restoreSession: async () => {},
+        ensureGuest: async () => guest,
+        recoverCrashedGuest: async () => {},
+        discardUntouchedBlank() {},
+      },
+      tabs: { resolveTargetGuest: () => null },
+      downloads: {},
+      taskLifecycle: { begin() {}, use() {} },
+      retainGuest() {},
+      drivePage: () => () => {},
+      assertNoTakeover() {},
+      services: {
+        state,
+        cdp: {
+          waitForIdle: async () => {},
+          evaluate: async () => ({ pageCardEvidence: false, resolved: [] }),
+        },
+        reply: {
+          dialogResult: () => null,
+          refRecoveryFor: (g) => refRecoveryFor(state, g),
+          withRefRecovery,
+          decorateRecovery: (result) => result,
+          snapshotResult: async () => ({ text: 'clicked' }),
+        },
+        settle: {},
+        input: {
+          clickAt: async () => {
+            dispatched.push('click');
+          },
+        },
+        refPoints: {
+          resolveRefPoint: async (_g, ref) => ({ x: 40, y: 20, ref }),
+          guardRef: async (_g, ref) => {
+            guardedRefs.push(ref);
+            return async () => {};
+          },
+        },
+        refActions: {
+          prepareRef: async (_g, ref) => ref,
+          callRef: async (_g, ref, declaration) => {
+            if (ref === 'p1-s1-e5') {
+              return declaration.includes('cc-(number|exp')
+                ? { payment: false, pageCardEvidence: false, resolved: [], stale: true }
+                : { resolved: false, stale: true };
+            }
+            if (declaration.includes('cc-(number|exp')) {
+              return {
+                pageCardEvidence: false,
+                resolved: [{ index: 0, commitLabel, payLabel: commitLabel }],
+              };
+            }
+            return {
+              resolved: true,
+              elementKey: 'k-recovered',
+              label,
+              text: label,
+              role: 'button',
+              isSubmitControl: false,
+              isButtonLike: true,
+            };
+          },
+        },
+      },
+    });
+    let error = null;
+    let reply = null;
+    try {
+      reply = await run({ action: 'click', ref: 'p1-s1-e5', session_id: 'sess_home_bot' });
+    } catch (err) {
+      error = err;
+    }
+    return { reply, error, asked, dispatched, guardedRefs };
+  };
+
+  const ordinary = await runCase({ label: '시계열', commitLabel: false });
+  assert.equal(ordinary.error, null);
+  assert.equal(ordinary.asked.length, 0);
+  assert.deepEqual(ordinary.dispatched, ['click']);
+  assert.deepEqual(ordinary.guardedRefs, ['p1-s2-e5']);
+
+  const payment = await runCase({ label: '결제하기', commitLabel: true });
+  assert.ok(payment.error);
+  assert.equal(payment.asked.length, 1);
+  assert.equal(payment.asked[0].payment, true);
+  assert.deepEqual(payment.dispatched, []);
+});
+
+test('sequence with a stale step ref recovers consistently across pinning, approval recheck, and step dispatch', async () => {
+  const runCase = async ({
+    step2Label,
+    commitLabel,
+    allowApproval,
+    step2MissingInS2 = false,
+    detachStep2AfterStep1 = false,
+  }) => {
+    const sessions = new BrowserSessionRegistry();
+    const guest = {
+      id: 1,
+      isDestroyed: () => false,
+      isLoading: () => false,
+      getURL: () => 'http://127.0.0.1:4173/chart',
+    };
+    sessions.registerVisibleGuest(guest);
+    sessions.bindVisibleGuest('sess_home_bot', 1, true);
+    let snapshotSeq = 1;
+    const makePayload = (sid, seq) => {
+      const elements = [{ ref: `${sid}-e4`, role: 'button', name: 'Filter' }];
+      const omitStep2 = (seq >= 2 && step2MissingInS2) || (seq >= 3 && detachStep2AfterStep1);
+      if (!omitStep2) {
+        elements.push({ ref: `${sid}-e5`, role: 'button', name: step2Label });
+      }
+      return {
+        snapshotId: sid,
+        url: 'http://127.0.0.1:4173/chart',
+        viewportWidth: 1280,
+        viewportHeight: 800,
+        elements,
+        totalElements: elements.length,
+      };
+    };
+    const guestState = {
+      refSet: createBrowserRefSet(makePayload('p1-s1', 1)),
+      documentGeneration: 1,
+      pendingDialog: null,
+      cdpSessions: new Map(),
+    };
+    const state = {
+      peek: () => guestState,
+      for: () => guestState,
+      pageId: () => 'p1',
+      redactText: (_guest, text) => text,
+      invalidateInteraction() {},
+    };
+    const asked = [];
+    const dispatched = [];
+    const guardedRefs = [];
+    const { withRefRecovery } = createRefRecovery(
+      {
+        state,
+        captureSnapshotPayload: async () => {
+          snapshotSeq += 1;
+          const payload = makePayload(`p1-s${snapshotSeq}`, snapshotSeq);
+          guestState.refSet = createBrowserRefSet(payload);
+          return payload;
+        },
+      },
+      {
+        dialogResult: () => null,
+        reportSnapshot: () => 'snapshot',
+      }
+    );
+    const services = {
+      state,
+      cdp: {
+        waitForIdle: async () => {},
+        evaluate: async () => ({ pageCardEvidence: false, resolved: [] }),
+      },
+      reply: {
+        dialogResult: () => null,
+        refRecoveryFor: (g) => refRecoveryFor(state, g),
+        withRefRecovery,
+        decorateRecovery: (result) => result,
+        snapshotResult: async () => ({ text: 'snapshot' }),
+      },
+      settle: {
+        stepSettleResult: async () => ({ outcome: 'completed', text: '' }),
+      },
+      input: {
+        clickAt: async () => {
+          dispatched.push('click');
+        },
+      },
+      refPoints: {
+        resolveRefPoint: async (_g, ref) => ({ x: 40, y: 20, ref }),
+        guardRef: async (_g, ref) => {
+          guardedRefs.push(ref);
+          return async () => {};
+        },
+      },
+      refActions: {
+        prepareRef: async (_g, ref) => ref,
+        callRef: async (_g, ref, declaration) => {
+          const isStale =
+            ref === 'p1-s1-e5' ||
+            (snapshotSeq >= 2 && ref.startsWith('p1-s1-')) ||
+            (detachStep2AfterStep1 && dispatched.length >= 1 && ref === 'p1-s2-e5');
+          if (isStale) {
+            return declaration.includes('cc-(number|exp')
+              ? { payment: false, pageCardEvidence: false, resolved: [], stale: true }
+              : { resolved: false, stale: true };
+          }
+          const isStep2 = ref.endsWith('-e5');
+          const label = isStep2 ? step2Label : 'Filter';
+          const elementKey = isStep2 ? 'k-step2-recovered' : 'k-filter';
+          const commit = isStep2 ? commitLabel : false;
+          if (declaration.includes('cc-(number|exp')) {
+            return {
+              pageCardEvidence: false,
+              resolved: [{ index: 0, commitLabel: commit, payLabel: commit }],
+            };
+          }
+          if (!declaration.includes('isSubmitControl')) {
+            return elementKey;
+          }
+          return {
+            resolved: true,
+            elementKey,
+            label,
+            text: label,
+            role: 'button',
+            isSubmitControl: false,
+            isButtonLike: true,
+          };
+        },
+      },
+      runCommand: async () => assert.fail('runCommand not wired'),
+    };
+    const run = createBrowserCommandRunner({
+      state,
+      approvals: createBrowserActionApproval({
+        ask: async (request) => {
+          asked.push(request);
+          return allowApproval;
+        },
+      }),
+      browserSessions: sessions,
+      lifecycle: {
+        restoreSession: async () => {},
+        ensureGuest: async () => guest,
+        recoverCrashedGuest: async () => {},
+        discardUntouchedBlank() {},
+      },
+      tabs: { resolveTargetGuest: () => null },
+      downloads: {},
+      taskLifecycle: { begin() {}, use() {} },
+      retainGuest() {},
+      drivePage: () => () => {},
+      assertNoTakeover() {},
+      services,
+    });
+    services.runCommand = (cmd, sig) => run(cmd, sig);
+
+    let error = null;
+    let reply = null;
+    try {
+      reply = await run({
+        action: 'sequence',
+        session_id: 'sess_home_bot',
+        steps: [
+          { action: 'click', ref: 'p1-s1-e4' },
+          { action: 'click', ref: 'p1-s1-e5' },
+        ],
+      });
+    } catch (err) {
+      error = err;
+    }
+    return { reply, error, asked, dispatched, guardedRefs, snapshotSeq };
+  };
+
+  // 1. Ordinary sequence recovers stale step 2 and completes unasked against p1-s2.
+  const ordinary = await runCase({ step2Label: '시계열', commitLabel: false, allowApproval: false });
+  assert.equal(ordinary.error, null, ordinary.error?.message);
+  assert.equal(ordinary.asked.length, 0);
+  assert.match(ordinary.reply.text, /Sequence completed 2 steps \(1:click, 2:click\)/);
+  assert.deepEqual(ordinary.dispatched, ['click', 'click']);
+  assert.deepEqual(ordinary.guardedRefs, ['p1-s2-e4', 'p1-s2-e5']);
+  assert.equal(ordinary.snapshotSeq, 2);
+
+  // 2. Approved payment sequence: approval inspects recovered node, rechecks and dispatches on p1-s2-e5 with recovery off.
+  const payment = await runCase({ step2Label: '결제하기', commitLabel: true, allowApproval: true });
+  assert.equal(payment.error, null, payment.error?.message);
+  assert.equal(payment.asked.length, 1);
+  assert.equal(payment.asked[0].payment, true);
+  assert.ok(payment.asked[0].steps?.some((s) => s.label === '결제하기'));
+  assert.match(payment.reply.text, /Sequence completed 2 steps \(1:click, 2:click\)/);
+  assert.deepEqual(payment.dispatched, ['click', 'click']);
+  assert.deepEqual(payment.guardedRefs, ['p1-s2-e4', 'p1-s2-e5']);
+  assert.equal(payment.snapshotSeq, 2);
+
+  // 3. Truly unrecoverable payment-probed step stops before step 1 so nothing a payment check gates runs without it.
+  const missingBefore = await runCase({
+    step2Label: '결제하기',
+    commitLabel: true,
+    allowApproval: true,
+    step2MissingInS2: true,
+  });
+  assert.ok(missingBefore.error);
+  assert.match(missingBefore.error.message, /ref p1-s1-e5 became stale; automatic recovery stopped because/);
+  assert.equal(missingBefore.asked.length, 0);
+  assert.deepEqual(missingBefore.dispatched, []);
+
+  // 4. Ordinary step 2 that disappears after step 1 runs stops the sequence at step 2 with the existing message.
+  const lostMidSeq = await runCase({
+    step2Label: '시계열',
+    commitLabel: false,
+    allowApproval: false,
+    detachStep2AfterStep1: true,
+  });
+  assert.ok(lostMidSeq.error);
+  assert.match(lostMidSeq.error.message, /Sequence stopped at step 2 \(click\); completed 1:click\./);
+  assert.match(lostMidSeq.error.message, /became stale; automatic recovery stopped because/);
+  assert.equal(lostMidSeq.asked.length, 0);
+  assert.deepEqual(lostMidSeq.dispatched, ['click']);
+});
+
+test('sequence and single click refuse recovery when a duplicate sibling disappears while repeated unique refs map together', async () => {
+  const runCase = async ({ command, e1Stale = false }) => {
+    const sessions = new BrowserSessionRegistry();
+    const guest = {
+      id: 1,
+      isDestroyed: () => false,
+      isLoading: () => false,
+      getURL: () => 'http://127.0.0.1:4173/feed',
+    };
+    sessions.registerVisibleGuest(guest);
+    sessions.bindVisibleGuest('sess_home_bot', 1, true);
+    let snapshotSeq = 1;
+    const makePayload = (sid, seq) => {
+      const elements = [
+        { ref: `${sid}-e1`, role: 'button', name: 'Filter' },
+        { ref: `${sid}-e4`, role: 'button', name: 'Follow' },
+      ];
+      if (seq === 1) {
+        elements.push({ ref: `${sid}-e7`, role: 'button', name: 'Follow' });
+      }
+      return {
+        snapshotId: sid,
+        url: 'http://127.0.0.1:4173/feed',
+        viewportWidth: 1280,
+        viewportHeight: 800,
+        elements,
+        totalElements: elements.length,
+      };
+    };
+    const guestState = {
+      refSet: createBrowserRefSet(makePayload('p1-s1', 1)),
+      documentGeneration: 1,
+      pendingDialog: null,
+      cdpSessions: new Map(),
+    };
+    const state = {
+      peek: () => guestState,
+      for: () => guestState,
+      pageId: () => 'p1',
+      redactText: (_guest, text) => text,
+      invalidateInteraction() {},
+    };
+    const dispatched = [];
+    const guardedRefs = [];
+    const { withRefRecovery } = createRefRecovery(
+      {
+        state,
+        captureSnapshotPayload: async () => {
+          snapshotSeq += 1;
+          const payload = makePayload(`p1-s${snapshotSeq}`, snapshotSeq);
+          guestState.refSet = createBrowserRefSet(payload);
+          return payload;
+        },
+      },
+      {
+        dialogResult: () => null,
+        reportSnapshot: () => 'snapshot',
+      }
+    );
+    const services = {
+      state,
+      cdp: {
+        waitForIdle: async () => {},
+        evaluate: async () => ({ pageCardEvidence: false, resolved: [] }),
+      },
+      reply: {
+        dialogResult: () => null,
+        refRecoveryFor: (g) => refRecoveryFor(state, g),
+        withRefRecovery,
+        decorateRecovery: (result) => result,
+        snapshotResult: async () => ({ text: 'snapshot' }),
+      },
+      settle: {
+        stepSettleResult: async () => ({ outcome: 'completed', text: '' }),
+      },
+      input: {
+        clickAt: async () => {
+          dispatched.push('click');
+        },
+        hoverAt: async () => {
+          dispatched.push('hover');
+        },
+      },
+      refPoints: {
+        resolveRefPoint: async (_g, ref) => ({ x: 40, y: 20, ref }),
+        guardRef: async (_g, ref) => {
+          guardedRefs.push(ref);
+          return async () => {};
+        },
+      },
+      refActions: {
+        prepareRef: async (_g, ref) => ref,
+        callRef: async (_g, ref, declaration) => {
+          const isStale =
+            ref === 'p1-s1-e7' || (e1Stale && ref === 'p1-s1-e1') || (snapshotSeq >= 2 && ref.startsWith('p1-s1-'));
+          if (isStale) {
+            return declaration.includes('cc-(number|exp')
+              ? { payment: false, pageCardEvidence: false, resolved: [], stale: true }
+              : { resolved: false, stale: true };
+          }
+          const isFilter = ref.endsWith('-e1');
+          const label = isFilter ? 'Filter' : 'Follow';
+          const elementKey = isFilter ? 'k-filter' : 'k-user-a';
+          if (declaration.includes('cc-(number|exp')) {
+            return {
+              pageCardEvidence: false,
+              resolved: [{ index: 0, commitLabel: false, payLabel: false }],
+            };
+          }
+          if (!declaration.includes('isSubmitControl')) {
+            return elementKey;
+          }
+          return {
+            resolved: true,
+            elementKey,
+            label,
+            text: label,
+            role: 'button',
+            isSubmitControl: false,
+            isButtonLike: true,
+          };
+        },
+      },
+      runCommand: async () => assert.fail('runCommand not wired'),
+    };
+    const run = createBrowserCommandRunner({
+      state,
+      approvals: createBrowserActionApproval({
+        ask: async () => false,
+      }),
+      browserSessions: sessions,
+      lifecycle: {
+        restoreSession: async () => {},
+        ensureGuest: async () => guest,
+        recoverCrashedGuest: async () => {},
+        discardUntouchedBlank() {},
+      },
+      tabs: { resolveTargetGuest: () => null },
+      downloads: {},
+      taskLifecycle: { begin() {}, use() {} },
+      retainGuest() {},
+      drivePage: () => () => {},
+      assertNoTakeover() {},
+      services,
+    });
+    services.runCommand = (cmd, sig) => run(cmd, sig);
+
+    let error = null;
+    let reply = null;
+    try {
+      reply = await run({ ...command, session_id: 'sess_home_bot' });
+    } catch (err) {
+      error = err;
+    }
+    return { reply, error, dispatched, guardedRefs };
+  };
+
+  // 1. Sequence [click e4 (User A Follow), click e7 (User B Follow, gone)]: refuses before step 1, 0 clicks.
+  const seqDup = await runCase({
+    command: {
+      action: 'sequence',
+      steps: [
+        { action: 'click', ref: 'p1-s1-e4' },
+        { action: 'click', ref: 'p1-s1-e7' },
+      ],
+    },
+  });
+  assert.ok(seqDup.error);
+  assert.match(seqDup.error.message, /ref p1-s1-e7 became stale; automatic recovery stopped because.*ambiguous/);
+  assert.deepEqual(seqDup.dispatched, []);
+
+  // 2. When a later unique ref (e1) triggers recovery, an earlier ambiguous ref (e4) stays unrewritten and fails as not-latest.
+  const mixed = await runCase({
+    e1Stale: true,
+    command: {
+      action: 'sequence',
+      steps: [
+        { action: 'hover', ref: 'p1-s1-e4' },
+        { action: 'click', ref: 'p1-s1-e1' },
+      ],
+    },
+  });
+  assert.ok(mixed.error);
+  assert.match(mixed.error.message, /Sequence stopped at step 1 \(hover\); no step completed\./);
+  assert.match(mixed.error.message, /ref p1-s1-e4 is not from the latest snapshot/);
+  assert.deepEqual(mixed.dispatched, []);
+
+  // 3. Single-ref click on User B's disappeared Follow button also refuses instead of clicking User A.
+  const singleDup = await runCase({ command: { action: 'click', ref: 'p1-s1-e7' } });
+  assert.ok(singleDup.error);
+  assert.match(singleDup.error.message, /ref p1-s1-e7 became stale; automatic recovery stopped because.*ambiguous/);
+  assert.deepEqual(singleDup.dispatched, []);
+
+  // 4. Two steps naming the same unique stale ref (e1) still map together to p1-s2-e1 and complete.
+  const sameRef = await runCase({
+    e1Stale: true,
+    command: {
+      action: 'sequence',
+      steps: [
+        { action: 'click', ref: 'p1-s1-e1' },
+        { action: 'click', ref: 'p1-s1-e1' },
+      ],
+    },
+  });
+  assert.equal(sameRef.error, null, sameRef.error?.message);
+  assert.match(sameRef.reply.text, /Sequence completed 2 steps \(1:click, 2:click\)/);
+  assert.deepEqual(sameRef.dispatched, ['click', 'click']);
+  assert.deepEqual(sameRef.guardedRefs, ['p1-s2-e1', 'p1-s2-e1']);
 });

@@ -7,28 +7,23 @@ use mixdog_js::{JsRegex, js_trim, to_number_of, value_to_string};
 use mixdog_view_model::tool_primitives::parse_tool_args;
 use serde_json::Value;
 
+use crate::tool_cards::truthy;
+
 /// The denial the orchestrator writes at the START of a result: `Error: tool "<name>" denied by hook[: ...]`, or
 /// `Error: tool "<name>" was not approved: <reason>` when a person said no. Matching the phrase anywhere would hide
 /// ordinary results that merely contain it.
 static HOOK_DENIAL: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r#"^Error:\s*tool\s*"[^"]*"\s*(?:denied by hook|was not approved)\b"#, "im"));
 /// The not-approved denial's instruction to the model, not shown to the user.
-static NOT_APPROVED_INSTRUCTION: LazyLock<JsRegex> =
-    LazyLock::new(|| JsRegex::new_static(r"\s*Do not retry it or reach the same result another way; report it\.\s*$", ""));
+static NOT_APPROVED_INSTRUCTION: LazyLock<JsRegex> = LazyLock::new(|| {
+    JsRegex::new_static(
+        r"\s*Do not retry it or reach the same result another way(?: unless the user asks for it again after this refusal)?; report it\.\s*$",
+        "",
+    )
+});
 static APPROVAL_UNAVAILABLE: LazyLock<JsRegex> =
     LazyLock::new(|| JsRegex::new_static(r"denied by hook:\s*approval required but no approval UI is available", "i"));
 static ERROR_PREFIX: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r#"^Error:\s*tool\s*"[^"]*"\s*"#, "i"));
 static TERMINAL_STATUS: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^(failed|error|timeout|cancelled|canceled|killed)$", ""));
-
-/// JavaScript truthiness of a parsed value.
-fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(flag)) => *flag,
-        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(_) => true,
-    }
-}
 
 /// `Math.max` and `Math.min`: a NaN stays NaN.
 fn js_max(a: f64, b: f64) -> f64 {
@@ -157,7 +152,7 @@ mod tests {
 
     #[test]
     fn a_not_approved_call_stays_a_visible_denial_and_its_model_instruction_is_not_shown() {
-        let result = "Error: tool \"github\" was not approved: denied by user. Do not retry it or reach the same result another way; report it.";
+        let result = "Error: tool \"github\" was not approved: denied by user. Do not retry it or reach the same result another way unless the user asks for it again after this refusal; report it.";
         assert!(is_hook_approval_denial_tool_item(&json!({ "kind": "tool", "isError": true, "result": result })));
         assert_eq!(format_hook_denial_detail(result), "was not approved: denied by user.");
         let hook = "Error: tool \"shell\" denied by hook: blocked";

@@ -89,7 +89,7 @@ fn route(name: &str, value: &Value) -> Result<Value, String> {
     }
     let effort = text("effort").to_lowercase();
     if fields.get("effort").is_some_and(|effort| !effort.is_string()) || (!effort.is_empty() && !EFFORTS.contains(&effort.as_str())) {
-        return Err(format!("--route-profile route \"{name}\" field \"effort\" must be low, medium, high, xhigh, max, or persistent"));
+        return Err(format!("--route-profile route \"{name}\" field \"effort\" must be low, medium, high, xhigh, or max"));
     }
     let fast = match fields.get("fast") {
         None => false,

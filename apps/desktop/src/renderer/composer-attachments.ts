@@ -10,6 +10,8 @@ import {
   MAX_INLINE_TEXT_TOTAL,
   MAX_OFFICE_FILE_BYTES,
   MAX_PDF_FILE_BYTES,
+  attachmentDataLength,
+  attachmentUnread,
   type ComposerAttachment,
 } from './composer-support';
 import { t } from './i18n';
@@ -126,22 +128,28 @@ export function attachmentPolicy(
   attachment: ComposerAttachment
 ): { error: string; oversized: boolean } {
   const refused = (error: string, oversized: boolean) => ({ error, oversized });
+  const dataLength = attachmentDataLength(attachment);
   const remoteError = remoteAttachmentSizeError(
     attachment.name,
-    attachment.kind === 'text'
-      ? new TextEncoder().encode(attachment.data).length
-      : Math.ceil((attachment.data.length * 3) / 4)
+    attachment.kind !== 'text'
+      ? Math.ceil((dataLength * 3) / 4)
+      : attachmentUnread(attachment)
+        ? dataLength
+        : new TextEncoder().encode(attachment.data).length
   );
   if (remoteError) return refused(remoteError, true);
   if (currentAttachments.length >= MAX_COMPOSER_ATTACHMENTS) {
     return refused(t('Attach up to {{count}} items at a time.', { count: MAX_COMPOSER_ATTACHMENTS }), false);
   }
   const dataTotal = (matches: (item: ComposerAttachment) => boolean) =>
-    [...currentAttachments, attachment].reduce((sum, item) => sum + (matches(item) ? item.data.length : 0), 0);
+    [...currentAttachments, attachment].reduce(
+      (sum, item) => sum + (matches(item) ? attachmentDataLength(item) : 0),
+      0
+    );
   if (dataTotal((item) => item.kind === 'text') > MAX_INLINE_TEXT_TOTAL) {
     return refused(t('Inline text attachments are too large together. Keep the total under 850 KB.'), true);
   }
-  if (attachment.kind === 'image' && attachment.data.length > MAX_PROMPT_IMAGE_BASE64_LENGTH) {
+  if (attachment.kind === 'image' && dataLength > MAX_PROMPT_IMAGE_BASE64_LENGTH) {
     return refused(t('{{name}}: use PNG, JPEG, GIF, or WebP under 12 MB.', { name: attachment.name }), true);
   }
   if (dataTotal((item) => item.kind === 'image') > MAX_INLINE_IMAGE_BASE64_TOTAL) {
@@ -723,6 +731,9 @@ function classifyComposerFile(file: File, displayName: string): ClassifiedCompos
   return { kind: 'text', mimeKind: reportedType };
 }
 
+const composerFileDisplayName = (file: File): string =>
+  file.name || (file.type.startsWith('image/') ? 'Pasted image' : 'Pasted file');
+
 /** Upper bound on how much of a combined per-turn budget `file` can consume
  *  once read, or null when it is certain to be rejected on its own. Used so
  *  concurrent ingestion reserves combined budgets in user selection order. */
@@ -730,19 +741,17 @@ export function maxAttachmentReservation(
   file: File
 ): { kind: ComposerAttachment['kind']; maxDataLength: number } | null {
   if (file.size === 0) return null;
-  const displayName = file.name || (file.type.startsWith('image/') ? 'Pasted image' : 'Pasted file');
-  const classified = classifyComposerFile(file, displayName);
+  const classified = classifyComposerFile(file, composerFileDisplayName(file));
   if (classified.kind === 'image') {
     if (!SUPPORTED_IMAGE_TYPES.test(classified.mimeType) || file.size > MAX_IMAGE_FILE_BYTES) return null;
     return { kind: 'image', maxDataLength: MAX_PROMPT_IMAGE_BASE64_LENGTH };
   }
-  if (classified.kind === 'pdf') {
-    if (file.size > MAX_PDF_FILE_BYTES) return null;
-    return { kind: 'pdf', maxDataLength: Math.min(Math.ceil(file.size / 3) * 4, MAX_INLINE_FILE_BASE64_TOTAL) };
-  }
-  if (classified.kind === 'office') {
-    if (file.size > MAX_OFFICE_FILE_BYTES) return null;
-    return { kind: 'office', maxDataLength: Math.min(Math.ceil(file.size / 3) * 4, MAX_INLINE_FILE_BASE64_TOTAL) };
+  if (classified.kind === 'pdf' || classified.kind === 'office') {
+    if (file.size > (classified.kind === 'pdf' ? MAX_PDF_FILE_BYTES : MAX_OFFICE_FILE_BYTES)) return null;
+    return {
+      kind: classified.kind,
+      maxDataLength: Math.min(Math.ceil(file.size / 3) * 4, MAX_INLINE_FILE_BASE64_TOTAL),
+    };
   }
   if (file.size > MAX_INLINE_FILE_BYTES) return null;
   return { kind: 'text', maxDataLength: file.size };
@@ -759,7 +768,7 @@ export async function attachmentFromFile(
   }
 ): Promise<ComposerAttachment | null> {
   const { id, cancelled = () => false } = options;
-  const displayName = file.name || (file.type.startsWith('image/') ? 'Pasted image' : 'Pasted file');
+  const displayName = composerFileDisplayName(file);
   const input: AttachmentInput = { file, id, displayName, cancelled };
   if (file.size === 0) {
     throw new RejectedComposerFileError(t('{{name}}: the file is empty.', { name: displayName }));

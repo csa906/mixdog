@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DesktopAgentPoolRow } from '../shared/contract';
 
 import { releaseApprovalSessionState } from './ApprovalCard';
+import { releaseBrowserPageRequests } from './browser-page-request';
 import { noteBrowserRemoteViewer } from './browser-remote-drive';
 import { releaseSessionDiff } from './session-diff-cache';
 import { releaseFullToolOutputs } from './tool-full-output';
@@ -10,9 +11,14 @@ import { releaseVisualizeSession } from './visualize-store';
 import { releaseComposerSkill } from './composer-skill';
 import { releaseUiOpenSeen } from './app-shell-ui-open-request';
 import { releaseTurnChangesEpoch } from './turn-changes-model';
+import { releaseTurnPreviews } from './turn-preview-model';
 import { releaseTurnReviewRequests } from './turn-review-prefetch';
+import { releaseSessionUndo } from './message-undo';
+import { releaseDismissedShellJobs } from './background-jobs-dismissed-store';
+import { releaseSessionTerminalRuns } from './terminal-run-status';
 import { releaseBranchMenuHeights } from './branch-menu';
 import { agentPoolStore, releaseAgentPlaces, startAgentPool } from './agent-activity-model';
+import { releaseIslandSessionUsage } from './island-session-usage';
 import { releaseTranscriptRowLifecycle } from './use-conversation-rows';
 import { useSessionBrowserSurfaces } from './session-browser-surfaces';
 import type { useSessionLane } from './session-lane-store';
@@ -89,22 +95,19 @@ function withoutSourceHosts(
   return next;
 }
 
-/** `tabSessionIds`: the sessions panes hold as tabs, shown or not. A sub-agent
- *  among them is never shown in a chat's agent session panel. */
-export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
-  const browserSurfaces = useSessionBrowserSurfaces();
-  const terminalSurfaces = useSessionTerminalSurfaces();
-  // Dock surfaces persist by the session that owns the dock (a pane shows
-  // whichever session is in front), so a reload gives each session its own.
-  const [restoredSurfaces] = useState(readStoredSessionSurfaces);
-  const [sessionSideSurfaces, setSessionSideSurfaces] = useState<ReadonlyMap<string, SessionSideSurface>>(
-    () => restoredSurfaces.surfaces
-  );
-  const [sessionSurfaceSources, setSessionSurfaceSources] = useState<ReadonlyMap<string, SessionSurfaceSource>>(
-    () => restoredSurfaces.sources
-  );
-  // Sessions whose panel view opened after their browser/terminal: it shows,
-  // the browser/terminal staying behind it (sessionSideDockEntryForSession).
+function withoutBorrowedBrowsers(
+  surfaces: ReadonlyMap<string, SessionSideSurface>,
+  borrowers: Iterable<string>
+): ReadonlyMap<string, SessionSideSurface> {
+  let next = surfaces;
+  for (const host of borrowers) {
+    if (next.get(host) === 'browser') next = withSessionSideSurface(next, host, null);
+  }
+  return next;
+}
+
+/** The sessions whose panel view shows in front of their browser/terminal. */
+function usePanelViewFronts() {
   const [panelViewFronts, setPanelViewFronts] = useState<ReadonlySet<string>>(() => new Set());
   const setPanelViewFront = useCallback((sessionId: string, front: boolean) => {
     setPanelViewFronts((current) => {
@@ -115,10 +118,12 @@ export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
       return next;
     });
   }, []);
-  const [sessionPanelViews, setSessionPanelViews] = useState<ReadonlyMap<string, SessionSidePanelView>>(
-    () => new Map()
-  );
-  const [sessionDiffs, setSessionDiffs] = useState<ReadonlyMap<string, PaneSideDockDiff>>(() => new Map());
+  return [panelViewFronts, setPanelViewFront] as const;
+}
+
+/** The sub-agent each chat's `agent-session` view shows, followed to its respawned session, and the ones it may show
+ *  while `tabSessionIds` are tabs. */
+function useAgentSessionPanels(tabSessionIds: readonly string[]) {
   // The sub-agent each chat's `agent-session` view shows; kept, like the
   // panel view, per chat while the view is its panel view.
   const [agentSessionPanels, setAgentSessionPanels] = useState<ReadonlyMap<string, AgentSessionPanelTarget>>(
@@ -189,6 +194,47 @@ export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
     () => agentSessionPanelsShown(agentSessionPanels, tabSessions),
     [agentSessionPanels, tabSessions]
   );
+  return {
+    agentSessionPanels,
+    setAgentSessionPanels,
+    agentSessionPanelsRef,
+    tabSessions,
+    heldAgentLanes,
+    agentPanelIdentities,
+    shownAgentSessionPanels,
+  };
+}
+
+/** `tabSessionIds`: the sessions panes hold as tabs, shown or not. A sub-agent
+ *  among them is never shown in a chat's agent session panel. */
+export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
+  const browserSurfaces = useSessionBrowserSurfaces();
+  const terminalSurfaces = useSessionTerminalSurfaces();
+  // Dock surfaces persist by the session that owns the dock (a pane shows
+  // whichever session is in front), so a reload gives each session its own.
+  const [restoredSurfaces] = useState(readStoredSessionSurfaces);
+  const [sessionSideSurfaces, setSessionSideSurfaces] = useState<ReadonlyMap<string, SessionSideSurface>>(
+    () => restoredSurfaces.surfaces
+  );
+  const [sessionSurfaceSources, setSessionSurfaceSources] = useState<ReadonlyMap<string, SessionSurfaceSource>>(
+    () => restoredSurfaces.sources
+  );
+  // Sessions whose panel view opened after their browser/terminal: it shows,
+  // the browser/terminal staying behind it (sessionSideDockEntryForSession).
+  const [panelViewFronts, setPanelViewFront] = usePanelViewFronts();
+  const [sessionPanelViews, setSessionPanelViews] = useState<ReadonlyMap<string, SessionSidePanelView>>(
+    () => new Map()
+  );
+  const [sessionDiffs, setSessionDiffs] = useState<ReadonlyMap<string, PaneSideDockDiff>>(() => new Map());
+  const {
+    agentSessionPanels,
+    setAgentSessionPanels,
+    agentSessionPanelsRef,
+    tabSessions,
+    heldAgentLanes,
+    agentPanelIdentities,
+    shownAgentSessionPanels,
+  } = useAgentSessionPanels(tabSessionIds);
   // A browser reveal waiting for its session's chain to be on screen, with
   // the page it named: one entry, so a hide, a suppression or a deletion
   // drops the page with it.
@@ -264,13 +310,12 @@ export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
   const hideBrowserSurface = useCallback((sessionId: string) => {
     pendingBrowserAutoReveal.current.delete(sessionId);
     const borrowers = releaseBorrowedBrowserTabsOf(sessionId);
-    setSessionSideSurfaces((current) => {
-      let next = current.get(sessionId) === 'browser' ? withSessionSideSurface(current, sessionId, null) : current;
-      for (const host of borrowers) {
-        if (next.get(host) === 'browser') next = withSessionSideSurface(next, host, null);
-      }
-      return next;
-    });
+    setSessionSideSurfaces((current) =>
+      withoutBorrowedBrowsers(
+        current.get(sessionId) === 'browser' ? withSessionSideSurface(current, sessionId, null) : current,
+        borrowers
+      )
+    );
   }, []);
 
   const dismissBrowserSurface = useCallback(
@@ -310,7 +355,7 @@ export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
       if (view !== 'agent-session' && !options?.fold)
         setAgentSessionPanels((current) => withAgentSessionPanel(current, sessionId, null));
     },
-    [setPanelViewFront]
+    [setAgentSessionPanels, setPanelViewFront]
   );
   const showAgentSessionPanel = useCallback(
     (hostSessionId: string, target: AgentSessionPanelTarget) => {
@@ -327,7 +372,7 @@ export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
       for (const host of formerHosts) setSessionPanelView(host, null, { agent: true });
       setSessionPanelView(hostSessionId, 'agent-session', { agent: true, front: true });
     },
-    [agentPanelIdentities, setSessionPanelView]
+    [agentPanelIdentities, agentSessionPanelsRef, setAgentSessionPanels, setSessionPanelView]
   );
   // The state behind the render-time rule above: a panel whose sub-agent
   // became a tab closes for good.
@@ -374,13 +419,12 @@ export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
       const borrowers = releaseBorrowedBrowserTabsOf(sessionId);
       clearBorrowedBrowserTab(sessionId);
       forgetChildSurfacePages(sessionId);
-      setSessionSideSurfaces((current) => {
-        let next = withoutSourceHosts(withSessionSideSurface(current, sessionId, null), sourcesRef.current, sessionId);
-        for (const host of borrowers) {
-          if (next.get(host) === 'browser') next = withSessionSideSurface(next, host, null);
-        }
-        return next;
-      });
+      setSessionSideSurfaces((current) =>
+        withoutBorrowedBrowsers(
+          withoutSourceHosts(withSessionSideSurface(current, sessionId, null), sourcesRef.current, sessionId),
+          borrowers
+        )
+      );
       setSessionSurfaceSources((current) => {
         let next = withSessionSurfaceSource(current, sessionId, null);
         for (const [host, source] of next) {
@@ -402,14 +446,20 @@ export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
       releaseComposerSkill(sessionId);
       releaseUiOpenSeen(sessionId);
       releaseTurnChangesEpoch(sessionId);
+      releaseTurnPreviews(sessionId);
       releaseTurnReviewRequests(sessionId);
+      releaseSessionUndo(sessionId);
+      releaseDismissedShellJobs(sessionId);
+      releaseSessionTerminalRuns(sessionId);
       releaseBranchMenuHeights(sessionId);
       releaseAgentPlaces(sessionId);
+      releaseIslandSessionUsage(sessionId);
       releaseTranscriptRowLifecycle(sessionId);
+      releaseBrowserPageRequests(sessionId);
       browserSurfaces.release(sessionId);
       terminalSurfaces.release(sessionId);
     },
-    [browserSurfaces, terminalSurfaces, setPanelViewFront]
+    [browserSurfaces, terminalSurfaces, setAgentSessionPanels, setPanelViewFront]
   );
 
   useEffect(
@@ -424,7 +474,10 @@ export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
   useEffect(
     () =>
       window.mixdogDesktop?.onBrowserSessionReleased?.((sessionId, reason) => {
-        if (reason !== 'unloaded') hideBrowserSurface(sessionId);
+        if (reason !== 'unloaded') {
+          releaseBrowserPageRequests(sessionId);
+          hideBrowserSurface(sessionId);
+        }
         browserSurfaces.release(sessionId);
       }),
     [browserSurfaces, hideBrowserSurface]

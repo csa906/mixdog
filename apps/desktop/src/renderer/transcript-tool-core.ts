@@ -387,6 +387,10 @@ function namedToolActivityUnit(
   };
 }
 
+/** A card's member as a row, by the member: a member the card kept (its call unchanged) stays the row it was, so what
+ *  draws it is not drawn again. */
+const memberRows = new WeakMap<object, TranscriptItem>();
+
 export function flattenedToolActivityItems(items: readonly TranscriptItem[]): TranscriptItem[] {
   const flattened: TranscriptItem[] = [];
   for (const item of items) {
@@ -398,11 +402,13 @@ export function flattenedToolActivityItems(items: readonly TranscriptItem[]): Tr
     members.forEach((member, index) => {
       if (!member || typeof member !== 'object' || Array.isArray(member)) return;
       const record = member as TranscriptItem;
-      flattened.push({
-        ...record,
-        kind: 'tool',
-        id: record.id ?? `${String(item.id ?? 'aggregate')}:member:${index}`,
-      });
+      const id = record.id ?? `${String(item.id ?? 'aggregate')}:member:${index}`;
+      let row = memberRows.get(record);
+      if (row?.id !== id) {
+        row = { ...record, kind: 'tool', id };
+        memberRows.set(record, row);
+      }
+      flattened.push(row);
     });
   }
   return flattened;
@@ -494,7 +500,7 @@ function desktopToolActivityUnit(
  *  its group line's words, one phrase from start to end; how the call ended is
  *  its outcome beside it. A tool-named row ("Agent", "Task", "Browser") keeps
  *  its action in the subject. */
-function toolActivityRowVerb(category: string, done: string, noun: string): string {
+function toolActivityRowVerb(category: string, done: string, noun: string, applying: boolean): string {
   switch (toolActivityUnitKey(category, done, noun)) {
     // A viewed image and a read resource are files read, as their group says.
     case 'Read|Read|file':
@@ -527,7 +533,7 @@ function toolActivityRowVerb(category: string, done: string, noun: string): stri
       return t('Create file');
     case 'Patch|Edited|file':
     case 'Patch|Changed|file':
-      return t('Edit file');
+      return applying ? t('Editing') : t('Edit file');
     case 'Patch|Deleted|file':
       return t('Delete file');
     case 'Patch|Checked|file':
@@ -567,9 +573,9 @@ function toolActivityRowVerb(category: string, done: string, noun: string): stri
   }
 }
 
-export function desktopToolActivityRowVerb(name: unknown, args: unknown, described = false): string {
+export function desktopToolActivityRowVerb(name: unknown, args: unknown, described = false, applying = false): string {
   const unit = desktopToolActivityUnit(name, args, described);
-  return toolActivityRowVerb(unit.category, unit.done, unit.noun) || unit.label;
+  return toolActivityRowVerb(unit.category, unit.done, unit.noun, applying) || unit.label;
 }
 
 export interface ToolActivityBrowserPage {
@@ -578,6 +584,18 @@ export interface ToolActivityBrowserPage {
   host: string;
   /** Path and query after the host; empty for a site root. */
   path: string;
+}
+
+/** A call's arguments at their root, beside the nested `input` the surface
+ *  unwraps; a stored call may still carry them as JSON. */
+function argumentsRoot(item: TranscriptItem): Record<string, unknown> | null {
+  const root = asRecord(item.args);
+  if (root || typeof item.args !== 'string') return root;
+  try {
+    return asRecord(JSON.parse(item.args));
+  } catch {
+    return null;
+  }
 }
 
 /** The last page a group's finished browser calls navigated to, for the page card
@@ -589,16 +607,7 @@ export function desktopToolActivityBrowserPage(items: readonly TranscriptItem[])
     if (item.isError || !toolItemDone(item)) continue;
     const surface = desktopToolActivitySurface(item.name, item.args);
     if (surface.normalizedName !== 'browser') continue;
-    // The action rides at the argument root, beside the nested `input` the
-    // surface unwraps; a stored call may still carry its arguments as JSON.
-    let root = asRecord(item.args);
-    if (!root && typeof item.args === 'string') {
-      try {
-        root = asRecord(JSON.parse(item.args));
-      } catch {
-        root = null;
-      }
-    }
+    const root = argumentsRoot(item);
     const action = String(root?.action ?? surface.args.action ?? '');
     if (!/^(?:navigate|open)$/.test(action)) continue;
     const address = surface.args.url ?? asRecord(root?.input)?.url ?? root?.url;
@@ -690,14 +699,7 @@ function refusedForWindowHelper(item: TranscriptItem): boolean {
 }
 function computerCallNeedsWindow(item: TranscriptItem): boolean {
   const surface = desktopToolActivitySurface(item.name, item.args);
-  let root = asRecord(item.args);
-  if (!root && typeof item.args === 'string') {
-    try {
-      root = asRecord(JSON.parse(item.args));
-    } catch {
-      root = null;
-    }
-  }
+  const root = argumentsRoot(item);
   const named = (source: Record<string, unknown> | null | undefined) =>
     Boolean(source && (source.window_id || source.app || source.window));
   return (
@@ -751,26 +753,28 @@ export function desktopToolComputerWindowSuccessAt(items: readonly TranscriptIte
 }
 function toolActivitySummaryPhrase(unit: SummaryUnit, count: number, past: boolean): string {
   const settled = past ? SETTLED : undefined;
+  const korean = uiFormatLocale() === 'ko';
+  const singular = count === 1 && !korean;
   switch (unit.unitKey) {
     case 'Read|Read|file':
-      return count === 1 ? t('Read file', settled) : t('Read {{count}} files', { count, ...settled });
+      return singular ? t('Read file', settled) : t('Read {{count}} files', { count, ...settled });
     case 'Search|Searched|pattern':
-      if (count === 1) return past ? t('Searched code') : t('Search code');
+      if (singular) return past ? t('Searched code') : t('Search code');
       return past ? t('Searched {{count}} patterns', { count }) : t('Search {{count}} patterns', { count });
     // A glob call counts its patterns: how many files they matched is the row's outcome.
     case 'Search|Found|glob':
-      if (count === 1) return past ? t('Found files') : t('Find files');
-      return past
+      if (singular) return past ? t('Found files') : t('Find files');
+      return past && !korean
         ? t('Found files for {{count}} patterns', { count })
         : t('Find files for {{count}} patterns', { count });
     case 'Search|Found|query':
-      if (count === 1) return past ? t('Found path') : t('Find path');
+      if (singular) return past ? t('Found path') : t('Find path');
       return past ? t('Found {{count}} paths', { count }) : t('Find {{count}} paths', { count });
     case 'Search|Listed|directory':
-      if (count === 1) return past ? t('Listed directory') : t('List directory');
+      if (singular) return past ? t('Listed directory') : t('List directory');
       return past ? t('Listed {{count}} directories', { count }) : t('List {{count}} directories', { count });
     case 'Search|Mapped|symbol':
-      if (count === 1) return past ? t('Found symbol') : t('Find symbol');
+      if (singular) return past ? t('Found symbol') : t('Find symbol');
       return past ? t('Found {{count}} symbols', { count }) : t('Find {{count}} symbols', { count });
     // File changes always carry their count ("파일 1개 수정"), as commands do.
     case 'Patch|Created|file':
@@ -782,21 +786,21 @@ function toolActivitySummaryPhrase(unit: SummaryUnit, count: number, past: boole
     case 'Patch|Deleted|file':
       return past ? t('Deleted {{count}} files', { count }) : t('Delete {{count}} files', { count });
     case 'Web Research|Researched|query':
-      if (count === 1) return past ? t('Searched web') : t('Search web');
+      if (singular) return past ? t('Searched web') : t('Search web');
       return past ? t('Searched web {{count}} times', { count }) : t('Search web {{count}} times', { count });
     case 'Web Research|Fetched|URL':
-      if (count === 1) return past ? t('Fetched page') : t('Fetch page');
+      if (singular) return past ? t('Fetched page') : t('Fetch page');
       return past ? t('Fetched {{count}} pages', { count }) : t('Fetch {{count}} pages', { count });
     case 'Web Research|Fetched|message':
-      if (count === 1) return past ? t('Fetched message') : t('Fetch message');
+      if (singular) return past ? t('Fetched message') : t('Fetch message');
       return past ? t('Fetched {{count}} messages', { count }) : t('Fetch {{count}} messages', { count });
     case 'Explore|Explored|query':
-      if (count === 1) return past ? t('Explored code') : t('Explore code');
+      if (singular) return past ? t('Explored code') : t('Explore code');
       return past ? t('Explored {{count}} questions', { count }) : t('Explore {{count}} questions', { count });
     case 'Shell|Ran|command':
       return past ? t('Ran {{count}} commands', { count }) : t('Run {{count}} commands', { count });
     case 'Git|Ran|Git command':
-      if (count === 1) return past ? t('Ran Git command') : t('Run Git command');
+      if (singular) return past ? t('Ran Git command') : t('Run Git command');
       return past ? t('Ran {{count}} Git commands', { count }) : t('Run {{count}} Git commands', { count });
     case 'Git|Staged|change':
       if (count === 1) return past ? t('Staged changes') : t('Stage changes');
@@ -804,9 +808,9 @@ function toolActivitySummaryPhrase(unit: SummaryUnit, count: number, past: boole
     // Browser and Computer calls are one unit keyed by the category itself
     // (namedToolActivityUnit).
     case 'Browser':
-      return count === 1 ? t('Browser action', settled) : t('Browser {{count}} actions', { count, ...settled });
+      return singular ? t('Browser action', settled) : t('Browser {{count}} actions', { count, ...settled });
     case 'Computer':
-      return count === 1 ? t('Computer action', settled) : t('Computer {{count}} actions', { count, ...settled });
+      return singular ? t('Computer action', settled) : t('Computer {{count}} actions', { count, ...settled });
     case 'Office|Edited|document action':
       return count === 1 ? t('Office action', settled) : t('Office {{count}} actions', { count, ...settled });
     case 'Media|Generated|image':
@@ -975,6 +979,7 @@ function workCount(unit: SummaryUnit, tally: WorkTally): number {
 
 interface SummaryEntry {
   unit: SummaryUnit;
+  countPending: boolean;
   calls: number;
   failed: number;
   stopped: number;
@@ -987,24 +992,44 @@ interface SummaryEntry {
   empty: number;
 }
 
+function pendingLookupCount(item: TranscriptItem, unitKey: string): boolean {
+  if (item.provisional !== true) return false;
+  const { args } = desktopToolActivitySurface(item.name, item.args);
+  switch (unitKey) {
+    case 'Search|Found|glob':
+      return !args.pattern && !args.glob;
+    case 'Search|Searched|pattern':
+      return !args.pattern && !args.query;
+    case 'Read|Read|file':
+      return !args.file_path && !args.path;
+    case 'Search|Mapped|symbol':
+      return !args.symbols && !args.files;
+    case 'Explore|Explored|query':
+    case 'Web Research|Researched|query':
+      return !args.query;
+    default:
+      return false;
+  }
+}
+
 /** The phrase one unit adds: its work counted over the calls that did it, or,
  *  when none did, what failed, stopped or remains unknown. A settled group claims nothing for a
  *  lookup that found nothing. */
 function summaryEntryPhrase(entry: SummaryEntry, past: boolean): string {
   const { unit, calls, failed, stopped, unknown } = entry;
   if (calls > 0 && failed + stopped + unknown === calls) return unfinishedPhrase(entry);
+  if (entry.countPending && !entry.counted.count)
+    return toolActivityRowVerb(unit.category, unit.done, unit.noun, false);
   let count = past ? entry.counted.count - entry.empty : entry.counted.count;
   if (unit.category === 'Patch' && entry.counted.files.size) count = workCount(unit, entry.counted);
   if (count === 0) return emptyLookupPhrase(unit.unitKey) ?? '';
   return toolActivitySummaryPhrase(unit, count, past);
 }
 
-/** The group summary: each work unit summarized as a natural verb phrase, file
- *  changes first, then the rest in call order, as one list ("Edit 2 files,
- *  Read 6 files, Run 4 commands"). A unit whose every call failed reads as the
+/** The group summary in first-call order. A unit whose every call failed reads as the
  *  phrase it ran under, marked failed ("Run 1 command failed"); failures among
  *  calls that did their work close the list as "N failed". */
-export function desktopToolActivitySummary(items: readonly TranscriptItem[], settled = false): string {
+export function toolActivitySummaryParts(items: readonly TranscriptItem[], settled = false) {
   const groups = new Map<string, SummaryEntry>();
   const calls = flattenedToolActivityItems(items);
   for (const item of calls) {
@@ -1017,6 +1042,7 @@ export function desktopToolActivitySummary(items: readonly TranscriptItem[], set
       const shown = { ...unit, unitKey };
       entry = {
         unit: { ...shown, pastLabel: settledUnitLabel(shown) },
+        countPending: false,
         calls: 0,
         failed: 0,
         stopped: 0,
@@ -1042,24 +1068,34 @@ export function desktopToolActivitySummary(items: readonly TranscriptItem[], set
     if (state === 'unknown') entry.unknown += 1;
     tally(entry.asked);
     if (work === 'none') continue;
+    if (!settled && state === 'running' && pendingLookupCount(item, unitKey)) {
+      entry.countPending = true;
+      continue;
+    }
     if (work === 'empty') {
       entry.counted.count += added;
       entry.empty += added;
     } else tally(entry.counted);
   }
-  const changesFiles = (unitKey: string) => (unitKey.startsWith('Patch|') ? 0 : 1);
-  const entries = [...groups.values()].sort(
-    (left, right) => changesFiles(left.unit.unitKey) - changesFiles(right.unit.unitKey)
-  );
-  const phrases = entries.map((entry) => summaryEntryPhrase(entry, settled)).filter(Boolean);
+  const entries = [...groups.values()];
+  const phrases: { key: string; text: string; name: string }[] = [];
+  const separator = summaryListSeparator();
+  const append = (key: string, text: string, name = '') => {
+    if (text) phrases.push({ key, text: phrases.length ? separator + text : text, name });
+  };
+  for (const entry of entries) append(entry.unit.unitKey, summaryEntryPhrase(entry, settled), entry.unit.label);
   const partly = entries.filter((entry) => entry.failed + entry.stopped + entry.unknown < entry.calls);
   const partlyFailed = partly.reduce((total, entry) => total + entry.failed, 0);
   const partlyStopped = partly.reduce((total, entry) => total + entry.stopped, 0);
   const partlyUnknown = partly.reduce((total, entry) => total + entry.unknown, 0);
-  if (partlyFailed > 0) phrases.push(t('{{count}} failed', { count: partlyFailed }));
-  if (partlyStopped > 0) phrases.push(t('{{count}} stopped', { count: partlyStopped }));
-  if (partlyUnknown > 0) phrases.push(unknownOutcomeCount(partlyUnknown));
-  return phrases.join(summaryListSeparator());
+  if (partlyFailed > 0) append('outcome:failed', t('{{count}} failed', { count: partlyFailed }));
+  if (partlyStopped > 0) append('outcome:stopped', t('{{count}} stopped', { count: partlyStopped }));
+  if (partlyUnknown > 0) append('outcome:unknown', unknownOutcomeCount(partlyUnknown));
+  return { phrases, label: phrases.map((phrase) => phrase.text).join('') };
+}
+
+export function desktopToolActivitySummary(items: readonly TranscriptItem[], settled = false): string {
+  return toolActivitySummaryParts(items, settled).label;
 }
 
 /** The work-unit name a call is counted under. */

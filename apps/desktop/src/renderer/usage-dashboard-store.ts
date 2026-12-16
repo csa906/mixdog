@@ -3,6 +3,7 @@ import type { DesktopSectionEntry } from '../shared/contract-sections';
 import { readGlobalCapabilities } from './global-capability-reads';
 import { currentRemoteConnectionState, subscribeRemoteConnectionState } from './remote-connection-state';
 import { sectionStoreFor } from './section-store';
+import { afterStartupReads } from './startup-reads';
 import { usageTimestamp } from './usage-window-text';
 
 export type UsageApi = Partial<
@@ -102,7 +103,6 @@ const MAX_ROWS = 24;
 const MAX_ROW_KEYS = 32;
 const MAX_WINDOWS = 12;
 const MAX_WINDOW_KEYS = 16;
-const MAX_ROW_ACCOUNTS = 16;
 const MAX_RESET_CREDITS = 24;
 const MAX_CREDIT_KEYS = 12;
 const MAX_STRING_LENGTH = 512;
@@ -219,15 +219,6 @@ function sanitizeRow(value: unknown): UsageRecord | null {
   if (Array.isArray(source.windows)) {
     row.windows = scalarRecordList(source.windows, MAX_WINDOWS, MAX_WINDOW_KEYS);
   }
-  // An agent started from an account pool lists each account with its own windows.
-  if (Array.isArray(source.accounts)) {
-    row.accounts = source.accounts.slice(0, MAX_ROW_ACCOUNTS).flatMap((entry): UsageRecord[] => {
-      const account = scalarRecord(entry, MAX_WINDOW_KEYS);
-      if (!account) return [];
-      account.windows = scalarRecordList((entry as UsageRecord).windows, MAX_WINDOWS, MAX_WINDOW_KEYS);
-      return [account];
-    });
-  }
   const resetCredits = sanitizeResetCredits(source.resetCredits);
   if (resetCredits) row.resetCredits = resetCredits;
   const credits = scalarRecord(source.credits, MAX_CREDIT_KEYS);
@@ -253,7 +244,7 @@ function sanitizeUsageDashboard(value: unknown): UsageRecord | null {
 }
 
 function rowCount(dashboard: UsageRecord): number {
-  return Array.isArray(dashboard.rows) ? dashboard.rows.length : 0;
+  return dashboardRows(dashboard).length;
 }
 
 function readCache(win: Window): UsageRecord {
@@ -516,7 +507,37 @@ export function getUsageDashboardSnapshot(): UsageDashboardSnapshot {
   return snapshot;
 }
 
+/** The window's host API as a usage reader, for readers that name none. */
+function windowUsageApi(): UsageApi | undefined {
+  return typeof window === 'undefined' ? undefined : (window.mixdogDesktop as UsageApi | undefined);
+}
+
+/** A reader's demand: once the restored conversation is shown, the dashboard is revalidated and follows its pushed
+ *  section and account changes until every reader has let go. Returns the release. */
+function holdUsageDashboardDemand(api: UsageApi | undefined = windowUsageApi()): () => void {
+  let release: (() => void) | undefined;
+  const cancel = afterStartupReads(() => {
+    release = holdUsageDashboardCadence(api);
+    void refreshUsageDashboard(api);
+  });
+  return () => {
+    cancel();
+    release?.();
+  };
+}
+
+/** Subscribes a reader of the dashboard; reading it is what starts and keeps it live (holdUsageDashboardDemand). */
 export function subscribeUsageDashboard(listener: Listener): () => void {
+  const releaseCache = subscribeUsageDashboardCache(listener);
+  const releaseDemand = holdUsageDashboardDemand();
+  return () => {
+    releaseCache();
+    releaseDemand();
+  };
+}
+
+/** Hears the cached snapshot only, asking for nothing: the rail while its meter is neither pinned nor open. */
+export function subscribeUsageDashboardCache(listener: Listener): () => void {
   ensureHost();
   listeners.add(listener);
   const owner = listeners;
@@ -616,13 +637,16 @@ export function publishUsageDashboard(
 }
 
 /** Hears every switch of a provider's account in use — automatic or picked
- *  by hand — so subscription usage can follow it to the new account. */
+ *  by hand — so subscription usage can follow it to the new account. A listener
+ *  keeps the account changes followed while it is subscribed. */
 export function subscribeAccountSwitches(listener: (provider: string) => void): () => void {
   ensureHost();
   accountSwitchListeners.add(listener);
   const owner = accountSwitchListeners;
+  const releaseDemand = holdUsageDashboardDemand();
   return () => {
     owner.delete(listener);
+    releaseDemand();
   };
 }
 
@@ -639,7 +663,7 @@ export function applyAccountUsageWindows(provider: string, windows: unknown): bo
     providerPublished.delete(providerKey(id));
     for (const listener of [...accountSwitchListeners]) listener(id);
   }
-  const rows = Array.isArray(snapshot.dashboard.rows) ? (snapshot.dashboard.rows as UsageRecord[]) : [];
+  const rows = dashboardRows(snapshot.dashboard);
   const index = rows.findIndex((row) => String(row?.id || '') === id);
   if (!id || index < 0) return false;
   const accountWindows = scalarRecordList(windows, MAX_WINDOWS, MAX_WINDOW_KEYS);
@@ -673,8 +697,8 @@ export function applyAccountUsageWindows(provider: string, windows: unknown): bo
 /** An unsuccessful check must settle without restoring another account's
  *  quotas or leaving its replacement on an indefinite loading message. */
 function finishUsageChecks(win: Window): void {
-  const rows = snapshot.dashboard.rows as UsageRecord[] | undefined;
-  if (!rows?.some((row) => row.status === 'checking')) return;
+  const rows = dashboardRows(snapshot.dashboard);
+  if (!rows.some((row) => row.status === 'checking')) return;
   const dashboard: UsageRecord = {
     ...snapshot.dashboard,
     rows: rows.map((row) => {
@@ -1042,10 +1066,7 @@ function hasOrdinaryTransportHold(providerScope: ReadonlySet<string> | null, now
 
 function isFresh(providerScope: ReadonlySet<string> | null = null): boolean {
   const now = Date.now();
-  if (
-    rowCount(snapshot.dashboard) === 0 ||
-    (snapshot.dashboard.rows as UsageRecord[]).some((row) => row.status === 'checking')
-  ) {
+  if (rowCount(snapshot.dashboard) === 0 || dashboardRows(snapshot.dashboard).some((row) => row.status === 'checking')) {
     return false;
   }
   if (hasOrdinaryTransportHold(providerScope, now)) return true;
@@ -1154,29 +1175,22 @@ function syncResetRefresh(win: Window): void {
   publishResetVerificationState(now);
 
   let soonestDelay: number | null = null;
-  const consider = (delay: number) => {
+  const consider = (dueAt: number) => {
+    const delay = Math.min(Math.max(0, dueAt - now), MAX_RESET_TIMER_DELAY_MS);
     if (soonestDelay === null || delay < soonestDelay) soonestDelay = delay;
   };
 
   for (const window of windows) {
-    if (window.resetAt > now) {
-      const targetDelay = window.resetAt - now + USAGE_RESET_SETTLE_DELAY_MS;
-      consider(Math.min(targetDelay, MAX_RESET_TIMER_DELAY_MS));
-      continue;
-    }
-
-    const entry = elapsedResetState.get(window.key);
+    const entry = window.resetAt > now ? undefined : elapsedResetState.get(window.key);
     if (!entry) {
-      consider(Math.min(Math.max(0, window.resetAt + USAGE_RESET_SETTLE_DELAY_MS - now), MAX_RESET_TIMER_DELAY_MS));
+      consider(window.resetAt + USAGE_RESET_SETTLE_DELAY_MS);
       continue;
     }
     if (entry.status === 'exhausted') continue;
     if (entry.status === 'transport-failed') {
-      if (!hidden && isSchedulableTransportRetry(entry) && entry.nextDueAt !== null) {
-        consider(Math.min(Math.max(0, entry.nextDueAt - now), MAX_RESET_TIMER_DELAY_MS));
-      }
+      if (!hidden && isSchedulableTransportRetry(entry) && entry.nextDueAt !== null) consider(entry.nextDueAt);
     } else if (entry.nextDueAt !== null) {
-      consider(Math.min(Math.max(0, entry.nextDueAt - now), MAX_RESET_TIMER_DELAY_MS));
+      consider(entry.nextDueAt);
     }
   }
 
@@ -1293,18 +1307,15 @@ function reconcilePendingRetries(
       continue;
     }
     if (readStartedAt !== undefined) {
-      if (
-        readStartedAt >= entry.failedAt &&
-        entry.provider !== null &&
-        providerInScope(entry.provider, providerScope)
-      ) {
-        if (entry.forAuth && !forAuth) {
-          if (preservedProviders?.has(key)) continue;
-          const row = rowByProvider.get(key);
-          if (!row || (row.authenticated !== false && readingTime(row) === null)) continue;
-        }
-        retryStates.delete(key);
+      if (readStartedAt < entry.failedAt || entry.provider === null || !providerInScope(entry.provider, providerScope)) {
+        continue;
       }
+      if (entry.forAuth && !forAuth) {
+        if (preservedProviders?.has(key)) continue;
+        const row = rowByProvider.get(key);
+        if (!row || (row.authenticated !== false && readingTime(row) === null)) continue;
+      }
+      retryStates.delete(key);
       continue;
     }
     if (preservedProviders?.has(key)) continue;

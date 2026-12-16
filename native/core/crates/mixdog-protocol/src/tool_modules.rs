@@ -11,7 +11,7 @@ use crate::SectionName;
 
 /// Node leaves some keys out and writes `null` for others; `Some(None)` is the written `null`,
 /// `None` the missing key.
-fn null_or_value<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn null_or_value<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -80,7 +80,7 @@ pub struct InstallableModule {
     pub installed: bool,
 }
 
-/// Machine-readable reason why the local `git` tool is unavailable.
+/// Machine-readable reason why local Git features are unavailable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
 #[serde(rename_all = "camelCase")]

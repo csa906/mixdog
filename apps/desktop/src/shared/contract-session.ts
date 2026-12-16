@@ -222,6 +222,8 @@ export interface DesktopAgentPoolRow extends Readonly<Record<string, unknown>> {
   fast?: boolean | null;
   /** These route fields describe a request of the current turn, not its saved configuration. */
   routeObserved?: boolean;
+  /** The account the saved route is pinned to, while the row shows that route. */
+  account?: string | null;
   /** Explicit per-route Auto reasoning; for an observed request, only present if its configuration is known. */
   effortAuto?: boolean | null;
   status: string;
@@ -370,8 +372,12 @@ export interface DesktopSessionState extends Readonly<Record<string, unknown>> {
   /** The id of the oldest core item the tail window holds: a page of older history has made progress only when that start
    *  moved (rows are no measure: a run of tool calls folds to one card). */
   transcriptWindowStart?: string;
+  /** The stored records a positioned window holds, whatever rows they draw (a tail of waits draws none). */
+  transcriptHeldRecords?: number;
   /** The history resets (a rewind, a clear) the window has taken: after one it is another window, wherever it begins. */
   transcriptGeneration?: number;
+  /** The clears among those resets: each began the conversation again. */
+  transcriptClears?: number;
   /** Monotonic authoritative sync revision: advances on a fresh `thread/snapshot`
    *  replacement or reconnect replay completion, never on ordinary streaming frames. */
   snapshotRevision?: number;
@@ -539,12 +545,12 @@ export const validTranscriptHistoryPosition = (value: unknown): value is string 
 export type DesktopSessionFrameSource = 'live' | 'replay';
 export type DesktopSessionLaneEnd = 'gone' | 'unloaded' | 'disconnected';
 
-// Wire form of the `mixdog:state` push. Streaming publications replace the
+// Wire form of a session state push (main/state-delta.ts). Streaming publications replace the
 // full `items` array with an identity-prefix patch (settled transcript items
-// are immutable by identity in the host); the preload bridge reassembles the
+// are immutable by identity in the host); the decoder reassembles the
 // full snapshot before listeners see it, so renderers keep consuming
 // SessionSnapshot. A `base` mismatch (window reload, missed event) triggers a
-// `mixdog:state-resync` request and the host restarts from a full snapshot.
+// resync and the host restarts from a full snapshot.
 export interface DesktopStateItemsPatch {
   base: number;
   revision: number;
@@ -644,6 +650,8 @@ export interface DesktopModelOption {
   defaultModelParameters?: Record<string, string>;
   savedModelParameters?: Record<string, string>;
   savedContextPercent?: number;
+  /** A saved exact Context window; the model saves either this or savedContextPercent. */
+  savedContextTokens?: number;
   /** Model management: the user's explicit /model visibility choice; absent
    *  means the picker's default listing (family limit). */
   savedHidden?: boolean;
@@ -691,6 +699,8 @@ export interface DesktopModelSelection {
   contextPercent?: number;
   /** Exact window (positive integer); overrides contextPercent. */
   contextTokens?: number;
+  /** The provider account the primary model is pinned to; null clears the pin (Auto), absent keeps it. */
+  account?: string | null;
   /** The Lead's ordered fallback models (leaf selections); [] clears, absent keeps the stored list. */
   fallbacks?: DesktopModelSelection[];
   /** Compare-and-set: the runtime applies the selection only while the route
@@ -707,6 +717,8 @@ export interface DesktopPromptImagePart {
   type: 'image';
   data: string;
   mimeType: string;
+  /** The id of the `pastedImages` entry this image is: what ties the entry's name to this part, whatever order either is in. */
+  pasteId?: number;
 }
 
 export interface DesktopPromptFilePart {

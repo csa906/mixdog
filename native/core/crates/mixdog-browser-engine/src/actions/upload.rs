@@ -1,5 +1,5 @@
 //! The host decides between `fileInput`, `pickerClick` and `drop` for a ref when it dispatches (a click that opens no picker
-//! falls to a drop, with the drop guards of `assets/page/file-drop.js` on its side); the route sent is the engine's reading of
+//! falls to a drop, with the drop guards on its side); the route sent is the engine's reading of
 //! the element, and `chooser` is the only one that takes no ref.
 
 use std::fmt;
@@ -61,6 +61,8 @@ impl fmt::Display for UploadError {
         }
     }
 }
+
+impl std::error::Error for UploadError {}
 
 impl From<HostCallError> for UploadError {
     fn from(error: HostCallError) -> Self {
@@ -190,8 +192,6 @@ fn decided_against(facts: &PageFacts) -> Precondition {
         snapshot_id: None,
     }
 }
-
-impl std::error::Error for UploadError {}
 
 async fn check_paths(disk: &dyn FilePort, paths: &[String]) -> Result<(), UploadError> {
     bind_upload_files(disk, paths).await.map(drop).map_err(|fault| {

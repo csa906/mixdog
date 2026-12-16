@@ -8,6 +8,7 @@ import {
 } from '../../../../../packages/protocol-client/src/index.ts';
 import type {
   DesktopRewindTarget,
+  DesktopSessionRecord,
   DesktopSessionStateUpdate,
   DesktopSessionSummary,
   DesktopTranscriptMove,
@@ -18,23 +19,24 @@ import type {
 } from '../contract';
 import { undoParams } from '../contract-session';
 import { remoteSessionIdOf, withRemoteSession } from '../blank-snapshot';
-import { createChatHostApi, type ChatHostApi } from '../../renderer/remote-chat-host';
-import {
-  createChatApi,
-  pageLanded,
-  pageWindow,
-  remoteSession,
-  sharedFor,
-  type ChatClient,
-} from '../../renderer/remote-protocol-chat';
+import type { ChatHostApi } from '../../renderer/remote-chat-host';
+import type { ChatClient } from '../../renderer/remote-protocol-chat';
 import { createRosterFeed, type RosterClient } from '../../renderer/remote-roster-feed';
 import { DESKTOP_TRANSCRIPT_TAIL_BYTES, DESKTOP_TRANSCRIPT_TAIL_ITEMS } from './transcript-support';
 import type { ProtocolConnection } from '../../main/protocol/connection';
 import { coreErrorForWindow } from './core-error';
+import { pageLanded, pageWindow, remoteSession } from './session-page';
 import { createStatePublisher } from './state-publisher';
 import { summariesOfThreadRows } from './thread-rows';
 
 type Client = ProtocolClient<SessionFold>;
+type ChatModules = readonly [
+  typeof import('../../renderer/remote-chat-host'),
+  typeof import('../../renderer/remote-protocol-chat'),
+];
+
+const defaultLoadChat = (): Promise<ChatModules> =>
+  Promise.all([import('../../renderer/remote-chat-host'), import('../../renderer/remote-protocol-chat')]);
 
 export interface SessionLane {
   /** The chat calls, over the client that is open now. */
@@ -43,10 +45,14 @@ export interface SessionLane {
   /** One live, non-debounced session row from the attached roster when exact; does not attach the roster. */
   currentSession?(sessionId: string): DesktopSessionSummary | undefined;
   subscribeSessions(listener: (sessions: DesktopSessionSummary[]) => void): () => void;
+  /** The core's `thread/deleted` for a session, as it arrives (contract.ts `subscribeSessionDeleted`). */
+  subscribeSessionDeleted(listener: (sessionId: string) => void): () => void;
   subscribeSessionStates(listener: (update: DesktopSessionStateUpdate) => void): () => void;
   /** The stored tail for a paint preview, without starting a runtime or publishing a state frame;
    *  null when the thread is already followed or has no stored items. */
   previewSession(sessionId: string): Promise<SessionSnapshot | null>;
+  /** The core's own record of a session, listed or not (contract.ts `readSessionRecord`). */
+  readSessionRecord(sessionId: string): Promise<DesktopSessionRecord>;
   /** Prefetch: the session's transcript tail is published as a state frame (`readTraceId` names it). While an attach still
    *  owes the transcript, the read first waits for it and its fold (rejecting when the thread cannot be followed), sending
    *  nothing; `retry`, the user's Retry, ends that attach as the thread's loss and opens the thread again instead. */
@@ -81,13 +87,25 @@ export interface SessionLane {
 
 export function createSessionLane({
   protocol,
+  loadChat = defaultLoadChat,
 }: {
   protocol: Pick<
     ProtocolConnection,
     'call' | 'client' | 'whenSynced' | 'onEvent' | 'onStoreChange' | 'onReplaced' | 'resumeThread'
   >;
+  /** Override for loading the chat host modules on first `chat()` call (tests). */
+  loadChat?: () => Promise<ChatModules>;
 }): SessionLane {
+  let chatModules: Promise<ChatModules> | null = null;
+  const loadChatModules = (): Promise<ChatModules> => {
+    chatModules ??= loadChat().catch((error: unknown) => {
+      chatModules = null;
+      throw error;
+    });
+    return chatModules;
+  };
   const sessionListeners = new Set<(sessions: DesktopSessionSummary[]) => void>();
+  const deletedListeners = new Set<(sessionId: string) => void>();
   const held = (): Client | null => protocol.client() as unknown as Client | null;
   /** The open client; a call made before the first connection is up waits for it. */
   const live = async (): Promise<Client> => {
@@ -110,6 +128,9 @@ export function createSessionLane({
     summaries: (rows) => summariesOfThreadRows(rows),
     publish: (rows) => {
       for (const listener of [...sessionListeners]) listener(rows);
+    },
+    deleted: (id) => {
+      for (const listener of [...deletedListeners]) listener(id);
     },
   });
   let offRoster: (() => void) | null = null;
@@ -225,6 +246,7 @@ export function createSessionLane({
 
   return {
     async chat() {
+      const [{ createChatHostApi }, { createChatApi, sharedFor }] = await loadChatModules();
       const client = (await live()) as unknown as ChatClient;
       const shared = sharedFor(client);
       return createChatHostApi(client, shared, createChatApi(client, shared), {
@@ -246,6 +268,11 @@ export function createSessionLane({
       }
       return () => void sessionListeners.delete(listener);
     },
+    subscribeSessionDeleted(listener) {
+      ensureRoster();
+      deletedListeners.add(listener);
+      return () => void deletedListeners.delete(listener);
+    },
     subscribeSessionStates: publisher.subscribe,
     async previewSession(sessionId) {
       const client = await live();
@@ -259,6 +286,22 @@ export function createSessionLane({
       // The page is chronological. Do not expose scrollback or live state before the pane gets its real lane.
       const fold = sessionReducer.initial({ thread: { id: sessionId }, items: page.data, hasOlder: false });
       return decorated(client, desktopSessionState(fold, []));
+    },
+    async readSessionRecord(sessionId) {
+      const read = (await call('thread/read', { threadId: sessionId, window: { none: true } })) as {
+        thread?: Record<string, unknown>;
+      };
+      const thread = read.thread ?? {};
+      return {
+        id: sessionId,
+        title: typeof thread.title === 'string' ? thread.title : '',
+        preview: typeof thread.preview === 'string' ? thread.preview : '',
+        ...(thread.sessionMode === 'agent' ? { sessionMode: 'agent' as const } : {}),
+        ...(thread.agentDeleted === true ? { agentDeleted: true } : {}),
+        ...(thread.agentRoom && typeof thread.agentRoom === 'object'
+          ? { agentRoom: thread.agentRoom as DesktopSessionRecord['agentRoom'] }
+          : {}),
+      };
     },
     async prefetchSession(sessionId, itemLimit, readTraceId, options) {
       const client = await live();
@@ -327,8 +370,11 @@ export function createSessionLane({
       const client = held();
       if (!client) return false;
       const reader = move.reader ?? '';
-      if (move.kind === 'follow') spokenFor.get(sessionId)?.delete(reader);
-      else spokenFor.set(sessionId, (spokenFor.get(sessionId) ?? new Set()).add(reader));
+      if (move.kind === 'follow') {
+        const readers = spokenFor.get(sessionId);
+        readers?.delete(reader);
+        if (readers?.size === 0) spokenFor.delete(sessionId);
+      } else spokenFor.set(sessionId, (spokenFor.get(sessionId) ?? new Set()).add(reader));
       return moveTranscriptWindow(client, sessionId, move);
     },
     async listRewindTargets(sessionId, options) {
@@ -369,7 +415,8 @@ export function createSessionLane({
       const client = held();
       if (client)
         for (const [threadId, readers] of spokenFor)
-          for (const reader of readers) void moveTranscriptWindow(client, threadId, { kind: 'follow', reader });
+          for (const reader of readers)
+            void moveTranscriptWindow(client, threadId, { kind: 'follow', reader }).catch(() => undefined);
       spokenFor.clear();
       shownLive.clear();
       owed.clear();

@@ -616,6 +616,95 @@ async fn a_failed_server_is_connected_again_by_the_next_operation_once_per_opera
 }
 /// A request carries the scope it was resolved to through the work it runs (a thread's own scope is
 /// resolved from its header by `McpRuntime::scope_of_request`, a child's from its parent's).
+/// A session resuming starts its scope while another scope's apply is still building that scope's servers: the generations
+/// the start reads are not held across the apply. (Stall log of 2026-12-05: `resume-tools` polls of up to 4.2 s behind
+/// `mcp.scope.open`.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scope_starts_while_another_scopes_apply_is_building_its_servers() {
+    let Rig { runtime, hub, configs, .. } = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let down = dir.path().join("down");
+    std::fs::write(&down, "").unwrap();
+    let failing = McpServerConfig::from_entry("down", &json!({"command": mock_bin(), "env": {"MOCK_DOWN_WHILE": down}}), &std::env::vars().collect()).unwrap();
+    *lock(&configs.configs) = vec![failing.clone()];
+    runtime.open("busy", "t0", "").await.unwrap();
+    until(&hub.server_in("busy", "down").unwrap(), |state| matches!(state, ServerState::Failed { .. })).await;
+
+    let generation = hub.generation("busy");
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let applying = std::thread::spawn({
+        let hub = hub.clone();
+        move || {
+            let gate = Mutex::new((entered_tx, released));
+            hub.apply_at("busy", generation, vec![failing], &|_| {
+                let gate = lock(&gate);
+                let _ = gate.0.send(());
+                let _ = gate.1.recv();
+                false
+            })
+        }
+    });
+    entered.recv().unwrap();
+    let readable = hub.try_generation("busy");
+    let started = readable.is_some().then(|| runtime.start("resuming", "t1", ""));
+    release.send(()).unwrap();
+    drop(release);
+    assert!(applying.join().unwrap(), "the held apply landed");
+    assert_eq!(readable, Some(generation), "the scope generations were held across another scope's apply");
+    assert_eq!(started, Some(Ok(())));
+    runtime.release("t1");
+    runtime.release("t0");
+}
+
+/// A root the scope moves to while an apply is making a server that follows it reaches that server: the apply read the
+/// previous root, and the move found the server not yet visible.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_change_during_an_apply_reaches_the_server_the_apply_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second, down) = (dir.path().join("first"), dir.path().join("second"), dir.path().join("down"));
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::write(&down, "").unwrap();
+    let env = std::env::vars().collect();
+    let failing = McpServerConfig::from_entry("down", &json!({"command": mock_bin(), "env": {"MOCK_DOWN_WHILE": down}}), &env).unwrap();
+    let following = McpServerConfig::from_entry("plug", &json!({"command": mock_bin(), "_mixdogRootsFollowScope": true}), &env).unwrap();
+    let Rig { hub, .. } = rig();
+    hub.set_scope_root("busy", first.to_str().unwrap());
+    hub.apply_in("busy", vec![failing.clone()]);
+    until(&hub.server_in("busy", "down").unwrap(), |state| matches!(state, ServerState::Failed { .. })).await;
+
+    let generation = hub.generation("busy");
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let applying = std::thread::spawn({
+        let hub = hub.clone();
+        move || {
+            let gate = Mutex::new((entered_tx, released));
+            hub.apply_at("busy", generation, vec![following, failing], &|_| {
+                let gate = lock(&gate);
+                let _ = gate.0.send(());
+                let _ = gate.1.recv();
+                false
+            })
+        }
+    });
+    entered.recv().unwrap();
+    hub.set_scope_root("busy", second.to_str().unwrap());
+    release.send(()).unwrap();
+    drop(release);
+    assert!(applying.join().unwrap(), "the held apply landed");
+
+    let plug = hub.server_in("busy", "plug").unwrap();
+    until(&plug, ready).await;
+    let out = plug.call_tool_unlisted("t", "roots", json!({}), &tokio_util::sync::CancellationToken::new(), None).await.unwrap();
+    let text: String =
+        out.parts.iter().filter_map(|part| if let mixdog_core_api::domain::tool::ToolPart::Text(text) = part { Some(text.as_str()) } else { None }).collect();
+    let listed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(listed["result"]["roots"], json!([{"uri": url::Url::from_file_path(&second).unwrap().to_string(), "name": "second"}]));
+    hub.close_all().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_carries_its_scope_through_the_work_it_runs() {
     let Rig { runtime, hub, configs, .. } = rig();
@@ -924,7 +1013,7 @@ async fn an_unloaded_owner_opens_a_new_scope_and_a_closed_one_cannot() {
     assert_eq!(runtime.open("s3", "t1", "/w").await, Err(ScopeReleased), "a closed owner opens no other scope");
 }
 
-/// Cause C regression: `mcp/reconnectMcp` for a thread whose scope was retired/unopened gives it a live
+/// `mcp/reconnectMcp` for a thread whose scope was retired/unopened gives it a live
 /// open scope and reconnects its servers (updating `scopeOpen` from `false` to `true`), fails with an
 /// explicit reason for missing/closed/unadoptable threads instead of silently no-oping, and releases any
 /// freshly minted scope that could not be adopted.
@@ -1165,11 +1254,10 @@ async fn reconnect_mcp_opens_retired_thread_scope_and_refuses_missing_or_closed(
     hub.close_all().await;
 }
 
-/// Findings 3 & 4 regression:
-/// - Finding 3: a scope retired during prewarm/reload is rotated and reconnected; a scope retired during
+/// - A scope retired during prewarm/reload is rotated and reconnected; a scope retired during
 ///   the reconnect itself fails with an explicit error and `mcpStatus` reports `scopeOpen: false` (never
 ///   reporting `scopeOpen: true` with 0 servers for a retired scope).
-/// - Finding 4: a closed child whose header still carries its live parent's open `mcpScopeId` is refused
+/// - A closed child whose header still carries its live parent's open `mcpScopeId` is refused
 ///   as closed instead of reconnecting against the parent's scope.
 #[tokio::test(flavor = "multi_thread")]
 async fn reconnect_mcp_handles_mid_request_retirement_and_refuses_closed_child_with_live_parent_scope() {

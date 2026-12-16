@@ -24,8 +24,11 @@ test.after(() => restore());
 
 const { default: React, act } = await import('react');
 const { createRoot } = await import('react-dom/client');
-const { TranscriptRow } = await import('./transcript-row.tsx');
+const { TranscriptResponseFooter, TranscriptRow } = await import('./transcript-row.tsx');
+const { CompletionStatus } = await import('./transcript-status.tsx');
+const { TurnLoopContext } = await import('./turn-loop.ts');
 const { MessageUndoProvider } = await import('./message-undo.tsx');
+const { AgentChatRow } = await import('./agent-chat-row.tsx');
 const { setHistoryPositions } = await import('../../../../packages/protocol-client/src/rows.ts');
 
 const ROOM = 36;
@@ -33,16 +36,22 @@ const steer = {
   actions: { sendNow() {}, cancel() {}, edit() {}, retry() {} },
   draft: { current: null },
   canSendNow: true,
-  way: 'now',
-  chooseWay() {},
 };
+const sentAt = new Date(2026, 11, 11, 23, 52).getTime();
 const items = {
-  prompt: setHistoryPositions({ kind: 'user', id: 'm1', text: 'Fix the chart colours' }, 'pos-m1', 'pos-m1'),
-  steered: { kind: 'user', id: 's1', text: 'Also check the legend', steer: 'held' },
+  prompt: setHistoryPositions(
+    { kind: 'user', id: 'm1', text: 'Fix the chart colours', at: sentAt },
+    'pos-m1',
+    'pos-m1'
+  ),
+  steered: { kind: 'user', id: 's1', text: 'Also check the legend', steer: 'held', at: sentAt },
 };
+/** The phone's conversation column (390px screen, 12px insets). */
+const PHONE_WIDTH = 366;
 
-/** The rows as the app renders them, touch (coarse pointer, phone marker) or not. */
-async function rowsMarkup(phone) {
+/** The rows as the app renders them, touch (coarse pointer, phone marker) or not; `chat`: as a bot chat's bubbles, each
+ *  the last of its run (the time under it). */
+async function rowsMarkup(phone, rows = items, chat = false) {
   window.matchMedia = (query) => ({
     matches: phone && (query === '(pointer: coarse)' || query === '(hover: none)'),
     addEventListener() {},
@@ -63,18 +72,28 @@ async function rowsMarkup(phone) {
       React.createElement(
         MessageUndoProvider,
         { enabled: true, steer, sessionId: `foot-${phone}` },
-        ...Object.entries(items).map(([id, item]) =>
-          React.createElement(
+        ...Object.entries(rows).map(([id, item]) => {
+          const row = React.createElement(TranscriptRow, { item, showTime: !chat });
+          return React.createElement(
             'div',
             // Stacked in flow: the list places its rows absolutely.
             { key: id, className: 'transcript-virtual-row', style: { position: 'relative' } },
             React.createElement(
               'div',
               { className: 'transcript-virtual-row-content', 'data-tag': 'UserMessage', id },
-              React.createElement(TranscriptRow, { item })
+              chat
+                ? React.createElement(
+                    AgentChatRow,
+                    {
+                      place: { side: 'user', speaker: '', first: true, last: true, at: item.at, newDay: false },
+                      member: null,
+                    },
+                    row
+                  )
+                : row
             )
-          )
-        )
+          );
+        })
       )
     )
   );
@@ -113,11 +132,17 @@ test('a user message keeps one 24px line and 12px of room under its bubble for i
       const bubble = box(content.querySelector('.message-body'));
       const actions = box(content.querySelector('.message-user-actions'));
       const steerLine = box(content.querySelector('.message-steer'));
+      const time = box(content.querySelector('.message-time'));
       const centre = (rect) => rect && rect.top + rect.height / 2;
       const control = content.querySelector('.message-user-actions .message-actions, .row-overflow-trigger');
       return {
         below: box(content).bottom - bubble.bottom,
-        oneLine: !steerLine || Math.abs(centre(steerLine) - centre(actions)) < 1,
+        oneLine:
+          (!steerLine || Math.abs(centre(steerLine) - centre(actions)) < 1) &&
+          (!time || Math.abs(centre(time) - centre(actions)) < 1),
+        // The actions end where the time begins, short of the bubble's right edge.
+        beside: time ? time.left - actions.right <= 4 && time.right <= bubble.right + 0.5 : null,
+        time: content.querySelector('.message-time')?.textContent ?? null,
         shown: getComputedStyle(control).opacity === '1',
       };
     }, id);
@@ -126,7 +151,7 @@ test('a user message keeps one 24px line and 12px of room under its bubble for i
     const markup = await rowsMarkup(phone);
     await page.setContent(
       `<!doctype html><html data-mixdog-theme="dark"${phone ? ' data-mixdog-mobile-tabs="true"' : ''}><body>
-        <section class="conversation" style="width:800px"><button type="button" id="before">before</button>${markup}</section>
+        <section class="conversation" style="width:${phone ? PHONE_WIDTH : 800}px"><button type="button" id="before">before</button>${markup}</section>
       </body></html>`
     );
     await page.addStyleTag({ content: css });
@@ -137,7 +162,11 @@ test('a user message keeps one 24px line and 12px of room under its bubble for i
       const idle = await measure(id);
       const expectShown = phone || !hoverPointer;
       assert.equal(idle.below, ROOM, `${where}: at rest the row ends 36px under the bubble`);
-      assert.equal(idle.oneLine, true, `${where}: the steer line and the actions share one line`);
+      assert.equal(idle.oneLine, true, `${where}: the steer line, the time and the actions share one line`);
+      // A message waiting to be sent has no time yet.
+      const expectTime = id === 'prompt' ? new Intl.DateTimeFormat('en', { timeStyle: 'short' }).format(sentAt) : null;
+      assert.equal(idle.time?.replace(/\s/g, ' ') ?? null, expectTime?.replace(/\s/g, ' ') ?? null, `${where}: time`);
+      if (expectTime) assert.equal(idle.beside, true, `${where}: the actions sit right beside the time`);
       assert.equal(idle.shown, expectShown, `${where}: the actions rest ${expectShown ? 'shown' : 'hidden'}`);
 
       await page.hover(`#${id} .message-body`);
@@ -169,4 +198,449 @@ test('a user message keeps one 24px line and 12px of room under its bubble for i
       );
     }
   }
+});
+
+test('a bot chat’s sent bubble keeps its time clear of its copy and undo on a fold cover screen, at rest and tapped, at default and large text', async (t) => {
+  const css = await appStyles();
+  const chatItems = { copyUndo: items.prompt, copyOnly: { kind: 'user', id: 'm2', text: 'Thanks', at: sentAt } };
+  const browser = await launchPuppeteerBrowser(puppeteer, {
+    ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
+    headless: true,
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
+  const measure = (id) =>
+    page.evaluate(async (id) => {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const content = document.getElementById(id);
+      const time = content.querySelector('.mx-chat-time').getBoundingClientRect();
+      const actions = [...content.querySelectorAll('.message-actions')];
+      const first = actions[0].getBoundingClientRect();
+      const last = actions.at(-1).getBoundingClientRect();
+      const centre = (rect) => rect.top + rect.height / 2;
+      return {
+        actions: actions.length,
+        shown: actions.every((action) => getComputedStyle(action).opacity === '1'),
+        // Each action's tap target, width by height.
+        targets: actions.map((action) => {
+          const box = action.getBoundingClientRect();
+          return `${box.width}x${box.height}`;
+        }),
+        oneLine: Math.abs(centre(time) - centre(first)) < 1,
+        // The time ends at least 4px short of the first action's box.
+        clear: first.left - time.right >= 4,
+        onScreen: time.left >= 0 && last.right <= innerWidth,
+      };
+    }, id);
+  // A phone's actions take the touch row tier (07-mobile-chrome.css PHONE CONTROL SPEC: --mx-touch-row, 36dp, "a
+  // secondary action sitting beside content … copy"); a mouse keeps the desktop's 24px icons.
+  const expected = (count, size) => ({
+    actions: count,
+    shown: true,
+    targets: Array(count).fill(`${size}x${size}`),
+    oneLine: true,
+    clear: true,
+    onScreen: true,
+  });
+
+  // The app's narrowest page is 320px (styles.css body); a fold's cover screen can be narrower.
+  const markup = await rowsMarkup(true, chatItems, true);
+  for (const screen of [280, 300, 320, 412]) {
+    await page.setViewport({ width: screen, height: 700, hasTouch: true });
+    for (const scale of ['', '--mx-ui-scale:1.5;--mx-chat-scale:1.3']) {
+      await page.setContent(
+        `<!doctype html><html data-mixdog-theme="dark" data-mixdog-mobile-tabs="true" style="${scale}"><body>
+          <section class="conversation" data-chat-mode="agent" style="width:${screen}px">${markup}</section>
+        </body></html>`
+      );
+      await page.addStyleTag({ content: css });
+      assert.equal(await page.evaluate(() => matchMedia('(pointer: coarse)').matches), true, 'touch emulated');
+      for (const [id, count] of [
+        ['copyUndo', 2],
+        ['copyOnly', 1],
+      ]) {
+        const where = `${screen}px ${scale ? 'large' : 'default'} text, ${id}`;
+        assert.deepEqual(await measure(id), expected(count, 36), `${where}: at rest`);
+        // A tap leaves the row hovered and focused.
+        await page.focus(`#${id} .message-actions`);
+        assert.deepEqual(await measure(id), expected(count, 36), `${where}: tapped`);
+        await page.evaluate(() => document.activeElement.blur());
+      }
+    }
+  }
+
+  // A phone layout whose primary pointer is fine and hovers (a tablet with a mouse: surface-class.ts usesPhoneLayout):
+  // hovered or focused, the time still keeps clear of the phone's actions.
+  await page.setViewport({ width: 412, height: 700 });
+  if (await page.evaluate(() => matchMedia('(hover: hover) and (pointer: fine)').matches)) {
+    await page.setContent(
+      `<!doctype html><html data-mixdog-theme="dark" data-mixdog-mobile-tabs="true"><body>
+        <section class="conversation" data-chat-mode="agent" style="width:412px">${markup}</section>
+      </body></html>`
+    );
+    await page.addStyleTag({ content: css });
+    const room = async (id) => {
+      const { actions, shown, oneLine, clear, onScreen } = await measure(id);
+      return { actions, shown, oneLine, clear, onScreen };
+    };
+    for (const [id, count] of [
+      ['copyUndo', 2],
+      ['copyOnly', 1],
+    ]) {
+      const fits = { actions: count, shown: true, oneLine: true, clear: true, onScreen: true };
+      await page.hover(`#${id} .message-body`);
+      assert.deepEqual(await room(id), fits, `phone layout, fine pointer, ${id}: hovered`);
+      await page.mouse.move(0, 690);
+      await page.focus(`#${id} .message-actions`);
+      assert.deepEqual(await room(id), fits, `phone layout, fine pointer, ${id}: focused`);
+      await page.evaluate(() => document.activeElement.blur());
+    }
+  } else {
+    t.diagnostic('no hover-capable pointer on this runner: the phone layout under a mouse not checked');
+  }
+
+  // A mouse: the actions rest hidden and the time makes room for them on hover.
+  await page.setViewport({ width: 900, height: 700 });
+  if (!(await page.evaluate(() => matchMedia('(hover: hover) and (pointer: fine)').matches))) {
+    t.diagnostic('no hover-capable pointer on this runner: the desktop hover room not checked');
+    return;
+  }
+  await page.setContent(
+    `<!doctype html><html data-mixdog-theme="dark"><body>
+      <section class="conversation" data-chat-mode="agent" style="width:800px">${await rowsMarkup(false, chatItems, true)}</section>
+    </body></html>`
+  );
+  await page.addStyleTag({ content: css });
+  for (const [id, count] of [
+    ['copyUndo', 2],
+    ['copyOnly', 1],
+  ]) {
+    await page.mouse.move(0, 690);
+    assert.equal((await measure(id)).shown, false, `desktop ${id}: the actions rest hidden`);
+    await page.hover(`#${id} .message-body`);
+    assert.deepEqual(await measure(id), expected(count, 24), `desktop ${id}: hovered`);
+  }
+});
+
+test('a reply footer at phone width keeps the changes, the time and copy on its one line; only the status gives way', async (t) => {
+  const css = await appStyles();
+  const endedAt = new Date(2026, 11, 11, 23, 58).getTime();
+  const footer = React.createElement(TranscriptResponseFooter, {
+    item: { kind: 'assistant', id: 'a1', text: 'Fixed the tests in 12 files; all pass.', at: endedAt - 60_000 },
+    completion: { kind: 'turndone', id: 'd1', status: 'complete', toolCount: 12, elapsedMs: 876_000, at: endedAt },
+    trailingAction: React.createElement(
+      'button',
+      { type: 'button', className: 'turn-changes-footer-pill' },
+      React.createElement('span', null, '12 files changed')
+    ),
+  });
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  await act(async () => root.render(React.createElement('article', { className: 'message assistant' }, footer)));
+  const markup = host.innerHTML;
+  await act(async () => root.unmount());
+  host.remove();
+
+  const browser = await launchPuppeteerBrowser(puppeteer, {
+    ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
+    headless: true,
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setViewport({ width: 900, height: 700 });
+  for (const width of [800, PHONE_WIDTH]) {
+    await page.setContent(
+      `<!doctype html><html data-mixdog-theme="dark" data-mixdog-mobile-tabs="true"><body>
+        <section class="conversation" style="width:${width}px">${markup}</section>
+      </body></html>`
+    );
+    await page.addStyleTag({ content: css });
+    const seen = await page.evaluate(() => {
+      const box = (selector) => document.querySelector(selector).getBoundingClientRect();
+      const centre = (rect) => rect.top + rect.height / 2;
+      const row = box('.response-footer');
+      const parts = ['.turn-status', '.turn-changes-footer-pill', '.response-time', '.response-copy'].map(box);
+      const time = document.querySelector('.response-time');
+      const pill = document.querySelector('.turn-changes-footer-pill');
+      return {
+        oneLine: parts.every((part) => Math.abs(centre(part) - centre(parts[0])) < 1),
+        inside: parts.every((part) => part.left >= row.left - 0.5 && part.right <= row.right + 0.5),
+        inOrder: parts.every((part, index) => index === 0 || part.left >= parts[index - 1].right),
+        timeWhole: time.scrollWidth <= time.clientWidth,
+        pillWhole: pill.scrollWidth <= pill.clientWidth,
+        time: time.textContent.replace(/\s/g, ' '),
+      };
+    });
+    const expected = new Intl.DateTimeFormat('en', { timeStyle: 'short' }).format(endedAt).replace(/\s/g, ' ');
+    assert.deepEqual(
+      seen,
+      { oneLine: true, inside: true, inOrder: true, timeWhole: true, pillWhole: true, time: expected },
+      `${width}px`
+    );
+  }
+});
+
+test('the reply’s end time takes the sent message’s time style, its completed and waiting phrases the live band’s size, and their icon and row follow', async (t) => {
+  const css = await appStyles();
+  const endedAt = new Date(2026, 11, 11, 23, 58).getTime();
+  const waitingEnd = { kind: 'turndone', id: 'w1', status: 'complete', toolCount: 3, elapsedMs: 40_000, at: endedAt };
+  const markup = async (element) => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(element));
+    const html = host.innerHTML;
+    await act(async () => root.unmount());
+    host.remove();
+    return html;
+  };
+  window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  const prompt = await markup(
+    React.createElement(
+      MessageUndoProvider,
+      { enabled: true, steer, sessionId: 'foot-time' },
+      React.createElement(
+        'div',
+        { className: 'transcript-virtual-row-content', 'data-tag': 'UserMessage', id: 'prompt' },
+        React.createElement(TranscriptRow, { item: items.prompt, showTime: true })
+      )
+    )
+  );
+  const reply = await markup(
+    React.createElement(
+      'article',
+      { className: 'message assistant', id: 'reply' },
+      React.createElement(TranscriptResponseFooter, {
+        item: { kind: 'assistant', id: 'a1', text: 'Fixed.', at: endedAt - 60_000 },
+        completion: { kind: 'turndone', id: 'd1', status: 'complete', toolCount: 2, elapsedMs: 18_000, at: endedAt },
+      })
+    )
+  );
+  const waiting = await markup(
+    React.createElement(
+      TurnLoopContext.Provider,
+      {
+        value: {
+          ends: new Map([['w1', { startedAt: Date.now() - 83_000, continues: false, spans: false }]]),
+          liveStartedAt: 0,
+        },
+      },
+      React.createElement(
+        'div',
+        { className: 'response-footer-trailing response-footer', id: 'waiting' },
+        React.createElement(CompletionStatus, { item: waitingEnd, backgroundWork: { shell: 0, agent: 2 } })
+      )
+    )
+  );
+  // The same end once a later turn of its loop follows it: the phrase goes, the time stays.
+  const continued = await markup(
+    React.createElement(
+      TurnLoopContext.Provider,
+      {
+        value: {
+          ends: new Map([['d1', { startedAt: endedAt - 60_000, continues: true, spans: false, waiting: null }]]),
+          liveStartedAt: endedAt - 60_000,
+        },
+      },
+      React.createElement(
+        'article',
+        { className: 'message assistant', id: 'continued' },
+        React.createElement(TranscriptResponseFooter, {
+          item: { kind: 'assistant', id: 'a1', text: 'Fixed.', at: endedAt - 60_000 },
+          completion: { kind: 'turndone', id: 'd1', status: 'complete', toolCount: 2, elapsedMs: 18_000, at: endedAt },
+        })
+      )
+    )
+  );
+
+  const browser = await launchPuppeteerBrowser(puppeteer, {
+    ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
+    headless: true,
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setViewport({ width: 900, height: 700 });
+  await page.setContent(
+    `<!doctype html><html data-mixdog-theme="dark"><body>
+      <section class="conversation" style="width:800px">${prompt}${reply}${continued}${waiting}</section>
+    </body></html>`
+  );
+  await page.addStyleTag({ content: css });
+  const seen = await page.evaluate(() => {
+    const style = (selector) => {
+      const computed = getComputedStyle(document.querySelector(selector));
+      return {
+        size: computed.fontSize,
+        line: computed.lineHeight,
+        color: computed.color,
+        numerals: computed.fontVariantNumeric,
+      };
+    };
+    const fits = (rowSelector) => {
+      const row = document.querySelector(rowSelector);
+      const box = row.getBoundingClientRect();
+      const parts = [
+        ...row.querySelectorAll('.turn-status-icon, .turn-status-dots, .turn-status > span, small, .response-time'),
+      ];
+      return {
+        height: box.height,
+        inside: parts.every((part) => {
+          const rect = part.getBoundingClientRect();
+          return rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5;
+        }),
+        // The text parts: the phrase cuts with an ellipsis, so a smaller line box would clip its glyphs.
+        whole: [...row.querySelectorAll('.turn-status > span:not(.turn-status-dots), small, .response-time')].every(
+          (part) => part.scrollHeight <= part.clientHeight
+        ),
+        centred: parts.every((part) => {
+          const rect = part.getBoundingClientRect();
+          return Math.abs(rect.top + rect.height / 2 - (box.top + box.height / 2)) <= 1;
+        }),
+      };
+    };
+    // The live band's text spec, read from the tokens it is written in.
+    const probe = document.createElement('span');
+    probe.style.cssText = 'font-size: var(--mx-font-ui); line-height: var(--mx-line-ui)';
+    document.body.append(probe);
+    const band = { size: getComputedStyle(probe).fontSize, line: getComputedStyle(probe).lineHeight };
+    probe.remove();
+    return {
+      band,
+      weight: getComputedStyle(document.querySelector('#waiting .turn-status > span:not(.turn-status-dots)'))
+        .fontWeight,
+      sent: style('#prompt .message-time'),
+      clock: style('#reply .response-time'),
+      status: style('#reply .turn-status.complete > span'),
+      waiting: style('#waiting .turn-status.complete > span'),
+      elapsed: style('#waiting .turn-status.complete small'),
+      body: getComputedStyle(document.querySelector('#prompt .message-body')).fontSize,
+      replyRow: fits('#reply .response-footer'),
+      slots: ['#reply', '#continued'].map((id) => {
+        const footer = document.querySelector(`${id} .response-footer`);
+        return {
+          phrase: Boolean(footer.querySelector('.turn-status')),
+          time: Boolean(footer.querySelector('.response-time')),
+          lead: getComputedStyle(footer).marginTop,
+          height: footer.getBoundingClientRect().height,
+        };
+      }),
+      waitingRow: fits('#waiting'),
+      waitingText: document.querySelector('#waiting .turn-status').textContent,
+      duration: document.querySelector('#reply .turn-status-elapsed')
+        ? getComputedStyle(document.querySelector('#reply .turn-status-elapsed')).color
+        : null,
+      dots: getComputedStyle(document.querySelector('#waiting .turn-status-dots')).overflow,
+    };
+  });
+  const { sent } = seen;
+  t.diagnostic(JSON.stringify(seen));
+  assert.equal(sent.size, '12px', 'the sent message’s time is 12px');
+  assert.deepEqual(
+    seen.slots,
+    [
+      { phrase: true, time: true, lead: '16px', height: 24 },
+      { phrase: false, time: true, lead: '0px', height: 24 },
+    ],
+    'a completed turn keeps its 16px status lead; a mid-loop time-only footer sits flush like a user foot'
+  );
+  assert.deepEqual(seen.clock, sent, 'the reply’s clock: same size, line, ink and numerals as the sent time');
+  // The completed phrase keeps the live band's size; only the end time beside it is the smaller face.
+  assert.equal(seen.status.size, seen.band.size, 'status phrase size');
+  assert.equal(seen.status.line, seen.band.line, 'status phrase line height');
+  assert.equal(seen.status.numerals, sent.numerals, 'status phrase numerals');
+  // The waiting row is the live band standing still: the band's size and line for its phrase and its clock.
+  assert.notEqual(seen.band.size, sent.size, 'the live band is larger than the sent time');
+  for (const name of ['waiting', 'elapsed']) {
+    assert.equal(seen[name].size, seen.band.size, `${name} size`);
+    assert.equal(seen[name].line, seen.band.line, `${name} line height`);
+    assert.equal(seen[name].numerals, sent.numerals, `${name} numerals`);
+  }
+  assert.equal(seen.elapsed.color, seen.status.color, 'the waiting clock is muted like the band’s');
+  assert.equal(seen.weight, '500', 'the waiting phrase carries the band’s medium weight');
+  assert.equal(seen.body, '15px', 'message text stays 15px');
+  for (const row of ['replyRow', 'waitingRow']) {
+    assert.deepEqual(seen[row], { height: 24, inside: true, whole: true, centred: true }, row);
+  }
+  assert.match(seen.waitingText, /^Waiting on 2 agents\s*1m 2\ds$/, 'one middot, drawn by the style');
+  assert.equal(
+    seen.duration,
+    null,
+    'the duration in “Work complete in 18s” takes its label’s ink; only the end time is a clock'
+  );
+  assert.equal(seen.dots, 'visible', 'the waiting dots hop out of their line box unclipped');
+});
+
+test('a reply footer at the largest UI size and chat text keeps every part inside its 310px row: the changes give way after the status', async (t) => {
+  const css = await appStyles();
+  const endedAt = new Date(2026, 11, 11, 23, 58).getTime();
+  const footer = React.createElement(TranscriptResponseFooter, {
+    item: { kind: 'assistant', id: 'a1', text: 'Fixed the tests in 12 files; all pass.', at: endedAt - 60_000 },
+    completion: { kind: 'turndone', id: 'd1', status: 'complete', toolCount: 12, elapsedMs: 876_000, at: endedAt },
+    trailingAction: React.createElement(
+      'button',
+      { type: 'button', className: 'turn-changes-footer-pill' },
+      React.createElement('span', null, '12 files changed')
+    ),
+  });
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  await act(async () => root.render(React.createElement('article', { className: 'message assistant' }, footer)));
+  const markup = host.innerHTML;
+  await act(async () => root.unmount());
+  host.remove();
+
+  const browser = await launchPuppeteerBrowser(puppeteer, {
+    ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
+    headless: true,
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setViewport({ width: 900, height: 700 });
+  // Settings → Theme → UI size at its largest (150%) and Extra large chat text (chat-text-size-preference.ts).
+  await page.setContent(
+    `<!doctype html><html data-mixdog-theme="dark" style="--mx-ui-scale:1.5;--mx-chat-scale:1.3"><body>
+      <section class="conversation transcript" style="width:310px">${markup}</section>
+    </body></html>`
+  );
+  await page.addStyleTag({ content: css });
+  // The row is 310px wide: the section's width less what the message insets it by.
+  const inset = await page.evaluate(
+    () => 310 - document.querySelector('.response-footer').getBoundingClientRect().width
+  );
+  await page.setContent(
+    `<!doctype html><html data-mixdog-theme="dark" style="--mx-ui-scale:1.5;--mx-chat-scale:1.3"><body>
+      <section class="conversation transcript" style="width:${310 + inset}px">${markup}</section>
+    </body></html>`
+  );
+  await page.addStyleTag({ content: css });
+  const seen = await page.evaluate(() => {
+    const box = (selector) => document.querySelector(selector).getBoundingClientRect();
+    const row = box('.response-footer');
+    const names = ['.turn-status-icon', '.turn-changes-footer-pill', '.response-time', '.response-copy'];
+    const outside = Object.fromEntries(
+      names.map((name) => {
+        const part = box(name);
+        return [name, Math.round(Math.max(0, part.right - row.right, row.left - part.left) * 10) / 10];
+      })
+    );
+    const time = document.querySelector('.response-time');
+    return {
+      width: row.width,
+      outside,
+      timeWhole: time.scrollWidth <= time.clientWidth,
+      timeSize: getComputedStyle(time).fontSize,
+    };
+  });
+  t.diagnostic(JSON.stringify(seen));
+  assert.equal(seen.width, 310);
+  assert.equal(seen.timeSize, '23.4px', 'the time is at 12px × 1.5 × 1.3');
+  assert.deepEqual(
+    seen.outside,
+    Object.fromEntries(Object.keys(seen.outside).map((name) => [name, 0])),
+    'no part reaches outside the row'
+  );
+  assert.equal(seen.timeWhole, true, 'the time keeps its width');
 });

@@ -1,14 +1,13 @@
 // The actions on a message sent while a turn runs: "Send now", cancel, "Edit"
 // and "Send again", and how Enter sends meanwhile. The pane owns them (they address the session it paints); the
 // composer only lends its editor, for a message taken back.
-import { createContext, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { DesktopPromptContent, DesktopSubmitOptions, DesktopTurnTakeoverReceipt } from '../shared/contract';
 import type { ComposerProps } from './Composer';
 import { restoreAttachmentsFromRecord } from './composer-attachment-restore';
 import { composerSubmitErrorText } from './composer-submit-error';
 import { composerScopeHasContent } from './composer-draft';
 import { heldSendableNow, type PendingPromptItem } from './conversation-prompt-items';
-import { type SendWay, sendWayOf } from './composer-send-way';
 import type { RecordValue } from './desktop-types';
 import { t } from './i18n';
 import { queuedPlainAnswer, steerQueuedAsAnswer } from './question-card-logic';
@@ -17,7 +16,7 @@ import { parkComposerRecovery } from './use-composer-submission';
 import { uuidv7 } from '../../../../packages/protocol-client/src/client.ts';
 
 /** The composer's side of a message taken back from the transcript. */
-export type ComposerDraftHandoff = {
+type ComposerDraftHandoff = {
   /** The conversation the editor shows now: its identity scope (the
    *  session id for a session pane). */
   scope(): string;
@@ -37,7 +36,7 @@ export type ComposerDraftHandoff = {
   focus?(): void;
 };
 
-export type SteerActions = {
+type SteerActions = {
   /** A message waiting to be inserted: the running turn ends taken over by it, and it starts the next one. A message
    *  held for the turn's end: it goes into the running turn at its next step, without interrupting it, or starts the
    *  next turn when none runs. */
@@ -55,10 +54,6 @@ export type SteerContextValue = {
   draft: { current: ComposerDraftHandoff | null };
   /** A turn runs that a message can take over: "Send now" has something to send. */
   canSendNow: boolean;
-  /** How Enter sends while the turn runs. */
-  way: SendWay;
-  /** Picks the way for the running turn; it falls back to "Insert now" when that turn ends. */
-  chooseWay(way: SendWay): void;
 };
 
 /** Provided by a pane that can act on its session (never a read-only view). */
@@ -86,19 +81,27 @@ type DraftRestoreOptions = Parameters<ComposerDraftHandoff['restore']>[1];
 /** The conversation an action started in, captured when it started. */
 type DraftOrigin = { scope: string; recoveryScope: string };
 
-function promptRestoreRecord(content: DesktopPromptContent, options?: DesktopSubmitOptions): RecordValue {
+export function promptRestoreRecord(content: DesktopPromptContent, options?: DesktopSubmitOptions): RecordValue {
   const pastedTexts = options?.pastedTexts ? { pastedTexts: options.pastedTexts } : {};
   // A text-only message still carries its pasted texts and text files.
   if (typeof content === 'string') return { text: content, ...pastedTexts };
   const pasted = Object.entries(options?.pastedImages || {});
   const metadata = new Set(pasted.map(([, image]) => image.metadataText).filter(Boolean));
-  const imageData = content.flatMap((part) => (part.type === 'image' ? [part.data] : []));
-  const pastedImages = Object.fromEntries(
-    pasted.flatMap(([key, image], index) => (imageData[index] ? [[key, { ...image, content: imageData[index] }]] : []))
-  );
+  const images = content.flatMap((part) => (part.type === 'image' ? [part] : []));
+  // Each entry takes the image part that names it by its paste id; a part sent without one, the entry at its position.
+  const keyOf = (part: (typeof images)[number], index: number): string | undefined =>
+    part.pasteId === undefined
+      ? pasted[index]?.[0]
+      : pasted.find(([key, image]) => (Number(image.id) || Number(key)) === part.pasteId)?.[0];
+  // Each image carries the place it was sent at (`order`), as the core's hand-back reply does.
+  const sent = images.flatMap((part, index) => {
+    const key = keyOf(part, index);
+    const image = key === undefined ? undefined : options?.pastedImages?.[key];
+    return key !== undefined && image && part.data ? [[key, { ...image, content: part.data, order: index }] as const] : [];
+  });
   return {
     text: content.flatMap((part) => (part.type === 'text' && !metadata.has(part.text) ? [part.text] : [])).join('\n'),
-    pastedImages,
+    pastedImages: Object.fromEntries(sent),
     ...pastedTexts,
     content: content.filter((part) => part.type === 'file'),
   };
@@ -202,9 +205,6 @@ export function useSteerActions({
 }) {
   const { invokeCapability } = useComposerCapability({ invokeResult, applySnapshot, sessionId });
   const { visibleSteerItems, heldItems, setHidden, setPressed } = useSteerVisibility(steerItems, sessionId);
-  // The turn "Run after this task" was picked in: Enter sends that way until another turn (or none) runs.
-  const [laterTurnId, setLaterTurnId] = useState('');
-  const way = sendWayOf(laterTurnId, turnId);
   const latest = useRef({
     steerItems,
     turnId,
@@ -350,10 +350,6 @@ export function useSteerActions({
     };
   }, [answerQuestion, setHidden, setPressed]);
   const canSendNow = Boolean(turnId);
-  const chooseWay = useCallback((next: SendWay) => setLaterTurnId(next === 'later' ? turnId : ''), [turnId]);
-  const context = useMemo<SteerContextValue>(
-    () => ({ actions, draft, canSendNow, way, chooseWay }),
-    [actions, canSendNow, way, chooseWay]
-  );
+  const context = useMemo<SteerContextValue>(() => ({ actions, draft, canSendNow }), [actions, canSendNow]);
   return { visibleSteerItems, heldItems, context };
 }

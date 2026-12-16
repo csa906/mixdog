@@ -1,5 +1,7 @@
 //! Thread, turn and item methods and thread-feed notifications (P §5, §6.3).
 
+use std::sync::Arc;
+
 use mixdog_protocol::ItemId;
 use mixdog_protocol::JsonValue;
 use mixdog_protocol::ModelSelection;
@@ -28,15 +30,7 @@ use mixdog_app_wire::v2::feed::ResumeWindow;
 use mixdog_app_wire::v2::feed::Subscription;
 use mixdog_app_wire::v2::feed::ThreadResumePosition;
 
-macro_rules! has_op_id {
-    ($($ty:ty),* $(,)?) => {$(
-        impl mixdog_app_wire::common::HasOpId for $ty {
-            fn op_id(&self) -> &OpId {
-                &self.op_id
-            }
-        }
-    )*};
-}
+use super::params::has_op_id;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
@@ -402,7 +396,7 @@ pub struct ThreadState {
     /// history of its cwd, newest first, trimmed, at most `PROMPT_HISTORY_LIMIT` (50), one
     /// entry per whitespace-collapsed text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_history_list: Option<Vec<String>>,
+    pub prompt_history_list: Option<Arc<Vec<Arc<str>>>>,
 }
 
 /// Value of `thread/promptHistory/updated`.
@@ -1900,6 +1894,11 @@ pub struct ThreadRuntime {
     // Node's setupChanged (notification-router.mjs): the last settings change a setup action reported, { action, seq, at }; absent until one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_changed: Option<JsonValue>,
+    /// The session's open turn loop, absent while none is open: `{ startedAt, turnId, running, queued, shells, reports }`, its
+    /// start (epoch ms) and first turn, and what holds it by kind (agents at work, agents waiting to start or for execution
+    /// capacity, shell jobs, reports on their way or queued continuations), for a label only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_loop: Option<JsonValue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -1933,6 +1932,9 @@ pub struct ThreadRoute {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    // The account the selected route's primary model is pinned to; absent while the route sends through the selected account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_pin: Option<String>,
     // Node's runtime.turnEffort: the effort the Auto judge resolved for the turn in flight, null when none.
     #[serde(default)]
     pub turn_effort: Option<String>,

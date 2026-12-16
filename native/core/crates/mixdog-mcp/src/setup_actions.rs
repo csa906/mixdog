@@ -18,6 +18,7 @@ use serde_json::json;
 use crate::connectors::Backend;
 use crate::connectors::CATALOG;
 use crate::connectors::connector;
+use crate::extension_service::field;
 use crate::plugin_admin::clean;
 use crate::plugin_admin::truthy;
 
@@ -53,6 +54,8 @@ pub trait SetupRuntime: Send + Sync {
     /// `getMcpServerConfig(name)`; `name` as the caller gave it.
     async fn mcp_server_config(&self, name: &Value) -> Result<Value, String>;
     async fn set_disabled_skills(&self, names: &[String]) -> Result<Value, String>;
+    /// Whether the skill `key` names runs only when the user invokes it; `None` follows its file again.
+    async fn set_skill_user_only(&self, key: &str, user_only: Option<bool>) -> Result<Value, String>;
     async fn set_extension_scope(&self, kind: &str, name: &str, projects: &[String]) -> Result<Value, String>;
     async fn add_plugin(&self, source: &str) -> Result<Value, String>;
     async fn update_plugin(&self, name: &str) -> Result<Value, String>;
@@ -61,10 +64,6 @@ pub trait SetupRuntime: Send + Sync {
     /// `pluginsStatus()`.
     async fn plugins_status(&self) -> Result<Value, String>;
     async fn enable_plugin_mcp(&self, plugin: &Value) -> Result<Value, String>;
-}
-
-fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
-    value.get(key).unwrap_or(&Value::Null)
 }
 
 fn require_text(value: &Value, label: &str) -> Result<String, String> {
@@ -272,9 +271,36 @@ pub async fn run(action: &str, args: &Value, rt: &dyn SetupRuntime) -> Result<Va
         }
         "get_mcp_server" => Ok(public_mcp_config(&rt.mcp_server_config(field(args, "name")).await?)),
         "set_disabled_skills" => {
-            let Some(list) = field(args, "skills").as_array() else { return Err("skills (array of names) is required".to_owned()) };
-            let names: Vec<String> = list.iter().map(clean).filter(|n| !n.is_empty()).collect();
-            rt.set_disabled_skills(&names).await
+            let user_only = field(args, "userOnly").as_object();
+            let list = field(args, "skills").as_array();
+            if list.is_none() && user_only.is_none() {
+                return Err("skills (array of names) is required".to_owned());
+            }
+            let mut switches = Vec::new();
+            for (key, flag) in user_only.into_iter().flatten() {
+                switches.push((
+                    key,
+                    match flag {
+                        Value::Bool(flag) => Some(*flag),
+                        Value::Null => None,
+                        _ => return Err(format!("userOnly.{key} must be a boolean or null")),
+                    },
+                ));
+            }
+            let mut result = json!({});
+            for (key, flag) in switches {
+                let saved = rt.set_skill_user_only(key, flag).await?;
+                result["userOnly"][key] = saved["skill"]["userOnly"].clone();
+            }
+            if let Some(list) = list {
+                let names: Vec<String> = list.iter().map(clean).filter(|n| !n.is_empty()).collect();
+                let disabled = rt.set_disabled_skills(&names).await?;
+                if user_only.is_none() {
+                    return Ok(disabled);
+                }
+                result["disabled"] = disabled["disabled"].clone();
+            }
+            Ok(result)
         }
         "set_extension_scope" => {
             let kind = require_enum(field(args, "kind"), &["skills", "mcp", "plugins"], "kind")?;

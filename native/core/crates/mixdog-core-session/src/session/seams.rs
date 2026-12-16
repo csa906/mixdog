@@ -7,9 +7,6 @@
 //! transcript projection; [`RunFactory`] by `mixdog-agent` (WP-AGENT); [`FeedFactory`] by
 //! `core::feed` (WP-FEED).
 
-// Transparent names for existing callback/record shapes; no ownership or ordering change.
-type RecordRewriter<'a> = dyn FnMut(&Record) -> Option<Record> + 'a;
-
 use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
@@ -48,6 +45,7 @@ use tokio::sync::watch;
 
 use super::run::RunPort;
 
+type RecordRewriter<'a> = dyn FnMut(&Record) -> Option<Record> + 'a;
 /// One record's log payload (FORMAT.md §5.1) and the blobs its body slot references, which
 /// are published before the record's barrier (FORMAT.md §4.4).
 #[derive(Clone, Debug)]
@@ -257,8 +255,15 @@ pub trait SensitiveMarks: Send + Sync + 'static {
     }
 }
 
+pub type CloseSubmit<'a> = dyn FnOnce(Vec<Value>) -> futures::future::BoxFuture<'static, ()> + Send + 'a;
+
 /// Today's `ingestSessionIntoMemory` (`memory-ingest.mjs:15`) when a session closes.
 pub trait CloseIngest: Send + Sync + 'static {
+    /// Called only after a close is accepted. `None` avoids reading the model context.
+    fn prepare<'a>(&'a self, id: &'a ThreadId, cwd: &'a str) -> Option<Box<CloseSubmit<'a>>> {
+        Some(Box::new(move |messages| self.ingest(id, cwd, messages)))
+    }
+
     /// Best effort: never fails. `cwd` is the session's; `messages` its model context.
     fn ingest(&self, id: &ThreadId, cwd: &str, messages: Vec<Value>) -> futures::future::BoxFuture<'static, ()>;
 }
@@ -1086,9 +1091,8 @@ impl Drop for SeededThread {
 
 /// The route a new Lead thread begins on. Node's session takes it from the runtime's route
 /// (`rt.route`, `session-options.mjs`): the default the config resolves to (`resolveRoute(config, {})`,
-/// `boot/config.mjs`), or the new task's draft pick, which the desktop applies as
-/// `setRoute(pick, { applyToCurrentSession: true, keepMainModel: false })` before the first
-/// prompt (`session-host-lifecycle.ts` `configureDraft`). The route is therefore settled before the
+/// `boot/config.mjs`), or the new task's draft pick, the task's own route (the Lead route only
+/// while none is configured). The route is therefore settled before the
 /// session's first record is composed, and the record then carries it.
 ///
 /// `thread/start` adopts the route under the id the thread will have, composes the thread from it
@@ -1352,6 +1356,11 @@ pub trait RunFactory: Send + Sync + 'static {
     fn start(&self, run: RunStart) -> Pin<Box<dyn Future<Output = RunOutcome> + Send>>;
     /// The rows the crashed `run` leaves; pure work on cpu-interactive.
     fn crashed(&self, run: CrashedRun) -> CrashedRows;
+    /// `thread` was just created and nothing has run on it: a route known out of quota is left now for the route its first
+    /// turn would take, so the thread is announced on that one. A host with no route to choose leaves it as created.
+    fn created(&self, _thread: ThreadId) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 /// The thread feed of one actor instance (`feed.id = threadId`, a fresh epoch per load).

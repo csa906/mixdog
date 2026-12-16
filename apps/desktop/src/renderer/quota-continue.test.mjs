@@ -41,6 +41,19 @@ test('quota failure: only the latest failed turndone with quota and no later tur
   assert.equal(latestQuotaFailure([], []), null);
 });
 
+test('a stop the user’s own setting made carries what it was: the usage cap or a pin to a gone account', () => {
+  const base = [{ kind: 'user', id: 'u1', text: 'hi' }];
+  const held = (hold) => {
+    const items = [...base, failed({ quota: { ...quota, hold } })];
+    return latestQuotaFailure(items, keysFor(items))?.quota.hold;
+  };
+  assert.deepEqual(held({ kind: 'cap', percent: 80 }), { kind: 'cap', percent: 80 });
+  assert.deepEqual(held({ kind: 'pinMissing' }), { kind: 'pinMissing' });
+  assert.deepEqual(held({ kind: 'pinnedLimit' }), { kind: 'pinnedLimit' });
+  assert.equal(held(undefined), undefined, "the provider's own limit holds nothing of the user's");
+  assert.equal(held({ kind: 'cap' }), undefined, 'a cap without its value is not read as one');
+});
+
 test('panel visibility: idle, undismissed, quota present', () => {
   const failure = { turnKey: 'turn:u1', kind: 'quota_exhausted', quota };
   const state = { failure, sessionId: 's1', busy: false, dismissedKey: '' };
@@ -58,10 +71,12 @@ test('panel visibility: idle, undismissed, quota present', () => {
 test('remaining label rounds up to whole minutes', () => {
   const now = 1_000_000;
   const at = (ms) => quotaRemainingLabel(now + ms, now);
-  assert.equal(at((2 * 60 + 15) * 60_000), translate('{{hours}}h {{minutes}}m', { hours: 2, minutes: 15 }));
-  assert.equal(at(2 * 3_600_000), translate('{{hours}}h', { hours: 2 }));
-  assert.equal(at(5 * 60_000 - 1), translate('{{minutes}}m', { minutes: 5 }));
-  assert.equal(at(1), translate('{{minutes}}m', { minutes: 1 }));
+  assert.equal(at((2 * 60 + 15) * 60_000), '2h 15m');
+  assert.equal(at((2 * 60 + 5) * 60_000), '2h 05m');
+  assert.equal(at(2 * 3_600_000), '2h');
+  assert.equal(at(5 * 60_000 - 1), '5m');
+  assert.equal(at(1), '1m');
+  assert.equal(at((26 * 60 + 15) * 60_000), '1d 02h 15m');
   assert.equal(at(-5), translate('Under 1m'));
 });
 
@@ -140,6 +155,12 @@ const dockProps = (overrides = {}) => ({
 });
 
 const banner = (document) => document.querySelector('.composer-quota-card');
+const dockOrder = (document) =>
+  [...document.querySelector('.composer-region').children].flatMap((child) =>
+    child.classList.contains('composer-tray')
+      ? [...child.querySelector('.composer-tray-body').children].map((item) => item.className)
+      : [child.className]
+  );
 const guidanceText = (otherAccount = false) =>
   otherAccount
     ? translate("Switch accounts or to another provider's model to continue now")
@@ -168,15 +189,14 @@ test('the quota banner is one line between the island and the composer, with no 
     onToggleResume: () => calls.push('toggle'),
   });
   const section = banner(document);
-  const order = [...document.querySelector('.composer-region').children].map((child) => child.className);
-  assert.deepEqual(order, ['composer-island-slot', 'composer-quota-card', 'composer']);
+  assert.deepEqual(dockOrder(document), ['composer-island-slot', 'composer-quota-card', 'composer']);
   assert.equal(document.querySelector('.composer-island-slot').dataset.mode, 'pill', 'the island stays a pill');
   assert.ok(section.querySelector('svg.composer-quota-card-icon'), 'warning glyph');
   assert.equal(section.querySelector('.composer-quota-card-title').textContent, translate('Usage limit reached'));
   assert.equal(
     section.querySelector('.composer-quota-card-reset').textContent,
     translate('· {{remaining}} left', {
-      remaining: translate('{{hours}}h {{minutes}}m', { hours: 2, minutes: 15 }),
+      remaining: '2h 15m',
     })
   );
   assert.equal(section.querySelector('.composer-quota-card-guide').textContent, `· ${guidanceText()}`);
@@ -223,10 +243,71 @@ test('a remote outage renders no connection card above the composer while blocki
   );
   await act(async () => setRemoteConnectionState('reconnecting'));
   await act(() => new Promise((resolve) => realSetTimeout(resolve, 10)));
-  const order = [...document.querySelector('.composer-region').children].map((child) => child.className);
-  assert.deepEqual(order, ['composer-island-slot', 'composer']);
+  assert.deepEqual(dockOrder(document), ['composer-island-slot', 'composer']);
   assert.equal(document.querySelector('.composer-connection-line'), null);
   assert.equal(sendBlocked, true);
+});
+
+test('a stop at the usage cap the user set says so, and says it short when the full title has no room', async (t) => {
+  const { document, render, resetAt } = quotaBanner(t);
+  const window = document.defaultView;
+  const full = translate('Reached the usage cap you set ({{percent}}%)', { percent: 80 });
+  const short = translate('Usage cap ({{percent}}%) reached', { percent: 80 });
+  // The line as the stylesheet lays it out: `room` for the title and the guidance together; the title takes its own
+  // width up to all of it (cut past that), the guidance what is left. That it is so in Chrome, and the wrap below one
+  // line, is composer-quota-card-layout.slow.test.mjs.
+  let room = 600;
+  const own = (element) => element.textContent.length * 8;
+  const scroll = Object.getOwnPropertyDescriptor(window.HTMLElement.prototype, 'scrollWidth');
+  const client = Object.getOwnPropertyDescriptor(window.Element.prototype, 'clientWidth');
+  Object.defineProperty(window.HTMLElement.prototype, 'scrollWidth', {
+    configurable: true,
+    get() {
+      return this.classList?.contains('composer-quota-card-title') ? own(this) : 0;
+    },
+  });
+  Object.defineProperty(window.Element.prototype, 'clientWidth', {
+    configurable: true,
+    get() {
+      const title = this.parentElement?.querySelector('.composer-quota-card-title');
+      if (this.classList?.contains('composer-quota-card-title')) return Math.min(own(this), room);
+      if (this.classList?.contains('composer-quota-card-guide') && title) return room - Math.min(own(title), room);
+      return 0;
+    },
+  });
+  t.after(() => {
+    if (scroll) Object.defineProperty(window.HTMLElement.prototype, 'scrollWidth', scroll);
+    if (client) Object.defineProperty(window.Element.prototype, 'clientWidth', client);
+  });
+  await render({ hold: { kind: 'cap', percent: 80 }, resetAt, otherAccount: false, reserved: false, busy: false });
+  const section = banner(document);
+  const title = () => section.querySelector('.composer-quota-card-title').textContent;
+  assert.equal(section.getAttribute('aria-label'), full);
+  assert.equal(title(), full, 'room for the whole title');
+  assert.ok(section.querySelector('.composer-quota-card-reset'), 'the reset time stays');
+  assert.equal(section.querySelector('.composer-quota-card-guide').textContent, `· ${guidanceText()}`);
+
+  room = full.length * 8 - 1;
+  await act(async () => {
+    for (const observer of observers) observer.callback([]);
+  });
+  assert.equal(title(), short, 'too narrow: the short form shows');
+  assert.equal(section.getAttribute('aria-label'), full, 'the whole title stays the card name');
+
+  room = 600;
+  await act(async () => {
+    for (const observer of observers) observer.callback([]);
+  });
+  assert.equal(title(), full, 'wide again: the whole title');
+});
+
+test('a pinned account at its limit stops the route saying so', async (t) => {
+  const { document, render, resetAt } = quotaBanner(t);
+  await render({ hold: { kind: 'pinnedLimit' }, resetAt, otherAccount: true, reserved: false, busy: false });
+  assert.equal(
+    banner(document).querySelector('.composer-quota-card-title').textContent,
+    translate('The pinned account reached its limit')
+  );
 });
 
 test('a reserved resume spins its button and pressing it cancels', async (t) => {
@@ -650,6 +731,52 @@ test('pooled composite scope allows switching to a model another account can ser
   assert.equal(banner(document).querySelector('button'), null);
 });
 
+test('a pinned account’s own stop is escaped by changing or clearing the pin on the same model', async (t) => {
+  const { root, document } = mount(t);
+  const host = quotaHost(document);
+  const render = (chatAccount, quotaValue) =>
+    act(async () => {
+      const settledItems = [
+        { kind: 'user', id: 'u2', text: 'go' },
+        { kind: 'turndone', status: 'failed', quota: quotaValue },
+      ];
+      root.render(
+        React.createElement(
+          QuotaHarness,
+          quotaProps({ chatProvider: 'openai-oauth', chatModel: 'gpt-5.5', chatAccount, settledItems })
+        )
+      );
+      await settle();
+    });
+  const pinnedStop = (hold) => ({
+    provider: 'openai-oauth',
+    model: 'gpt-5.5',
+    resetAt: null,
+    scope: { kind: 'account' },
+    hold,
+    account: 'acct-b',
+  });
+
+  for (const hold of [{ kind: 'pinnedLimit' }, { kind: 'pinMissing' }]) {
+    await render('acct-b', pinnedStop(hold));
+    assert.equal(banner(document).querySelector('button'), null, `${hold.kind}: the same pin stays stopped`);
+    await render('acct-a', pinnedStop(hold));
+    assert.equal(banner(document).querySelector('button')?.textContent, translate('Resume with changed model'));
+    await render('', pinnedStop(hold));
+    assert.equal(banner(document).querySelector('button')?.textContent, translate('Resume with changed model'));
+  }
+  await act(async () => {
+    banner(document).querySelector('button').click();
+    await settle();
+  });
+  assert.deepEqual(host.retries, [{ sessionId: 's1', args: ['s1', 'turn:u2'] }]);
+
+  // An unpinned stop held every account: pinning one of them escapes nothing.
+  const { account: _, ...unpinned } = pinnedStop(undefined);
+  await render('acct-a', unpinned);
+  assert.equal(banner(document).querySelector('button'), null);
+});
+
 test('a usable route offers one-click immediate resume even with a timed reservation', async (t) => {
   const { root, document } = mount(t);
   const host = quotaHost(document);
@@ -936,10 +1063,7 @@ test('a waiting resume shows the warning pill and expands into its panel', async
   assert.ok(pill.querySelector('svg'), 'clock glyph');
   assert.match(pill.textContent, /Claude Opus/);
   assert.match(pill.textContent, new RegExp(quotaResetLabel(resetAt)));
-  assert.match(
-    pill.querySelector('.composer-island-seg-sub').textContent,
-    new RegExp(translate('{{hours}}h {{minutes}}m', { hours: 2, minutes: 15 }).replace(/[()]/g, '.'))
-  );
+  assert.match(pill.querySelector('.composer-island-seg-sub').textContent, /2h 15m/);
 
   await act(async () => pill.click());
   const panel = document.querySelector('.composer-island-quota');

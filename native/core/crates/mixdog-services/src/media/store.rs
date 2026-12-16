@@ -189,9 +189,7 @@ fn organized_asset_file(entry: &Value, now: i64) -> String {
     )
 }
 
-pub fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
-}
+pub use mixdog_rt::time::now_ms;
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> std::io::Result<()> {
     write_atomic_stepped(path, bytes, backup).map_err(|failure| failure.error)
@@ -201,8 +199,18 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> std::io::
 /// `<name>.mixdog-tmp-<16 hex>`, synced, then renamed over the file (the replaced copy kept as
 /// `<file>.bak` when asked). A failure names the call that failed, as Node's error text does; the
 /// temp file of a failed publication is removed.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
 pub(crate) fn write_atomic_stepped(path: &Path, bytes: &[u8], backup: bool) -> Result<(), FsFailure> {
+    publish(path, backup, |file| file.write_all(bytes))
+}
+
+/// [`write_atomic`] of what `write` writes to the temp file, made as it is written.
+#[allow(clippy::disallowed_types, reason = "runs as a durability-lane job")]
+pub(crate) fn write_atomic_with(path: &Path, backup: bool, write: impl FnOnce(&mut fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    publish(path, backup, write).map_err(|failure| failure.error)
+}
+
+#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
+fn publish(path: &Path, backup: bool, write: impl FnOnce(&mut fs::File) -> std::io::Result<()>) -> Result<(), FsFailure> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| FsFailure { error, step: FsStep::Mkdir(parent.to_owned()) })?;
     }
@@ -211,7 +219,7 @@ pub(crate) fn write_atomic_stepped(path: &Path, bytes: &[u8], backup: bool) -> R
     let tmp = path.with_file_name(name);
     let written = (|| {
         let mut file = fs::File::create(&tmp).map_err(|error| FsFailure { error, step: FsStep::Open(tmp.clone()) })?;
-        file.write_all(bytes).map_err(|error| FsFailure { error, step: FsStep::Write })?;
+        write(&mut file).map_err(|error| FsFailure { error, step: FsStep::Write })?;
         file.sync_all().map_err(|error| FsFailure { error, step: FsStep::Fsync })
     })();
     let published = written.and_then(|()| {
@@ -238,9 +246,19 @@ pub(crate) fn read_state(path: &Path, valid: impl Fn(&Value) -> bool) -> Result<
     read_state_at(path, valid, now_ms())
 }
 
+/// [`read_state`] for a record whose loss must not pass for its absence: damaged with no good backup, it stays where
+/// it is and is an error, so it is neither read as missing nor written over.
+pub(crate) fn read_state_kept(path: &Path, valid: impl Fn(&Value) -> bool) -> Result<Option<Value>, MediaError> {
+    read_state_or_damaged(path, valid, now_ms(), true)
+}
+
 /// [`read_state`] whose set-aside copy is stamped `now` (`.corrupt-<Date.now()>`).
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
 fn read_state_at(path: &Path, valid: impl Fn(&Value) -> bool, now: i64) -> Result<Option<Value>, MediaError> {
+    read_state_or_damaged(path, valid, now, false)
+}
+
+#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
+fn read_state_or_damaged(path: &Path, valid: impl Fn(&Value) -> bool, now: i64, damaged_is_error: bool) -> Result<Option<Value>, MediaError> {
     let parse = |p: &Path| -> std::io::Result<Option<Value>> {
         match fs::read(p) {
             // Node cuts a prompt (4000 units) and a board name (120) inside an emoji: half of one is U+FFFD here.
@@ -255,10 +273,13 @@ fn read_state_at(path: &Path, valid: impl Fn(&Value) -> bool, now: i64) -> Resul
     if let Some(value) = parse(path)? {
         return Ok(Some(value));
     }
+    let restored = parse(&backup_path(path))?;
+    if damaged_is_error && restored.is_none() {
+        return Err(MediaError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{} is damaged and has no good backup", path.display()))));
+    }
     let mut aside = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     aside.push(format!(".corrupt-{now}"));
     let _ = fs::rename(path, path.with_file_name(aside));
-    let restored = parse(&backup_path(path))?;
     if let Some(value) = &restored {
         write_atomic(path, &serde_json::to_vec(value)?, false)?;
     }
@@ -280,6 +301,17 @@ fn file_lock(file: &Path) -> Result<mixdog_statefile::LockHold, MediaError> {
         Ok(Err(busy)) => Err(MediaError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, busy.to_string()))),
         Err(_) => Err(MediaError::Io(std::io::Error::other("the lock thread ended without an answer"))),
     }
+}
+
+const DEFAULT_PAGE_LIMIT: usize = 60;
+pub(super) const MAX_PAGE_LIMIT: usize = 200;
+
+/// The first row and row count of a listing page: `offset` from 0, `limit` within 1..=[`MAX_PAGE_LIMIT`]
+/// ([`DEFAULT_PAGE_LIMIT`] when unset or 0).
+pub(super) fn page_window(limit: Option<f64>, offset: Option<f64>) -> (usize, usize) {
+    let start = offset.filter(|v| v.is_finite()).map_or(0, |v| v.trunc().max(0.0) as usize);
+    let count = limit.filter(|v| v.is_finite() && *v != 0.0).map_or(DEFAULT_PAGE_LIMIT, |v| v.trunc().clamp(1.0, MAX_PAGE_LIMIT as f64) as usize);
+    (start, count)
 }
 
 fn has_array(key: &'static str) -> impl Fn(&Value) -> bool {
@@ -538,8 +570,7 @@ impl MediaStore {
         let assets = self.read_index()?;
         let all: Vec<&Value> =
             assets.iter().filter(|e| kind.is_none_or(|k| str_field(e, "kind") == k) && (board_id.is_empty() || str_field(e, "boardId") == board_id)).collect();
-        let start = offset.filter(|v| v.is_finite()).map_or(0, |v| v.trunc().max(0.0) as usize);
-        let count = limit.filter(|v| v.is_finite() && *v != 0.0).map_or(60, |v| v.trunc().clamp(1.0, 200.0) as usize);
+        let (start, count) = page_window(limit, offset);
         let page: Vec<Value> = all.iter().skip(start).take(count).map(|e| (*e).clone()).collect();
         // What each kind holds on the same board, whatever kind this page shows.
         let counts: Map<String, Value> = MEDIA_KINDS
@@ -734,45 +765,34 @@ impl MediaStore {
 
     // ---- Boards: membership is the asset entry's `boardId`.
 
-    pub fn list_boards(&self) -> Result<Value, MediaError> {
-        self.ensure_dirs()?;
-        let assets = self.read_index()?;
+    fn boards_newest_first(&self) -> Result<Vec<Value>, MediaError> {
         let mut boards = self.read_boards()?;
         boards.sort_by(|a, b| {
             b.get("createdAt").and_then(Value::as_f64).partial_cmp(&a.get("createdAt").and_then(Value::as_f64)).unwrap_or(std::cmp::Ordering::Equal)
         });
-        let rows: Vec<Value> = boards
-            .iter()
-            .map(|b| {
-                let id = str_field(b, "id");
-                json!({"id": id, "name": b.get("name"), "createdAt": b.get("createdAt"),
-                       "count": assets.iter().filter(|e| str_field(e, "boardId") == id).count()})
-            })
-            .collect();
+        Ok(boards)
+    }
+
+    fn board_row(board: &Value, assets: &[Value]) -> Value {
+        let id = str_field(board, "id");
+        json!({"id": id, "name": board.get("name"), "createdAt": board.get("createdAt"),
+               "count": assets.iter().filter(|e| str_field(e, "boardId") == id).count()})
+    }
+
+    pub fn list_boards(&self) -> Result<Value, MediaError> {
+        self.ensure_dirs()?;
+        let assets = self.read_index()?;
+        let rows: Vec<Value> = self.boards_newest_first()?.iter().map(|b| Self::board_row(b, &assets)).collect();
         Ok(json!({"total": assets.len(), "boards": rows}))
     }
 
     pub fn list_boards_page(&self, limit: Option<f64>, offset: Option<f64>) -> Result<Value, MediaError> {
         self.ensure_dirs()?;
         let assets = self.read_index()?;
-        let mut boards = self.read_boards()?;
-        boards.sort_by(|a, b| {
-            b.get("createdAt").and_then(Value::as_f64).partial_cmp(&a.get("createdAt").and_then(Value::as_f64)).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let total = boards.len();
-        let start = offset.filter(|v| v.is_finite()).map_or(0, |v| v.trunc().max(0.0) as usize);
-        let count = limit.filter(|v| v.is_finite() && *v != 0.0).map_or(60, |v| v.trunc().clamp(1.0, 200.0) as usize);
-        let rows: Vec<Value> = boards
-            .iter()
-            .skip(start)
-            .take(count)
-            .map(|b| {
-                let id = str_field(b, "id");
-                json!({"id": id, "name": b.get("name"), "createdAt": b.get("createdAt"),
-                       "count": assets.iter().filter(|e| str_field(e, "boardId") == id).count()})
-            })
-            .collect();
-        Ok(json!({"total": total, "boards": rows}))
+        let boards = self.boards_newest_first()?;
+        let (start, count) = page_window(limit, offset);
+        let rows: Vec<Value> = boards.iter().skip(start).take(count).map(|b| Self::board_row(b, &assets)).collect();
+        Ok(json!({"total": boards.len(), "boards": rows}))
     }
 
     fn board_name(name: Option<&Value>) -> Result<String, MediaError> {
@@ -876,7 +896,7 @@ impl MediaStore {
         Ok(json!({"ids": moved, "boardId": target}))
     }
 
-    // ---- Remembered selection and user pins (`defaults.json`).
+    // ---- Last-used selection and user pins (`defaults.json`).
 
     #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
     fn read_defaults(&self) -> Map<String, Value> {
@@ -905,7 +925,15 @@ impl MediaStore {
         let all = self.read_defaults();
         let row = all.get(&key);
         let lane = text_of(row.and_then(|r| r.get("lane")));
-        if lane.is_empty() { Value::Null } else { json!({"kind": key, "lane": lane, "model": text_of(row.and_then(|r| r.get("model")))}) }
+        if lane.is_empty() {
+            return Value::Null;
+        }
+        let mut out = json!({"kind": key, "lane": lane, "model": text_of(row.and_then(|r| r.get("model")))});
+        let account = text_of(row.and_then(|r| r.get("account")));
+        if !account.is_empty() {
+            out["account"] = json!(account);
+        }
+        out
     }
 
     pub fn set_default(&self, p: &Value) -> Result<Value, MediaError> {
@@ -915,11 +943,20 @@ impl MediaStore {
             return Err(invalid("lane is required"));
         }
         let model = text_of(p.get("model"));
+        let account = text_of(p.get("account"));
         let _guard = self.lock.lock().unwrap();
         let mut all = self.read_defaults();
-        all.insert(key.clone(), json!({"lane": lane, "model": model, "updatedAt": now_ms()}));
+        let mut stored = json!({"lane": lane, "model": model, "updatedAt": now_ms()});
+        if !account.is_empty() {
+            stored["account"] = json!(account);
+        }
+        all.insert(key.clone(), stored);
         self.write_defaults(all)?;
-        Ok(json!({"kind": key, "lane": lane, "model": model}))
+        let mut out = json!({"kind": key, "lane": lane, "model": model});
+        if !account.is_empty() {
+            out["account"] = json!(account);
+        }
+        Ok(out)
     }
 
     fn pin_of(&self, key: &str) -> Value {

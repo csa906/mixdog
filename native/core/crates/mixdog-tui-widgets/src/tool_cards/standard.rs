@@ -10,12 +10,10 @@ use mixdog_tui_style::Key;
 use mixdog_tui_style::figures::BULLET_OPERATOR;
 use mixdog_tui_style::theme::{AGENT_CALL_MARKER, AGENT_RESPONSE_MARKER, TURN_MARKER};
 use mixdog_view_model::card_model::card_input::CardOptions;
-use mixdog_view_model::card_model::terminal_status::OutcomeToneInput;
 use mixdog_view_model::card_model::{HEADER_FAILURE_STATUS_MAX, SUMMARY_MAX_CHARS, derive_tool_card_model, strip_leading_status_marker_from_text};
 use serde_json::{Map, Value};
 
 use super::result_body::{ResultBody, render_result_body};
-use super::surface_detail::tool_status_color;
 use super::text_format::{result_line_max_chars, truncate_to_width};
 use super::{Card, call_line};
 use crate::{Line, Run, themed};
@@ -89,14 +87,7 @@ pub(crate) fn render_standard_card(card: &Card) -> Vec<Line> {
     let collapsed_detail = text("detailLine");
     let detail_lines: Vec<String> = if !show_raw && !collapsed_detail.is_empty() { vec![collapsed_detail.to_owned()] } else { Vec::new() };
     let detail_color = if !show_raw && flag("detailIsPlaceholder") { Key::Subtle } else { Key::Text };
-    let dot_color = tool_status_color(&OutcomeToneInput {
-        pending: card.pending,
-        group_count: card.group_count,
-        call_failed_count: card.call_failed_count,
-        exit_failed_count: card.exit_failed_count,
-        terminal_status: text("terminalStatus"),
-        partial_mutation: card.partial_mutation,
-    });
+    let dot_color = card.dot_color(text("terminalStatus"));
 
     // Agent cards use directional markers: `←` for a request going OUT (spawn, send) and `→` for the response coming back
     // IN; every other tool keeps the turn marker. A directional marker carries a trailing space of its own: some terminals
@@ -127,7 +118,7 @@ pub(crate) fn render_standard_card(card: &Card) -> Vec<Line> {
     };
     let show_hint = expandable && normalized_name != "load_tool";
 
-    let hint_text = format!(" {BULLET_OPERATOR} ctrl+o {}", if card.expanded { "collapse" } else { "expand" });
+    let hint_text = card.expand_hint();
     // A shell header stays label-only ("Ran 1 command"): the command line lives in the expanded body.
     let header_summary = if is_shell { "" } else { summary_text };
     let header = fit_header(label_text, header_summary, text("headerFailureText"), hint_text, show_hint, columns);
@@ -186,6 +177,15 @@ mod tests {
     fn a_narrow_header_never_wraps() {
         let rows = show(json!({ "name": "read", "args": { "path": "a/very/long/path/to/some/file.rs" }, "result": "1\u{2192}x\n2\u{2192}y" }), 40);
         assert!(rows.iter().all(|row| mixdog_termtext::display_width(row) <= 40), "{rows:?}");
+    }
+
+    #[test]
+    fn an_expanded_source_card_shows_each_line_number_once_in_its_gutter() {
+        for name in ["read", "grep", "code_graph"] {
+            let card = json!({ "name": name, "args": { "path": "a.txt" }, "result": "3\talpha\n4\tbeta", "count": 1, "completedCount": 1, "expanded": true });
+            let rows = show(card, 80).join("\n");
+            assert!(rows.contains("3\u{2192}alpha") && rows.contains("4\u{2192}beta"), "{name}: {rows}");
+        }
     }
 
     #[test]

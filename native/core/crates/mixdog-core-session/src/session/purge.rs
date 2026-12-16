@@ -137,7 +137,7 @@ fn clear_offloaded(lane: &InLane<MaintenanceIo>, dir: &Path) {
 }
 
 /// `purgeSessionTranscripts`: `<id>.jsonl` and its rotated `.1` under each known cwd's project.
-fn remove_transcripts(_lane: &InLane<MaintenanceIo>, paths: &[PathBuf]) {
+fn remove_transcripts(paths: &[PathBuf]) {
     for path in paths {
         let mut rotated = path.clone().into_os_string();
         rotated.push(".1");
@@ -214,10 +214,8 @@ impl FileHooks {
                 return done();
             }
             let projects = mixdog_home.join("projects");
-            let mut cwd_paths: Vec<PathBuf> = Vec::new();
-            for cwd in cwds.iter().filter(|cwd| !cwd.is_empty()) {
-                cwd_paths.push(projects.join(project_slug(cwd)).join(format!("{id}.jsonl")));
-            }
+            let cwd_paths: Vec<PathBuf> =
+                cwds.iter().filter(|cwd| !cwd.is_empty()).map(|cwd| projects.join(project_slug(cwd)).join(format!("{id}.jsonl"))).collect();
             let (writers, offsets, id) = (writers.clone(), ingest_offsets.clone(), id.to_owned());
             Box::pin(async move {
                 // The writers' own paths first, then the known cwds' (`knownPaths` and `cwds`): the
@@ -234,7 +232,7 @@ impl FileHooks {
                 let offsets = offsets.filter(|_| !paths.is_empty());
                 on_lane(lane, {
                     let paths = paths.clone();
-                    move |lane| remove_transcripts(lane, &paths)
+                    move |_| remove_transcripts(&paths)
                 })
                 .await;
                 // Not awaited: the position blob is a best-effort request to the memory service.
@@ -417,11 +415,25 @@ impl SessionReleases {
 
 /// The process an external agent runs in for one session.
 pub trait SessionAgentProcesses: Send + Sync {
+    /// Whether this session currently has a running external agent process.
+    fn has_running(&self, _session_id: &str) -> bool {
+        false
+    }
     /// Ends the session's agent with its whole process tree; a session with none has nothing to end.
     fn release(&self, session_id: &str);
     /// Lets go of the session's agent process where its agent is idle, keeping what the session approved and holds so its
     /// next turn reopens it; an agent that is not idle keeps running.
     fn release_idle(&self, session_id: &str);
+    /// Lets go of the session's agent process while its Mixdog session stays loaded, a busy agent's once it is idle;
+    /// `false` only while the agent's session is still opening, so the caller can retry later.
+    fn release_idle_loaded(&self, session_id: &str) -> bool {
+        self.release_idle(session_id);
+        true
+    }
+    /// Resolves once the process tree of the session's agent let go of has exited; at once where none is exiting.
+    fn released_exit<'a>(&'a self, _session_id: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(std::future::ready(()))
+    }
     /// The session's runtime unloaded while its agent process stays: the agent is not reopened before the session's
     /// next turn.
     fn unloaded(&self, session_id: &str);
@@ -475,9 +487,23 @@ impl DeleteSeams for SessionDeletion {
         }
     }
 
+    fn has_running_agent_process(&self, session_id: &str) -> bool {
+        self.agent_processes.as_ref().is_some_and(|agents| agents.has_running(session_id))
+    }
+
     fn release_idle_agent_process(&self, session_id: &str) {
         if let Some(agents) = &self.agent_processes {
             agents.release_idle(session_id);
+        }
+    }
+
+    fn release_idle_loaded_agent_process(&self, session_id: &str) -> bool {
+        self.agent_processes.as_ref().is_none_or(|agents| agents.release_idle_loaded(session_id))
+    }
+
+    async fn agent_process_exited(&self, session_id: &str) {
+        if let Some(agents) = &self.agent_processes {
+            agents.released_exit(session_id).await;
         }
     }
 

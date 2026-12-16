@@ -5,8 +5,11 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use mixdog_ai::service::admin_route::resolve_route;
+use mixdog_ai::service::admin_route::route_account;
 use mixdog_core_api::CoreError;
 use mixdog_core_api::ids::ThreadId;
+use mixdog_core_config::config::Config;
 use mixdog_tools::orch::util::PortError;
 use serde_json::Map;
 use serde_json::Value;
@@ -14,6 +17,7 @@ use serde_json::json;
 
 use super::domain_settings::DomainCalls;
 use super::features_status::FeatureStatus;
+use super::settings::or;
 use super::settings::truthy;
 use super::status::StatusReader;
 use super::workflow_status::WorkflowFacts;
@@ -40,11 +44,18 @@ pub trait LiveRoute: Send + Sync {
 /// The model domain: the Lead route with its fallback chain, the effort choices and where the live Lead conversations are on their chains.
 pub struct ModelStatus {
     route: Arc<dyn LiveRoute>,
+    config: Option<Config>,
 }
 
 impl ModelStatus {
     pub fn new(route: Arc<dyn LiveRoute>) -> Self {
-        Self { route }
+        Self { route, config: None }
+    }
+
+    /// Reads the saved route's pinned account from `config`.
+    pub fn with_config(mut self, config: Config) -> Self {
+        self.config = Some(config);
+        self
     }
 }
 
@@ -69,6 +80,7 @@ impl StatusReader for ModelStatus {
 
         let mut saved = main_route(saved_src);
         mixdog_ai::effort::EffortAuto::carry_field(saved_src, &mut saved);
+        saved.insert("account".into(), saved_account(self.config.as_ref(), saved_src));
         saved.insert("fallbacks".into(), fallbacks_val);
 
         let mut out = Map::new();
@@ -88,23 +100,26 @@ pub struct SummaryStatus {
     facts: Arc<dyn WorkflowFacts>,
     features: Arc<FeatureStatus>,
     route: Arc<dyn LiveRoute>,
+    config: Option<Config>,
 }
 
 fn refused(error: CoreError) -> PortError {
     PortError::Failed { capability: "setup".into(), message: format!("{error:?}") }
 }
 
-/// `value || fallback`.
-fn or(route: &Value, key: &str, fallback: Value) -> Value {
-    match route.get(key) {
-        Some(value) if truthy(Some(value)) => value.clone(),
-        _ => fallback,
-    }
-}
-
 /// `value ?? null`.
 fn or_null(route: &Value, key: &str) -> Value {
     route.get(key).cloned().unwrap_or(Value::Null)
+}
+
+/// The provider account the saved Main route is pinned to (`null`: automatic): the route resolved from `config` as a new
+/// session resolves it, else the account `saved` carries.
+fn saved_account(config: Option<&Config>, saved: &Value) -> Value {
+    let account = match config {
+        Some(config) => resolve_route(&config.agent(), &Map::new(), &|_, _| true).ok().and_then(|route| route_account(&Value::Object(route))),
+        None => route_account(saved),
+    };
+    account.map_or(Value::Null, Value::String)
 }
 
 /// `mainRoute(rt)`.
@@ -123,7 +138,13 @@ pub(super) fn main_route(route: &Value) -> Map<String, Value> {
 
 impl SummaryStatus {
     pub fn new(domains: Arc<dyn DomainCalls>, facts: Arc<dyn WorkflowFacts>, features: Arc<FeatureStatus>, route: Arc<dyn LiveRoute>) -> Self {
-        Self { domains, facts, features, route }
+        Self { domains, facts, features, route, config: None }
+    }
+
+    /// Reads the saved route's pinned account from `config`.
+    pub fn with_config(mut self, config: Config) -> Self {
+        self.config = Some(config);
+        self
     }
 }
 
@@ -138,15 +159,14 @@ impl StatusReader for SummaryStatus {
         let saved_raw = self.route.saved_route();
         let saved_src = if saved_raw.is_object() { &saved_raw } else { &live };
         let route = Value::Object(main_route(&live));
-        let saved = Value::Object(main_route(saved_src));
+        let mut saved = main_route(saved_src);
+        saved.insert("account".into(), saved_account(self.config.as_ref(), saved_src));
+        let saved = Value::Object(saved);
         let this_session = Value::Object(main_route(&live));
         let workflows = self.facts.workflows().await?;
         let workflow = workflows.as_array().and_then(|rows| rows.iter().find(|row| truthy(row.get("active")))).cloned().unwrap_or(Value::Null);
         let style = self.domains.call("config/getOutputStyle", json!({})).await.map_err(refused)?;
-        let output_style = match style.get("configured") {
-            Some(value) if truthy(Some(value)) => value.clone(),
-            _ => Value::Null,
-        };
+        let output_style = or(&style, "configured", Value::Null);
         let profile = self.domains.call("config/getProfile", json!({})).await.map_err(refused)?;
         let mut shown = Map::new();
         for key in ["title", "language", "experienceLevel"] {

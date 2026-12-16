@@ -21,7 +21,7 @@ use mixdog_rt::TaskClass;
 
 use mixdog_core_api::domain::tool::ToolOutput;
 
-use crate::barriers::{invalidates_reuse, may_affect_read, uses_result_cache, waits};
+use crate::barriers::{invalidates_reuse, may_affect_read, uses_result_cache};
 use crate::env::GateCall;
 use crate::env::ReuseKind;
 use crate::env::ReuseWrite;
@@ -200,12 +200,25 @@ fn guard_keys(call: &ToolCall, cwd: &std::path::Path) -> (String, String) {
     (failure_signature(&call.name, &call.arguments, cwd), format!("{}:{}", call.name, arg_shape(&call.arguments)))
 }
 
+/// A model response's number, larger than every one given before in this process: a tool tells by it whether a result
+/// reached the model before a call was made.
+pub(crate) fn next_response() -> u64 {
+    static RESPONSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    RESPONSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn edit_key(call: &ToolCall) -> Option<String> {
     if call.name != "edit" {
         return None;
     }
     let a = call.arguments.as_object()?;
     Some(format!("{}\u{0}{}", a.get("file_path")?.as_str()?, a.get("old_string")?.as_str()?))
+}
+
+fn count_done(group: &EditGroup, introduced: u32) {
+    let mut g = group.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.done += 1;
+    g.skip = g.skip.saturating_add(introduced);
 }
 
 async fn run_one(call: ToolCall, env: Arc<CallEnv>, cwd: AbsPath, group: Option<EditGroup>, dispatch_started_at: Option<i64>) -> Executed {
@@ -219,10 +232,7 @@ async fn run_one(call: ToolCall, env: Arc<CallEnv>, cwd: AbsPath, group: Option<
         if !executed.failed
             && let Some(group) = group
         {
-            let introduced = introduced_occurrences(&call);
-            let mut g = group.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            g.done += 1;
-            g.skip = g.skip.saturating_add(introduced);
+            count_done(&group, introduced_occurrences(&call));
         }
         return executed;
     }
@@ -250,9 +260,7 @@ pub(crate) async fn retry_in_group(call: ToolCall, env: Arc<CallEnv>, group: Opt
         executed.execution_intervals = intervals;
     }
     if !executed.failed {
-        let mut g = group.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.done += 1;
-        g.skip = g.skip.saturating_add(introduced);
+        count_done(&group, introduced);
     }
     executed
 }
@@ -313,6 +321,53 @@ fn annotate_prior_edit_miss(call: &ToolCall, message: &mut AgentMessage, history
         return true;
     }
     false
+}
+
+/// The edits of a batch so far, per file: the text each successful edit saw before it ran, numbered in edit order, and
+/// the file's last syntax check with the text before its first edit and the call it is of.
+#[derive(Default)]
+struct EditTrail {
+    seq: usize,
+    before: HashMap<String, Vec<(usize, Arc<String>)>>,
+    syntax: Vec<(String, Option<Arc<String>>, usize, mixdog_core_api::domain::tool::EditSyntaxCheck)>,
+}
+
+impl EditTrail {
+    /// Takes the edit facts of the call `index`'s result; a failed edit that misses text an earlier edit of its file saw is
+    /// annotated with it. Whether it was.
+    fn record(&mut self, index: usize, call: &ToolCall, result: &mut Executed, cwd: &std::path::Path) -> bool {
+        let is_edit_call = crate::barriers::is_edit(&call.name);
+        let has_syntax = result.output.as_ref().is_some_and(|o| o.edit_syntax.is_some());
+        if !is_edit_call && !has_syntax {
+            return false;
+        }
+        let before = result.output.as_mut().and_then(|o| o.edit_before.take());
+        let syntax = result.output.as_mut().and_then(|o| o.edit_syntax.take());
+        let file_key =
+            crate::barriers::edit_path_key(&call.arguments, cwd).or_else(|| syntax.as_ref().map(|s| s.path.as_path().to_string_lossy().into_owned()));
+        if is_edit_call {
+            self.seq += 1;
+        }
+        let Some(key) = file_key else { return false };
+        if result.failed {
+            return is_edit_call && self.before.get(&key).is_some_and(|history| annotate_prior_edit_miss(call, &mut result.message, history));
+        }
+        if is_edit_call && let Some(before_ref) = &before {
+            self.before.entry(key.clone()).or_default().push((self.seq, Arc::clone(before_ref)));
+        }
+        match syntax {
+            Some(check) => {
+                if let Some((_, _, last_idx, last_check)) = self.syntax.iter_mut().find(|(k, ..)| k == &key) {
+                    *last_idx = index;
+                    *last_check = check;
+                } else {
+                    self.syntax.push((key, before, index, check));
+                }
+            }
+            None => self.syntax.retain(|(k, ..)| k != &key),
+        }
+        false
+    }
 }
 
 /// The trace kind of a tool: the skill tools, then `apply_patch` / `code_graph` (builtin), the `mcp__`
@@ -437,15 +492,20 @@ impl Decided<'_> {
 }
 
 impl Run {
-    /// Appends one wire call incrementally to `step` without re-cloning or re-projecting earlier calls.
-    pub(crate) fn push_step_call(&self, step: &mut StepCalls, wire: &ToolCall) {
-        let i = step.calls.len();
+    /// `wire` in the execution view, whether it was bridged, and the refusal of a `call_tool` that names no usable target.
+    fn project_call(&self, wire: &ToolCall) -> (ToolCall, bool, Option<String>) {
         let canonical = ToolCall { name: self.tools.canonical(&wire.name), ..wire.clone() };
-        let (call, bridged, unprojected) = match self.tools.project(&self.tool_env.thread_id, &canonical) {
+        match self.tools.project(&self.tool_env.thread_id, &canonical) {
             Projection::Plain => (canonical, false, None),
             Projection::Target(target) => (target, true, None),
             Projection::Refused(text) => (canonical, false, Some(text)),
-        };
+        }
+    }
+
+    /// Appends one wire call incrementally to `step` without re-cloning or re-projecting earlier calls.
+    pub(crate) fn push_step_call(&self, step: &mut StepCalls, wire: &ToolCall) {
+        let i = step.calls.len();
+        let (call, bridged, unprojected) = self.project_call(wire);
         if let Some(first) = record_intra_turn_duplicate(&mut step.first_by_sig, &call, &self.tools) {
             step.dups.insert(i, first);
         }
@@ -485,20 +545,15 @@ impl Run {
         *step.malformed[i].get_or_init(|| self.tools.may_fail_validation(&step.calls[i]))
     }
 
-    /// Whether `call` only reads: a read-only call, or one the result cache serves. A call that only waits is neither: it
-    /// takes its turn among the calls of its batch.
+    /// Whether `call` only reads: a read-only call, or one the result cache serves.
     fn read_like(&self, call: &ToolCall) -> bool {
-        !waits(&call.name) && (self.tools.call_read_only(&call.name, &call.arguments) || uses_result_cache(&call.name))
+        self.tools.call_read_only(&call.name, &call.arguments) || uses_result_cache(&call.name)
     }
 
     /// Whether the earlier call `writer` may change what the read `reader` observes: a workspace write what its targets may
     /// overlap ([`may_affect_read`]); any other write what a call of a tool with writing calls of its own reads, and nothing
-    /// a tool that declares every call read-only reads. A call that only waits holds every read after it: what the read
-    /// observes is meant to be what there is once the wait is over.
+    /// a tool that declares every call read-only reads.
     fn may_change_read(&self, writer: &ToolCall, reader: &ToolCall, cwd: &std::path::Path) -> bool {
-        if waits(&writer.name) {
-            return true;
-        }
         if invalidates_reuse(&writer.name, &writer.arguments) {
             return may_affect_read(&writer.name, &writer.arguments, &reader.name, &reader.arguments, cwd);
         }
@@ -553,11 +608,14 @@ impl Run {
             bypass_reuse: false,
             outside: self.outside,
             answer_by: self.answer_by.clone(),
+            // An outside agent's model does not read the session's rows, so its calls name no response of the loop's.
+            response: (!self.outside).then_some(self.response_number),
             native_pdf: self.provider.native_pdf(),
             sees_images: self.config.vision.as_ref().is_none_or(|vision| vision.sees_images(self.provider.id().as_str(), &self.model)),
             computer_coordinate_space: self
                 .computer_coordinate_space
                 .unwrap_or_else(|| self.provider.computer_coordinate_space(self.served_model.as_deref().unwrap_or(&self.model))),
+            ignore_user_input_wake: self.ignore_user_input_wake,
         })
     }
 
@@ -614,10 +672,6 @@ impl Run {
             return false;
         }
         if self.config.limits.is_some_and(|l| l.max_tool_calls.is_some() || l.wrap_up_at_ms.is_some()) {
-            return false;
-        }
-        // A call that only waits starts in its turn, and so does every call behind one that has not ended.
-        if (0..=k).any(|i| waits(&step.calls[i].name) && (i == k || (decided.of(i) != Some(false) && !decided.is_finished(i)))) {
             return false;
         }
         let changes = !step.read_like[k];
@@ -784,20 +838,29 @@ impl Run {
         self.eager.insert(id, handle);
     }
 
+    /// What the started calls still held showed is taken back: no listed call consumed their runs, so their results never
+    /// reach the model.
+    fn cut_unconsumed(&self) {
+        let cut: Vec<String> = self.eager.keys().cloned().collect();
+        if !self.outside
+            && !cut.is_empty()
+            && let Some(reuse) = &self.env.reuse
+        {
+            reuse.results_cut(self.response_number, &cut);
+        }
+    }
+
     /// Eager results of a dead attempt are dropped before the next attempt. A read is wound down; a write that started
     /// is not stopped (its cancel token ends it with the run).
     pub(crate) fn drop_eager(&mut self) {
         self.settle_gate.send_replace(true);
+        self.cut_unconsumed();
         for (id, handle) in self.eager.drain() {
             if self.eager_started.iter().any(|e| e.id == id && e.read_only) {
                 handle.abort();
             }
         }
-        self.next_step();
-        self.eager_settles.clear();
-        self.eager_started.clear();
-        self.barriers.clear();
-        self.streamed_ids.clear();
+        self.forget_step();
     }
 
     /// The batch is over, or its turn was cancelled. A started call no listed call consumed (the provider ran a
@@ -805,7 +868,12 @@ impl Run {
     /// left to finish and tell the host it settled; its result is never stored.
     fn release_eager(&mut self) {
         self.settle_gate.send_replace(true);
+        self.cut_unconsumed();
         self.eager.clear();
+        self.forget_step();
+    }
+
+    fn forget_step(&mut self) {
         self.next_step();
         self.eager_settles.clear();
         self.eager_started.clear();
@@ -813,9 +881,11 @@ impl Run {
         self.streamed_ids.clear();
     }
 
-    /// The step is over: what its calls' runs still going report is no call's, and the next step's calls report anew.
+    /// The step is over: what its calls' runs still going report is no call's, and the next step's calls report anew, as
+    /// calls of the next response.
     fn next_step(&mut self) {
         self.step = crate::execution::Step::over(&self.tool_env.progress, &self.cancel);
+        self.response_number = next_response();
     }
 
     /// The response's final call list is `listed`: a streamed call it leaves out is no call of the turn's (no listed call
@@ -849,37 +919,34 @@ impl Run {
         }
     }
 
-    /// Cached classification of [`Self::prejudge`] without cloning any skip `AgentMessage`:
-    /// `None` = repeat guards judge it; `Some(true)` = `Run`; `Some(false)` = `Skip`.
-    fn prejudge_runs(&self, step: &StepCalls, i: usize) -> Option<bool> {
+    fn cached_prejudge<R>(&self, step: &StepCalls, i: usize, read: impl FnOnce(&PrejudgeCache) -> R) -> R {
         let mut slot = step.prejudge[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cached = slot.get_or_insert_with(|| match self.compute_prejudge(step, i) {
+        read(&*slot.get_or_insert_with(|| match self.compute_prejudge(step, i) {
             None => PrejudgeCache::None,
             Some(Decision::Run) => PrejudgeCache::Run,
             Some(Decision::Skip(message)) => PrejudgeCache::Skip(Box::new(message)),
-        });
-        match cached {
+        }))
+    }
+
+    /// Cached classification of [`Self::prejudge`] without cloning any skip `AgentMessage`:
+    /// `None` = repeat guards judge it; `Some(true)` = `Run`; `Some(false)` = `Skip`.
+    fn prejudge_runs(&self, step: &StepCalls, i: usize) -> Option<bool> {
+        self.cached_prejudge(step, i, |cached| match cached {
             PrejudgeCache::None => None,
             PrejudgeCache::Run => Some(true),
             PrejudgeCache::Skip(_) => Some(false),
-        }
+        })
     }
 
     /// What the batch makes of the call `i` of `step` before the repeat guards are asked, whatever the outcomes before it:
     /// an answer without a run, a run no guard is asked about, or `None` when the guards judge it next. The gate reads the
     /// policy as last refreshed.
     fn prejudge(&self, step: &StepCalls, i: usize) -> Option<Decision> {
-        let mut slot = step.prejudge[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cached = slot.get_or_insert_with(|| match self.compute_prejudge(step, i) {
-            None => PrejudgeCache::None,
-            Some(Decision::Run) => PrejudgeCache::Run,
-            Some(Decision::Skip(message)) => PrejudgeCache::Skip(Box::new(message)),
-        });
-        match cached {
+        self.cached_prejudge(step, i, |cached| match cached {
             PrejudgeCache::None => None,
             PrejudgeCache::Run => Some(Decision::Run),
             PrejudgeCache::Skip(message) => Some(Decision::Skip(message.as_ref().clone())),
-        }
+        })
     }
 
     fn compute_prejudge(&self, step: &StepCalls, i: usize) -> Option<Decision> {
@@ -966,24 +1033,102 @@ impl Run {
     /// bridged and the refusal of a `call_tool` that names no usable target.
     pub(crate) fn execution_view(&self, wire_calls: &[ToolCall]) -> (Vec<ToolCall>, Vec<bool>, Vec<Option<String>>) {
         let n = wire_calls.len();
-        let mut unprojected: Vec<Option<String>> = vec![None; n];
-        let mut bridged = vec![false; n];
-        let mut calls: Vec<ToolCall> = Vec::with_capacity(n);
-        for (index, wire) in wire_calls.iter().enumerate() {
-            let canonical = ToolCall { name: self.tools.canonical(&wire.name), ..wire.clone() };
-            calls.push(match self.tools.project(&self.tool_env.thread_id, &canonical) {
-                Projection::Plain => canonical,
-                Projection::Target(target) => {
-                    bridged[index] = true;
-                    target
+        let (mut calls, mut bridged, mut unprojected) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        for wire in wire_calls {
+            let (call, was_bridged, refusal) = self.project_call(wire);
+            calls.push(call);
+            bridged.push(was_bridged);
+            unprojected.push(refusal);
+        }
+        (calls, bridged, unprojected)
+    }
+
+    /// The gate's policies for the calls about to be decided, refreshed concurrently across their distinct tool names.
+    async fn refresh_gate_policies(&self, step: &StepCalls, evaluated: &[bool], allowed: u64) {
+        let calls = &step.calls;
+        let mut seen_names: HashSet<&str> = HashSet::new();
+        let mut to_refresh: Vec<GateCall> = Vec::new();
+        for j in 0..calls.len() {
+            if evaluated[j] || (j as u64) >= allowed {
+                continue;
+            }
+            let call = &calls[j];
+            if step.unprojected[j].is_none() && !crate::tools::is_invalid_args_marker(&call.arguments) {
+                step.clear_prejudge(j);
+                if seen_names.insert(call.name.as_str()) {
+                    to_refresh.push(GateCall::new(call.name.clone(), call.arguments.clone()));
                 }
-                Projection::Refused(text) => {
-                    unprojected[index] = Some(text);
-                    canonical
+            }
+        }
+        if !to_refresh.is_empty() {
+            let gate = &self.env.gate;
+            futures::future::join_all(to_refresh.iter().map(|gc| gate.refresh_policy(gc))).await;
+        }
+    }
+
+    /// A streamed run's standing once its call is decided: `kept`, or superseded by the run the call starts. A change ends a
+    /// superseded run's executions and settles what the run told meanwhile.
+    fn settle_standing(&self, id: &str, kept: bool) {
+        if self.eager.contains_key(id)
+            && let Some(slot) = self.eager_settles.get(id)
+        {
+            let mut first = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let standing = if kept { Standing::Kept } else { Standing::Superseded };
+            if first.standing != standing {
+                first.standing = standing;
+                if !kept {
+                    self.step.end_call(id);
+                }
+                let (generation, held) = (self.env.observer.send_generation(), first.held.take());
+                // Taken: what the run told meanwhile is the call's result after all. Run again: the run that
+                // starts is the call's last, and nothing the first one told is its result.
+                if !kept || held.is_some() {
+                    self.env.observer.early_result_replaced(generation, id, held.filter(|_| kept));
+                }
+            }
+        }
+    }
+
+    /// No result of a cancelled response reaches the model: what its calls showed is taken back, and again once the calls
+    /// still running have ended, since one of them may finish with a result.
+    fn cut_cancelled(&self, calls: &[ToolCall], mut running: FuturesUnordered<CallFuture>, response: u64) {
+        let cut: Vec<String> = calls.iter().map(|call| call.id.clone()).collect();
+        let reuse = self.env.reuse.clone().filter(|_| !self.outside);
+        if let Some(reuse) = &reuse {
+            reuse.results_cut(response, &cut);
+        }
+        if !running.is_empty() {
+            mixdog_rt::spawn("agent.batch.cancelled", TaskClass::Work, async move {
+                while running.next().await.is_some() {}
+                if let Some(reuse) = reuse {
+                    reuse.results_cut(response, &cut);
                 }
             });
         }
-        (calls, bridged, unprojected)
+    }
+
+    /// The syntax check of each file the batch edited, appended to the result of its last edit.
+    async fn warn_edit_syntax(&self, trail: EditTrail, calls: &[ToolCall], staged: &mut [Option<AgentMessage>], streamed: &HashSet<usize>) {
+        let n = calls.len();
+        for (_, first_before, last_idx, check) in trail.syntax {
+            // A later patch, write or command of the batch may have rewritten the file: `check.after` is no longer its text.
+            if (last_idx + 1..n).any(|k| !crate::barriers::is_edit(&calls[k].name) && invalidates_reuse(&calls[k].name, &calls[k].arguments)) {
+                continue;
+            }
+            if let Some(warning) =
+                mixdog_tools::fs::check_edit_syntax_on_durability(self.tool_env.io.durability, &self.cancel, check.path, check.shown, first_before, check.after)
+                    .await
+                && let Some(message) = staged[last_idx].as_mut()
+            {
+                if let Content::Text(text) = &message.message.content {
+                    let updated = if text.is_empty() { warning } else { format!("{text}\n{warning}") };
+                    message.message.content = Content::Text(updated.into());
+                }
+                if streamed.contains(&last_idx) {
+                    self.env.observer.early_result_replaced(self.env.observer.send_generation(), &calls[last_idx].id, Some(message.clone()));
+                }
+            }
+        }
     }
 
     pub(crate) async fn process_tool_batch(&mut self, wire_calls: &[ToolCall], allowed: u64) -> Result<(), AgentError> {
@@ -1014,9 +1159,7 @@ impl Run {
         let env = self.call_env();
         let mut running: FuturesUnordered<CallFuture> = FuturesUnordered::new();
         let mut streamed: HashSet<usize> = HashSet::new();
-        let mut prior_edits: HashMap<String, Vec<(usize, Arc<String>)>> = HashMap::new();
-        let mut batch_edit_syntax: Vec<(String, Option<Arc<String>>, usize, mixdog_core_api::domain::tool::EditSyntaxCheck)> = Vec::new();
-        let mut edit_seq: usize = 0;
+        let mut trail = EditTrail::default();
         let mut aborted = false;
         let (reach_tx, reach_rx) = tokio::sync::watch::channel(0usize);
         let mut reached: Option<usize> = None;
@@ -1024,24 +1167,7 @@ impl Run {
         loop {
             // 1. Decide, in call order (refresh gate policies concurrently across distinct tool names first).
             if !wrap_up.is_some_and(|at| self.env.clock.now_ms() >= at) {
-                let mut seen_names: HashSet<&str> = HashSet::new();
-                let mut to_refresh: Vec<GateCall> = Vec::new();
-                for j in 0..n {
-                    if evaluated[j] || (j as u64) >= allowed {
-                        continue;
-                    }
-                    let call = &calls[j];
-                    if step.unprojected[j].is_none() && !crate::tools::is_invalid_args_marker(&call.arguments) {
-                        step.clear_prejudge(j);
-                        if seen_names.insert(call.name.as_str()) {
-                            to_refresh.push(GateCall::new(call.name.clone(), call.arguments.clone()));
-                        }
-                    }
-                }
-                if !to_refresh.is_empty() {
-                    let gate = &self.env.gate;
-                    futures::future::join_all(to_refresh.iter().map(|gc| gate.refresh_policy(gc))).await;
-                }
+                self.refresh_gate_policies(&step, &evaluated, allowed).await;
             }
             for j in 0..n {
                 if evaluated[j] {
@@ -1094,43 +1220,8 @@ impl Run {
                     if result.failed {
                         self.restore_failed_call_body(wire_calls, &wire_calls[recorded].id);
                     }
-                    let is_edit_call = crate::barriers::is_edit(&calls[recorded].name);
-                    let has_syntax = result.output.as_ref().is_some_and(|o| o.edit_syntax.is_some());
-                    if is_edit_call || has_syntax {
-                        let before = result.output.as_mut().and_then(|o| o.edit_before.take());
-                        let syntax = result.output.as_mut().and_then(|o| o.edit_syntax.take());
-                        let file_key = crate::barriers::edit_path_key(&calls[recorded].arguments, &cwd)
-                            .or_else(|| syntax.as_ref().map(|s| s.path.as_path().to_string_lossy().into_owned()));
-                        if is_edit_call {
-                            edit_seq += 1;
-                        }
-                        if !result.failed {
-                            if let Some(key) = file_key {
-                                if is_edit_call && let Some(before_ref) = &before {
-                                    prior_edits.entry(key.clone()).or_default().push((edit_seq, Arc::clone(before_ref)));
-                                }
-                                match syntax {
-                                    Some(check) => {
-                                        if let Some((_, _, last_idx, last_check)) = batch_edit_syntax.iter_mut().find(|(k, ..)| k == &key) {
-                                            *last_idx = recorded;
-                                            *last_check = check;
-                                        } else {
-                                            batch_edit_syntax.push((key, before, recorded, check));
-                                        }
-                                    }
-                                    None => {
-                                        batch_edit_syntax.retain(|(k, ..)| k != &key);
-                                    }
-                                }
-                            }
-                        } else if is_edit_call
-                            && let Some(key) = file_key
-                            && let Some(history) = prior_edits.get(&key)
-                            && annotate_prior_edit_miss(&calls[recorded], &mut result.message, history)
-                            && streamed.contains(&recorded)
-                        {
-                            self.env.observer.early_result_replaced(self.env.observer.send_generation(), &calls[recorded].id, Some(result.message.clone()));
-                        }
+                    if trail.record(recorded, &calls[recorded], &mut result, &cwd) && streamed.contains(&recorded) {
+                        self.env.observer.early_result_replaced(self.env.observer.send_generation(), &calls[recorded].id, Some(result.message.clone()));
                     }
                     outputs[recorded] = result.output.take();
                     was_executed[recorded] = true;
@@ -1174,24 +1265,7 @@ impl Run {
                 let kept = self.eager.contains_key(&call.id) && (!read_like || !intervening);
                 // The one place a streamed run's standing is decided, from the same answer the rerun is: every call before
                 // this one has been decided by now, so `intervening` counts those that run of the ones its start was behind.
-                if self.eager.contains_key(&call.id)
-                    && let Some(slot) = self.eager_settles.get(&call.id)
-                {
-                    let mut first = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let standing = if kept { Standing::Kept } else { Standing::Superseded };
-                    if first.standing != standing {
-                        first.standing = standing;
-                        if !kept {
-                            self.step.end_call(&call.id);
-                        }
-                        let (generation, held) = (self.env.observer.send_generation(), first.held.take());
-                        // Taken: what the run told meanwhile is the call's result after all. Run again: the run that
-                        // starts is the call's last, and nothing the first one told is its result.
-                        if !kept || held.is_some() {
-                            self.env.observer.early_result_replaced(generation, &call.id, held.filter(|_| kept));
-                        }
-                    }
-                }
+                self.settle_standing(&call.id, kept);
                 let held_by_earlier = if read_like { (0..j).any(|i| !finished[i] && affects(i)) } else { !(0..j).all(|i| finished[i]) };
                 if !kept && held_by_earlier {
                     continue;
@@ -1290,36 +1364,17 @@ impl Run {
                 }
             }
         }
+        let response = self.response_number;
         self.release_eager();
         if aborted {
-            if !running.is_empty() {
-                mixdog_rt::spawn("agent.batch.cancelled", TaskClass::Work, async move { while running.next().await.is_some() {} });
-            }
+            self.cut_cancelled(calls, running, response);
             return Err(AgentError::Aborted);
         }
         drop(running);
 
-        for (_, first_before, last_idx, check) in batch_edit_syntax {
-            // A later patch, write or command of the batch may have rewritten the file: `check.after` is no longer its text.
-            if (last_idx + 1..n).any(|k| !crate::barriers::is_edit(&calls[k].name) && invalidates_reuse(&calls[k].name, &calls[k].arguments)) {
-                continue;
-            }
-            if let Some(warning) =
-                mixdog_tools::fs::check_edit_syntax_on_durability(self.tool_env.io.durability, &self.cancel, check.path, check.shown, first_before, check.after)
-                    .await
-                && let Some(message) = staged[last_idx].as_mut()
-            {
-                if let Content::Text(text) = &message.message.content {
-                    let updated = if text.is_empty() { warning } else { format!("{text}\n{warning}") };
-                    message.message.content = Content::Text(updated.into());
-                }
-                if streamed.contains(&last_idx) {
-                    self.env.observer.early_result_replaced(self.env.observer.send_generation(), &calls[last_idx].id, Some(message.clone()));
-                }
-            }
-        }
+        self.warn_edit_syntax(trail, calls, &mut staged, &streamed).await;
 
-        self.finalize_results(calls, &mut staged, &was_executed, &tool_ms, &mut intervals, (&mut writes, &outputs, &hits)).await;
+        self.finalize_results((calls, &was_executed), &mut staged, &tool_ms, &mut intervals, (&mut writes, &outputs, &hits), response).await;
         for message in staged.into_iter().flatten() {
             if let (Some(id), Some(kind)) = (message.tool_call_id(), message.tool_kind) {
                 self.emit(RunEvent::ToolResult { call_id: id.to_owned(), kind });
@@ -1349,18 +1404,18 @@ impl Run {
     /// handed to the cache only if still complete after offloading.
     async fn finalize_results(
         &mut self,
-        calls: &[ToolCall],
+        (calls, executed): (&[ToolCall], &[bool]),
         staged: &mut [Option<AgentMessage>],
-        executed: &[bool],
         tool_ms: &[i64],
         intervals: &mut [Vec<(i64, i64)>],
         cache: CacheRefs<'_>,
+        response: u64,
     ) {
         let (writes, outputs, hits) = cache;
         let indices: Vec<usize> = (0..calls.len()).filter(|i| executed[*i] && staged[*i].is_some()).collect();
         classify_error_results(calls, staged, outputs, &indices);
         self.adopt_native_tool_search(calls, staged, &indices);
-        self.offload_results(calls, staged, hits, &indices).await;
+        self.offload_results(calls, staged, hits, &indices, response).await;
         self.trace_and_cache(calls, staged, tool_ms, intervals, (writes, outputs, hits), indices).await;
     }
 
@@ -1386,8 +1441,9 @@ impl Run {
         }
     }
 
-    /// The per-tool and per-message offload of the executed bodies, then inline-image compaction.
-    async fn offload_results(&self, calls: &[ToolCall], staged: &mut [Option<AgentMessage>], hits: &[Option<ReuseKind>], indices: &[usize]) {
+    /// The per-tool and per-message offload of the executed bodies, then inline-image compaction. `response` is the
+    /// model response the calls were of: the batch has moved on to the next by now.
+    async fn offload_results(&self, calls: &[ToolCall], staged: &mut [Option<AgentMessage>], hits: &[Option<ReuseKind>], indices: &[usize], response: u64) {
         if let Some(store) = self.env.artifacts.clone() {
             let mut slots = Vec::new();
             let mut entries = Vec::new();
@@ -1397,12 +1453,25 @@ impl Run {
                 {
                     slots.push(i);
                     entries.push(crate::offload::BatchEntry {
-                        tool: calls[i].name.strip_prefix("mcp__plugin_mixdog_mixdog__").unwrap_or(&calls[i].name).to_owned(),
+                        tool: crate::barriers::bare(&calls[i].name).to_owned(),
                         content: std::mem::replace(&mut m.message.content, Content::Text(String::new().into())),
                     });
                 }
             }
+            let before: Vec<usize> = entries.iter().map(|entry| crate::offload::inline_len(&entry.content)).collect();
             crate::offload::offload_batch(store.as_ref(), &mut entries).await;
+            let cut: Vec<String> = slots
+                .iter()
+                .zip(entries.iter().zip(&before))
+                .filter(|(_, (entry, before))| crate::offload::inline_len(&entry.content) != **before)
+                .map(|(i, _)| calls[*i].id.clone())
+                .collect();
+            if !self.outside
+                && !cut.is_empty()
+                && let Some(reuse) = &self.env.reuse
+            {
+                reuse.results_cut(response, &cut);
+            }
             for (i, entry) in slots.into_iter().zip(entries) {
                 if let Some(m) = staged[i].as_mut() {
                     m.message.content = entry.content;
@@ -1588,5 +1657,20 @@ mod early_tests {
 
         step.clear_prejudge(0);
         assert!(step.prejudge[0].lock().unwrap().is_none(), "clear_prejudge invalidates cached slot");
+    }
+
+    #[test]
+    fn edits_by_lines_of_one_view_form_no_occurrence_group() {
+        let call = |id: &str, arguments: serde_json::Value| ToolCall { id: id.into(), name: "edit".into(), arguments, native_type: None };
+        let by_lines =
+            |id: &str, text: &str| call(id, serde_json::json!({ "file_path": "a.txt", "view": "ab12", "edits": [{ "lines": [3, 3], "text": text }] }));
+        let calls = [by_lines("l1", "x"), by_lines("l2", "y")];
+        assert!(edit_groups(&calls).is_empty());
+        assert!(calls.iter().all(|c| edit_key(c).is_none()));
+        let by_text = |id: &str, new: &str| call(id, serde_json::json!({ "file_path": "a.txt", "old_string": "o", "new_string": new }));
+        let mixed = [by_lines("l1", "x"), by_text("t1", "p"), by_text("t2", "q")];
+        let groups = edit_groups(&mixed);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[&edit_key(&mixed[1]).unwrap()].lock().unwrap().total, 2, "the range edit is no member");
     }
 }

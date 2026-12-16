@@ -180,6 +180,40 @@ fn replay_window_keeps_cursors_stable_across_trimming() {
     assert_eq!(cursor_epoch(1_700_000_000_000), 1_700_000_000_000_000);
 }
 
+/// The replay says which grid each part of it was written at, counted in the units of the window it reads. Every resize a live view went
+/// through is named, those with no output between included (a narrower grid clamps the cursor and rewraps), a repeat of the same grid is
+/// not, and a grid whose output has been trimmed away is no longer named.
+#[test]
+fn replay_window_names_the_grid_each_part_was_written_at() {
+    let grid = |at, cols, rows| ReplayGrid { at, cols, rows };
+    let mut buffer = ReplayBuffer::new(10, 100);
+    assert_eq!(buffer.window_grids(), vec![]);
+    buffer.set_grid(80, 24);
+    buffer.set_grid(47, 15);
+    buffer.append("abcd");
+    buffer.set_grid(47, 15);
+    buffer.set_grid(120, 30);
+    buffer.append("efg");
+    // Nothing in the window was written at 80x24: the window starts at 47x15.
+    assert_eq!(buffer.window_grids(), vec![grid(0, 47, 15), grid(4, 120, 30)]);
+    // Narrow and back with no output between: both resizes stay.
+    buffer.set_grid(60, 20);
+    buffer.set_grid(120, 30);
+    assert_eq!(buffer.window_grids(), vec![grid(0, 47, 15), grid(4, 120, 30), grid(7, 60, 20), grid(7, 120, 30)]);
+    buffer.set_grid(60, 20);
+    buffer.append("hij");
+    assert_eq!(buffer.read(), "abcdefghij");
+    assert_eq!(buffer.window_grids(), vec![grid(0, 47, 15), grid(4, 120, 30), grid(7, 60, 20), grid(7, 120, 30), grid(7, 60, 20)]);
+    // "abc" trimmed: the window starts inside the 47x15 part.
+    buffer.append("klm");
+    assert_eq!(buffer.read(), "defghijklm");
+    assert_eq!(buffer.window_grids(), vec![grid(0, 47, 15), grid(1, 120, 30), grid(4, 60, 20), grid(4, 120, 30), grid(4, 60, 20)]);
+    // "defg" trimmed too: the window starts where the last of the three resizes was in force.
+    buffer.append("nopq");
+    assert_eq!(buffer.read(), "hijklmnopq");
+    assert_eq!(buffer.window_grids(), vec![grid(0, 60, 20)]);
+}
+
 #[test]
 fn shell_integration_plans_match_the_node_twin() {
     let recorded = fixture("tests/fixtures/terminal-pipeline.json");
@@ -713,18 +747,22 @@ async fn a_size_claim_lapses_after_its_lease_unless_renewed() {
     assert_eq!(owners, vec![("A".into(), 50, 20), ("B".into(), 60, 25), ("B".into(), 61, 26), (String::new(), 0, 0)]);
     rig.tabs.dispose(id);
 }
-/// A rig on the manual lease clock (its own directory and secret, given in the rig's config, not the process environment) and one tab.
-/// The tests step the clock through the socket the core publishes in that directory, as the replay does.
+/// A rig on the manual lease clock (its own directory and secret, given in the rig's config, not the process environment) and an id to
+/// claim; a lapse ends claims, which need no tab. The tests step the clock through the socket the core publishes in that directory, as the
+/// replay does.
 #[cfg(feature = "lease-clock")]
 async fn manual_lease_rig(name: &str) -> (Rig, String, LeaseClock) {
+    manual_lease_rig_with(name, |_| {}).await
+}
+#[cfg(feature = "lease-clock")]
+async fn manual_lease_rig_with(name: &str, adjust: impl FnOnce(&mut mixdog_spawn::terminal::LeaseClockSetting)) -> (Rig, String, LeaseClock) {
     let clock_dir = std::env::temp_dir().join(format!("mixdog-lease-clock-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&clock_dir).unwrap();
-    let setting = mixdog_spawn::terminal::LeaseClockSetting { dir: clock_dir, secret: Some(LEASE_CLOCK_SECRET.to_owned()) };
+    let mut setting = mixdog_spawn::terminal::LeaseClockSetting::new(clock_dir, Some(LEASE_CLOCK_SECRET.to_owned()));
+    adjust(&mut setting);
     let rig = rig_with(name, |config| config.lease_clock = Some(setting)).await;
-    let attached = rig.tabs.ensure(Some("term_manual"), rig.request()).await.unwrap();
-    let id = attached.id.clone();
     let clock = LeaseClock::admitted(lease_clock_port(name));
-    (rig, id, clock)
+    (rig, "term_manual".to_owned(), clock)
 }
 /// The run's secret this test process gives its core; a connection that does not send it moves nothing.
 #[cfg(feature = "lease-clock")]
@@ -778,7 +816,6 @@ async fn the_manual_lease_clock_moves_the_edge_with_a_renewal() {
     assert!(rig.tabs.size_owner(&id).is_some());
     assert_eq!(clock.advance(1), "lapsed 1", "the renewed lease lapses at 40 s, to the instant");
     assert_eq!(rig.tabs.size_owner(&id), None);
-    rig.tabs.dispose(&id);
 }
 /// An unrenewed claim holds until its 30 s edge, not a millisecond before, and lapses there.
 #[cfg(feature = "lease-clock")]
@@ -789,7 +826,6 @@ async fn the_manual_lease_clock_lapses_an_unrenewed_claim_at_exactly_30_seconds(
     assert_eq!(clock.advance(29_999), "lapsed 0", "an unrenewed claim holds until its 30 s edge");
     assert_eq!(clock.advance(1), "lapsed 1", "and lapses at the 30 s edge");
     assert_eq!(rig.tabs.size_owner(&id), None);
-    rig.tabs.dispose(&id);
 }
 /// A line that is not `advance <ms>` is refused and moves nothing; the clock answers the next command on the same connection.
 #[cfg(feature = "lease-clock")]
@@ -801,7 +837,6 @@ async fn the_manual_lease_clock_refuses_what_is_not_an_advance() {
     assert_eq!(clock.send("rewind 1"), "refused");
     assert_eq!(clock.advance(29_999), "lapsed 0", "the refused lines moved no time");
     assert_eq!(clock.advance(1), "lapsed 1");
-    rig.tabs.dispose(&id);
 }
 /// A local process that does not know the run's secret moves nothing: its first line is refused and its connection closed.
 #[cfg(feature = "lease-clock")]
@@ -815,7 +850,6 @@ async fn the_manual_lease_clock_refuses_a_client_without_the_secret() {
     let mut rest = String::new();
     assert_eq!(stranger.reader.read_line(&mut rest).unwrap(), 0, "the stranger's connection is closed");
     assert_eq!(clock.advance(29_999), "lapsed 0", "the stranger moved no time");
-    rig.tabs.dispose(&id);
 }
 /// A control connection that leaves a line unfinished must not stop another connection's dvance from being answered.
 #[cfg(feature = "lease-clock")]
@@ -829,7 +863,6 @@ async fn a_stalled_clock_connection_does_not_block_another() {
     let mut late = LeaseClock::admitted(port);
     rig.tabs.resize(&id, 50, 20, "A");
     assert_eq!(late.advance(30_000), "lapsed 1", "a connection after a stalled one is still served");
-    rig.tabs.dispose(&id);
 }
 /// The control connection has deadlines: a line left unfinished is answered with what was awaited, and the connection is closed (its
 /// thread and socket are released), not held for ever.
@@ -837,7 +870,7 @@ async fn a_stalled_clock_connection_does_not_block_another() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connection_that_leaves_a_line_unfinished_is_refused_and_closed() {
     use std::io::{BufRead, Write};
-    let (rig, id, _first) = manual_lease_rig("manual-unfinished").await;
+    let (_rig, _, _first) = manual_lease_rig_with("manual-unfinished", |setting| setting.line_deadline = std::time::Duration::from_millis(300)).await;
     let port = lease_clock_port("manual-unfinished");
     let mut stalled = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     // The test's own guard, longer than the core's line deadline: a core without one fails here by its message instead of hanging.
@@ -846,10 +879,9 @@ async fn a_connection_that_leaves_a_line_unfinished_is_refused_and_closed() {
     let mut reader = std::io::BufReader::new(stalled);
     let mut told = String::new();
     reader.read_line(&mut told).unwrap_or_else(|e| panic!("the core never answered a line left unfinished: {e}"));
-    assert_eq!(told, "refused: the `advance <ms>` command was not finished with a newline within 10 s\n");
+    assert_eq!(told, "refused: the `advance <ms>` command was not finished with a newline within 0.3 s\n");
     let mut rest = String::new();
     assert_eq!(reader.read_line(&mut rest).unwrap(), 0, "the connection is closed after the refusal");
-    rig.tabs.dispose(&id);
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn activity_follows_the_shell_markers_and_focus() {
@@ -1131,7 +1163,8 @@ fn the_replay_window_holds_200000_units_at_its_boundary() {
         }
         let (replay_lead, replay) = buffer.read_window();
         let terminal = TerminalId { core: "core".into(), incarnation: 1 };
-        let reply = mixdog_spawn::service::attached_reply(&Attached { id: "term_window".into(), replay, replay_lead, terminal, size_owner: None }, "");
+        let attached = Attached { id: "term_window".into(), replay, replay_lead, terminal, size_owner: None, replay_grids: Vec::new(), spawned: false };
+        let reply = mixdog_spawn::service::attached_reply(&attached, "");
         let units: Vec<u64> = reply
             .get("replayLeadUnit")
             .map(|lead| lead.as_u64().unwrap())

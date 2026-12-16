@@ -1,9 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Obj } from '../src/obj.ts';
-import { batchEntries, itemRows, mergeToolRows, rowOf, rowsOf } from '../src/rows.ts';
+import {
+  batchEntries,
+  hiddenPositionsAfter,
+  hiddenPositionsBefore,
+  historyPositionOf,
+  itemRows,
+  mergeToolRows,
+  rowOf,
+  rowsOf,
+} from '../src/rows.ts';
 import { toolCallDisplayIdentity } from '../src/rows/index.mjs';
 import { desktopSessionState, sessionReducer } from '../src/session-state.ts';
+import { windowDrawsFrom } from '../src/transcript-window.ts';
 const project = (items: Obj[]): Obj[] => mergeToolRows(items.map(rowOf).filter((row): row is Obj => row !== null));
 
 test('a tool call still running is its own card, never part of an aggregate; reasoning has no row', () => {
@@ -103,6 +113,123 @@ test('a Skill call hides while pending or unanswered, hides on built-in load, an
   assert.equal(failed[0]?.isError, true);
 });
 
+test('the records a merge draws nothing for stand at the row merged after them', () => {
+  const at = (id: string): Obj => ({ ext: { historyPosition: `h1:0:${id}` } });
+  const prompt = (id: string): Obj => ({
+    type: 'userMessage',
+    id,
+    content: [{ type: 'text', text: id }],
+    meta: at(id),
+  });
+  const skill = (id: string): Obj => ({
+    type: 'toolCall',
+    id,
+    name: 'Skill',
+    input: { name: 'pdf' },
+    output: 'Loaded built-in skill: pdf',
+    meta: { status: 'completed', at: 1, ...at(id) },
+    run: { callId: id },
+  });
+  const merged = mergeToolRows([prompt('u1'), skill('s1'), skill('s2'), prompt('u2'), skill('s3')].flatMap(rowsOf));
+  assert.deepEqual(
+    merged.map((row) => historyPositionOf(row)),
+    ['h1:0:u1', 'h1:0:u2'],
+    'the built-in skill loads have no row'
+  );
+  assert.deepEqual(hiddenPositionsBefore(merged[0]), []);
+  assert.deepEqual(hiddenPositionsBefore(merged[1]), ['h1:0:s1', 'h1:0:s2'], 'the row after them stands for them');
+});
+
+test('every record the merge draws nothing for stands at a row: before the next row, inside a card, or after the last row', () => {
+  const at = (id: string): Obj => ({ ext: { historyPosition: `h1:0:${id}` } });
+  const prompt = (id: string): Obj => ({
+    type: 'userMessage',
+    id,
+    content: [{ type: 'text', text: id }],
+    meta: at(id),
+  });
+  const call = (id: string, name: string, input: Obj, output: string): Obj => ({
+    type: 'toolCall',
+    id,
+    name,
+    input,
+    output,
+    meta: { status: 'completed', at: 1, ...at(id) },
+    run: { callId: id },
+  });
+  const load = (id: string): Obj => call(id, 'Skill', { name: 'pdf' }, 'Loaded built-in skill: pdf');
+  const merged = mergeToolRows(
+    [
+      prompt('u1'),
+      call('todo', 'todo', { op: 'set', items: [] }, 'ok'),
+      call('wait', 'task', { action: 'wait', task_id: 't1' }, 'done'),
+      prompt('u2'),
+      call('read1', 'read', { path: 'a' }, 'one'),
+      load('inside'),
+      call('read2', 'read', { path: 'b' }, 'two'),
+      prompt('u3'),
+      load('last'),
+    ].flatMap(rowsOf)
+  );
+  assert.deepEqual(
+    merged.map((row) => historyPositionOf(row)),
+    ['h1:0:u1', 'h1:0:u2', 'h1:0:read1', 'h1:0:u3'],
+    'the plan update, the wait and the loads have no row; the reads are one card'
+  );
+  assert.equal(merged[2]?.name, '__aggregate__');
+  assert.deepEqual(
+    hiddenPositionsBefore(merged[1]),
+    ['h1:0:todo', 'h1:0:wait'],
+    'a control tool and a wait stand at the row after them'
+  );
+  assert.deepEqual(hiddenPositionsBefore(merged[2]), ['h1:0:inside'], 'a load between two reads stands at their card');
+  assert.deepEqual(hiddenPositionsAfter(merged[3]), ['h1:0:last'], 'a load after the last row stands after it');
+  assert.deepEqual(hiddenPositionsAfter(merged[2]), []);
+});
+
+test('a window draws from a record when a row stands at or after it in its stretch, and from none hidden last', () => {
+  const at = (id: string): Obj => ({ ext: { historyPosition: `h1:0:${id}` } });
+  const records: Obj[] = [
+    { type: 'userMessage', id: 'u1', content: [{ type: 'text', text: 'u1' }], meta: at('u1') },
+    {
+      type: 'toolCall',
+      id: 'mid',
+      name: 'todo',
+      input: { op: 'set', items: [] },
+      output: 'ok',
+      meta: { status: 'completed', ...at('mid') },
+    },
+    { type: 'agentMessage', id: 'r1', text: 'r1', meta: at('r1') },
+    {
+      type: 'toolCall',
+      id: 'last',
+      name: 'Skill',
+      input: { name: 'pdf' },
+      output: 'Loaded built-in skill: pdf',
+      meta: { status: 'completed', ...at('last') },
+    },
+  ];
+  const fold = sessionReducer.initial({
+    thread: { id: 't' },
+    state: {},
+    items: [],
+    hasOlder: false,
+    window: {
+      windowVersion: 1,
+      lineage: 1,
+      ranges: [{ id: 'tail', older: { kind: 'end' }, newer: { kind: 'end' } }],
+      added: [{ range: 'tail', units: records.map((item) => ({ position: `h1:0:${item.id}`, items: [item] })) }],
+      followTail: true,
+    },
+  } as never);
+  const held = (fold as { held?: Parameters<typeof windowDrawsFrom>[0] }).held;
+  assert.ok(held);
+  assert.equal(windowDrawsFrom(held, 'h1:0:mid'), true, 'a control tool with a reply after it');
+  assert.equal(windowDrawsFrom(held, 'h1:0:r1'), true);
+  assert.equal(windowDrawsFrom(held, 'h1:0:last'), false, 'a load with nothing drawn after it');
+  assert.equal(windowDrawsFrom(held, 'h1:0:gone'), false, 'a record the window does not hold');
+});
+
 test('an imported Skill run, finished and counted with no result body, stays shown', () => {
   const marker = '[ran tools: Skill ×1]';
   const item = {
@@ -118,7 +245,7 @@ test('an imported Skill run, finished and counted with no result body, stays sho
   );
 });
 
-test('provisional live tool calls take no merged row or aggregate card until committed, so withdrawal drops no row', () => {
+test('provisional live tool calls take their rows as they start, keep them through the commit, and a withdrawn one leaves', () => {
   const liveCall = (id: string, name: string, input: Obj, provisional: boolean, status = 'inProgress'): Obj => ({
     type: 'toolCall',
     id,
@@ -131,45 +258,42 @@ test('provisional live tool calls take no merged row or aggregate card until com
   const provRead = liveCall('c-read', 'read', { file_path: 'a.ts' }, true);
   const provEdit = liveCall('c-edit', 'edit', { file_path: 'a.ts' }, true);
   const provShell = liveCall('c-shell', 'shell', { command: 'pwd' }, true);
-  const provAgent = liveCall('c-agent', 'agent', { prompt: 'sub' }, true);
+  const members = (rows: Obj[]) =>
+    rows
+      .filter((row) => row.kind === 'tool')
+      .flatMap((row) => (row.toolMembers as Obj[] | undefined) ?? [row])
+      .map((member) => `${member.id}${member.provisional === true ? '*' : ''}`);
 
-  // Through the real rowsOf -> mergeToolRows path, provisional bucketed and standalone calls add no card.
-  const merged = mergeToolRows([prompt, provRead, provEdit, provShell, provAgent].flatMap(rowsOf));
-  assert.deepEqual(
-    merged.map((row) => row.id),
-    ['u1'],
-    'provisional read/edit/shell/agent calls never form an __aggregate__ or standalone card'
-  );
+  // Through the real rowsOf -> mergeToolRows path, provisional calls are the card's calls, marked as such.
+  const merged = mergeToolRows([prompt, provRead, provEdit, provShell].flatMap(rowsOf));
+  assert.deepEqual(members(merged), ['c-read*', 'c-edit*', 'c-shell*']);
 
-  // Through sessionReducer + desktopSessionState: starting provisional calls, withdrawing them, and turn/completed never dip row count.
+  const streaming = { ...provEdit, meta: { ...(provEdit.meta as Obj), ext: { provisional: true, inputStreaming: true } } };
+  const writing = (edit: Obj) =>
+    mergeToolRows([prompt, provRead, edit].flatMap(rowsOf))
+      .flatMap((row) => (row.toolMembers as Obj[] | undefined) ?? [row])
+      .filter((row) => row.inputStreaming)
+      .map((row) => row.id);
+  assert.deepEqual(writing(streaming), ['c-edit']);
+  assert.deepEqual(writing(provEdit), [], 'a ready call may still be provisional');
+
+  // Through sessionReducer + desktopSessionState: started calls show, a withdrawn one leaves, the commit keeps the card.
   let fold = sessionReducer.initial({ thread: { id: 't-prov' }, state: {}, items: [prompt] });
-  assert.equal((desktopSessionState(fold, []).items as Obj[]).length, 1);
   fold = sessionReducer.apply(fold, { method: 'item/started', params: { turnId: 't1', item: provRead } });
   fold = sessionReducer.apply(fold, { method: 'item/started', params: { turnId: 't1', item: provShell } });
-  assert.deepEqual(
-    (desktopSessionState(fold, []).items as Obj[]).map((row) => row.id),
-    ['u1'],
-    'provisional live calls are absent from desktopSessionState'
-  );
+  const started = desktopSessionState(fold, []).items as Obj[];
+  assert.deepEqual(members(started), ['c-read*', 'c-shell*']);
   fold = sessionReducer.apply(fold, {
     method: 'item/completed',
-    params: {
-      turnId: 't1',
-      item: { ...provRead, meta: { status: 'interrupted', at: 2, ext: { withdrawn: true } } },
-    },
+    params: { turnId: 't1', item: { ...provShell, meta: { status: 'interrupted', at: 2, ext: { withdrawn: true } } } },
   });
-  fold = sessionReducer.apply(fold, { method: 'turn/completed', params: { turnId: 't1' } });
-  assert.deepEqual(
-    (desktopSessionState(fold, []).items as Obj[]).map((row) => row.id),
-    ['u1'],
-    'withdrawing provisional calls drops no row'
-  );
-
-  // Once committed (no provisional flag), rowsOf -> mergeToolRows emits the live card.
-  const committed = mergeToolRows([prompt, liveCall('c-read', 'read', { file_path: 'a.ts' }, false)].flatMap(rowsOf));
-  assert.equal(committed.length, 2);
-  assert.equal(committed[1]?.kind, 'tool');
-  assert.equal(committed[1]?.name, '__aggregate__');
+  fold = sessionReducer.apply(fold, {
+    method: 'item/completed',
+    params: { turnId: 't1', item: liveCall('c-read', 'read', { file_path: 'a.ts' }, false) },
+  });
+  const committed = desktopSessionState(fold, []).items as Obj[];
+  assert.deepEqual(members(committed), ['c-read'], 'the withdrawn call left; the committed one is the same call');
+  assert.equal(committed.find((row) => row.kind === 'tool')?.id, started.find((row) => row.kind === 'tool')?.id);
 });
 
 test('a run notice or compaction marker inside a run of calls stays in chronological emission order', () => {
@@ -431,6 +555,21 @@ test('a user row carries the stored attachments the core states, which its paste
     },
   ]);
   assert.deepEqual(row?.attachments, [paste, file]);
+});
+
+test('a user row keeps one record per name identical bytes were sent under, a repeat in the newest place', () => {
+  const id = 'c'.repeat(64);
+  const record = (name: string) => ({ id, attachmentRef: id, kind: 'text', name, mimeType: 'text/markdown', size: 7 });
+  const [row] = project([
+    {
+      type: 'userMessage',
+      id: 'u',
+      content: [{ type: 'text', text: 'see [File #1: a.md] [File #2: b.md] [File #3: a.md]' }],
+      details: { attachments: [record('a.md'), record('b.md'), record('a.md')] },
+      meta: { at: 1 },
+    },
+  ]);
+  assert.deepEqual(row?.attachments, [record('b.md'), record('a.md')]);
 });
 
 test('rows carry the product row model only: no protocol member names, compaction keeps status and label', () => {

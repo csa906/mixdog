@@ -28,6 +28,7 @@ import { isRemoteHostRenderer } from './remote-ui-projection';
 import { useSessionAttentionIndex } from './session-attention-index';
 import { useMixyCreated } from './mixy-first';
 import { useSessionLane } from './session-lane-store';
+import { afterStartupReads } from './startup-reads';
 import { hasOpenModal, subscribeModals } from './settings/dialog-modality';
 import { subscribeTitleBarDim, titleBarDimHeld } from './titlebar-dim';
 import { companionBubble, latestCompletion } from './skin-companion-model';
@@ -60,8 +61,6 @@ function petApi(): PetApi | null {
   return api;
 }
 
-// ---- The setting -------------------------------------------------------------
-
 let config: DesktopPetConfig | null = null;
 let started = false;
 const listeners = new Set<() => void>();
@@ -90,9 +89,9 @@ async function migrateLegacyPetSetting(api: PetApi): Promise<void> {
 function start() {
   if (started) return;
   const api = petApi();
-  if (!api?.getDesktopPetConfig) return;
+  const readConfig = api?.getDesktopPetConfig?.bind(api);
+  if (!api || !readConfig) return;
   started = true;
-  const initial = config;
   let legacyPending = true;
   api.subscribeDesktopPetConfig?.((next) => {
     setConfig(next);
@@ -106,15 +105,18 @@ function start() {
       }
     }
   });
-  void api
-    .getDesktopPetConfig()
-    .then(async (value) => {
-      if (config !== initial) return;
-      setConfig(value);
-      await migrateLegacyPetSetting(api);
-      legacyPending = false;
-    })
-    .catch(() => {});
+  // Read once the restored conversation is shown: the pet is never part of the launch.
+  afterStartupReads(() => {
+    const initial = config;
+    void readConfig()
+      .then(async (value) => {
+        if (config !== initial) return;
+        setConfig(value);
+        await migrateLegacyPetSetting(api);
+        legacyPending = false;
+      })
+      .catch(() => {});
+  });
 }
 
 function subscribe(listener: () => void) {
@@ -163,8 +165,6 @@ export function resetDesktopPetConfigForTests(): void {
   started = false;
   listeners.clear();
 }
-
-// ---- Mixy's chat -------------------------------------------------------------
 
 /** The one chat the pet talks to: Mixy's home chat. */
 export const DESKTOP_PET_SESSION_ID = agentHomeSessionId(MIXY_AGENT_ID);
@@ -256,8 +256,6 @@ function PetPublish({ quiet }: { quiet: boolean }) {
   );
   return null;
 }
-
-// ---- The message box the pinned pet stands on ----------------------------------
 
 /** Frames the composer's box must hold still, after the last hint that it
  *  moved, before it is taken as settled (a follow-up render or a transition

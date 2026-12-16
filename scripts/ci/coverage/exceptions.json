@@ -2914,6 +2914,159 @@
     {
       "id": [
         "node",
+        "apps/desktop/scripts/deploy-core-artifact.slow.test.mjs",
+        "the build reads its copy of the OAuth client, which no one but this user could open at any moment of its writing"
+      ],
+      "platform": "linux",
+      "kind": "skip",
+      "reasonCode": "uncoded",
+      "reasonText": "Windows access lists",
+      "owner": "release-engineering",
+      "reason": "Windows-only behaviour (skips on Linux and macOS)",
+      "replacement": {
+        "kind": "none",
+        "reason": "local Windows run (no gate lane runs this file on Windows)"
+      }
+    },
+    {
+      "id": [
+        "node",
+        "apps/desktop/scripts/deploy-guard.slow.test.mjs",
+        "Windows PowerShell reads a deploy record as UTF-8: a non-ASCII install path survives"
+      ],
+      "platform": "linux",
+      "kind": "skip",
+      "reasonCode": "uncoded",
+      "reasonText": "",
+      "owner": "release-engineering",
+      "reason": "Windows-only behaviour (skips on Linux and macOS)",
+      "replacement": {
+        "kind": "none",
+        "reason": "local Windows run (no gate lane runs this file on Windows)"
+      }
+    },
+    {
+      "id": [
+        "node",
+        "apps/desktop/scripts/dev-isolated-lifecycle.slow.test.mjs",
+        "createProcessGroup terminates child and grandchild together, supports release(pid), and watchProcessExit fires on exit"
+      ],
+      "platform": "linux",
+      "kind": "skip",
+      "reasonCode": "uncoded",
+      "reasonText": "Windows Job Objects and process handle waits",
+      "owner": "release-engineering",
+      "reason": "Process containment requires Windows Job Objects",
+      "replacement": {
+        "kind": "runs",
+        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
+      }
+    },
+    {
+      "id": [
+        "node",
+        "apps/desktop/scripts/dev-isolated-lifecycle.slow.test.mjs",
+        "real supervisor proxies CDP, pauses idle while any CDP client is attached, and starts idle on disconnect"
+      ],
+      "platform": "linux",
+      "kind": "skip",
+      "reasonCode": "uncoded",
+      "reasonText": "Windows Job Objects and process handle waits",
+      "owner": "release-engineering",
+      "reason": "The isolated supervisor requires Windows Job Objects",
+      "replacement": {
+        "kind": "runs",
+        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
+      }
+    },
+    {
+      "id": [
+        "node",
+        "apps/desktop/scripts/dev-isolated-lifecycle.slow.test.mjs",
+        "real supervisor persists lastUsedAt on /touch and shuts down cleanly on /stop"
+      ],
+      "platform": "linux",
+      "kind": "skip",
+      "reasonCode": "uncoded",
+      "reasonText": "Windows Job Objects and process handle waits",
+      "owner": "release-engineering",
+      "reason": "The isolated supervisor requires Windows Job Objects",
+      "replacement": {
+        "kind": "runs",
+        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
+      }
+    },
+    {
+      "id": [
+        "node",
+        "apps/desktop/scripts/dev-isolated-lifecycle.slow.test.mjs",
+        "real supervisor shuts down unit and cleans files on idle timeout"
+      ],
+      "platform": "linux",
+      "kind": "skip",
+      "reasonCode": "uncoded",
+      "reasonText": "Windows Job Objects and process handle waits",
+      "owner": "release-engineering",
+      "reason": "The isolated supervisor requires Windows Job Objects",
+      "replacement": {
+        "kind": "runs",
+        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
+      }
+    },
+    {
+      "id": [
+        "node",
+        "apps/desktop/scripts/dev-isolated-lifecycle.slow.test.mjs",
+        "real supervisor shuts down unit and cleans files when owner process exits"
+      ],
+      "platform": "linux",
+      "kind": "skip",
+      "reasonCode": "uncoded",
+      "reasonText": "Windows Job Objects and process handle waits",
+      "owner": "release-engineering",
+      "reason": "Owner exit uses a Win32 process handle wait",
+      "replacement": {
+        "kind": "runs",
+        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
+      }
+    },
+    {
+      "id": [
+        "node",
+        "apps/desktop/scripts/dev-isolated-lifecycle.slow.test.mjs",
+        "real supervisor shuts down unit and cleans files when session scratch dir is removed"
+      ],
+      "platform": "linux",
+      "kind": "skip",
+      "reasonCode": "uncoded",
+      "reasonText": "Windows Job Objects and process handle waits",
+      "owner": "release-engineering",
+      "reason": "The isolated supervisor requires Windows Job Objects",
+      "replacement": {
+        "kind": "runs",
+        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
+      }
+    },
+    {
+      "id": [
+        "node",
+        "apps/desktop/scripts/dev-isolated-lifecycle.slow.test.mjs",
+        "real supervisor starts the phone browser once, keeps it for later probes without holding off idle, and ends it with the instance"
+      ],
+      "platform": "linux",
+      "kind": "skip",
+      "reasonCode": "uncoded",
+      "reasonText": "Windows Job Objects and process handle waits",
+      "owner": "release-engineering",
+      "reason": "The isolated supervisor requires Windows Job Objects",
+      "replacement": {
+        "kind": "runs",
+        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
+      }
+    },
+    {
+      "id": [
+        "node",
         "apps/desktop/scripts/dev-fast-snapshot.slow.test.mjs",
         "powershell.exe: the cleanup sweeps snapshots outside this TEMP, unlinking live and dangling junctions first"
       ],
@@ -3356,23 +3509,6 @@
     {
       "id": [
         "node",
-        "apps/desktop/src/main/secret-file.test.mjs",
-        "repeated secret reads verify the ACL without spawning a process; a widened ACL is tightened"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "Windows only",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only"]
-      }
-    },
-    {
-      "id": [
-        "node",
         "apps/desktop/src/main/window-mica.test.mjs",
         "real Mica windows keep a native window procedure that answers deactivation as activation"
       ],
@@ -3402,6 +3538,23 @@
       "replacement": {
         "kind": "runs",
         "in": ["windows/desktop-computer/1of1#computer-live-activity"]
+      }
+    },
+    {
+      "id": [
+        "node",
+        "apps/desktop/src/renderer/remote-transport-binary-records.test.mjs",
+        "what a 2 MiB range costs the phone as base64 parts and as an attached message"
+      ],
+      "platform": "linux",
+      "kind": "skip",
+      "reasonCode": "uncoded",
+      "reasonText": "a measurement: set MIXDOG_TRANSPORT_MEASURE=1",
+      "owner": "release-engineering",
+      "reason": "opt-in measurement benchmark; skips unless MIXDOG_TRANSPORT_MEASURE=1",
+      "replacement": {
+        "kind": "none",
+        "reason": "local measurement run with MIXDOG_TRANSPORT_MEASURE=1"
       }
     },
     {
@@ -4054,7 +4207,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4072,7 +4225,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4090,7 +4243,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4108,7 +4261,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4126,7 +4279,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4144,7 +4297,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4372,7 +4525,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4390,7 +4543,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4408,7 +4561,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4426,7 +4579,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4444,7 +4597,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4462,7 +4615,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4480,7 +4633,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4498,7 +4651,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4516,7 +4669,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4534,7 +4687,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4552,7 +4705,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4570,7 +4723,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4588,7 +4741,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4606,7 +4759,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4696,7 +4849,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4714,7 +4867,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -4732,7 +4885,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/pg", "macos/core-pg/1of1#pg"]
+        "in": ["linux/core-pg/pg", "macos/core-tests/1of1#pg"]
       }
     },
     {
@@ -7308,6 +7461,168 @@
         "native/core/crates/mixdog-remote/Cargo.toml",
         "lib",
         "mixdog_remote",
+        "webrtc::bulk_bench::bulk_bench_direct_matrix"
+      ],
+      "platform": "linux",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "a timing measurement: run by hand on an idle machine",
+      "replacement": {
+        "kind": "none",
+        "reason": "local: timing measurement run by hand on an idle machine with --run-ignored only"
+      }
+    },
+    {
+      "id": [
+        "rust",
+        "native/core/crates/mixdog-remote/Cargo.toml",
+        "lib",
+        "mixdog_remote",
+        "webrtc::bulk_bench::bulk_bench_direct_matrix"
+      ],
+      "platform": "macos",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "a timing measurement: run by hand on an idle machine",
+      "replacement": {
+        "kind": "none",
+        "reason": "local: timing measurement run by hand on an idle machine with --run-ignored only"
+      }
+    },
+    {
+      "id": [
+        "rust",
+        "native/core/crates/mixdog-remote/Cargo.toml",
+        "lib",
+        "mixdog_remote",
+        "webrtc::bulk_bench::bulk_bench_direct_matrix"
+      ],
+      "platform": "windows",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "a timing measurement: run by hand on an idle machine",
+      "replacement": {
+        "kind": "none",
+        "reason": "local: timing measurement run by hand on an idle machine with --run-ignored only"
+      }
+    },
+    {
+      "id": [
+        "rust",
+        "native/core/crates/mixdog-remote/Cargo.toml",
+        "lib",
+        "mixdog_remote",
+        "webrtc::bulk_bench::bulk_bench_relay"
+      ],
+      "platform": "linux",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "a timing measurement: run by hand on an idle machine",
+      "replacement": {
+        "kind": "none",
+        "reason": "local: timing measurement run by hand on an idle machine with --run-ignored only"
+      }
+    },
+    {
+      "id": [
+        "rust",
+        "native/core/crates/mixdog-remote/Cargo.toml",
+        "lib",
+        "mixdog_remote",
+        "webrtc::bulk_bench::bulk_bench_relay"
+      ],
+      "platform": "macos",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "a timing measurement: run by hand on an idle machine",
+      "replacement": {
+        "kind": "none",
+        "reason": "local: timing measurement run by hand on an idle machine with --run-ignored only"
+      }
+    },
+    {
+      "id": [
+        "rust",
+        "native/core/crates/mixdog-remote/Cargo.toml",
+        "lib",
+        "mixdog_remote",
+        "webrtc::bulk_bench::bulk_bench_relay"
+      ],
+      "platform": "windows",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "a timing measurement: run by hand on an idle machine",
+      "replacement": {
+        "kind": "none",
+        "reason": "local: timing measurement run by hand on an idle machine with --run-ignored only"
+      }
+    },
+    {
+      "id": [
+        "rust",
+        "native/core/crates/mixdog-remote/Cargo.toml",
+        "lib",
+        "mixdog_remote",
+        "webrtc::bulk_bench::bulk_bench_session_matrix"
+      ],
+      "platform": "linux",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "a timing measurement: run by hand on an idle machine",
+      "replacement": {
+        "kind": "none",
+        "reason": "local: timing measurement run by hand on an idle machine with --run-ignored only"
+      }
+    },
+    {
+      "id": [
+        "rust",
+        "native/core/crates/mixdog-remote/Cargo.toml",
+        "lib",
+        "mixdog_remote",
+        "webrtc::bulk_bench::bulk_bench_session_matrix"
+      ],
+      "platform": "macos",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "a timing measurement: run by hand on an idle machine",
+      "replacement": {
+        "kind": "none",
+        "reason": "local: timing measurement run by hand on an idle machine with --run-ignored only"
+      }
+    },
+    {
+      "id": [
+        "rust",
+        "native/core/crates/mixdog-remote/Cargo.toml",
+        "lib",
+        "mixdog_remote",
+        "webrtc::bulk_bench::bulk_bench_session_matrix"
+      ],
+      "platform": "windows",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "a timing measurement: run by hand on an idle machine",
+      "replacement": {
+        "kind": "none",
+        "reason": "local: timing measurement run by hand on an idle machine with --run-ignored only"
+      }
+    },
+    {
+      "id": [
+        "rust",
+        "native/core/crates/mixdog-remote/Cargo.toml",
+        "lib",
+        "mixdog_remote",
         "webrtc::interop::interop_server"
       ],
       "platform": "linux",
@@ -7359,6 +7674,114 @@
     {
       "id": [
         "rust",
+        "native/core/crates/mixdog-remote/Cargo.toml",
+        "test",
+        "it",
+        "transport_attachments::what_a_two_mebibyte_range_costs_as_base64_parts_and_as_an_attached_message"
+      ],
+      "platform": "linux",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "a measurement that prints timings",
+      "replacement": {
+        "kind": "none",
+        "reason": "local: timing measurement run by hand with --run-ignored only"
+      }
+    },
+    {
+      "id": [
+        "rust",
+        "native/core/crates/mixdog-remote/Cargo.toml",
+        "test",
+        "it",
+        "transport_attachments::what_a_two_mebibyte_range_costs_as_base64_parts_and_as_an_attached_message"
+      ],
+      "platform": "macos",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "a measurement that prints timings",
+      "replacement": {
+        "kind": "none",
+        "reason": "local: timing measurement run by hand with --run-ignored only"
+      }
+    },
+    {
+      "id": [
+        "rust",
+        "native/core/crates/mixdog-remote/Cargo.toml",
+        "test",
+        "it",
+        "transport_attachments::what_a_two_mebibyte_range_costs_as_base64_parts_and_as_an_attached_message"
+      ],
+      "platform": "windows",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "a measurement that prints timings",
+      "replacement": {
+        "kind": "none",
+        "reason": "local: timing measurement run by hand with --run-ignored only"
+      }
+    },
+    {
+      "id": [
+        "rust",
+        "native/core/crates/mixdog-remote/Cargo.toml",
+        "test",
+        "it",
+        "transport_binary_records::deflate_settings_for_the_parts_of_a_large_message"
+      ],
+      "platform": "linux",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "a measurement that prints timings",
+      "replacement": {
+        "kind": "none",
+        "reason": "local: timing measurement run by hand with --run-ignored only"
+      }
+    },
+    {
+      "id": [
+        "rust",
+        "native/core/crates/mixdog-remote/Cargo.toml",
+        "test",
+        "it",
+        "transport_binary_records::deflate_settings_for_the_parts_of_a_large_message"
+      ],
+      "platform": "macos",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "a measurement that prints timings",
+      "replacement": {
+        "kind": "none",
+        "reason": "local: timing measurement run by hand with --run-ignored only"
+      }
+    },
+    {
+      "id": [
+        "rust",
+        "native/core/crates/mixdog-remote/Cargo.toml",
+        "test",
+        "it",
+        "transport_binary_records::deflate_settings_for_the_parts_of_a_large_message"
+      ],
+      "platform": "windows",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "a measurement that prints timings",
+      "replacement": {
+        "kind": "none",
+        "reason": "local: timing measurement run by hand with --run-ignored only"
+      }
+    },
+    {
+      "id": [
+        "rust",
         "native/core/crates/mixdog-services/Cargo.toml",
         "lib",
         "mixdog_services",
@@ -7371,7 +7794,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7459,7 +7882,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7477,7 +7900,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7495,7 +7918,26 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
+      }
+    },
+    {
+      "id": [
+        "rust",
+        "native/core/crates/mixdog-services/Cargo.toml",
+        "lib",
+        "mixdog_services",
+        "memory::tests::boot::memory_and_search_reopen_together_after_the_postmaster_exits"
+      ],
+      "platform": "windows",
+      "slot": "ci",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
+      "replacement": {
+        "kind": "runs",
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7513,7 +7955,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7531,7 +7973,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7549,7 +7991,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7567,7 +8009,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7585,7 +8027,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7603,7 +8045,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7621,7 +8063,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7639,7 +8081,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7657,7 +8099,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7675,7 +8117,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7693,7 +8135,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7711,7 +8153,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7729,7 +8171,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7747,7 +8189,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7765,7 +8207,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7783,7 +8225,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7801,7 +8243,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7819,7 +8261,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7837,7 +8279,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7855,7 +8297,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7873,7 +8315,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7891,7 +8333,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7909,7 +8351,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7927,7 +8369,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7945,7 +8387,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7963,7 +8405,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7981,7 +8423,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -7999,7 +8441,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8017,7 +8459,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8035,7 +8477,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8053,7 +8495,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8071,7 +8513,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
 
@@ -8144,7 +8586,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8162,7 +8604,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8180,7 +8622,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8198,7 +8640,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8216,7 +8658,26 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
+      }
+    },
+    {
+      "id": [
+        "rust",
+        "native/core/crates/mixdog-services/Cargo.toml",
+        "lib",
+        "mixdog_services",
+        "memory::tests::jobs::the_watcher_first_sweep_ingests_a_backlog_wider_than_sweep_concurrency"
+      ],
+      "platform": "windows",
+      "slot": "ci",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
+      "replacement": {
+        "kind": "runs",
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8234,7 +8695,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8306,7 +8767,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8324,7 +8785,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8342,7 +8803,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8360,7 +8821,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8378,7 +8839,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8396,7 +8857,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8414,7 +8875,7 @@
       "reason": "the supervisor process of the shared test cluster (run by the tests that use it; does nothing when run on its own)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8432,7 +8893,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8450,7 +8911,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8468,7 +8929,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8486,7 +8947,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8504,7 +8965,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8522,7 +8983,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8540,7 +9001,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8558,7 +9019,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8576,7 +9037,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8594,7 +9055,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8612,7 +9073,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8630,7 +9091,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8648,7 +9109,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8666,7 +9127,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8684,7 +9145,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8702,7 +9163,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8720,7 +9181,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8738,7 +9199,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8756,7 +9217,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8774,7 +9235,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8792,7 +9253,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8810,7 +9271,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8828,7 +9289,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8846,7 +9307,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8864,7 +9325,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8882,7 +9343,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8900,7 +9361,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8918,7 +9379,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8936,7 +9397,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8954,7 +9415,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8972,7 +9433,26 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
+      }
+    },
+    {
+      "id": [
+        "rust",
+        "native/core/crates/mixdog-services/Cargo.toml",
+        "lib",
+        "mixdog_services",
+        "memory::tests::transcript_tail::a_large_unicode_backlog_streams_across_chunks_with_exact_offsets_and_partial_line_resume"
+      ],
+      "platform": "windows",
+      "slot": "ci",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
+      "replacement": {
+        "kind": "runs",
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -8990,7 +9470,26 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
+      }
+    },
+    {
+      "id": [
+        "rust",
+        "native/core/crates/mixdog-services/Cargo.toml",
+        "lib",
+        "mixdog_services",
+        "memory::tests::transcript_tail::a_transient_insert_error_mid_backlog_stops_before_the_failing_line_and_retries_after_fix"
+      ],
+      "platform": "windows",
+      "slot": "ci",
+      "kind": "ignored",
+      "reasonCode": "nextest-ignored",
+      "owner": "release-engineering",
+      "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
+      "replacement": {
+        "kind": "runs",
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -9008,7 +9507,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -9026,7 +9525,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -9098,7 +9597,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -9116,7 +9615,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -9134,7 +9633,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -9152,7 +9651,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -9170,7 +9669,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -9188,7 +9687,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -9206,7 +9705,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -9224,7 +9723,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -9242,7 +9741,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {
@@ -9260,7 +9759,7 @@
       "reason": "needs a bundled PostgreSQL runtime (MIXDOG_PG_RUNTIME)",
       "replacement": {
         "kind": "runs",
-        "in": ["linux/core-pg/services-pg", "macos/core-pg/1of1#services-pg"]
+        "in": ["linux/core-pg/services-pg", "macos/core-tests/1of1#services-pg"]
       }
     },
     {

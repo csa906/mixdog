@@ -27,6 +27,9 @@ pub struct RunDraft {
     /// The last request's context reading the draft carried (the checkpoint's `contextState`), restored as the session's
     /// `lastContextTokens` at recovery (`restoreCheckpointContext`): absent, explicitly cleared, or measured.
     pub context_tokens: Option<Option<u64>>,
+    /// When the first turn of the run's turn loop began ([`super::turn_loop`]), which a recovered end records; absent in a
+    /// draft written before loops were recorded.
+    pub loop_started_at: Option<i64>,
 }
 
 impl RunDraft {
@@ -40,7 +43,16 @@ impl RunDraft {
     /// marked sensitive) and replaces what the records before it held.
     pub fn apply(&mut self, body: &Value) {
         if body.get("reset") == Some(&Value::Bool(true)) {
-            *self = RunDraft { input: self.input.take(), started: self.started, context_tokens: self.context_tokens, ..RunDraft::default() };
+            *self = RunDraft {
+                input: self.input.take(),
+                started: self.started,
+                context_tokens: self.context_tokens,
+                loop_started_at: self.loop_started_at,
+                ..RunDraft::default()
+            };
+        }
+        if let Some(at) = body.get("loopStartedAt").and_then(Value::as_i64) {
+            self.loop_started_at = Some(at);
         }
         match body.get("contextTokens") {
             Some(Value::Null) => self.context_tokens = Some(None),
@@ -97,11 +109,8 @@ impl RunDraft {
     pub fn apply_file(&mut self, bodies: &[Value], landed: impl Fn(&str) -> bool, answered: impl Fn(&str) -> bool) {
         for body in bodies {
             match body.get("committed").and_then(Value::as_str) {
-                Some(iid) => {
-                    if landed(iid) {
-                        self.message_committed();
-                    }
-                }
+                Some(iid) if landed(iid) => self.message_committed(),
+                Some(_) => {}
                 None => self.apply(body),
             }
         }
@@ -148,6 +157,8 @@ pub struct DraftJournal {
     /// Kept after appending so a full rewrite of the file still carries the reading (including a clear).
     context: Option<Option<u64>>,
     context_pending: bool,
+    /// The run's loop start, written with its first body and every whole rewrite.
+    loop_started_at: Option<i64>,
     /// Something of the draft is in its file.
     written: bool,
     /// The file is gone (a redaction that could not be written removed it): the next write is the whole draft.
@@ -161,10 +172,11 @@ impl DraftJournal {
     }
 
     /// The draft's first body, written as the run starts (Node's checkpoint header, written before the provider runs): it holds
-    /// nothing of the response yet, and makes the file exist.
-    pub fn open(&mut self) -> Value {
+    /// nothing of the response yet but the start of the run's loop, and makes the file exist.
+    pub fn open(&mut self, loop_started_at: i64) -> Value {
         self.written = true;
-        serde_json::json!({ "open": true })
+        self.loop_started_at = Some(loop_started_at);
+        serde_json::json!({ "open": true, "loopStartedAt": loop_started_at })
     }
 
     /// The draft's file was removed: the next write starts it again whole.
@@ -233,7 +245,7 @@ impl DraftJournal {
             // draft again, with the chunk's seal.
             let mut whole = self.reset(marks, thread);
             if let Some(row) = body.get("sealed") {
-                whole["sealed"] = marks.redacted(thread, std::slice::from_ref(row)).into_iter().next().unwrap_or_default();
+                whole["sealed"] = redact_row(marks, thread, row);
             }
             return Some((whole, true));
         }
@@ -257,7 +269,7 @@ impl DraftJournal {
             out.insert("tools".into(), tools.clone());
         }
         if let Some(row) = body.get("sealed") {
-            out.insert("sealed".into(), marks.redacted(thread, std::slice::from_ref(row)).into_iter().next().unwrap_or_default());
+            out.insert("sealed".into(), redact_row(marks, thread, row));
         }
         self.with_context(&mut out, false);
         if out.is_empty() {
@@ -282,6 +294,9 @@ impl DraftJournal {
         if let Some(tools) = self.tools {
             out.insert("tools".into(), Value::Bool(tools));
         }
+        if let Some(at) = self.loop_started_at {
+            out.insert("loopStartedAt".into(), serde_json::json!(at));
+        }
         self.with_context(&mut out, true);
         Value::Object(out)
     }
@@ -296,6 +311,10 @@ impl DraftJournal {
 fn redact_calls(marks: &dyn super::seams::SensitiveMarks, thread: &ThreadId, calls: &[Value]) -> Value {
     let message = serde_json::json!({ "role": "assistant", "toolCalls": calls });
     marks.redacted(thread, &[message]).into_iter().next().and_then(|message| message.get("toolCalls").cloned()).unwrap_or(Value::Array(Vec::new()))
+}
+
+fn redact_row(marks: &dyn super::seams::SensitiveMarks, thread: &ThreadId, row: &Value) -> Value {
+    marks.redacted(thread, std::slice::from_ref(row)).into_iter().next().unwrap_or_default()
 }
 
 #[cfg(test)]

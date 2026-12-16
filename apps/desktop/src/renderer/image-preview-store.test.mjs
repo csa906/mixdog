@@ -8,12 +8,12 @@ import { _runIdleReclaimForTest } from './idle-reclaim.ts';
 import { enforceRendererCacheBudget, totalBudgetedChars } from './renderer-cache-budget.ts';
 import {
   createImagePreviewStore,
+  deleteSessionImagePreviews,
   memoryPreviewBackend,
   persistentImagePreviews,
   previewKey,
   purgeEmptySessionPreviews,
 } from './image-preview-store.ts';
-import { purgeRemovedSessionPreviews } from './session-catalog-cache.ts';
 import { MarkdownSessionContext } from './MarkdownLink.tsx';
 import { TranscriptRow, loadAttachmentThumbnail } from './transcript-row.tsx';
 import { imagePreviewCache, imagePreviewKey, registerImagePreview } from './transcript-metrics.ts';
@@ -115,6 +115,28 @@ test('a restored row finds each chip’s original by the line that draws it', as
   assert.ok(markup.indexOf(url('B')) > markup.indexOf('Image'));
 });
 
+test('a row recording one record per name of shared bytes draws one card per chip, none extra', () => {
+  const [image, file] = ['c'.repeat(64), 'd'.repeat(64)];
+  const lines = ['[Image: source: x.png, 20x20]', '[Image: source: y.png, 20x20]'];
+  const text = `look\n${lines.join('\n')}\n[File #3: a.md] [File #4: b.md]`;
+  const record = (id, kind, name, mimeType) => ({ id, attachmentRef: id, kind, name, mimeType, size: 7 });
+  const item = {
+    kind: 'user',
+    id: 'aliases',
+    text,
+    imageRefs: lines.map((line) => ({ line, ref: image })),
+    attachments: [
+      record(image, 'image', 'x.png', 'image/png'),
+      record(image, 'image', 'y.png', 'image/png'),
+      record(file, 'text', 'a.md', 'text/markdown'),
+      record(file, 'text', 'b.md', 'text/markdown'),
+    ],
+  };
+  const markup = renderRow('chat-aliases', item);
+  const cards = [...markup.matchAll(/class="attachment-card [^"]*" data-tooltip="([^"]*)"/g)].map((match) => match[1]);
+  assert.deepEqual(cards, ['x.png', 'y.png', 'a.md', 'b.md']);
+});
+
 test('an image without a stored original keeps an empty slot before one that has it', async () => {
   await persistentImagePreviews.put(previewKey('chat-s', 'attachment:ref-2'), 'chat-s', url('TWO'));
   const text = 'look\n[Image: image/png]\n[Image: image/png]';
@@ -145,6 +167,32 @@ test('two rows with the same ref make one host call; a missing picture is not as
   assert.equal(await loadAttachmentThumbnail('chat-x', 'ref-x', asIs), undefined);
   assert.equal(await loadAttachmentThumbnail('chat-x', 'ref-x', asIs), undefined);
   assert.deepEqual(failing, ['ref-x']);
+});
+
+test('a thumbnail arriving after deletion cannot put the picture back in storage', async () => {
+  const requested = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  stubHost(() => {
+    requested.resolve();
+    return pending.promise;
+  });
+  const picture = loadAttachmentThumbnail('gone', 'pic', asIs);
+  await requested.promise;
+  deleteSessionImagePreviews('gone');
+  pending.resolve(url('L'));
+  await picture;
+  assert.equal(await persistentImagePreviews.get(previewKey('gone', 'attachment:pic')), undefined);
+});
+
+test('a delayed storage read does not warm a deleted session again', async () => {
+  const pending = Promise.withResolvers();
+  const store = createImagePreviewStore({ ...memoryPreviewBackend(), getData: () => pending.promise });
+  const key = previewKey('deleted', 'pic');
+  const read = store.get(key);
+  await store.deleteSession('deleted');
+  pending.resolve(url('L'));
+  await read;
+  assert.equal(store.peek(key), undefined);
 });
 
 test('a failed host call is retried once the host answers again', async () => {
@@ -221,18 +269,6 @@ test('deleting a session clears this window even when another window already del
   await a.deleteSession('s');
   assert.equal(a.peek('s|1'), undefined);
   assert.equal(await a.get('s|1'), undefined);
-});
-
-test('a removed session in the catalog deletes its previews, a listed or kept one does not', async () => {
-  await persistentImagePreviews.put('gone|1', 'gone', url('1'));
-  await persistentImagePreviews.put('stay|1', 'stay', url('2'));
-  await persistentImagePreviews.put('new|1', 'new', url('3'));
-  const row = (id) => ({ id });
-  purgeRemovedSessionPreviews([row('gone'), row('stay'), row('new')], [row('stay')], new Set(['new']));
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.equal(await persistentImagePreviews.get('gone|1'), undefined);
-  assert.equal(await persistentImagePreviews.get('stay|1'), url('2'));
-  assert.equal(await persistentImagePreviews.get('new|1'), url('3'));
 });
 
 test('image preview hot map counts in the shared budget and clears on idle reclaim while keeping backend data; transcript imagePreviewCache clears on idle reclaim', async () => {

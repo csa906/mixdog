@@ -76,6 +76,7 @@ export const DESKTOP_CAPABILITIES = [
   'revertLocalProviderRuntime',
   'getVoiceStatus',
   'toggleVoice',
+  'setVoiceVocabulary',
   'claimSetupRequest',
   'isSetupRequestActive',
   'completeSetupRequest',

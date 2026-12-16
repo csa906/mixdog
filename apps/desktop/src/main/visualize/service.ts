@@ -112,28 +112,21 @@ export interface VisualizeServiceDeps {
       roots: readonly string[];
     }
   ): Promise<{ result: VisualizeOverlayResult; problems: string[] }>;
-  /** Screen reading: run the inspection in every HTML pane of the displayed
-   *  tab (laid out at `viewport` for the duration when given). The answers are
-   *  the pages' own and untrusted; the service types and bounds them. */
-  inspect?(
-    sessionId: string,
-    tab: VisualizeTabView,
-    options: { viewport?: { width: number; height: number }; selector?: string }
-  ): Promise<Array<{ pane: string; result: unknown }>>;
-  /** Screen reading without the panel (an agent turn leaves it alone): one
-   *  HTML pane loaded in a hidden window at `viewport` (a default size when
-   *  absent), its inspection and the problems it showed while loading. */
+  /** `check`'s layout findings: the inspection of every HTML pane of the
+   *  displayed tab as the panel lays it out. The answers are the pages' own
+   *  and untrusted; the service types and bounds them. */
+  inspect?(sessionId: string, tab: VisualizeTabView): Promise<Array<{ pane: string; result: unknown }>>;
+  /** Screen reading in a hidden window (never disturbs the panel): one HTML
+   *  pane loaded at `viewport` (a default size when absent), its inspection
+   *  and the problems it showed while loading. */
   inspectOffscreen?(
     pane: VisualizePaneView,
     allowNetwork: boolean,
     options: { viewport?: { width: number; height: number }; selector?: string; roots: readonly string[] }
   ): Promise<{ result: unknown; problems: string[] }>;
-  /** `act` in the panel: run `steps` in displayed pane `pane`'s frame (an
-   *  HTML pane of the displayed tab), stopping at the first failure. */
-  act?(sessionId: string, tab: VisualizeTabView, pane: number, steps: VisualizeActStep[]): Promise<ActStepOutcome[]>;
-  /** `act` without the panel: one HTML pane loaded in a hidden window at
-   *  `viewport`, the steps run in it, then (`capture`) a PNG of what it shows,
-   *  with the problems the page showed meanwhile. */
+  /** `act` in a hidden window (never disturbs the panel): one HTML pane loaded
+   *  at `viewport`, the steps run in it, then (`capture`) a PNG of what it
+   *  shows, with the problems the page showed meanwhile. */
   actOffscreen?(
     pane: VisualizePaneView,
     allowNetwork: boolean,
@@ -362,6 +355,8 @@ export function createVisualizeService(deps: VisualizeServiceDeps) {
     }
     return state;
   };
+  const tabOf = (sessionId: string, tabId: string) =>
+    sessions.get(sessionId)?.tabs.find((candidate) => candidate.id === tabId);
 
   let disposed = false;
   const releaseEpochs = new Map<string, number>();
@@ -454,6 +449,9 @@ export function createVisualizeService(deps: VisualizeServiceDeps) {
     /** The source text of a displayed pane (the source view). */
     paneText: (sessionId: string, tabId: string, pane = 0) =>
       sessionParking.withSessionOp(sessionId, () => reads.paneText(sessionId, tabId, pane)),
+    /** The live file a displayed pane shows (the panel's open in the default app). */
+    paneFile: (sessionId: string, tabId: string, pane: number) =>
+      sessionParking.withSessionOp(sessionId, async () => reads.paneFile(sessionId, tabId, pane)),
     /** The side panel's content size the renderer last measured (CSS px). */
     setPanelSize(size: { width: number; height: number }): void {
       ctx.panelSize.current = { width: size.width, height: size.height };
@@ -466,8 +464,19 @@ export function createVisualizeService(deps: VisualizeServiceDeps) {
       const owner = deps.ownerSessionId?.(parsed.sessionId) || parsed.sessionId;
       if (owner === parsed.sessionId) return run(parsed);
       const result = await run({ ...parsed, sessionId: owner });
+      // The opener works in its own folder: the owner's card of the tab reopens the files it resolved there.
+      const held = sessions.get(owner)?.tabs;
+      const tabs = result.tabs?.map((tab) => {
+        const state = held?.find((candidate) => candidate.id === tab.id);
+        return state && !state.url && !state.inline ? { ...tab, paths: state.targets.map((target) => target.path) } : tab;
+      });
       // The note is for the model; the field is what chat cards read.
-      return { ...result, text: `${result.text}\n${visualizeOwnerNote(owner)}`, ownerSessionId: owner };
+      return {
+        ...result,
+        ...(tabs ? { tabs } : {}),
+        text: `${result.text}\n${visualizeOwnerNote(owner)}`,
+        ownerSessionId: owner,
+      };
     },
     /** See `createProblemTracker`. */
     reportConsole: problems.reportConsole,
@@ -507,18 +516,18 @@ export function createVisualizeService(deps: VisualizeServiceDeps) {
     /** A displayed tab finished loading or swapping its buffered frame(s) for
      *  `revision`: takes at most one ready-driven capture for that revision. */
     reportTabReady(sessionId: string, tabId: string, revision?: number): void {
-      const tab = sessions.get(sessionId)?.tabs.find((candidate) => candidate.id === tabId);
+      const tab = tabOf(sessionId, tabId);
       if (tab) thumbnails.onTabReady(sessionId, tab, revision ?? tab.revision);
     },
     /** Whether the renderer has already reported `revision` ready for `tabId`. */
     isTabReady(sessionId: string, tabId: string, revision: number): boolean {
-      const tab = sessions.get(sessionId)?.tabs.find((candidate) => candidate.id === tabId);
+      const tab = tabOf(sessionId, tabId);
       return tab ? thumbnails.isReady(tab, revision) : false;
     },
     /** Resolves `true` once the renderer reports `revision` ready for `tabId`,
      *  or `false` if the tab is gone, moves to another revision, or `signal` aborts. */
     waitForTabReady(sessionId: string, tabId: string, revision: number, signal?: AbortSignal): Promise<boolean> {
-      const tab = sessions.get(sessionId)?.tabs.find((candidate) => candidate.id === tabId);
+      const tab = tabOf(sessionId, tabId);
       return tab ? thumbnails.waitForReady(tab, revision, signal) : Promise.resolve(false);
     },
     /** See `createLeaseGuard`. */

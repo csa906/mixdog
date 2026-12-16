@@ -11,6 +11,8 @@ import { announceDrawerDismiss, paintDrawerIntent, settleDrawerIntent } from './
 import { defaultSessionLaneStore, useSessionLane } from './session-lane-store';
 import {
   getSidePanelMode,
+  readSidebarOpen,
+  SIDEBAR_OPEN_KEY,
   sidePanelLayout,
   subscribeSidePanelMode,
   type SidePanelMode,
@@ -35,25 +37,20 @@ import { usePageHideFlush } from './layout-persistence';
 import { NEW_SCHEDULE_REQUEST_EVENT } from './routine-editor-request';
 import { BOTTOM_SHEET_QUERY, NARROW_SHELL_QUERY, useResponsiveShellBands } from './use-responsive-shell-bands';
 
-const SIDEBAR_OPEN_KEY = 'mixdog.desktop-sidebar-open.v1';
+const withPanel = <T extends string>(current: ReadonlySet<T>, panel: T): ReadonlySet<T> =>
+  current.has(panel) ? current : new Set([...current, panel]);
 
 /** The rail destinations' mount, chunk-load and failure bookkeeping. */
 function useSidebarPanelRegistry() {
   const [mountedSidebarPanels, setMountedSidebarPanels] = useState<ReadonlySet<string>>(() => new Set());
   const mountSidebarPanel = useCallback((panel: string) => {
-    setMountedSidebarPanels((current) => {
-      if (current.has(panel)) return current;
-      return new Set([...current, panel]);
-    });
+    setMountedSidebarPanels((current) => withPanel(current, panel));
   }, []);
   const [loadedSidebarPanels, setLoadedSidebarPanels] = useState<ReadonlySet<string>>(() => new Set());
   const trackSidebarPanelModule = useCallback((panel: string, load: Promise<unknown>) => {
     void load
       .then(() => {
-        setLoadedSidebarPanels((current) => {
-          if (current.has(panel)) return current;
-          return new Set([...current, panel]);
-        });
+        setLoadedSidebarPanels((current) => withPanel(current, panel));
       })
       .catch(() => {
         /* an unresolved chunk simply stays cold */
@@ -72,10 +69,7 @@ function useSidebarPanelRegistry() {
     skills: createSkillsPane(),
   }));
   const markSidebarPanelFailed = useCallback((panel: SidebarPanelKey) => {
-    setFailedSidebarPanels((current) => {
-      if (current.has(panel)) return current;
-      return new Set([...current, panel]);
-    });
+    setFailedSidebarPanels((current) => withPanel<string>(current, panel));
   }, []);
   const retrySidebarPanel = useCallback(
     (panel: SidebarPanelKey) => {
@@ -195,7 +189,7 @@ function useCommandSurfaceState() {
   const openConversationCommandSurface = useCallback((surface: CommandSurfaceName, sessionId = '') => {
     if (surface === 'stats' && !desktopFeatureEnabled('usage')) return;
     setSettingsOpen(false);
-    setCommandSurfaceSessionId(surface === 'context' || surface === 'inherit' ? sessionId : '');
+    setCommandSurfaceSessionId(surface === 'context' || surface === 'inherit' || surface === 'doctor' ? sessionId : '');
     setCommandSurface(surface);
   }, []);
   return {
@@ -242,15 +236,7 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
   const [sidebarOpen, setSidebarOpen] = useState(() => {
     if (!desktopFeatureEnabled('sessions')) return false;
     if (activeSidePanelLayout.sidebarLockedOpen) return true;
-    try {
-      if (responsiveSidePanels) return false;
-      // First launch starts with the session sidebar OPEN (user decision):
-      // only an explicit stored "false" (the user folded it before) keeps it
-      // minimized. The right dock still defaults to closed.
-      return window.localStorage.getItem(SIDEBAR_OPEN_KEY) !== 'false';
-    } catch {
-      return false;
-    }
+    return !responsiveSidePanels && readSidebarOpen();
   });
   const desktopSidebarOpen = useRef(sidebarOpen);
   const persistSidebarState = useCallback(() => {
@@ -352,12 +338,8 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
       if (!sidePanelToggleReady(event?.timeStamp)) return;
       const nextOpen = !sidebarOpenIntent.current;
       setSidebarIntent(nextOpen);
-      if (nextOpen) {
-        dismissBottomPanelForSheet('drawer');
-        applySidebarOpen(true);
-      } else {
-        applySidebarOpen(false);
-      }
+      if (nextOpen) dismissBottomPanelForSheet('drawer');
+      applySidebarOpen(nextOpen);
     },
     [applySidebarOpen, dismissBottomPanelForSheet, setSidebarIntent, sidePanelToggleReady]
   );

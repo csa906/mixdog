@@ -305,9 +305,7 @@ export function approvalCardModel(approval: Approval) {
         field: String(secret?.field || secret?.target || ''),
       });
     }
-  } else if (kind === 'permission') {
-    title = t('Permission request');
-  } else if (kind === 'connector') {
+  } else if (kind === 'permission' || kind === 'connector') {
     title = t('Permission request');
   } else if (kind === 'approval') {
     const noun = toolActionNoun(String(approval.name || ''));
@@ -345,7 +343,12 @@ export function approvalCardModel(approval: Approval) {
     agentLabel,
     /** The external agent offers no single-call option: approval is always lasting. */
     lastingOnly: kind === 'approval' && approval.lastingOnly === true,
-    detail: outbound || office || kind !== 'approval' ? '' : approvalDetail(approval.args, text),
+    // A shell command's outbound ask (a `gh` write) is approved as the command it runs, shown read-only like any command.
+    detail: outbound
+      ? (details.command ?? '').trim()
+      : office || kind !== 'approval'
+        ? ''
+        : approvalDetail(approval.args, text),
     // A secret's site is its title; its target is never repeated under it.
     target: String(outbound?.target || ''),
     account: String(outbound?.account || ''),
@@ -441,6 +444,7 @@ export function approvalCardRows(
   }
 ): CardRow[] {
   const cancel: CardRow = { label: t('Cancel'), decision: { approved: false } };
+  const deny: CardRow = { ...cancel, label: t('Approval: Deny') };
   if (model.kind === 'takeover') {
     // The agent is stopped as the card appears; until that has finished
     // (commands refused, in-flight work drained) Done cannot be chosen.
@@ -485,7 +489,7 @@ export function approvalCardRows(
       ...(choices.includes('auto')
         ? [{ label: t('Always allow'), decision: { ...approveClickDecision(), scope: 'auto' } }]
         : []),
-      { ...cancel, label: t('Approval: Deny') },
+      deny,
     ];
   }
   if (model.kind === 'permission') {
@@ -493,7 +497,7 @@ export function approvalCardRows(
     return [
       ...(once ? [{ label: t('Allow just once'), decision: permissionAllowDecision(once) }] : []),
       ...(always ? [{ label: t('Always allow'), decision: permissionAllowDecision(always) }] : []),
-      { ...cancel, label: t('Approval: Deny') },
+      deny,
     ];
   }
   if (model.office) {
@@ -507,7 +511,7 @@ export function approvalCardRows(
   if (model.action === 'payment') {
     return [
       { label: t('Allow payment'), decision: approveClickDecision() },
-      { ...cancel, label: t('Approval: Deny') },
+      deny,
     ];
   }
   if (model.action === 'delete') {
@@ -516,7 +520,7 @@ export function approvalCardRows(
         label: t('Delete {{n}} permanently', { n: model.details.count || '1' }),
         decision: approveClickDecision(),
       },
-      { ...cancel, label: t('Approval: Deny') },
+      deny,
     ];
   }
   // Each remembered choice names what is stored: the action category (for any
@@ -565,6 +569,6 @@ export function approvalCardRows(
           },
         ]
       : []),
-    { ...cancel, label: t('Approval: Deny') },
+    deny,
   ];
 }

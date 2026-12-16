@@ -22,6 +22,11 @@ fn tagged(message: String) -> ToolError {
     refuse(format!("{VALIDATION} {message}"))
 }
 
+/// Each `setup` action with the fields it takes, as `status capabilities` lists them.
+pub fn action_fields() -> Map<String, Value> {
+    serde_json::from_str(ACTION_FIELDS).expect("embedded action table")
+}
+
 /// The `setup` tool's input schema (`defs/setup.json` `inputSchema`): what an owner that validates its own calls
 /// is built with.
 pub fn input_schema() -> Value {
@@ -41,7 +46,7 @@ fn check_route(action: &str, route: &Map<String, Value>) -> Result<(), ToolError
     if has("fallbacks") && !["set_route", "set_agent_route", "set_web_search_route"].contains(&action) {
         return Err(refuse("route.fallbacks is only accepted by set_route, set_agent_route and set_web_search_route".to_owned()));
     }
-    for field in ["contextPercent", "contextTokens", "autoEffort"] {
+    for field in ["contextPercent", "contextTokens", "autoEffort", "account"] {
         if action != "set_route" && action != "set_agent_route" && has(field) {
             return Err(refuse(format!("route.{field} is only accepted by set_route and set_agent_route")));
         }
@@ -111,7 +116,7 @@ fn unknown_action_message(given: &str, names: &[&str]) -> String {
 /// Checks `args` against the `setup` contract; `schema` is the tool's input schema.
 #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 pub fn validate(args: &Value, schema: &Value) -> Result<(), ToolError> {
-    let table: Map<String, Value> = serde_json::from_str(ACTION_FIELDS).expect("embedded action table");
+    let table = action_fields();
     let given = args.get("action").and_then(Value::as_str).map(mixdog_js::js_trim).unwrap_or_default();
     let Some(fields) = table.get(given).and_then(Value::as_str) else {
         let names: Vec<&str> = table.keys().map(String::as_str).collect();
@@ -119,7 +124,7 @@ pub fn validate(args: &Value, schema: &Value) -> Result<(), ToolError> {
     };
     let action = given;
     if action == "connect_connector" && args.get("connector").and_then(Value::as_str).is_some_and(|c| mixdog_js::js_trim(c).to_lowercase() == "github") {
-        return Err(refuse("GitHub uses the signed-in GitHub CLI; no connector needed. Use the github tool or Settings → Git.".to_owned()));
+        return Err(refuse("GitHub uses the signed-in GitHub CLI; no connector needed. Use gh in the shell or Settings → Git.".to_owned()));
     }
     let empty = Map::new();
     let object = args.as_object().unwrap_or(&empty);
@@ -140,7 +145,7 @@ pub fn validate(args: &Value, schema: &Value) -> Result<(), ToolError> {
     if let Some(route) = object.get("route").and_then(Value::as_object) {
         check_route(action, route)?;
     }
-    for field in ["desktop", "appearance", "webhook", "compaction", "providerAccount", "worktree", "networkProxy"] {
+    for field in ["desktop", "appearance", "webhook", "compaction", "providerAccount", "worktree", "networkProxy", "notifications"] {
         if object.get(field).and_then(Value::as_object).is_some_and(Map::is_empty) {
             return Err(refuse(format!("{field} requires at least one setting")));
         }
@@ -217,6 +222,32 @@ mod tests {
         }
     }
 
+    /// The notification values reach the action, which refuses one out of range with the accepted range: the schema's own
+    /// refusal could only say "must match the required format".
+    #[test]
+    fn notification_values_are_left_to_the_action_that_names_the_accepted_range() {
+        let def: Value = serde_json::from_str(include_str!("defs/setup.json")).unwrap();
+        for notifications in [json!({"quietHours": {"start": "25:00"}}), json!({"quietHours": {"end": "7am"}}), json!({"events": {"typing": true}})] {
+            let args = json!({"action": "set_notification_preferences", "name": "pc", "notifications": notifications});
+            assert!(validate(&args, &def["inputSchema"]).is_ok(), "{args}");
+        }
+    }
+
+    /// The route pin and the account usage cap are settings the tool takes.
+    #[test]
+    fn a_route_account_pin_and_an_account_usage_cap_are_accepted() {
+        let def: Value = serde_json::from_str(include_str!("defs/setup.json")).unwrap();
+        for args in [
+            json!({"action": "set_route", "route": {"provider": "openai-oauth", "model": "gpt-5", "account": "acct-b"}}),
+            json!({"action": "set_agent_route", "agent": "worker", "route": {"account": null}}),
+            json!({"action": "set_provider_account", "name": "openai-oauth", "providerAccount": {"usageCap": {"id": "acct-b", "percent": 80}}}),
+            json!({"action": "set_provider_account", "name": "openai-oauth", "providerAccount": {"usageCap": {"id": "acct-b", "percent": null}}}),
+        ] {
+            assert!(validate(&args, &def["inputSchema"]).is_ok(), "{args}");
+        }
+        assert!(validate(&json!({"action": "set_route", "route": {"account": 3}}), &def["inputSchema"]).is_err());
+    }
+
     #[test]
     fn every_action_in_setup_fields_validates_with_minimal_arguments_against_reduced_schema() {
         let def: Value = serde_json::from_str(include_str!("defs/setup.json")).unwrap();
@@ -262,6 +293,8 @@ mod tests {
                 "activityRailPins" => json!(["sessions"]),
                 "hookRule" => json!({"action": "ask"}),
                 "ruleIndex" => json!(0),
+                "vocabulary" => json!(["Mixdog"]),
+                "notifications" => json!({"scope": "bots"}),
                 other => panic!("add minimal sample for required setup field `{other}` (action `{action}`)"),
             }
         };

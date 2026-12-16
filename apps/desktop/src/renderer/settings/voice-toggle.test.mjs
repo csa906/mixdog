@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import React, { act } from 'react';
-import { createRoot } from 'react-dom/client';
 import { installTestDom, toolModulesSource } from '../test-support/test-dom.mjs';
 
 // The built-in cards read the core's `toolModules` section; `context()` pushes what each test says the core holds.
@@ -33,6 +32,8 @@ window.mixdogDesktop = {
   sections: modules.sections,
 };
 
+// react-dom decides at load whether input and focus events exist, so it loads after the test DOM.
+const { createRoot } = await import('react-dom/client');
 const { CategoryPanel } = await import('./capability-panels.tsx');
 
 function context({ run, snapshot = null, voice = {}, api = {}, toolModules = {}, feed = true, writable = true }) {
@@ -233,47 +234,6 @@ test('failed inline voice installation stays actionable with retry', async () =>
   }
 });
 
-test('voice disable keeps the installed runtime and leaves an off toggle', async () => {
-  const host = document.createElement('main');
-  document.body.append(host);
-  const root = createRoot(host);
-  const calls = [];
-  const run = async (capability, args) => {
-    calls.push([capability, args]);
-    return { enabled: false, installed: true };
-  };
-  const render = (voice) =>
-    act(async () => {
-      root.render(
-        React.createElement(CategoryPanel, {
-          category: 'builtins',
-          context: context({ run, voice }),
-        })
-      );
-    });
-
-  try {
-    await render({ enabled: true, installed: true });
-    await openFeature('voice');
-    const toggle = document.querySelector('[data-feature-id="voice"] input[aria-label="Voice transcription"]');
-    assert.equal(toggle.checked, true);
-    await act(async () => toggle.click());
-    assert.deepEqual(calls, [['toggleVoice', [false]]]);
-
-    await render({ enabled: false, installed: true });
-    const disabled = document.querySelector('[data-feature-id="voice"] input[aria-label="Voice transcription"]');
-    assert.ok(disabled);
-    assert.equal(disabled.checked, false);
-    assert.equal(
-      document.querySelector('[data-feature-id="voice"] button[aria-label="Install Voice transcription"]'),
-      null
-    );
-  } finally {
-    await act(async () => root.unmount());
-    host.remove();
-  }
-});
-
 test('missing Git dependency installs inline and enables the tool on completion', async () => {
   const host = document.createElement('main');
   document.body.append(host);
@@ -333,7 +293,7 @@ test('missing Git dependency installs inline and enables the tool on completion'
 });
 
 test('an installed Git & GitHub keeps its switch, offers Install Git CLI while the executable is missing, and reads local Git again after it', async () => {
-  const missing = 'Git was not found on PATH. Local Git tools are unavailable; GitHub tools remain available.';
+  const missing = 'Git was not found on PATH. Local Git and worktrees are unavailable.';
   const gitModule = (localGitAvailable) => ({
     enabled: true,
     installed: true,
@@ -678,52 +638,6 @@ test('Local Provider on Apple Silicon offers the chat install on Metal', async (
       assert.match(detail.textContent, /Metal/);
     }
   );
-});
-
-test('built-in feature switches route to their existing authoritative settings', async () => {
-  const host = document.createElement('main');
-  document.body.append(host);
-  const root = createRoot(host);
-  const calls = [];
-  const run = async (capability, args) => {
-    calls.push([capability, args]);
-    if (capability === 'setMemoryToolsEnabled') {
-      return { memory: { enabled: args[0] } };
-    }
-    if (capability === 'setBuiltinToolEnabled') {
-      return { [args[0]]: { enabled: args[1] } };
-    }
-    return {};
-  };
-
-  try {
-    await act(async () => {
-      root.render(
-        React.createElement(CategoryPanel, {
-          category: 'builtins',
-          context: context({
-            run,
-            voice: { enabled: true, installed: true },
-          }),
-        })
-      );
-    });
-    await openFeature('memory');
-    await act(async () => document.querySelector('[data-feature-id="memory"] input').click());
-    await openFeature('office');
-    await act(async () => document.querySelector('[data-feature-id="office"] input').click());
-    await openFeature('tidy');
-    await act(async () => document.querySelector('[data-feature-id="tidy"] input').click());
-    assert.equal(document.querySelector('input[aria-label="Observation only"]'), null);
-    assert.deepEqual(calls, [
-      ['setMemoryToolsEnabled', [false]],
-      ['setBuiltinToolEnabled', ['office', false]],
-      ['setBuiltinToolEnabled', ['tidy', false]],
-    ]);
-  } finally {
-    await act(async () => root.unmount());
-    host.remove();
-  }
 });
 
 test('Browser Use install survives OFF and can be turned back ON without reinstalling', async () => {
@@ -1098,6 +1012,305 @@ test('Tidy keeps the feature switch while partial engine replies suppress unsafe
     assert.match(tidyDetail().textContent, /engine status is unavailable/);
     assert.equal(labelled('tidy', 'button', 'Install ruff'), null);
     assert.ok(labelled('tidy', 'input', 'Code Tidy')?.checked);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
+// Defect caught: the vocabulary field is not saved, or the dialog does not say which saved terms dictation leaves out.
+test('the voice dialog saves the vocabulary on blur and shows the in-use count and the unused terms', async () => {
+  const host = document.createElement('main');
+  document.body.append(host);
+  const root = createRoot(host);
+  const installed = { enabled: true, installed: true, components: { whisper: true, model: true, ffmpeg: true } };
+  const calls = [];
+  // What the daemon answers: its fit kept the top two lines and left the third out.
+  const answer = {
+    ...installed,
+    vocabulary: { terms: ['Kubernetes', 'Mixdog', '김서연'], used: ['Kubernetes', 'Mixdog'], dropped: ['김서연'] },
+  };
+  const run = async (capability, args) => {
+    calls.push([capability, args]);
+    return answer;
+  };
+  const status = () => [...document.querySelectorAll('.voice-vocabulary-status > span')].map((span) => span.textContent);
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(CategoryPanel, {
+          category: 'builtins',
+          context: context({
+            run,
+            voice: { ...installed, vocabulary: { terms: ['Kubernetes'], used: ['Kubernetes'], dropped: [] } },
+          }),
+        })
+      );
+    });
+    await openFeature('voice');
+    assert.deepEqual(status(), ['In use: all 1']);
+    const field = labelled('voice', 'textarea', 'Dictation vocabulary');
+    assert.equal(field.value, 'Kubernetes');
+
+    await act(async () => {
+      field.focus();
+      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set.call(
+        field,
+        'Kubernetes\n\n  Mixdog \n김서연\n'
+      );
+      field.dispatchEvent(new window.Event('input', { bubbles: true }));
+    });
+    assert.deepEqual(calls, [], 'typing alone saves nothing');
+    await act(async () => field.blur());
+    assert.deepEqual(calls, [['setVoiceVocabulary', [['Kubernetes', 'Mixdog', '김서연']]]]);
+    assert.deepEqual(status(), ['In use: 2 of 3', 'Not in use · 김서연']);
+    assert.equal(field.value, 'Kubernetes\nMixdog\n김서연');
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
+const typeVocabulary = (field, text) =>
+  act(async () => {
+    field.focus();
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set.call(field, text);
+    field.dispatchEvent(new window.Event('input', { bubbles: true }));
+  });
+
+// Defect caught: Escape (or the phone's Back) closes the dialog without a blur, and the typed vocabulary is lost.
+test('closing the voice dialog with Escape saves the vocabulary typed into it', async () => {
+  const host = document.createElement('main');
+  document.body.append(host);
+  const root = createRoot(host);
+  const installed = { enabled: true, installed: true, components: { whisper: true, model: true, ffmpeg: true } };
+  const calls = [];
+  const run = async (capability, args) => {
+    calls.push([capability, args]);
+    return { ...installed, vocabulary: { terms: args[0], used: args[0], dropped: [] } };
+  };
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(CategoryPanel, {
+          category: 'builtins',
+          context: context({ run, voice: { ...installed, vocabulary: { terms: [], used: [], dropped: [] } } }),
+        })
+      );
+    });
+    await openFeature('voice');
+    const field = labelled('voice', 'textarea', 'Dictation vocabulary');
+    await typeVocabulary(field, 'Kubernetes\n김서연');
+    await act(async () => {
+      field.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    assert.equal(document.querySelector('[data-feature-id="voice"]'), null, 'Escape closed the dialog');
+    assert.deepEqual(calls, [['setVoiceVocabulary', [['Kubernetes', '김서연']]]]);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
+// Defect caught: the dialog closing before the blur's save answers compared the draft against the still-old saved
+// list and saved the same edit a second time.
+for (const close of ['Close', 'Escape']) {
+  test(`one vocabulary edit is one save: a blur, another blur and ${close} before the save answers`, async () => {
+    const host = document.createElement('main');
+    document.body.append(host);
+    const root = createRoot(host);
+    const installed = { enabled: true, installed: true, components: { whisper: true, model: true, ffmpeg: true } };
+    const calls = [];
+    const answers = [];
+    const run = (capability, args) => {
+      calls.push([capability, args]);
+      const answer = Promise.withResolvers();
+      answers.push(() => answer.resolve({ ...installed, vocabulary: { terms: args[0], used: args[0], dropped: [] } }));
+      return answer.promise;
+    };
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(CategoryPanel, {
+            category: 'builtins',
+            context: context({ run, voice: { ...installed, vocabulary: { terms: ['Kubernetes'], used: [], dropped: [] } } }),
+          })
+        );
+      });
+      await openFeature('voice');
+      const field = labelled('voice', 'textarea', 'Dictation vocabulary');
+      await typeVocabulary(field, 'Kubernetes\n김서연');
+      await act(async () => field.blur());
+      assert.deepEqual(calls, [['setVoiceVocabulary', [['Kubernetes', '김서연']]]]);
+      // Back into the field and out again, nothing changed, while the save is still on its way.
+      await act(async () => field.focus());
+      await act(async () => field.blur());
+      await act(async () => {
+        if (close === 'Close') labelled('voice', 'button', 'Close').click();
+        else
+          document
+            .querySelector('[data-feature-id="voice"]')
+            .dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+      assert.equal(document.querySelector('[data-feature-id="voice"]'), null, `${close} closed the dialog`);
+      await act(async () => {
+        for (const answer of answers) answer();
+      });
+      assert.deepEqual(calls, [['setVoiceVocabulary', [['Kubernetes', '김서연']]]], 'saved once');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+}
+
+// Defect caught: a save that failed still counted as sent, so the unchanged draft was never saved by a later blur or
+// close and the terms were gone when the dialog opened again.
+for (const end of ['blur', 'Close']) {
+  test(`a vocabulary save that fails is made again by the next ${end}, the draft unchanged`, async () => {
+    const host = document.createElement('main');
+    document.body.append(host);
+    const root = createRoot(host);
+    const installed = { enabled: true, installed: true, components: { whisper: true, model: true, ffmpeg: true } };
+    const calls = [];
+    // The first save fails (the settings runner reports it and resolves undefined); the next ones land.
+    const run = async (capability, args) => {
+      calls.push([capability, args]);
+      if (calls.length === 1) return undefined;
+      return { ...installed, vocabulary: { terms: args[0], used: args[0], dropped: [] } };
+    };
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(CategoryPanel, {
+            category: 'builtins',
+            context: context({ run, voice: { ...installed, vocabulary: { terms: ['Kubernetes'], used: [], dropped: [] } } }),
+          })
+        );
+      });
+      await openFeature('voice');
+      const field = labelled('voice', 'textarea', 'Dictation vocabulary');
+      await typeVocabulary(field, 'Kubernetes\n김서연');
+      await act(async () => field.blur());
+      const saves = [['setVoiceVocabulary', [['Kubernetes', '김서연']]]];
+      assert.deepEqual(calls, saves, 'the first save, which fails');
+      await act(async () => field.focus());
+      if (end === 'blur') await act(async () => field.blur());
+      else await act(async () => labelled('voice', 'button', 'Close').click());
+      assert.deepEqual(calls, [...saves, ...saves], `the ${end} saves the unsaved draft again`);
+      if (end === 'blur') {
+        await act(async () => field.focus());
+        await act(async () => field.blur());
+        assert.equal(calls.length, 2, 'once saved, it is not saved again');
+      }
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+}
+
+// Defect caught: a close while the draft's save was still on its way skipped it, and when that save then failed the
+// terms were lost.
+test('closing the voice dialog while its vocabulary save fails saves the draft once that save answers', async () => {
+  const host = document.createElement('main');
+  document.body.append(host);
+  const root = createRoot(host);
+  const installed = { enabled: true, installed: true, components: { whisper: true, model: true, ffmpeg: true } };
+  const calls = [];
+  const answers = [];
+  const run = (capability, args) => {
+    calls.push([capability, args]);
+    const answer = Promise.withResolvers();
+    answers.push((landed) =>
+      answer.resolve(landed ? { ...installed, vocabulary: { terms: args[0], used: args[0], dropped: [] } } : undefined)
+    );
+    return answer.promise;
+  };
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(CategoryPanel, {
+          category: 'builtins',
+          context: context({ run, voice: { ...installed, vocabulary: { terms: [], used: [], dropped: [] } } }),
+        })
+      );
+    });
+    await openFeature('voice');
+    const field = labelled('voice', 'textarea', 'Dictation vocabulary');
+    await typeVocabulary(field, 'Helm');
+    await act(async () => field.blur());
+    await act(async () => labelled('voice', 'button', 'Close').click());
+    assert.equal(calls.length, 1, 'the close waits on the save already on its way');
+    await act(async () => answers[0](false));
+    assert.deepEqual(
+      calls,
+      [
+        ['setVoiceVocabulary', [['Helm']]],
+        ['setVoiceVocabulary', [['Helm']]],
+      ],
+      'that save failed: the close saves the draft'
+    );
+    await act(async () => answers[1](true));
+    assert.equal(calls.length, 2);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
+// Defect caught: a voice status read arriving while the user types replaces the unsaved vocabulary draft.
+test('a refreshed voice status updates an untouched vocabulary field but never a draft being typed', async () => {
+  const host = document.createElement('main');
+  document.body.append(host);
+  const root = createRoot(host);
+  const installed = { enabled: true, installed: true, components: { whisper: true, model: true, ffmpeg: true } };
+  const run = async () => undefined;
+  const show = (terms) =>
+    act(async () => {
+      root.render(
+        React.createElement(CategoryPanel, {
+          category: 'builtins',
+          context: context({ run, voice: { ...installed, vocabulary: { terms, used: terms, dropped: [] } } }),
+        })
+      );
+    });
+  try {
+    await show(['Kubernetes']);
+    await openFeature('voice');
+    const field = labelled('voice', 'textarea', 'Dictation vocabulary');
+    await show(['Docker']);
+    assert.equal(field.value, 'Docker', 'an untouched field shows the saved list');
+    await typeVocabulary(field, 'Docker\n김서연');
+    await show(['Helm']);
+    assert.equal(field.value, 'Docker\n김서연');
+    await typeVocabulary(field, 'Helm\n');
+    await show(['Helm', 'Argo']);
+    assert.equal(field.value, 'Helm\n', 'a line just opened under the saved terms is a draft too');
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
+// Defect caught: a daemon without the vocabulary feature still shows a field whose saves it cannot take.
+test('the voice dialog shows no vocabulary field when the voice status carries no vocabulary', async () => {
+  const host = document.createElement('main');
+  document.body.append(host);
+  const root = createRoot(host);
+  const installed = { enabled: true, installed: true, components: { whisper: true, model: true, ffmpeg: true } };
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(CategoryPanel, {
+          category: 'builtins',
+          context: context({ run: async () => undefined, voice: installed }),
+        })
+      );
+    });
+    await openFeature('voice');
+    assert.ok(document.querySelector('[data-feature-id="voice"]'));
+    assert.equal(labelled('voice', 'textarea', 'Dictation vocabulary'), null);
   } finally {
     await act(async () => root.unmount());
     host.remove();

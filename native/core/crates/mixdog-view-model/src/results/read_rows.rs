@@ -1,7 +1,8 @@
 //! Read-row line numbers (`shared/read-row-numbers.mjs`), shared by the read tool and every transcript surface.
 //!
-//! Every row is numbered internally as `<n>→<content>`; the model-facing result drops the numbers: each run of consecutive
-//! rows becomes one `[lines a-b]` marker line followed by the bare rows. Displays rebuild the numbered rows from the markers.
+//! Every row is numbered internally as `<n>→<content>`; the model-facing result shows `<n>\t<content>`. Results stored before
+//! that drop the numbers: each run of consecutive rows is one `[lines a-b]` marker line followed by the bare rows. Displays
+//! rebuild the numbered rows from either.
 
 use std::sync::LazyLock;
 
@@ -17,10 +18,23 @@ pub const READ_LINE_NO_SEP: char = '→';
 static ROW: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^(\d+)→", ""));
 static RUN_MARKER: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^\[lines (\d+)-(\d+)\]$", ""));
 static NUMBERED_ROW: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^(\d+)→([\s\S]*)$", ""));
+/// A row as the read tool shows it to the model: `<n>\t<content>`.
+static TAB_ROW: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^\d+\t", ""));
 static FOOTER: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^\[lines (\d+)-(\d+) of (\d+)(?:; offset:\d+ for more)?\]$", ""));
 static EMPTY_FILE: LazyLock<JsRegex> =
     LazyLock::new(|| JsRegex::new_static(r"^<system-reminder>File exists but has empty contents: [^\n]*</system-reminder>$", ""));
 static EMPTY_RANGE: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^\(no lines in range; file has (\d+) lines\)$", ""));
+/// The `[path#TAG]` line naming the view the rows below it show, for `edit` by lines; not file text.
+static VIEW_HEADER: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^\[[^\n]+#[0-9A-F]{8}\]$", ""));
+
+/// Whether `line` is the line naming a read's view (`[path#TAG]`).
+pub fn is_view_header(line: &str) -> bool {
+    VIEW_HEADER.is_match(line)
+}
+
+pub(super) fn replaces_batch_header(batch: bool, previous: &str) -> bool {
+    batch && !previous.contains(" [ok]")
+}
 
 /// The row number a line opens with and the length of its `<n>→` prefix in bytes.
 fn row_prefix(line: &str) -> Option<(f64, usize)> {
@@ -66,9 +80,15 @@ pub fn read_rows_for_model(text: &str) -> String {
     if changed { out.join("\n") } else { text.to_owned() }
 }
 
-/// `readRowsForDisplay`: numbered `<n>→<content>` rows rebuilt from the run markers.
+/// The `<n>→<content>` display row of a `<n>\t<content>` row; any other line as it is.
+pub fn numbered_row_for_display(line: &str) -> String {
+    if TAB_ROW.is_match(line) { line.replacen('\t', "→", 1) } else { line.to_owned() }
+}
+
+/// `readRowsForDisplay`: numbered `<n>→<content>` rows from the model's `<n>\t<content>` rows, or rebuilt from the run
+/// markers of a result stored before them.
 pub fn read_rows_for_display(text: &str) -> String {
-    if !text.contains("[lines ") {
+    if !text.contains("[lines ") && !text.contains('\t') {
         return text.to_owned();
     }
     let lines: Vec<&str> = text.split('\n').collect();
@@ -87,7 +107,13 @@ pub fn read_rows_for_display(text: &str) -> String {
                 }
                 i += count;
             }
-            _ => out.push(lines[i].to_owned()),
+            _ if is_view_header(lines[i]) => {
+                if i > 0 && replaces_batch_header(text.starts_with("read "), lines[i - 1]) {
+                    let (path, _) = lines[i][1..].rsplit_once('#').expect("view header");
+                    out.push(format!("{} [ok]", path.strip_prefix("./").unwrap_or(path)));
+                }
+            }
+            _ => out.push(numbered_row_for_display(lines[i])),
         }
         i += 1;
     }
@@ -130,7 +156,12 @@ pub fn read_source_window(text: &str) -> Option<SourceWindow> {
         let total = string_to_number(caps.get(1).unwrap_or_default());
         return Some(SourceWindow { content: String::new(), total_lines: Some(total), start_line: None, end_line: None, truncated: false });
     }
-    if !RUN_MARKER.is_match(text.split('\n').next().unwrap_or_default()) {
+    let text = match text.split_once('\n') {
+        Some((first, rest)) if is_view_header(first) => rest,
+        _ => text,
+    };
+    let first = text.split('\n').next().unwrap_or_default();
+    if !RUN_MARKER.is_match(first) && !TAB_ROW.is_match(first) {
         return None;
     }
     let mut rows: Vec<(f64, String)> = Vec::new();
@@ -203,6 +234,28 @@ mod tests {
         assert!(whole.truncated && whole.total_lines.is_none());
         assert!(read_source_window("[lines 1-2]\nx\ny\n[lines 1-3 of 3]").is_none());
         assert!(read_source_window("plain text").is_none());
+    }
+
+    #[test]
+    fn numbered_rows_show_their_numbers_once() {
+        assert_eq!(read_rows_for_display("3\tx\t1\n4\t\ny\n[lines 3-4 of 9; offset:5 for more]"), "3→x\t1\n4→\ny\n[lines 3-4 of 9; offset:5 for more]");
+        assert_eq!(read_rows_for_display("[lines 3-3]\n7\tx"), "3→7\tx", "a stored bare row is not a numbered row");
+        let window = read_source_window("3\tx\n4\ty\n[lines 3-4 of 9; offset:5 for more]").expect("window");
+        assert_eq!(window.content, "x\ny");
+        assert_eq!((window.start_line, window.end_line, window.total_lines, window.truncated), (Some(3.0), Some(4.0), Some(9.0), true));
+        assert!(read_source_window("3\tx\n5\ty").is_none(), "disjoint rows");
+    }
+
+    #[test]
+    fn a_view_header_is_no_file_text() {
+        let tagged = "[src/a.rs#0A1B2C3D]\n3\tx\n4\ty\n[lines 3-4 of 9; offset:5 for more]";
+        assert_eq!(read_rows_for_display(tagged), "3→x\n4→y\n[lines 3-4 of 9; offset:5 for more]");
+        assert_eq!(read_source_window(tagged).expect("window").content, "x\ny");
+        let bracketed = "[app/[id]/page.tsx#0A1B2C3D]\n3\tx";
+        assert_eq!(read_rows_for_display(bracketed), "3→x", "a path with brackets and a lengthened tag");
+        assert_eq!(read_source_window(bracketed).expect("window").content, "x");
+        let mixed = "read 2\n\na.js [ok]\n[a.js#FF00FF00]\n1\tx\n\n[app/[id]/page.tsx#0A1B2C3D]\n3\ty";
+        assert_eq!(read_rows_for_display(mixed), "read 2\n\na.js [ok]\n1→x\n\napp/[id]/page.tsx [ok]\n3→y");
     }
 
     #[test]

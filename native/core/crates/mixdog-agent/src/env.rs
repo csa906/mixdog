@@ -43,10 +43,6 @@ pub trait RetryWait: Send + Sync {
     async fn wait(&self, delay: Duration);
 }
 
-// ---------------------------------------------------------------------------
-// Steering
-// ---------------------------------------------------------------------------
-
 /// Where in a round a drain happens. The host scopes which queues a drain may
 /// consume by stage.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,6 +101,10 @@ pub struct SteerEntry {
 
 #[async_trait]
 pub trait SteerSource: Send + Sync {
+    async fn wait_for_send_now(&self) {
+        std::future::pending().await
+    }
+
     /// Takes the queued input for this boundary from the session actor, which
     /// owns the queue; the loop races the call against the run token.
     async fn drain(&self, request: DrainRequest) -> Vec<SteerEntry>;
@@ -112,9 +112,10 @@ pub trait SteerSource: Send + Sync {
 
 /// Explicit skill selection (`prepareExplicitSkills`) for the turn's own prompt (`initial`) and for typed
 /// steering input, run before the next provider snapshot. Answers the skills that loaded, in selection order.
+/// `typed`: the message's record says a person typed it ([`AgentMessage::typed`]), so it is the user's own invocation.
 #[async_trait]
 pub trait SkillSelector: Send + Sync {
-    async fn select(&self, content: &Content, initial: bool, transcript: &mut Vec<AgentMessage>) -> Vec<String>;
+    async fn select(&self, content: &Content, initial: bool, typed: bool, transcript: &mut Vec<AgentMessage>) -> Vec<String>;
 
     /// `appendSkillUpdateNotices(outgoing, cwd)`: the notices owed for the skills whose bodies `transcript` holds,
     /// one per skill whose state (current, changed, unavailable) differs from the last one told. Asked once a turn,
@@ -123,10 +124,6 @@ pub trait SkillSelector: Send + Sync {
         Vec::new()
     }
 }
-
-// ---------------------------------------------------------------------------
-// Events
-// ---------------------------------------------------------------------------
 
 /// How a notice is shown (`tone: 'warn'` in Node's stage payload; anything else is `info`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -317,7 +314,7 @@ pub struct CompactEvent {
 }
 
 /// What Node's `usageDeltaEvent` carries about one model call beyond the token counts.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Default)]
 pub struct UsageDelta {
     /// `response.model || model`: the model that answered.
     pub model: String,
@@ -460,6 +457,14 @@ pub enum RunEvent {
         provisional: bool,
         replaces: Option<String>,
     },
+    /// What the row of a call whose provisional start was observed (`id`: that start's `call.id`) shows of its streaming
+    /// arguments: its subject fields read so far, bounded and redacted (`tool_args_preview.rs`), raised only when that
+    /// changed. Display only: execution, history and requests read the completed call (`ToolCallObserved` with
+    /// `provisional: false`).
+    ToolCallArgsPreview {
+        id: String,
+        preview: serde_json::Value,
+    },
     /// `onToolPhaseStarted` / `onToolPhaseCompleted` (`tool-phase.mjs:54`, `:95`): the batch's calls run once the
     /// assistant message that carries them is committed, and are all settled.
     ToolPhase(ToolPhase),
@@ -495,7 +500,7 @@ pub struct ToolBatch {
 pub struct ToolBatchCall {
     pub tool_call_id: String,
     pub tool_name: String,
-    /// For the tools that take several targets in one call (read, grep, glob, git, code_graph): the length of each array
+    /// For the tools that take several targets in one call (read, grep, glob, code_graph): the length of each array
     /// input the call gave, in the tool's field order; `None` for every other tool.
     pub array_lengths: Option<Vec<(String, usize)>>,
 }
@@ -526,6 +531,8 @@ pub enum Retracted {
 /// The run's view for clients (feed), non-blocking.
 pub trait RunObserver: Send + Sync {
     fn event(&self, event: RunEvent);
+
+    fn context_update(&self, _iteration: u32, _model: &str, _usage: mixdog_core_api::domain::provider::Usage, _sent_at_ms: i64) {}
 
     /// A known local wait while there is no model response to supervise.
     fn local_wait(&self, _phase: Option<&'static str>) {}
@@ -564,10 +571,6 @@ pub trait RunObserver: Send + Sync {
     /// owner cannot withdraw would be shown twice.
     fn retract_text(&self, retraction: TextRetraction) -> Retracted;
 }
-
-// ---------------------------------------------------------------------------
-// Transcript
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ticket(pub u64);
@@ -652,10 +655,6 @@ pub trait TranscriptSink: Send + Sync {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Compaction
-// ---------------------------------------------------------------------------
-
 pub struct CompactRequest<'a> {
     pub messages: &'a [AgentMessage],
     pub budget_tokens: u64,
@@ -673,6 +672,8 @@ pub struct CompactRequest<'a> {
     /// Node `goalReminderText` (`latestUserPrefix`): the session's Goal and open todo snapshot the
     /// kept latest request carries; empty for none.
     pub latest_user_prefix: &'a str,
+    /// Where each billed summary request of the pass is entered as it is answered; `None` keeps none.
+    pub spent: Option<&'a SummarySpendLog>,
 }
 
 pub struct CompactOutput {
@@ -711,6 +712,43 @@ pub struct SummaryRouteUsed {
     pub forked: bool,
     /// Why the summary call stopped (`end_turn`, ...); `None` when the provider did not say.
     pub stop: Option<String>,
+}
+
+/// What one billed summary request spent, kept apart from the turn's chat requests: it may run on another route, under
+/// another cache policy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SummarySpend {
+    pub usage: Usage,
+    /// The convention of the adapter that sent the request.
+    pub input_excludes_cache: bool,
+    /// The route it was sent on (`forked`: a fork of the session's cached request); `None` when the summary's source
+    /// did not say.
+    pub route: Option<SummaryRouteUsed>,
+    /// The route's `fast` qualifier the request was sent with.
+    pub fast: bool,
+    /// The effort the request named; `None` when it took its session's (a fork, or a source that did not say).
+    pub effort: Option<String>,
+    /// The model the provider reported serving it; `None` when it named none.
+    pub response_model: Option<String>,
+    /// The `cacheStrategy` the request was sent with; `None` when unknown.
+    pub cache_strategy: Option<JsonValue>,
+    /// Whole milliseconds the request took.
+    pub duration_ms: Option<f64>,
+}
+
+/// The billed summary requests of a compaction pass, entered as each is answered: a pass that fails, or is dropped on
+/// a cancel, keeps what it already spent.
+#[derive(Debug, Default)]
+pub struct SummarySpendLog(std::sync::Mutex<Vec<SummarySpend>>);
+
+impl SummarySpendLog {
+    pub fn push(&self, spend: SummarySpend) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(spend);
+    }
+
+    pub fn take(&self) -> Vec<SummarySpend> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
 }
 
 impl CompactOutput {
@@ -833,10 +871,6 @@ pub struct SeatedRoute {
     pub header: serde_json::Map<String, JsonValue>,
     pub settings: crate::boundary::CompactSettings,
 }
-
-// ---------------------------------------------------------------------------
-// Routing, tools, guards
-// ---------------------------------------------------------------------------
 
 /// The next model of the session's fallback chain, taken after a provider
 /// error survived every retry.
@@ -1152,6 +1186,9 @@ pub trait ResultReuse: Send + Sync {
     /// Compaction replaced the transcript, so the tool results it held are no longer in context: a new read epoch
     /// (`resetReadStateAfterCompaction`).
     fn after_compaction(&self) {}
+    /// The results of `calls`, calls of model response `response`, reach the model as offload previews: what they showed
+    /// is not in context whole.
+    fn results_cut(&self, _response: u64, _calls: &[String]) {}
 }
 
 /// What a successful react call hit.
@@ -1223,16 +1260,15 @@ pub trait McpCatalog: Send + Sync {
 /// session (a user cycle spans several turns).
 #[async_trait]
 pub trait TurnGuards: Send + Sync {
-    /// A tool batch ran: the last reminder produced progress.
-    fn note_progress(&self);
+    /// A typed follow-up was delivered during this turn.
+    fn note_user_input(&self) {}
     /// The turn now waits on the user (approval denied).
     fn note_user_wait(&self);
     /// The model was sent the brief's start reminder (the todo list was asked for once this cycle).
     fn note_creation_told(&self) {}
     /// The cycle state `session.todoCheck` holds now, once it exists.
     fn saved(&self) -> Option<serde_json::Value>;
-    /// The hidden stale-list reminder to append after a batch, if any. Reads
-    /// the todo list and goal from the session actor.
+    /// Record the batch's progress and return any stale-list reminder.
     async fn stale_reminder(&self, calls: &[ToolCall], results: &[AgentMessage]) -> Option<String>;
     /// The reminder to send before the turn may end, if any.
     async fn completion_reminder(&self, turn_limited: bool) -> Option<String>;
@@ -1243,7 +1279,6 @@ pub struct NoGuards;
 
 #[async_trait]
 impl TurnGuards for NoGuards {
-    fn note_progress(&self) {}
     fn note_user_wait(&self) {}
     fn saved(&self) -> Option<serde_json::Value> {
         None
@@ -1350,9 +1385,6 @@ pub struct PolicyGate {
     /// The turn's folder, for a call that carries none of its own.
     cwd: std::path::PathBuf,
     cancel: CancellationToken,
-    /// What the turn's run decided of the persistent harness for the request its calls came from; `None` for a gate no
-    /// such turn owns, whose surface never has the harness in force.
-    harness: Option<crate::persistent::InForce>,
 }
 
 /// Everything [`PolicyGate::new`] needs; `connectors` is the one `policy` was built with.
@@ -1385,37 +1417,55 @@ impl PolicyGate {
             thread_id: parts.thread_id,
             cwd: parts.cwd,
             cancel: parts.cancel,
-            harness: None,
         }
     }
 
-    /// The gate of a turn that may run under the persistent harness: its calls are judged by what the turn's run decided.
-    #[must_use]
-    pub fn with_harness(mut self, in_force: crate::persistent::InForce) -> Self {
-        self.harness = Some(in_force);
-        self
-    }
-
-    /// The session's surface as this gate's turn has it.
-    fn session_surface(&self) -> mixdog_tools::policy::SessionSurface {
+    /// The session surface with the tools the user's settings switch off right now.
+    fn live_surface(&self) -> mixdog_tools::policy::SessionSurface {
         let mut surface = self.session.surface();
-        surface.persistent_harness = self.harness.as_ref().is_some_and(crate::persistent::InForce::get);
+        surface.live_feature_denied = Some(self.session.live_setting_denied());
         surface
     }
 
     /// The session surface with the flags that depend on the called tool.
     fn surface_for(&self, name: &str) -> mixdog_tools::policy::SessionSurface {
-        let mut surface = self.session_surface();
+        let mut surface = self.session.surface();
         surface.connector_disabled = self.connectors.disabled(&self.session.connector_agent_id(), name);
         surface.project_disabled = self.connectors.project_disabled(&self.thread_id, name);
         surface.live_feature_denied = Some(self.session.live_setting_denied());
         surface
     }
+    /// Whether the session runs `name` with `args` from `cwd` without asking anyone
+    /// (`ToolPolicy::runs_unasked`); `Err` is the refusal the model is shown.
+    pub async fn runs_unasked(&self, call_id: &str, name: &str, args: JsonValue, cwd: &std::path::Path) -> Result<(), String> {
+        let facts = self.session.facts().await;
+        let surface = self.live_surface();
+        let call_id = ToolCallId::from(call_id);
+        self.policy
+            .runs_unasked(mixdog_tools::policy::AuthorizeRequest {
+                call_id: &call_id,
+                thread_id: &self.thread_id,
+                name,
+                args,
+                cwd,
+                facts: &facts,
+                surface: &surface,
+                schema_name: None,
+                settings: self.session.settings(),
+                account: None,
+                session_grants: &self.grants,
+                tools: self.tools.as_ref(),
+                approvals: &self.approvals,
+                cancel: &self.cancel,
+            })
+            .await
+            .map_err(|error| error.message_for_model)
+    }
+
     /// Runs `policy.authorize_with_accounts` against an already-fetched `facts` snapshot so
     /// decisions that inspect `facts` before authorizing never see a second, drifted snapshot.
     async fn check_call_with_facts(&self, call_id: &str, call: &GateCall, facts: &mixdog_tools::policy::SessionFacts) -> GateDecision {
-        let mut surface = self.session_surface();
-        surface.live_feature_denied = Some(self.session.live_setting_denied());
+        let surface = self.live_surface();
         let call_id = ToolCallId::from(call_id);
         let authorized = self
             .policy
@@ -1512,7 +1562,7 @@ impl ToolGate for PolicyGate {
     }
 
     fn deferred_call_denial(&self, call: &GateCall) -> Option<String> {
-        let surface = self.session_surface();
+        let surface = self.session.surface();
         let annotations = self.tools.resolve(surface.mcp_scope.as_deref(), &call.name).map(|tool| tool.spec().annotations.clone()).unwrap_or_default();
         surface.deferred_call_refusal(&call.name, &annotations)
     }

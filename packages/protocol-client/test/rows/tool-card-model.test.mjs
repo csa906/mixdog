@@ -33,13 +33,59 @@ test('a finished card whose result yields no summary shows the result’s first 
   const fetched = card('web_fetch', { url: 'https://example.com/a' }, 'Example Domain\nThis domain is for use.');
   assert.equal(fetched.resultSummary, null);
   assert.equal(fetched.detailLine, 'Example Domain');
-  const graphed = card('code_graph', { mode: 'symbols' }, 'fn main (L1-3)\nfn other (L5-9)');
+  const graphed = card('code_graph', { mode: 'outline' }, 'fn main (L1-3)\nfn other (L5-9)');
   assert.equal(graphed.resultSummary, null);
   assert.equal(graphed.detailLine, 'fn main (L1-3)');
 });
 
+test('a worktree card fails on a coded refusal and stays completed on a question for the user', () => {
+  const card = (args, result) => deriveToolCardModel({ name: 'worktree', args, result, nowMs: 20000 });
+  const refused = card(
+    { action: 'remove', branch: 'b' },
+    '{"ok":false,"code":"WORKTREE_UNMERGED","error":"The worktree branch has commits that are not merged.","next":"x"}'
+  );
+  assert.equal(refused.terminalStatus, 'failed');
+  assert.equal(refused.resultSummary, 'The worktree branch has commits that are not merged.');
+  const asked = card(
+    { action: 'enter', name: 'feat' },
+    '{"ok":false,"code":"WORKTREE_DIRTY_CHOICE","error":"The project folder has uncommitted changes; choose whether to leave them there or carry them into the worktree."}'
+  );
+  assert.equal(asked.terminalStatus, 'completed');
+  assert.match(asked.resultSummary, /^The project folder has uncommitted changes/);
+  assert.equal(card({ action: 'list' }, '{"ok":true}').terminalStatus, 'completed');
+  const old = deriveToolCardModel({
+    name: 'git',
+    args: { action: 'worktree', worktree_action: 'remove' },
+    result: '{"ok":false,"code":"WORKTREE_UNMERGED","error":"x"}',
+    nowMs: 20000,
+  });
+  assert.equal(old.terminalStatus, 'completed', 'as the old git worktree row read');
+});
+
 test('golden file covers exactly the case list', () => {
   assert.deepEqual(Object.keys(golden).sort(), GOLDEN_CASES.map((c) => c.id).sort());
+});
+
+test('an injected elapsed formatter writes the time a card shows; without one the card keeps its own', () => {
+  const shell = (options) =>
+    deriveToolCardModel(
+      {
+        name: 'shell',
+        args: { command: 'ls' },
+        result: '[elapsed: 65000 ms]\nfile-a',
+        startedAt: 1000,
+        completedAt: 5000,
+        nowMs: 20000,
+      },
+      options
+    ).detailLine;
+  assert.equal(shell({ formatElapsed: (ms) => `<${ms}>` }), '[elapsed: 65000 ms] · <65000>');
+  assert.equal(shell(), '[elapsed: 65000 ms] · 1m 5s');
+  const running = deriveToolCardModel(
+    { name: 'shell', args: { command: 'npm test' }, completedCount: 0, startedAt: 1000, nowMs: 66000 },
+    { formatElapsed: (ms) => `<${ms}>` }
+  );
+  assert.equal(running.detailLine, 'Running · <65000>');
 });
 
 test('line delta tokens preserve punctuation and normalize only signed counts', () => {

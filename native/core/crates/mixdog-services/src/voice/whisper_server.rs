@@ -314,20 +314,22 @@ async fn warm_up(
                 tracing::warn!("mixdog voice: whisper-server warm-up did not finish within the ready budget");
                 return Ok(());
             }
-            command = commands.recv() => match command {
-                Some(Command::Stop(reply)) => {
-                    drop(post);
-                    teardown(running).await;
+            command = commands.recv() => {
+                let reply = match command {
+                    Some(Command::Stop(reply)) => Some(reply),
+                    Some(other) => {
+                        pending.push_back(other);
+                        continue;
+                    }
+                    None => None,
+                };
+                drop(post);
+                teardown(running).await;
+                if let Some(reply) = reply {
                     let _ = reply.send(());
-                    return Err(VoiceError::transcription_failed("whisper-server stopped during warm-up"));
                 }
-                Some(other) => pending.push_back(other),
-                None => {
-                    drop(post);
-                    teardown(running).await;
-                    return Err(VoiceError::transcription_failed("whisper-server stopped during warm-up"));
-                }
-            },
+                return Err(VoiceError::transcription_failed("whisper-server stopped during warm-up"));
+            }
         }
     }
 }
@@ -412,7 +414,7 @@ pub(crate) fn parse_inference(status: u16, body: &str, prompt: Option<&str>) -> 
 
 /// The port of the first `listening at http://host:port` line the server printed.
 fn printed_port(log: &str) -> Option<u64> {
-    static LINE: std::sync::OnceLock<JsRegex> = std::sync::OnceLock::new();
+    static LINE: OnceLock<JsRegex> = OnceLock::new();
     let line = LINE.get_or_init(|| JsRegex::new_static("listening at https?:\\/\\/[^\\s:/]+:(\\d+)", "i"));
     line.captures(log).and_then(|c| c.get(1)).and_then(|digits| digits.parse().ok())
 }
@@ -613,6 +615,19 @@ mod tests {
         };
         assert_eq!(parse_inference(200, &take(0.7), hint).unwrap(), "");
         assert_eq!(parse_inference(200, &take(0.08), hint).unwrap(), "정확도 개선");
+    }
+
+    /// Defect caught: a take that only reads back the user's vocabulary on non-speech audio is typed as if spoken.
+    #[test]
+    fn a_vocabulary_read_back_on_silence_is_dropped_and_kept_when_spoken() {
+        let vocabulary = vec!["김서연".to_owned(), "Kubernetes".to_owned()];
+        let hint = super::super::prompt::build_prompt_hint(&super::super::prompt::PromptContext::default(), &vocabulary);
+        let take = |no_speech: f64| {
+            serde_json::json!({"text": "김서연, Kubernetes.", "segments": [{"text": "김서연, Kubernetes.", "no_speech_prob": no_speech, "avg_logprob": -0.3}]})
+                .to_string()
+        };
+        assert_eq!(parse_inference(200, &take(0.7), hint.as_deref()).unwrap(), "");
+        assert_eq!(parse_inference(200, &take(0.08), hint.as_deref()).unwrap(), "김서연, Kubernetes.");
     }
 
     #[test]

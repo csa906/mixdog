@@ -16,7 +16,7 @@ window.mixdogDesktop = { setTitleBarDimmed() {}, rendererDiagnostic() {} };
 const { BuiltInFeaturesPanel } = await import('./built-in-features-panel.tsx');
 const { GitPanel } = await import('./git-panel.tsx');
 
-test('Git & GitHub detail retains the saved account without commit-message settings or identity writes', async () => {
+test('Git & GitHub detail retains the saved account without identity writes', async () => {
   const changes = [];
   const api = {
     readSettings: async () => ({}),
@@ -51,8 +51,6 @@ test('Git & GitHub detail retains the saved account without commit-message setti
     assert.ok(dialog);
     assert.match(dialog.textContent, /Git & GitHub/);
     assert.match(dialog.textContent, /saved@example.com/);
-    assert.doesNotMatch(dialog.textContent, /Commit messages|Conventional Commits|AI instructions/);
-    assert.equal(dialog.querySelector('textarea'), null);
     assert.deepEqual(changes, []);
   } finally {
     await act(async () => root.unmount());
@@ -131,7 +129,7 @@ test('Git card on a gh-only machine shows a working switch (not Install) and the
     gitGlobalConfig: async () => ({ name: 'Saved Owner', email: 'saved@example.com' }),
   };
   const calls = [];
-  const run = async (capability, args, key, refresh, silent, errorMode) => {
+  const run = async (capability, args, _key, _refresh, _silent, errorMode) => {
     calls.push({ capability, args, errorMode });
     const nextEnabled = args[1];
     return {
@@ -188,7 +186,7 @@ test('Git card on a gh-only machine shows a working switch (not Install) and the
     assert.equal(dialog.querySelector('button[aria-label="Install Git & GitHub"]'), null);
     assert.match(
       dialog.textContent,
-      /Git was not found on PATH\. Local Git tools are unavailable; GitHub tools remain available\./
+      /Git was not found on PATH\. Local Git and worktrees are unavailable\./
     );
     assert.doesNotMatch(dialog.textContent, /The setting could not be saved/);
 
@@ -202,8 +200,8 @@ test('Git card on a gh-only machine shows a working switch (not Install) and the
     assert.equal(calls[0].errorMode, 'throw');
     assert.equal(dialog.querySelector('input[type="checkbox"]').checked, false);
     assert.match(row.textContent, /Disabled/);
-    // Off, the gate offers no GitHub tools either, so the card no longer says it does.
-    assert.doesNotMatch(dialog.textContent, /GitHub tools remain available/);
+    // Off, the card reads Disabled and drops the missing-Git note.
+    assert.doesNotMatch(dialog.textContent, /Git was not found on PATH/);
   } finally {
     await act(async () => root.unmount());
     host.remove();
@@ -220,7 +218,7 @@ test('Git toggle saves on a missing-git answer and shows the localized reason wh
     gitGlobalConfig: async () => ({ name: 'Saved Owner', email: 'saved@example.com' }),
   };
   const calls = [];
-  const run = async (capability, args, key, refresh, silent, errorMode) => {
+  const run = async (capability, args, _key, _refresh, _silent, errorMode) => {
     calls.push({ capability, args, errorMode });
     return {
       git: {

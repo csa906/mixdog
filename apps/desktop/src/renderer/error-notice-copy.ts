@@ -1,78 +1,7 @@
+import { fixedErrorCopy } from './error-copy';
 import { t } from './i18n';
+import { formatElapsed } from './text-format';
 import { localizedFailureHeadline } from './transcript-failure-text';
-
-// Runtime phrases use explicit translation keys so catalog extraction keeps
-// them even though the failure classifier itself runs outside the renderer.
-const copy = new Map<string, () => string>([
-  ['An attached image exceeds the provider limit.', () => t('An attached image exceeds the provider limit.')],
-  ['Use smaller or fewer images, then try again.', () => t('Use smaller or fewer images, then try again.')],
-  ['The request exceeds the size limit.', () => t('The request exceeds the size limit.')],
-  [
-    'Remove some attachments or shorten the message, then try again.',
-    () => t('Remove some attachments or shorten the message, then try again.'),
-  ],
-  ['You reached the provider usage limit.', () => t('You reached the provider usage limit.')],
-  [
-    'Wait for the limit to reset, or choose another account.',
-    () => t('Wait for the limit to reset, or choose another account.'),
-  ],
-  ['Check the connection, then try again.', () => t('Check the connection, then try again.')],
-  ['Check your sign-in or API key, then try again.', () => t('Check your sign-in or API key, then try again.')],
-  ['The provider rejected this request.', () => t('The provider rejected this request.')],
-  ['Review the details, then try again.', () => t('Review the details, then try again.')],
-  ['Sign-in expired.', () => t('Sign-in expired.')],
-  ['Sign in again from Providers.', () => t('Sign in again from Providers.')],
-  ['Something went wrong.', () => t('Something went wrong.')],
-  ['Try again.', () => t('Try again.')],
-  ['The provider is busy right now.', () => t('The provider is busy right now.')],
-  ['Try again in a moment, or switch to another model.', () => t('Try again in a moment, or switch to another model.')],
-  ['The provider is temporarily limiting requests.', () => t('The provider is temporarily limiting requests.')],
-  ['Try again in a moment.', () => t('Try again in a moment.')],
-  ["This model isn't included in your plan.", () => t("This model isn't included in your plan.")],
-  [
-    'Upgrade your plan, or choose another model or provider.',
-    () => t('Upgrade your plan, or choose another model or provider.'),
-  ],
-  [
-    'This provider account is out of credits or at its spend limit.',
-    () => t('This provider account is out of credits or at its spend limit.'),
-  ],
-  [
-    'Check your billing with the provider, then try again.',
-    () => t('Check your billing with the provider, then try again.'),
-  ],
-  ["You don't have access to this resource.", () => t("You don't have access to this resource.")],
-  [
-    'Check your account permissions, or choose another model.',
-    () => t('Check your account permissions, or choose another model.'),
-  ],
-  ['The conversation is too long for this model.', () => t('The conversation is too long for this model.')],
-  ['Compact the conversation, or start a new one.', () => t('Compact the conversation, or start a new one.')],
-  [
-    'The provider refused this request under its safety policy.',
-    () => t('The provider refused this request under its safety policy.'),
-  ],
-  ['Rephrase the request, or choose another model.', () => t('Rephrase the request, or choose another model.')],
-  [
-    'The requested service tier is unavailable right now.',
-    () => t('The requested service tier is unavailable right now.'),
-  ],
-  ['Switch to the standard tier, or try again later.', () => t('Switch to the standard tier, or try again later.')],
-  ["This model isn't available for this account.", () => t("This model isn't available for this account.")],
-  [
-    'Choose another model, or check the model and endpoint in Providers.',
-    () => t('Choose another model, or check the model and endpoint in Providers.'),
-  ],
-  [
-    "The provider couldn't find the requested model or endpoint.",
-    () => t("The provider couldn't find the requested model or endpoint."),
-  ],
-  ['The provider rejected a tool definition.', () => t('The provider rejected a tool definition.')],
-  [
-    'Disable the tool or MCP server named in the details, then try again.',
-    () => t('Disable the tool or MCP server named in the details, then try again.'),
-  ],
-]);
 
 const TOOL_SURFACE_CODE = 'TOOL_SURFACE_EXCEEDS_CONTEXT';
 const TOOL_SURFACE_MARK = new RegExp(`\\(${TOOL_SURFACE_CODE}\\)`);
@@ -190,7 +119,12 @@ export function localizeErrorRecovery(presentation: {
   params?: Record<string, string> | null;
 }): string {
   const { recovery, recoveryTemplate, params } = presentation;
-  if (recoveryTemplate === 'Try again in {{wait}}.') return t('Try again in {{wait}}.', params ?? {});
+  if (recoveryTemplate === 'Try again in {{wait}}.') {
+    const waitMs = Number(params?.waitMs);
+    const wait = waitMs > 0 ? formatElapsed(Math.ceil(waitMs / 1_000) * 1_000) : params?.wait;
+    // The wait as the provider reported it: a notice read later must not count it down from now.
+    return t('The provider asked to wait {{wait}} before retrying.', { wait });
+  }
   if (recoveryTemplate === 'Resets at {{time}}. Switch accounts or providers to continue now.') {
     return t('Resets at {{time}}. Switch accounts or providers to continue now.', params ?? {});
   }
@@ -198,7 +132,7 @@ export function localizeErrorRecovery(presentation: {
 }
 
 export function localizeErrorCopy(text: string): string {
-  return copy.get(text)?.() ?? localizedFailureHeadline(text);
+  return fixedErrorCopy(text) ?? localizedFailureHeadline(text);
 }
 
 const DREAMINA_OVER_LIMIT_WITH_COST_RE =
@@ -208,58 +142,35 @@ const DREAMINA_OVER_LIMIT_RE =
 const DREAMINA_TRANSPARENT_OVER_LIMIT_RE =
   /^This transparent generation costs up to (\d+) credits plus background removal, which leaves no room under the limit of (\d+) credits per generation\. Nothing was spent\. Raise the limit in (?:Extensions|Settings) → Connectors → Dreamina\.$/;
 
-/** Dreamina's per-run credit-limit refusal (check_credit_limit / credit_limit_failure) in the UI language;
- *  null for any other failure. */
-export function localizeDreaminaCreditLimitError(details: string): { summary: string; recovery: string } | null {
-  const text = details.replace(/^(?:Error invoking remote method ['"][^'"]+['"]:\s*)?(?:Error:\s*)?/i, '').trim();
-  const recovery = () => t('Raise the limit in Extensions → Connectors → Dreamina.');
+function dreaminaCreditLimitSummary(text: string): string | null {
   const withCost = DREAMINA_OVER_LIMIT_WITH_COST_RE.exec(text);
   if (withCost) {
     const [, subject, cost, limit] = withCost;
     if (subject === 'promotion') {
-      return {
-        summary: t('Full render up to {{cost}} credits (limit {{limit}}). Nothing spent.', { cost, limit }),
-        recovery: recovery(),
-      };
+      return t('Full render up to {{cost}} credits (limit {{limit}}). Nothing spent.', { cost, limit });
     }
-    if (subject === 'rework') {
-      return {
-        summary: t('Edit up to {{cost}} credits (limit {{limit}}). Nothing spent.', { cost, limit }),
-        recovery: recovery(),
-      };
-    }
-    return {
-      summary: t('Up to {{cost}} credits (limit {{limit}}). Nothing spent.', { cost, limit }),
-      recovery: recovery(),
-    };
+    if (subject === 'rework') return t('Edit up to {{cost}} credits (limit {{limit}}). Nothing spent.', { cost, limit });
+    return t('Up to {{cost}} credits (limit {{limit}}). Nothing spent.', { cost, limit });
   }
   const overLimit = DREAMINA_OVER_LIMIT_RE.exec(text);
   if (overLimit) {
     const [, subject, limit] = overLimit;
-    if (subject === 'promotion') {
-      return {
-        summary: t('Full render over {{limit}}-credit limit. Nothing spent.', { limit }),
-        recovery: recovery(),
-      };
-    }
-    if (subject === 'rework') {
-      return {
-        summary: t('Edit over {{limit}}-credit limit. Nothing spent.', { limit }),
-        recovery: recovery(),
-      };
-    }
-    return {
-      summary: t('Over {{limit}}-credit limit. Nothing spent.', { limit }),
-      recovery: recovery(),
-    };
+    if (subject === 'promotion') return t('Full render over {{limit}}-credit limit. Nothing spent.', { limit });
+    if (subject === 'rework') return t('Edit over {{limit}}-credit limit. Nothing spent.', { limit });
+    return t('Over {{limit}}-credit limit. Nothing spent.', { limit });
   }
   const transparent = DREAMINA_TRANSPARENT_OVER_LIMIT_RE.exec(text);
   if (transparent) {
     const [, cost, limit] = transparent;
-    return {
-      summary: t('Up to {{cost}} credits + cutout (limit {{limit}}). Nothing spent.', { cost, limit }),
-      recovery: recovery(),
-    };
+    return t('Up to {{cost}} credits + cutout (limit {{limit}}). Nothing spent.', { cost, limit });
   }
   return null;
+}
+
+/** Dreamina's per-run credit-limit refusal (check_credit_limit / credit_limit_failure) in the UI language;
+ *  null for any other failure. */
+export function localizeDreaminaCreditLimitError(details: string): { summary: string; recovery: string } | null {
+  const text = details.replace(/^(?:Error invoking remote method ['"][^'"]+['"]:\s*)?(?:Error:\s*)?/i, '').trim();
+  const summary = dreaminaCreditLimitSummary(text);
+  return summary === null ? null : { summary, recovery: t('Raise the limit in Extensions → Connectors → Dreamina.') };
 }

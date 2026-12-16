@@ -14,6 +14,7 @@ use serde_json::Map;
 use serde_json::Value;
 
 use crate::agent_tool::board::JobMeta;
+use crate::agent_tool::scope::clean_str;
 use crate::agent_tool::scope::normalize_agent_name;
 
 fn anthropic_family_model(family: &str) -> String {
@@ -46,6 +47,15 @@ fn shipped_default_presets() -> Vec<Value> {
     ]
 }
 
+/// `value` with its effort-auto state resolved as the config's legacy switch reads it.
+fn with_resolved_effort_auto(value: &Value, legacy_switch_on: bool) -> Value {
+    let mut converted = value.clone();
+    if let Some(obj) = converted.as_object_mut() {
+        mixdog_ai::effort::EffortAuto::resolve(obj, legacy_switch_on).write_to(obj);
+    }
+    converted
+}
+
 /// Effective preset list matching `mixdog-core-config::workflow::presets::effective_keeping`:
 /// complete stored presets first (excluding `workflow-search` and incomplete entries), followed
 /// only by shipped defaults whose key is not already present among the complete stored presets.
@@ -60,13 +70,7 @@ fn effective_presets(config: &Obj) -> Vec<Value> {
                     let id = clean(p.get("id"));
                     id != "workflow-search" && !preset_key(Some(p)).is_empty() && normalize_agent_route(Some(p)).is_some()
                 })
-                .map(|p| {
-                    let mut cloned = p.clone();
-                    if let Some(obj) = cloned.as_object_mut() {
-                        mixdog_ai::effort::EffortAuto::resolve(obj, legacy_switch_on).write_to(obj);
-                    }
-                    cloned
-                })
+                .map(|p| with_resolved_effort_auto(p, legacy_switch_on))
                 .collect()
         })
         .unwrap_or_default();
@@ -89,6 +93,9 @@ pub fn preset_key(preset: Option<&Value>) -> String {
     if truthy(id) { clean(id) } else { clean(preset.and_then(|p| p.get("name"))) }
 }
 
+/// The preset of a worker on a model named for it: the send flow never moves it to its agent's configured route.
+pub const DIRECT_PRESET: &str = "__direct__";
+
 /// `agentPresetName`: `AGENT ${agent.toUpperCase()}`.
 pub fn agent_preset_name(agent: &str) -> String {
     format!("AGENT {}", agent.to_uppercase())
@@ -109,6 +116,14 @@ fn synthesize_preset(config: &Obj, key: &str) -> Option<(Value, String)> {
     out.insert("name".into(), name.into());
     out.insert("effort".into(), effort.into());
     Some((Value::Object(out), backing_key))
+}
+
+/// A stored or shipped preset named `key`, else a synthesized alias, with the preset key it is backed by.
+fn lookup_preset(config: &Obj, key: &str) -> Option<(Value, String)> {
+    let Some(found) = preset_in(config, Some(&Value::from(key))) else { return synthesize_preset(config, key) };
+    let preset_ref = preset_key(Some(&found));
+    let source_key = if preset_ref.is_empty() { key.to_owned() } else { preset_ref };
+    Some((found, source_key))
 }
 
 /// `normalizeAgentRoute`: the route fields a provider/model pair carries, or nothing.
@@ -146,6 +161,10 @@ pub fn normalize_agent_route(route: Option<&Value>) -> Option<Obj> {
     if let Some(tokens) = normalize_context_tokens(route.get("contextTokens")) {
         out.insert("contextTokens".into(), jnum(tokens));
     }
+    let account = clean(route.get("account"));
+    if !account.is_empty() {
+        out.insert("account".into(), account.into());
+    }
     Some(out)
 }
 
@@ -159,24 +178,14 @@ fn resolve_stored_candidate(config: &Obj, candidate: &Value) -> Option<(Value, O
     if candidate.is_object() {
         return normalize_agent_route(Some(candidate)).map(|_| {
             let legacy_switch_on = mixdog_ai::service::admin_route::config_default_auto_effort(config);
-            let mut converted = candidate.clone();
-            if let Some(obj) = converted.as_object_mut() {
-                mixdog_ai::effort::EffortAuto::resolve(obj, legacy_switch_on).write_to(obj);
-            }
-            (converted, None)
+            (with_resolved_effort_auto(candidate, legacy_switch_on), None)
         });
     }
     let key = clean(Some(candidate));
     if key.is_empty() {
         return None;
     }
-    let (found, source_key) = if let Some(found) = preset_in(config, Some(candidate)) {
-        let preset_ref = preset_key(Some(&found));
-        let source_key = if preset_ref.is_empty() { key } else { preset_ref };
-        (found, source_key)
-    } else {
-        synthesize_preset(config, &key)?
-    };
+    let (found, source_key) = lookup_preset(config, &key)?;
     normalize_agent_route(Some(&found))?;
     Some((found, Some(source_key)))
 }
@@ -213,8 +222,18 @@ pub fn resolve_agent_spawn_preset(config: &Obj, args: &Value, candidates: &[Valu
         }
         execution_fallbacks(&for_chain)
     };
-    let fallbacks_of =
-        |fallbacks: &[Value]| -> Vec<Value> { fallbacks.iter().map(|f| normalize_agent_route(Some(f)).map_or(Value::Null, Value::Object)).collect() };
+    // An account pin is the primary's alone.
+    let fallbacks_of = |fallbacks: &[Value]| -> Vec<Value> {
+        fallbacks
+            .iter()
+            .map(|f| {
+                normalize_agent_route(Some(f)).map_or(Value::Null, |mut route| {
+                    route.shift_remove("account");
+                    Value::Object(route)
+                })
+            })
+            .collect()
+    };
     // The agent's stored fallbacks, as they run behind the agent's own model.
     let agent_chain = match (&agent_route, stored) {
         (Some(route), Some(candidate)) => Some(stored_chain(&Value::Object(route.clone()), candidate)?),
@@ -237,8 +256,8 @@ pub fn resolve_agent_spawn_preset(config: &Obj, args: &Value, candidates: &[Valu
             // route only for a worker on the agent's own preset identity, and a named model is kept for
             // the worker's life, whether or not it is the agent's own.
             let (id, name, preset_name): (String, String, Value) = if strict {
-                let named = if truthy(arg("preset")) { arg("preset").cloned().unwrap_or(Value::Null) } else { "__direct__".into() };
-                ("__direct__".into(), "__DIRECT__".into(), named)
+                let named = if truthy(arg("preset")) { arg("preset").cloned().unwrap_or(Value::Null) } else { DIRECT_PRESET.into() };
+                (DIRECT_PRESET.into(), "__DIRECT__".into(), named)
             } else {
                 let name = agent_preset_name(&agent);
                 (format!("agent-{agent}"), name.clone(), name.into())
@@ -259,7 +278,7 @@ pub fn resolve_agent_spawn_preset(config: &Obj, args: &Value, candidates: &[Valu
                 preset.insert("effort".into(), effort.into());
             }
             preset.insert("fast".into(), fast.map_or_else(|| route["fast"].clone(), Value::from));
-            for key in ["modelParameters", "contextPercent", "contextTokens"] {
+            for key in ["modelParameters", "contextPercent", "contextTokens", "account"] {
                 if let Some(v) = route.get(key) {
                     preset.insert(key.into(), v.clone());
                 }
@@ -279,27 +298,7 @@ pub fn resolve_agent_spawn_preset(config: &Obj, args: &Value, candidates: &[Valu
         let offered = defaults.and_then(|d| d.get("efforts")).and_then(Value::as_array);
         let fallback_default = Some(clean(defaults.and_then(|d| d.get("effort")))).filter(|e| !e.is_empty());
         let default_effort = if defaults.and_then(|d| d.get("effortFromFallback")) == Some(&Value::Bool(true)) {
-            let provider_effort = mixdog_ai::effort::configured_provider_effort(config, &provider);
-            if let Some(offered) = offered {
-                let levels: Vec<&str> = offered.iter().filter_map(Value::as_str).collect();
-                let meta = serde_json::json!({ "id": model, "reasoningLevels": levels });
-                mixdog_ai::effort::resolve_route_effort(&mixdog_ai::effort::EffortResolveInput {
-                    provider: &provider,
-                    model: &model,
-                    provider_effort: provider_effort.as_deref(),
-                    model_meta: Some(&meta),
-                    ..mixdog_ai::effort::EffortResolveInput::default()
-                })
-            } else if let Some(configured) = provider_effort {
-                mixdog_ai::effort::resolve_route_effort(&mixdog_ai::effort::EffortResolveInput {
-                    provider: &provider,
-                    model: &model,
-                    provider_effort: Some(&configured),
-                    ..mixdog_ai::effort::EffortResolveInput::default()
-                })
-            } else {
-                fallback_default
-            }
+            fallback_route_effort(config, &provider, &model, offered, fallback_default)
         } else {
             fallback_default
         };
@@ -354,6 +353,24 @@ pub fn resolve_agent_spawn_preset(config: &Obj, args: &Value, candidates: &[Valu
     named_preset(config, named)
 }
 
+/// The effort a pinned model takes when the picker's default came from a fallback: the provider's configured effort held
+/// to the levels the catalog offers, else `fallback_default` when neither is known.
+fn fallback_route_effort(config: &Obj, provider: &str, model: &str, offered: Option<&Vec<Value>>, fallback_default: Option<String>) -> Option<String> {
+    let provider_effort = mixdog_ai::effort::configured_provider_effort(config, provider);
+    let input = mixdog_ai::effort::EffortResolveInput { provider, model, ..mixdog_ai::effort::EffortResolveInput::default() };
+    if let Some(offered) = offered {
+        let levels: Vec<&str> = offered.iter().filter_map(Value::as_str).collect();
+        let meta = serde_json::json!({ "id": model, "reasoningLevels": levels });
+        return mixdog_ai::effort::resolve_route_effort(&mixdog_ai::effort::EffortResolveInput {
+            provider_effort: provider_effort.as_deref(),
+            model_meta: Some(&meta),
+            ..input
+        });
+    }
+    let Some(configured) = provider_effort else { return fallback_default };
+    mixdog_ai::effort::resolve_route_effort(&mixdog_ai::effort::EffortResolveInput { provider_effort: Some(&configured), ..input })
+}
+
 fn direct_model_preset(
     args: &Value,
     provider: String,
@@ -365,7 +382,7 @@ fn direct_model_preset(
 ) -> SpawnPreset {
     let arg = |key: &str| args.get(key);
     let mut preset = Obj::new();
-    preset.insert("id".into(), "__direct__".into());
+    preset.insert("id".into(), DIRECT_PRESET.into());
     preset.insert("name".into(), "__DIRECT__".into());
     preset.insert("type".into(), "agent".into());
     preset.insert("provider".into(), provider.into());
@@ -377,26 +394,16 @@ fn direct_model_preset(
     preset.insert("fast".into(), fast.into());
     effort_auto.write_to(&mut preset);
     preset.insert("tools".into(), "full".into());
-    let name = if truthy(arg("preset")) { arg("preset").cloned().unwrap_or(Value::Null) } else { "__direct__".into() };
+    let name = if truthy(arg("preset")) { arg("preset").cloned().unwrap_or(Value::Null) } else { DIRECT_PRESET.into() };
     SpawnPreset { preset_name: name, preset: Value::Object(preset) }
 }
 
 fn named_preset(config: &Obj, named: String) -> Result<SpawnPreset, String> {
-    let (found, source_key) = match preset_in(config, Some(&Value::from(named.as_str()))) {
-        Some(found) => {
-            let preset_ref = preset_key(Some(&found));
-            let source_key = if preset_ref.is_empty() { named.clone() } else { preset_ref };
-            (found, source_key)
+    let Some((found, source_key)) = lookup_preset(config, &named) else {
+        if find_preset(config, Some(&Value::from(named.as_str()))).is_some() {
+            return Err(format!("agent: preset \"{named}\" has no complete route"));
         }
-        None => match synthesize_preset(config, &named) {
-            Some(synthesized) => synthesized,
-            None => {
-                if find_preset(config, Some(&Value::from(named.as_str()))).is_some() {
-                    return Err(format!("agent: preset \"{named}\" has no complete route"));
-                }
-                return Err(format!("agent: preset \"{named}\" not found"));
-            }
-        },
+        return Err(format!("agent: preset \"{named}\" not found"));
     };
     if normalize_agent_route(Some(&found)).is_none() {
         return Err(format!("agent: preset \"{named}\" has no complete route"));
@@ -456,6 +463,11 @@ pub fn bound_preset_for_session(planned: &Value, session: &Value) -> Value {
     } else if route_changed {
         bound.shift_remove("modelParameters");
     }
+    // The session holds the pin only while it runs on its pinned primary.
+    match session.get("account").filter(|v| truthy(Some(v))) {
+        Some(account) => bound.insert("account".into(), account.clone()),
+        None => bound.shift_remove("account"),
+    };
     for key in ["contextPercent", "contextTokens"] {
         match session.get(key) {
             Some(v) if truthy(Some(v)) => {
@@ -515,10 +527,6 @@ pub fn prepared_spawn_meta(tag: &str, session_id: &str, agent: &str, preset: &Va
         effort_auto: mixdog_ai::effort::EffortAuto::read_explicit_value(preset),
         continues_task_id: None,
     }
-}
-
-fn clean_str(value: &str) -> String {
-    mixdog_js::js_trim(value).to_owned()
 }
 
 /// `pendingSpawnMeta`: the card a spawn shows before its session exists. `resolved` is the
@@ -597,6 +605,30 @@ mod auto_effort_tests {
         let override_effort =
             resolve_agent_spawn_preset(&on, &json!({ "agent": "worker", "provider": "openai", "model": "gpt-5", "effort": "low" }), &candidates).unwrap();
         assert_eq!((&override_effort.preset["effort"], &override_effort.preset["effortAuto"]), (&json!("low"), &json!(false)));
+    }
+
+    /// A sub-agent sends through its own route's account pin: the spawned preset carries it, its fallbacks never do,
+    /// and a session that left the pinned model keeps no pin.
+    #[test]
+    fn a_sub_agent_carries_its_own_routes_account_pin_on_the_primary_only() {
+        let config = Obj::new();
+        let candidate = json!({
+            "provider": "openai-oauth", "model": "gpt-5", "account": "acct-b",
+            "fallbacks": [{ "provider": "anthropic-oauth", "model": "opus", "account": "acct-x" }],
+        });
+        let resolved = resolve_agent_spawn_preset(&config, &json!({ "agent": "worker" }), &[candidate]).expect("resolved");
+        assert_eq!(resolved.preset["account"], json!("acct-b"));
+        let fallbacks = resolved.preset["fallbacks"].as_array().expect("fallbacks");
+        assert!(!fallbacks.is_empty() && fallbacks.iter().all(|f| f.get("account").is_none()), "{fallbacks:?}");
+
+        let unpinned =
+            resolve_agent_spawn_preset(&config, &json!({ "agent": "worker" }), &[json!({ "provider": "openai-oauth", "model": "gpt-5" })]).expect("resolved");
+        assert!(unpinned.preset.get("account").is_none(), "an unpinned agent states no account");
+
+        let same = bound_preset_for_session(&resolved.preset, &json!({ "provider": "openai-oauth", "model": "gpt-5", "account": "acct-b" }));
+        assert_eq!(same["account"], json!("acct-b"));
+        let moved = bound_preset_for_session(&resolved.preset, &json!({ "provider": "anthropic-oauth", "model": "opus" }));
+        assert!(moved.get("account").is_none(), "a fallback session keeps no pin");
     }
 
     #[test]

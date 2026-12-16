@@ -30,8 +30,8 @@ export interface CoreStopQuitOptions {
 }
 
 /** The core's end at a quit, as 1.4.5's `stopInTreeDaemon` did it: ask it to stop with its running work aborted, wait for
- *  its own exit within `timeoutMs` (the request counts against it), and record what happened. The app exits after this,
- *  so a core that did not leave in time is the only one the app's exit still ends. */
+ *  its own exit within `timeoutMs` (the request counts against it), and record what happened. The app exits after this;
+ *  a core that did not leave in time is ended by the caller (`forceEndCore`). */
 export async function stopCoreForQuit(options: CoreStopQuitOptions): Promise<CoreStopOutcome> {
   const timeoutMs = options.timeoutMs ?? DESKTOP_DAEMON_STOP_TIMEOUT_MS;
   const now = options.now ?? Date.now;
@@ -63,8 +63,9 @@ export interface DesktopQuitSequenceOptions {
   teardown(): Promise<void>;
   /** Let the quit proceed for real (the next before-quit is not intercepted). */
   exit(): void;
-  /** Start a fresh instance once this one exits (Electron app.relaunch). */
-  relaunch(): void;
+  /** Start a fresh instance once this one exits (Electron app.relaunch), opening `sessionId` when a launch during the
+   *  quit asked for one. Called at most once: each app.relaunch call starts another instance. */
+  relaunch(sessionId: string | null): void;
   onError?(error: unknown): void;
   /** Bound on the backup flush and the whole teardown: past it the app exits anyway (`onTeardownTimeout` first), so a step
    *  that never settles cannot leave a quitting app running with its core and the single-instance lock held. None:
@@ -78,13 +79,21 @@ export interface DesktopQuitSequence {
   /** Hide every window now, then flush the editor backups, tear down and exit. Idempotent. */
   begin(): Promise<void>;
   /** A second launch: false while running (activate as usual); during a
-   *  quit it schedules a relaunch and returns true. */
-  secondInstance(): boolean;
+   *  quit it schedules a relaunch, opening the session the launch named (the
+   *  latest such launch wins), and returns true. */
+  secondInstance(sessionId?: string | null): boolean;
 }
 
 export function createDesktopQuitSequence(options: DesktopQuitSequenceOptions): DesktopQuitSequence {
   let running: Promise<void> | null = null;
   let relaunchRequested = false;
+  let relaunchSessionId: string | null = null;
+  let relaunched = false;
+  let exiting = false;
+  const relaunch = () => {
+    relaunched = true;
+    options.relaunch(relaunchSessionId);
+  };
   return {
     get quitting() {
       return running !== null;
@@ -120,16 +129,19 @@ export function createDesktopQuitSequence(options: DesktopQuitSequenceOptions): 
         .then(() => timeoutHook ?? undefined)
         .finally(() => {
           if (timer) clearTimeout(timer);
+          exiting = true;
+          if (relaunchRequested) relaunch();
           options.exit();
         });
       return running;
     },
-    secondInstance() {
+    secondInstance(sessionId = null) {
       if (!running) return false;
-      if (!relaunchRequested) {
-        relaunchRequested = true;
-        options.relaunch();
-      }
+      if (relaunched) return true;
+      relaunchRequested = true;
+      if (sessionId) relaunchSessionId = sessionId;
+      // Past the teardown the process may end at any moment: no later point is left to wait for.
+      if (exiting) relaunch();
       return true;
     },
   };

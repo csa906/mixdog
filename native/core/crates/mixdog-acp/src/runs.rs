@@ -10,8 +10,12 @@ use mixdog_agent::agent_tool::flow::seams::TurnResult;
 use mixdog_agent::env::CompactEvent;
 use mixdog_agent::env::CompactStatus;
 use mixdog_agent::env::CompactTrigger;
+use mixdog_agent::limits::MAX_OUTPUT_RECOVERY_LIMIT;
+use mixdog_agent::limits::MAX_OUTPUT_RESUME_PROMPT;
+use mixdog_agent::limits::REFUSAL_RECOVERY_PROMPT;
 use mixdog_agent::response::Termination;
 use mixdog_core_api::domain::common::AbsPath;
+use mixdog_core_ports::ports::route_facts::AgentAskError;
 use mixdog_core_run::run_host::progress::RunProgress;
 use mixdog_core_session::session::RunOutcome;
 use mixdog_core_session::session::transcript_writer::TurnTranscript;
@@ -134,25 +138,29 @@ pub(crate) fn effective_compaction_trigger(conversation: &dyn Conversation, effe
     conversation.auto_compaction_trigger(effective_window).map(|trigger| trigger.max(1))
 }
 
-/// Resolves the agent's effective context window once across preset quirks, reported/header windows, and user-selected
-/// window cap.
+pub use mixdog_core_run::run_host::session_context_meta::AcpWindow;
+
+/// Resolves the agent's effective context window once across preset quirks, reported/header windows, the common
+/// default context policy, and any explicit user selection.
 pub(crate) fn resolve_effective_context_window(
     quirks: &crate::preset::Quirks,
     model: &str,
     active_model: Option<&str>,
     reported_window: Option<u64>,
-    selected_window: Option<u64>,
+    selected_window: AcpWindow,
 ) -> Option<u64> {
-    let selected = selected_window.filter(|window| *window > 0);
     let raw_window = reported_window
         .filter(|window| *window > 0)
         .or_else(|| active_model.and_then(|active| quirks.context_window_cap(active)))
         .or_else(|| quirks.context_window_cap(model))
         .or(quirks.default_context_window_cap)
-        .or(selected)
+        .or(match selected_window {
+            AcpWindow::Tokens(tokens) => Some(tokens),
+            _ => None,
+        })
         .filter(|window| *window > 0)?;
     let capped = quirks.effective_context_window_for(model, active_model, raw_window);
-    Some(selected.map_or(capped, |window| window.min(capped)))
+    Some(selected_window.effective(capped))
 }
 
 fn header_positive_u64(header: &Header, key: &str) -> Option<u64> {
@@ -167,8 +175,11 @@ fn header_context_tokens(header: &Header) -> Option<u64> {
     header_positive_u64(header, "lastContextTokens")
 }
 
-fn header_context_window(header: &Header) -> Option<u64> {
-    header_positive_u64(header, "rawContextWindow").or_else(|| header_positive_u64(header, "contextWindow"))
+fn header_context_window(header: &Header, reported: Option<u64>) -> Option<u64> {
+    header_positive_u64(header, mixdog_core_session::session::turn_ops::AGENT_WINDOW)
+        .or(reported)
+        .or_else(|| header_positive_u64(header, "rawContextWindow"))
+        .or_else(|| header_positive_u64(header, "contextWindow"))
 }
 
 /// A context that reached the session's compaction trigger.
@@ -425,15 +436,21 @@ fn sent_tokens(blocks: &[Value], chars_per_token: Option<f64>) -> u64 {
     blocks.iter().filter_map(text).map(|text| crate::mcp::estimate_agent_tokens(&text, chars_per_token)).sum()
 }
 
+/// An input part's `type`, its media type, and whether it is an image.
+fn part_kind(part: &Value) -> (Option<&str>, Option<&str>, bool) {
+    let kind = part.get("type").and_then(Value::as_str);
+    let mime = ["mimeType", "mediaType"].iter().find_map(|key| part.get(*key).and_then(Value::as_str).filter(|mime| !mime.is_empty()));
+    let is_image = kind == Some("image") || mime.is_some_and(|mime| mime.starts_with("image/"));
+    (kind, mime, is_image)
+}
+
 /// Pure syntactic check of whether `input` has any part that could produce a prompt block when `images` is allowed.
 fn has_candidate_parts(input: &Value, images: bool) -> bool {
     let Some(Value::Array(parts)) = input.get("content") else {
         return true;
     };
     parts.iter().any(|part| {
-        let kind = part.get("type").and_then(Value::as_str);
-        let mime = ["mimeType", "mediaType"].iter().find_map(|key| part.get(*key).and_then(Value::as_str).filter(|mime| !mime.is_empty()));
-        let is_image = kind == Some("image") || mime.is_some_and(|mime| mime.starts_with("image/"));
+        let (kind, _, is_image) = part_kind(part);
         let has_payload = ["data", "attachmentRef"].iter().any(|key| part.get(*key).and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
         match kind {
             Some("text") if part.get("text").is_some_and(Value::is_string) => true,
@@ -524,9 +541,7 @@ async fn prompt_blocks_with_attachments_and_limit(
         blocks.push(text(&tag));
     }
     for part in parts {
-        let kind = part.get("type").and_then(Value::as_str);
-        let mime = ["mimeType", "mediaType"].iter().find_map(|key| part.get(*key).and_then(Value::as_str).filter(|mime| !mime.is_empty()));
-        let is_image = kind == Some("image") || mime.is_some_and(|mime| mime.starts_with("image/"));
+        let (kind, mime, is_image) = part_kind(part);
         match kind {
             Some("text") if part.get("text").is_some_and(Value::is_string) => blocks.extend(part.get("text").and_then(Value::as_str).map(text)),
             Some("image" | "file") if is_image => {
@@ -701,6 +716,7 @@ fn clone_turn_context(base: &TurnContext, record: Option<HeaderChange>, mid_turn
         output_produced: base.output_produced.clone(),
         mid_turn_compaction,
         compaction_guard: base.compaction_guard.clone(),
+        call_ids: base.call_ids.clone(),
         defer_final: base.defer_final.clone(),
         defer_cut_short_notice: base.defer_cut_short_notice,
         tail_reminder: base.tail_reminder.clone(),
@@ -766,17 +782,11 @@ fn session_can_read_archive(session: &crate::session::AgentSession, calls: Optio
 fn same_session_continuation_prompt(withheld: Vec<crate::turn::WithheldToolResult>, runtime_note: &str) -> Vec<Value> {
     let mut blocks = Vec::new();
     for result in withheld {
-        let heading = if result.is_error {
-            format!(
-                "# Completed tool result ({}, error)\nThis tool call already finished before Mixdog attempted mid-turn compaction; its result was withheld instead of delivered directly. Use this result without re-running the call.",
-                result.tool_name
-            )
-        } else {
-            format!(
-                "# Completed tool result ({})\nThis tool call already finished before Mixdog attempted mid-turn compaction; its result was withheld instead of delivered directly. Use this result without re-running the call.",
-                result.tool_name
-            )
-        };
+        let error = if result.is_error { ", error" } else { "" };
+        let heading = format!(
+            "# Completed tool result ({}{error})\nThis tool call already finished before Mixdog attempted mid-turn compaction; its result was withheld instead of delivered directly. Use this result without re-running the call.",
+            result.tool_name
+        );
         blocks.push(json!({ "type": "text", "text": heading }));
         if result.content.is_empty() {
             blocks.push(json!({ "type": "text", "text": "(empty result)" }));
@@ -794,10 +804,6 @@ fn failed_compaction_continuation_prompt(withheld: Vec<crate::turn::WithheldTool
         "[mixdog-runtime] Mixdog could not compact the session context mid-turn. Continue the in-progress turn in this session without repeating already-completed work.",
     )
 }
-
-use mixdog_agent::limits::MAX_OUTPUT_RECOVERY_LIMIT;
-use mixdog_agent::limits::MAX_OUTPUT_RESUME_PROMPT;
-use mixdog_agent::limits::REFUSAL_RECOVERY_PROMPT;
 
 async fn emit_compaction_limit_notice(guard: &mixdog_agent::limits::CompactionGuard, surface: &Arc<dyn TurnSurface>) {
     if let Some(notice) = guard.take_stop_notice() {
@@ -1041,10 +1047,7 @@ async fn serve_with_refusal(
                 compact_task.abort();
                 left_behind.store(true, std::sync::atomic::Ordering::SeqCst);
                 drop(session_use.take());
-                if preset.scope == ProcessScope::Shared {
-                    agents.abandon_shared(preset, &session.session_id);
-                }
-                agents.end_process(&thread);
+                release_session(agents, preset, &thread, &session.session_id);
                 break TurnEnd::Interrupted;
             }
             joined = &mut compact_task => match joined {
@@ -1079,10 +1082,7 @@ async fn serve_with_refusal(
                 if context.cancel.is_cancelled() {
                     left_behind.store(true, std::sync::atomic::Ordering::SeqCst);
                     drop(session_use.take());
-                    if preset.scope == ProcessScope::Shared {
-                        agents.abandon_shared(preset, &session.session_id);
-                    }
-                    agents.end_process(&thread);
+                    release_session(agents, preset, &thread, &session.session_id);
                     break TurnEnd::Interrupted;
                 }
                 let _ = surface.compact_event(pass(due, (context.now_ms)() - began, CompactStatus::NoChange)).await;
@@ -1111,10 +1111,7 @@ async fn serve_with_refusal(
                 if context.cancel.is_cancelled() {
                     left_behind.store(true, std::sync::atomic::Ordering::SeqCst);
                     drop(session_use.take());
-                    if preset.scope == ProcessScope::Shared {
-                        agents.abandon_shared(preset, &session.session_id);
-                    }
-                    agents.end_process(&thread);
+                    release_session(agents, preset, &thread, &session.session_id);
                     break TurnEnd::Interrupted;
                 }
                 let _ = surface.compact_event(pass(due, (context.now_ms)() - began, CompactStatus::Failed)).await;
@@ -1175,20 +1172,12 @@ async fn serve_with_refusal(
         attachment_blocks.extend(session.take_steered_attachments());
         let held = session.hold_server();
         drop(session_use.take());
-        if preset.scope == ProcessScope::Shared {
-            agents.abandon_shared(preset, &session.session_id);
-        }
-        agents.end_process(&thread);
+        release_session(agents, preset, &thread, &session.session_id);
         let (rules, cwd) = match after_summary(conversation.as_ref(), session.rules.clone(), session.cwd.clone()) {
             Ok(next) => next,
             Err(why) => {
                 drop(held);
-                break TurnEnd::Failed {
-                    message: why.clone(),
-                    code: None,
-                    reported: false,
-                    notice: Some(mixdog_agent::env::NoticePayload::new("acp-prompt-rebuild-failed").detail(why)),
-                };
+                break prompt_rebuild_failed(why);
             }
         };
         let (new_session, new_use) = tokio::select! {
@@ -1207,14 +1196,7 @@ async fn serve_with_refusal(
         };
         drop(held);
         if context.model != DEFAULT_MODEL {
-            let provider_effort = agents.provider_effort(&preset.provider);
-            let agent_model = crate::tiers::agent_model_for(
-                &new_session.models(),
-                &preset.quirks.effort_tiers,
-                &context.model,
-                context.effort.as_deref(),
-                provider_effort.as_deref(),
-            );
+            let agent_model = agent_model_id(agents, preset, &new_session, &context.model, context.effort.as_deref());
             let selected = tokio::select! {
                 biased;
                 () = context.cancel.cancelled() => {
@@ -1226,10 +1208,7 @@ async fn serve_with_refusal(
             };
             if let Err(fault) = selected {
                 drop(new_use);
-                if preset.scope == ProcessScope::Shared {
-                    agents.abandon_shared(preset, &new_session.session_id);
-                }
-                agents.end_process(&thread);
+                release_session(agents, preset, &thread, &new_session.session_id);
                 break Refusal::Fault(fault).to_turn_end(preset);
             }
         }
@@ -1247,10 +1226,7 @@ async fn serve_with_refusal(
             new_session.take_unsent_prompt().into_iter().chain([lead]).map(|text| json!({ "type": "text", "text": text })).collect();
         next_prompt.extend(attachment_blocks.iter().cloned());
         next_prompt.push(json!({ "type": "text", "text": continuation }));
-        let next_record = {
-            let value = json!({ "agent": preset.id, "sessionId": new_session.session_id, "prompt": new_session.prompt, "images": new_session.images });
-            HeaderChange { set: std::iter::once((SESSION_KEY.to_owned(), value)).collect(), unset: Vec::new(), patch: Default::default() }
-        };
+        let next_record = session_record(preset, &new_session);
         session = new_session;
         session_use = new_use;
         // What was left behind is the session this rollover just ended.
@@ -1269,19 +1245,11 @@ async fn serve_with_refusal(
     if unconnected {
         // Flush any deferred reply unmarked before the notice so the notice still follows the reply and nothing
         // follows a marked final.
-        if let Some(item) = take_deferred() {
-            match surface.commit(item.clone()).await {
-                Ok(()) => {}
-                Err(mixdog_core_session::session::run::RunError::Cancelled) => {
-                    let _ = surface.closing().commit(item).await;
-                    end = TurnEnd::Interrupted;
-                    needs_settle = true;
-                }
-                Err(err) => {
-                    end = save_failed_end("The turn's final reply", &err);
-                    needs_settle = true;
-                }
-            }
+        if let Some(item) = take_deferred()
+            && let Err(err) = surface.commit(item.clone()).await
+        {
+            end = deferred_commit_failed(&surface, item, err).await;
+            needs_settle = true;
         }
         if matches!(end, TurnEnd::Completed { .. }) {
             let payload = mixdog_agent::env::NoticePayload::new("acp-tools-unconnected").param("agent", preset.label.as_str());
@@ -1299,17 +1267,9 @@ async fn serve_with_refusal(
     } else if !caller_owns_defer {
         if let Some(item) = take_deferred() {
             if matches!(end, TurnEnd::Completed { .. }) {
-                match surface.commit_final(item.clone()).await {
-                    Ok(()) => {}
-                    Err(mixdog_core_session::session::run::RunError::Cancelled) => {
-                        let _ = surface.closing().commit(item).await;
-                        end = TurnEnd::Interrupted;
-                        needs_settle = true;
-                    }
-                    Err(err) => {
-                        end = save_failed_end("The turn's final reply", &err);
-                        needs_settle = true;
-                    }
+                if let Err(err) = surface.commit_final(item.clone()).await {
+                    end = deferred_commit_failed(&surface, item, err).await;
+                    needs_settle = true;
                 }
             } else {
                 let _ = surface.closing().commit(item).await;
@@ -1381,6 +1341,62 @@ async fn cancel_started_session(
     agents.end_process(thread);
 }
 
+/// Ends the agent's session `session_id` of `thread`: given up on its preset's shared server, and its process ended.
+fn release_session(agents: &Agents, preset: &AgentPreset, thread: &ThreadId, session_id: &str) {
+    if preset.scope == ProcessScope::Shared {
+        agents.abandon_shared(preset, session_id);
+    }
+    agents.end_process(thread);
+}
+
+/// The end of a turn none of whose message could be sent to the agent.
+fn nothing_sendable(preset: &AgentPreset) -> TurnEnd {
+    TurnEnd::Failed {
+        message: format!("Nothing of this message could be sent to {}.", preset.label),
+        code: None,
+        reported: false,
+        notice: Some(mixdog_agent::env::NoticePayload::new("acp-nothing-sendable").param("agent", preset.label.as_str())),
+    }
+}
+
+/// The end of a turn whose prompt could not be rebuilt after its compaction was stored.
+fn prompt_rebuild_failed(why: String) -> TurnEnd {
+    TurnEnd::Failed {
+        message: why.clone(),
+        code: None,
+        reported: false,
+        notice: Some(mixdog_agent::env::NoticePayload::new("acp-prompt-rebuild-failed").detail(why)),
+    }
+}
+
+/// The header change that records `session` as the conversation's agent session.
+fn session_record(preset: &AgentPreset, session: &crate::session::AgentSession) -> HeaderChange {
+    let record = json!({ "agent": preset.id, "sessionId": session.session_id, "prompt": session.prompt, "images": session.images });
+    HeaderChange { set: std::iter::once((SESSION_KEY.to_owned(), record)).collect(), unset: Vec::new(), patch: Default::default() }
+}
+
+/// The agent's own id of the route's `model` at `effort` that `session` runs.
+pub(crate) fn agent_model_id(agents: &Agents, preset: &AgentPreset, session: &crate::session::AgentSession, model: &str, effort: Option<&str>) -> String {
+    let provider_effort = agents.provider_effort(&preset.provider);
+    crate::tiers::agent_model_for(&session.models(), &preset.quirks.effort_tiers, model, effort, provider_effort.as_deref())
+}
+
+/// The turn's end once the commit of its deferred final reply `item` failed with `err`: a cancel commits it on the
+/// closing surface and interrupts the turn; any other failure fails it.
+async fn deferred_commit_failed(
+    surface: &Arc<dyn TurnSurface>,
+    item: mixdog_core_session::session::ItemCommit,
+    err: mixdog_core_session::session::run::RunError,
+) -> TurnEnd {
+    match err {
+        mixdog_core_session::session::run::RunError::Cancelled => {
+            let _ = surface.closing().commit(item).await;
+            TurnEnd::Interrupted
+        }
+        err => save_failed_end("The turn's final reply", &err),
+    }
+}
+
 struct Begun {
     session: Arc<crate::session::AgentSession>,
     session_use: Option<crate::shared::SessionUse>,
@@ -1417,15 +1433,7 @@ async fn begin(
     if !has_candidate_parts(&input, known_images) {
         let (_, left_out, _) = prompt_blocks(&input, (known_images, false), attachments.as_ref()).await;
         left_out.notify(surface.as_ref(), &preset.label, known_images).await;
-        return Err((
-            TurnEnd::Failed {
-                message: format!("Nothing of this message could be sent to {}.", preset.label),
-                code: None,
-                reported: false,
-                notice: Some(mixdog_agent::env::NoticePayload::new("acp-nothing-sendable").param("agent", preset.label.as_str())),
-            },
-            false,
-        ));
+        return Err((nothing_sendable(preset), false));
     }
     // The session compacts where a provider's does: before the request is sent, once the context the last turn left
     // has reached the session's trigger. The agent owns the context, so the
@@ -1505,15 +1513,7 @@ async fn begin(
                                 agents.abandon_shared(preset, &running.session_id);
                             }
                             agents.end_process(&thread);
-                            return Err((
-                                TurnEnd::Failed {
-                                    message: why.clone(),
-                                    code: None,
-                                    reported: false,
-                                    notice: Some(mixdog_agent::env::NoticePayload::new("acp-prompt-rebuild-failed").detail(why)),
-                                },
-                                false,
-                            ));
+                            return Err((prompt_rebuild_failed(why), false));
                         }
                     }
                 }
@@ -1651,15 +1651,7 @@ async fn begin(
             session.close().await;
             agents.end_process(&thread);
         }
-        return Err((
-            TurnEnd::Failed {
-                message: format!("Nothing of this message could be sent to {}.", preset.label),
-                code: None,
-                reported: false,
-                notice: Some(mixdog_agent::env::NoticePayload::new("acp-nothing-sendable").param("agent", preset.label.as_str())),
-            },
-            false,
-        ));
+        return Err((nothing_sendable(preset), false));
     }
     // What rides the prompt ahead of the user's own blocks.
     let mut lead: Vec<String> = Vec::new();
@@ -1725,15 +1717,7 @@ async fn begin(
                             unset_session(surface).await;
                         }
                         agents.end_process(&thread);
-                        return Err((
-                            TurnEnd::Failed {
-                                message: why.clone(),
-                                code: None,
-                                reported: false,
-                                notice: Some(mixdog_agent::env::NoticePayload::new("acp-prompt-rebuild-failed").detail(why)),
-                            },
-                            false,
-                        ));
+                        return Err((prompt_rebuild_failed(why), false));
                     }
                 };
                 // The comparison reads the session's tools as they stand now: a stop ends that wait as it ends the close's.
@@ -1801,20 +1785,9 @@ async fn begin(
     }
     // Saved by the turn once the prompt is written: a session is never recorded as holding a summary or a prompt the
     // turn was stopped before sending.
-    let record = (fresh || stored.as_ref().and_then(|stored| stored.prompt.as_deref()) != session.prompt.as_deref()).then(|| {
-        let record = json!({ "agent": preset.id, "sessionId": session.session_id, "prompt": session.prompt, "images": session.images });
-        HeaderChange { set: std::iter::once((SESSION_KEY.to_owned(), record)).collect(), unset: Vec::new(), patch: Default::default() }
-    });
+    let record = (fresh || stored.as_ref().and_then(|stored| stored.prompt.as_deref()) != session.prompt.as_deref()).then(|| session_record(preset, &session));
     if context.model != DEFAULT_MODEL {
-        // The route names the model; the agent's own id of it at the route's effort is what is run.
-        let provider_effort = agents.provider_effort(&preset.provider);
-        let model = crate::tiers::agent_model_for(
-            &session.models(),
-            &preset.quirks.effort_tiers,
-            &context.model,
-            context.effort.as_deref(),
-            provider_effort.as_deref(),
-        );
+        let model = agent_model_id(agents, preset, &session, &context.model, context.effort.as_deref());
         let selected = tokio::select! {
             biased;
             // A request the agent never answers leaves its process in a state nobody knows: it is not kept.
@@ -1874,7 +1847,7 @@ pub struct AgentTurn {
 }
 
 /// The folders the agent writes what it makes in: the home Mixdog keeps for an agent it installs, and the agent/user
-/// homes for a CLI, the homes of its pool's accounts among them where it is started from an account pool.
+/// homes for a CLI.
 fn agent_homes(agents: &Agents, preset: &AgentPreset) -> Vec<AbsPath> {
     let mut homes = Vec::new();
     match preset.distribution {
@@ -1882,9 +1855,6 @@ fn agent_homes(agents: &Agents, preset: &AgentPreset) -> Vec<AbsPath> {
         Distribution::Cli { .. } => {
             for key in ["GEMINI_HOME", if cfg!(windows) { "USERPROFILE" } else { "HOME" }] {
                 homes.extend((agents.parts.env)(key).and_then(AbsPath::new));
-            }
-            if agents.pools(preset) {
-                homes.extend(AbsPath::new(agents.home(preset)));
             }
         }
     }
@@ -1924,6 +1894,7 @@ pub async fn drive(agents: &Arc<Agents>, preset: &AgentPreset, now_ms: Arc<dyn F
     };
     let thread_id = thread.clone();
     let pictures = Pictures { keep: attachments.clone(), files: agents.parts.files.clone(), homes: agent_homes(agents, preset) };
+    let model = header.get("model").and_then(Value::as_str).unwrap_or(DEFAULT_MODEL).to_owned();
     let request = TurnRequest {
         thread,
         cwd,
@@ -1933,22 +1904,12 @@ pub async fn drive(agents: &Arc<Agents>, preset: &AgentPreset, now_ms: Arc<dyn F
         conversation,
         attachments: attachments.clone(),
         last_context_tokens: header_context_tokens(&header),
-        context_window: header_context_window(&header),
+        context_window: header_context_window(&header, agents.reported_window(preset, &model)),
     };
-    let model = header.get("model").and_then(Value::as_str).unwrap_or(DEFAULT_MODEL).to_owned();
-    let effort = if header.contains_key("effort") {
-        header.get("effort").and_then(Value::as_str).map(mixdog_js::js_trim).filter(|effort| !effort.is_empty()).map(str::to_owned)
-    } else {
-        header
-            .get("preset")
-            .and_then(|preset| preset.get("effort"))
-            .and_then(Value::as_str)
-            .map(mixdog_js::js_trim)
-            .filter(|effort| !effort.is_empty())
-            .map(str::to_owned)
-    };
+    let effort = if header.contains_key("effort") { header.get("effort") } else { header.get("preset").and_then(|preset| preset.get("effort")) };
+    let effort = effort.and_then(Value::as_str).map(mixdog_js::js_trim).filter(|effort| !effort.is_empty()).map(str::to_owned);
     let clock = now_ms.clone();
-    let selected_window = header.get("selectedContextWindow").and_then(Value::as_u64).filter(|window| *window > 0);
+    let selected_window = AcpWindow::from_header(&header);
     let tail_reminder = request.input.pointer("/meta/tailReminder").and_then(Value::as_str).map(str::to_owned);
     let context = TurnContext {
         turn,
@@ -1970,70 +1931,34 @@ pub async fn drive(agents: &Arc<Agents>, preset: &AgentPreset, now_ms: Arc<dyn F
         output_produced,
         mid_turn_compaction: None,
         compaction_guard,
+        call_ids: crate::turn::TurnCallIds::default(),
         defer_final,
         defer_cut_short_notice: false,
         tail_reminder,
         fit: agents.parts.fit.clone(),
     };
     let stop = context.cancel.clone();
-    // A preset started from an account pool goes on once under another of its accounts where the one the turn ran on spent
-    // its quota: in a new agent session, the conversation handed over to it.
-    let mut again = agents.pools(preset).then(|| {
-        let request = TurnRequest {
-            thread: request.thread.clone(),
-            cwd: request.cwd.clone(),
-            stored: None,
-            rules: request.rules.clone(),
-            input: request.input.clone(),
-            conversation: request.conversation.clone(),
-            attachments: request.attachments.clone(),
-            last_context_tokens: None,
-            context_window: request.context_window,
-        };
-        (request, clone_turn_context(&context, None, None), surface.clone())
-    });
-    let mut attempt = (request, context, surface);
-    loop {
-        let (request, context, surface) = attempt;
-        match serve_with_refusal(agents, preset, request, surface.clone(), context).await {
-            (TurnEnd::Failed { message, code, reported, notice }, pre_prompt_refusal) => {
-                // Only what the agent itself reported for the prompt is the account's quota speaking; a lost session is not.
-                let current = agents.running(&thread_id).and_then(|session| session.models().current);
-                let now_ms = clock();
-                let check = (reported && code != Some(crate::turn::SESSION_NOT_FOUND)).then(|| crate::agents::QuotaCheck {
-                    model: &model,
-                    current: current.as_deref(),
-                    now_ms,
-                    stop: &stop,
-                });
-                let mut data = if pre_prompt_refusal {
-                    json!({ "reason": "acpAgent", "code": code, "prePromptRefusal": true })
-                } else {
-                    json!({ "reason": "acpAgent", "code": code })
-                };
-                if let Some(notice) = notice.as_ref() {
-                    mixdog_core_session::session::failure_record::attach_failure_notice(&mut data, notice);
-                }
-                let (error, spent) = agents.failure_on(preset, Some(&thread_id), message, code, data, check).await;
-                let other = match spent {
-                    Some(reset_at) => agents.account_spent(preset, &thread_id, reset_at).await,
-                    None => false,
-                };
-                if other
-                    && !stop.is_cancelled()
-                    && let Some(next) = again.take()
-                {
-                    agents.end_process(&thread_id);
-                    let _ = surface.save_header(unset_session_change()).await;
-                    let notice = format!("{}'s account ran out of quota: the turn goes on under another account of its pool.", preset.label);
-                    let _ = next.2.notice(notice, false).await;
-                    attempt = next;
-                    continue;
-                }
-                return RunOutcome::Failed(error);
+    match serve_with_refusal(agents, preset, request, surface, context).await {
+        (TurnEnd::Failed { message, code, reported, notice }, pre_prompt_refusal) => {
+            // Only what the agent itself reported for the prompt is the account's quota speaking; a lost session is not.
+            let current = agents.running(&thread_id).and_then(|session| session.models().current);
+            let now_ms = clock();
+            let check = (reported && code != Some(crate::turn::SESSION_NOT_FOUND)).then(|| crate::agents::QuotaCheck {
+                model: &model,
+                current: current.as_deref(),
+                now_ms,
+                stop: &stop,
+            });
+            let mut data = json!({ "reason": "acpAgent", "code": code });
+            if pre_prompt_refusal {
+                data["prePromptRefusal"] = json!(true);
             }
-            (end, _) => return outcome(&preset.provider, end, transcript.as_ref()),
+            if let Some(notice) = notice.as_ref() {
+                mixdog_core_session::session::failure_record::attach_failure_notice(&mut data, notice);
+            }
+            RunOutcome::Failed(agents.failure(preset, message, code, data, check).await)
         }
+        (end, _) => outcome(&preset.provider, end, transcript.as_ref()),
     }
 }
 
@@ -2134,47 +2059,36 @@ pub async fn ask_once<'a>(
     prompt: &str,
     now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
 ) -> Result<Answered, String> {
-    ask(agents, preset, None, model.into_model_effort(), system, prompt, now_ms).await
+    ask_routed(agents, preset, model, system, prompt, now_ms).await.map_err(AgentAskError::into_message)
 }
 
-/// [`ask_once`] in a process started under account `account` of the pool `preset`'s CLI is started from
-/// ([`Agents::pool_accounts`]), whether or not that account has quota left and whichever account the pool's roster
-/// would choose. `Err` when the preset is started from no pool or its pool holds no such account. Whatever the question
-/// finds of that account, a sign-in that no longer holds included, leaves the agent's own state as it was.
-pub async fn ask_once_under<'a>(
+pub(crate) async fn ask_routed<'a>(
     agents: &Arc<Agents>,
     preset: &AgentPreset,
-    account: &str,
     model: impl AskModel<'a>,
     system: &str,
     prompt: &str,
     now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
-) -> Result<Answered, String> {
-    ask(agents, preset, Some(account), model.into_model_effort(), system, prompt, now_ms).await
-}
-
-async fn ask(
-    agents: &Arc<Agents>,
-    preset: &AgentPreset,
-    account: Option<&str>,
-    (model, effort): (&str, Option<&str>),
-    system: &str,
-    prompt: &str,
-    now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
-) -> Result<Answered, String> {
+) -> Result<Answered, AgentAskError> {
+    let (model, effort) = model.into_model_effort();
     if !agents.enabled() {
-        return Err(Refusal::Off.message(preset));
+        return Err(AgentAskError::Unavailable(Refusal::Off.message(preset)));
     }
     if let Some(why) = agents.refuses_model(preset, model) {
-        return Err(why);
+        return Err(AgentAskError::Unavailable(why));
     }
-    let cwd = AbsPath::new(agents.parts.probe_cwd.clone()).ok_or_else(|| "the agents have no folder to start a question's session in".to_owned())?;
-    // Held to the answer: the CLI is not replaced under a process no session holds.
-    let ready = match account {
-        Some(account) => agents.ready_program_under(preset, account).await,
-        None => agents.ready_program(preset).await,
+    let cwd = AbsPath::new(agents.parts.probe_cwd.clone())
+        .ok_or_else(|| AgentAskError::Failed("the agents have no folder to start a question's session in".to_owned()))?;
+    let refused = |refusal: Refusal| {
+        let message = refusal.message(preset);
+        if matches!(refusal, Refusal::Off | Refusal::NotReady(_)) || refusal.signed_out() {
+            AgentAskError::Unavailable(message)
+        } else {
+            AgentAskError::Failed(message)
+        }
     };
-    let (program, _starting) = ready.map_err(|refusal| refusal.message(preset))?;
+    // Held to the answer: the CLI is not replaced under a process no session holds.
+    let (program, _starting) = agents.ready_program(preset).await.map_err(refused)?;
     agents.ensure_shared_storage_lock(preset).await;
     let open_guard = agents.begin_session_open();
     let open = crate::session::Open {
@@ -2211,20 +2125,16 @@ async fn ask(
     let owned = match opened {
         Ok(owned) => owned,
         Err(fault) => {
-            // A named account that cannot be started under says nothing of the one the agent's sessions run under.
-            if account.is_none() {
-                agents.open_failed(preset, &fault).await;
-            }
-            return Err(Refusal::Fault(fault).message(preset));
+            agents.open_failed(preset, &fault).await;
+            return Err(refused(Refusal::Fault(fault)));
         }
     };
     let session = owned.session().clone();
     let _ephemeral_guard = open_guard.into_live_ephemeral(preset.id.clone(), session.session_id.clone());
     let answered = async {
         if model != DEFAULT_MODEL {
-            let provider_effort = agents.provider_effort(&preset.provider);
-            let model = crate::tiers::agent_model_for(&session.models(), &preset.quirks.effort_tiers, model, effort, provider_effort.as_deref());
-            session.select_model(&model).await.map_err(|fault| Refusal::Fault(fault).message(preset))?;
+            let model = agent_model_id(agents, preset, &session, model, effort);
+            session.select_model(&model).await.map_err(|fault| refused(Refusal::Fault(fault)))?;
         }
         let surface = Unshown::default();
         let blocks = session.take_unsent_prompt().into_iter().chain([prompt.to_owned()]).map(|text| json!({ "type": "text", "text": text })).collect();
@@ -2241,36 +2151,36 @@ async fn ask(
             steer_port: None,
             send_now: None,
             record: None,
-            selected_window: None,
+            selected_window: AcpWindow::Automatic,
             attachments: None,
             pictures: None,
             transcript: None,
             output_produced: None,
             mid_turn_compaction: None,
             compaction_guard: mixdog_agent::limits::CompactionGuard::default(),
+            call_ids: crate::turn::TurnCallIds::default(),
             defer_final: None,
             defer_cut_short_notice: false,
             tail_reminder: None,
             fit: agents.parts.fit.clone(),
         };
         let end = crate::turn::run(&session, Arc::new(surface.clone()), Ask::Prompt(blocks), context).await;
-        // What a named account's answer tells is of that account, not of the one the agent's sessions run under.
-        if account.is_none() {
-            account_learned(agents, preset, &end).await;
-        }
+        account_learned(agents, preset, &end).await;
         match end {
             TurnEnd::Completed { text, stop_reason, .. } => {
                 if let Some(why) = crate::turn::cut_short(stop_reason.as_deref()) {
-                    Err(format!("{} stopped before it answered: {why}.", preset.label))
+                    Err(AgentAskError::Failed(format!("{} stopped before it answered: {why}.", preset.label)))
                 } else {
                     let usage = lock(&surface.0).take();
                     Ok(Answered { text, stop_reason, usage })
                 }
             }
             TurnEnd::Interrupted | TurnEnd::CompactNeeded { .. } | TurnEnd::CompactionWithdrawn { .. } => {
-                Err(format!("{} stopped before it answered.", preset.label))
+                Err(AgentAskError::Failed(format!("{} stopped before it answered.", preset.label)))
             }
-            TurnEnd::Failed { message, .. } | TurnEnd::Refused { message } | TurnEnd::ContextOverflow { message, .. } => Err(message),
+            TurnEnd::Refused { message } | TurnEnd::Failed { message, code: Some(AUTH_REQUIRED), .. } => Err(AgentAskError::Unavailable(message)),
+            TurnEnd::Failed { message, .. } if preset.quirks.quota_notice(&message).is_some() => Err(AgentAskError::Unavailable(message)),
+            TurnEnd::Failed { message, .. } | TurnEnd::ContextOverflow { message, .. } => Err(AgentAskError::Failed(message)),
         }
     }
     .await;

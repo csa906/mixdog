@@ -43,7 +43,12 @@ import {
   type UsageRailBars,
   type UsageRailSlots,
 } from './usage-pin-entries';
-import { expandableAccounts, useUsageAccountPools, type UsageAccount } from './usage-account-pools';
+import {
+  expandableAccounts,
+  supportsProviderAccounts,
+  useUsageAccountPools,
+  type UsageAccount,
+} from './usage-account-pools';
 import { useCodexResetCredit } from './use-codex-reset-credit';
 
 export { usagePinEntries, type UsageRailBars, type UsageRailSlots } from './usage-pin-entries';
@@ -287,9 +292,10 @@ export function SidebarUsage({
   const awaitingFirstUsage = !rowsPresent && (snapshot.status === 'idle' || snapshot.status === 'loading');
   const accountPools = useUsageAccountPools(
     api,
-    SUBSCRIPTIONS.filter((subscription) => subscriptionConnected(subscriptionRow(dashboard, subscription))).map(
-      (subscription) => subscription.provider
-    ),
+    SUBSCRIPTIONS.filter(
+      (subscription) =>
+        supportsProviderAccounts(subscription.provider) && subscriptionConnected(subscriptionRow(dashboard, subscription))
+    ).map((subscription) => subscription.provider),
     sidebarOpen
   );
 
@@ -465,7 +471,7 @@ export function SidebarUsage({
                         {t('{{n}} accounts', { n: listedAccounts.length })}
                       </small>
                     )}
-                    {subscription.provider.endsWith('-oauth') && (
+                    {supportsProviderAccounts(subscription.provider) && (
                       <ProviderAccountPicker
                         api={api}
                         provider={subscription.provider}

@@ -123,25 +123,7 @@ pub trait RoomRunner: Send + Sync {
 
 /// The create-call route fields of a catalog route: `provider` and `model` or nothing.
 pub fn route_params(route: &Value) -> Map<String, Value> {
-    let leaf = route.as_array().and_then(|list| list.first()).unwrap_or(route);
-    let text = |key: &str| leaf.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
-    let (Some(provider), Some(model)) = (text("provider"), text("model")) else {
-        return Map::new();
-    };
-    let mut out = Map::new();
-    out.insert("provider".into(), json!(provider));
-    out.insert("model".into(), json!(model));
-    if let Some(effort) = text("effort") {
-        out.insert("effort".into(), json!(effort));
-    }
-    if let Some(fast) = leaf.get("fast").filter(|v| v.is_boolean()) {
-        out.insert("fast".into(), fast.clone());
-    }
-    mixdog_ai::effort::EffortAuto::carry_field(leaf, &mut out);
-    if let Some(parameters) = leaf.get("modelParameters").filter(|v| v.is_object()) {
-        out.insert("modelParameters".into(), parameters.clone());
-    }
-    out
+    mixdog_ai::service::admin_route::catalog_route_params(route)
 }
 
 fn base36(mut n: u64) -> String {
@@ -248,10 +230,6 @@ impl<S: RoomStore + 'static, H: RoomHost + 'static, R: RoomRunner + 'static> Roo
         Ok(json!(true))
     }
 
-    async fn known(&self) -> Result<Vec<KnownAgent>, RoomError> {
-        self.host.agents().await
-    }
-
     fn missing<'a>(known: &[KnownAgent], members: &'a [String]) -> Option<&'a String> {
         members.iter().find(|id| id.as_str() != MIXY_AGENT_ID && !known.iter().any(|k| &k.id == *id))
     }
@@ -272,15 +250,9 @@ impl<S: RoomStore + 'static, H: RoomHost + 'static, R: RoomRunner + 'static> Roo
         None
     }
 
-    async fn task_params(&self, mut params: Map<String, Value>) -> Value {
-        params.insert("cwd".into(), json!(self.host.task_workspace().await));
-        params.insert("desktopSession".into(), json!({ "classification": "task", "projectPath": null }));
-        Value::Object(params)
-    }
-
     async fn create(&self, input: &Value, replied: &AfterAnswer) -> Result<Value, RoomError> {
         let probe = super::config::normalize_room_config(&config_input(input, None))?;
-        let known = self.known().await?;
+        let known = self.host.agents().await?;
         if let Some(missing) = Self::missing(&known, &probe.members) {
             return Err(RoomError::Invalid(format!("Agent \"{missing}\" is not available.")));
         }
@@ -291,7 +263,7 @@ impl<S: RoomStore + 'static, H: RoomHost + 'static, R: RoomRunner + 'static> Roo
         let now = chrono::Utc::now().timestamp_millis();
         let room_id = new_room_id(now);
         let session_id = room_session_id(&room_id).ok_or_else(|| RoomError::Port("room id is invalid".into()))?;
-        let params = self.task_params(route).await;
+        let params = super::sessions::task_session_params(route, self.host.task_workspace().await);
         self.host.create_session(&session_id, &params).await?;
         self.rooms.create(&config_input(input, None), &room_id, now).await?;
         let _ = self.host.rename_session(&session_id, &probe.name).await;
@@ -311,7 +283,7 @@ impl<S: RoomStore + 'static, H: RoomHost + 'static, R: RoomRunner + 'static> Roo
         })?;
         let added: Vec<String> = merged_config.members.iter().filter(|id| !current.config.members.contains(id)).cloned().collect();
         if !added.is_empty()
-            && let Some(missing) = Self::missing(&self.known().await?, &added)
+            && let Some(missing) = Self::missing(&self.host.agents().await?, &added)
         {
             return Err(RoomError::Invalid(format!("Agent \"{missing}\" is not available.")));
         }

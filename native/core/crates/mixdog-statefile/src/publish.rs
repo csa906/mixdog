@@ -187,10 +187,15 @@ fn fsync_refused(error: &io::Error, directory: bool) -> bool {
     }
 }
 
-fn write_durable<P: WriteProof>(lane: &P, tmp: &Path, data: &[u8], opts: &Opts) -> Result<(), PublishFailure> {
+fn write_durable_with<P: WriteProof>(
+    lane: &P,
+    tmp: &Path,
+    opts: &Opts,
+    write: impl FnOnce(&mut mixdog_fsio::File) -> io::Result<()>,
+) -> Result<(), PublishFailure> {
     record("create", &[tmp]);
     let mut file = create_new(lane, tmp, opts.access(), opts.mode).map_err(at(Step::Open(tmp.to_owned())))?;
-    file.write_all(data).map_err(at(Step::Write))?;
+    write(&mut file).map_err(at(Step::Write))?;
     if opts.fsync {
         record("fsync", &[tmp]);
         if let Err(error) = file.sync_all(lane)
@@ -411,14 +416,10 @@ pub fn set_readonly<P: WriteProof>(lane: &P, path: &Path, readonly: bool) -> io:
     mixdog_fsio::set_permissions(lane, path, permissions)
 }
 
-fn bak_path(path: &Path) -> PathBuf {
+pub(crate) fn backup_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".bak");
     PathBuf::from(name)
-}
-
-pub(crate) fn backup_path(path: &Path) -> PathBuf {
-    bak_path(path)
 }
 
 /// `keepBackupSync`: the version being replaced, if it is worth keeping.
@@ -437,18 +438,24 @@ fn keep_backup<P: WriteProof>(lane: &P, path: &Path, opts: &Opts) -> Result<(), 
         None => !holds_no_data(&previous),
     };
     if keeps {
-        publish(lane, &bak_path(path), &previous, &opts.backup_opts())?;
+        publish(lane, &backup_path(path), &previous, &opts.backup_opts())?;
     }
     Ok(())
 }
 
-/// `publishFileSync`.
-pub(crate) fn publish<P: WriteProof>(lane: &P, path: &Path, data: &[u8], opts: &Opts) -> Result<Published, PublishFailure> {
+/// `publishFileSync`, streaming the body through `write` into the temp handle before syncing and
+/// publishing it.
+pub(crate) fn publish_with<P: WriteProof>(
+    lane: &P,
+    path: &Path,
+    opts: &Opts,
+    write: impl FnOnce(&mut mixdog_fsio::File) -> io::Result<()>,
+) -> Result<Published, PublishFailure> {
     let dir = parent(path);
     make_dirs(lane, dir).map_err(at(Step::Mkdir(dir.to_owned())))?;
     let tmp = temp_path(path);
     let result = (|| {
-        write_durable(lane, &tmp, data, opts)?;
+        write_durable_with(lane, &tmp, opts, write)?;
         if opts.backup && !opts.create_only {
             keep_backup(lane, path, opts)?;
         }
@@ -476,6 +483,11 @@ pub(crate) fn publish<P: WriteProof>(lane: &P, path: &Path, data: &[u8], opts: &
         let _ = mixdog_fsio::remove_file(lane, &tmp);
     }
     result
+}
+
+/// `publishFileSync`.
+pub(crate) fn publish<P: WriteProof>(lane: &P, path: &Path, data: &[u8], opts: &Opts) -> Result<Published, PublishFailure> {
+    publish_with(lane, path, opts, |file| file.write_all(data))
 }
 
 /// `readdirSync(path)`: the names in a directory, in the order the OS lists them.

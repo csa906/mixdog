@@ -16,8 +16,8 @@ use crate::result_kind::ResultKind;
 use crate::result_kind::classify_result_kind;
 
 pub const OFFLOAD_PREFIX: &str = "[tool output offloaded:";
-pub const DEFAULT_THRESHOLD: usize = 50_000;
-const GREP_THRESHOLD: usize = 20_000;
+pub const DEFAULT_THRESHOLD: usize = mixdog_tools::fs::RESULT_INLINE_MAX;
+const GREP_THRESHOLD: usize = mixdog_tools::fs::GREP_INLINE_MAX;
 const SHELL_SESSION_THRESHOLD: usize = 30_000;
 pub const MESSAGE_MAX: usize = 200_000;
 pub const MIN_PART: usize = 2_000;
@@ -93,8 +93,13 @@ pub trait ImageIntake: Send + Sync {
     async fn store_blob(&self, reference: &str, name: &str) -> Option<(String, String)>;
 }
 
+/// Read-like tools bound themselves; shell and task already cap and name their full log on disk.
+fn self_bounded(lower: &str) -> bool {
+    matches!(lower, "read" | "head" | "tail" | "diff" | "skill" | "skill_view" | "skills_list" | "shell" | "task")
+}
+
 pub fn aggregate_excluded(tool: &str) -> bool {
-    matches!(tool.to_lowercase().as_str(), "shell" | "task" | "read" | "head" | "tail" | "diff" | "skill" | "skill_view" | "skills_list")
+    self_bounded(&tool.to_lowercase())
 }
 
 pub fn u16_len(s: &str) -> usize {
@@ -176,7 +181,7 @@ fn text_len(part: &ContentPart) -> usize {
     }
 }
 
-fn inline_len(content: &Content) -> usize {
+pub(crate) fn inline_len(content: &Content) -> usize {
     match content {
         Content::Text(t) => u16_len(t),
         Content::Parts(parts) => parts.iter().map(text_len).sum(),
@@ -202,7 +207,7 @@ fn offloadable_len(content: &Content) -> usize {
     }
 }
 
-/// Whether the result's own text reads as an error (`classifyResultKind(text) === 'error'`): the convention is read from
+/// Whether the result's own text reads as an error: the convention is read from
 /// the very start of the body, whatever the call's recorded kind says.
 pub fn reads_as_error(text: &str) -> bool {
     classify_result_kind(text, "") == ResultKind::Error
@@ -287,6 +292,23 @@ mod tests {
         assert!(!preview.contains('\u{fffd}'));
     }
 
+    /// An edit's line view tag stands where no preview holds it apart from the rows above it, by these two bounds
+    /// (`tag_below` in `mixdog-tools`).
+    #[test]
+    fn a_preview_keeps_at_least_the_head_and_at_most_the_tail_the_line_view_tags_rely_on() {
+        let (head_min, tail_max) = (mixdog_tools::fs::PREVIEW_HEAD, mixdog_tools::fs::PREVIEW_TAIL);
+        for at in 0..600 {
+            let text = format!("{}\n{}", "a".repeat(at), "b".repeat(2_000));
+            let (preview, truncated) = build_preview(&text, PREVIEW);
+            let head = &preview[..preview.find("\n... [preview middle omitted").expect("a cut preview")];
+            assert!(truncated && u16_len(head) >= head_min, "a break at {at} cut the head to {}", u16_len(head));
+            let text = format!("{}\n{}", "b".repeat(2_000), "c".repeat(at));
+            let (preview, _) = build_preview(&text, PREVIEW);
+            let tail = &preview[preview.find("] ...\n").expect("a cut preview") + "] ...\n".len()..];
+            assert!(u16_len(tail) <= tail_max, "a break {at} from the end kept a tail of {}", u16_len(tail));
+        }
+    }
+
     #[tokio::test]
     async fn a_large_result_becomes_a_pointer_and_a_head_tail_preview() {
         let store = Store(Mutex::new(Vec::new()));
@@ -315,7 +337,7 @@ mod tests {
         assert!(out.ends_with("full output: /art/x.txt]"), "{out}");
         assert!(!out.contains("narrow:") && !out.contains("offset/limit"), "{out}");
     }
-    /// An error is the text that reads as one (`classifyResultKind(text)`): an `Error:` result stays inline over the
+    /// An error is the text that reads as one: an `Error:` result stays inline over the
     /// tool's own limit, other text of the same size does not.
     #[tokio::test]
     async fn an_error_stays_inline_by_its_text() {
@@ -367,11 +389,12 @@ mod tests {
 }
 
 /// Characters a tool's result may keep inline (`usize::MAX`: never offloaded).
-/// Read-like tools bound themselves; shell and task already cap and name
-/// their full log on disk.
 pub fn threshold(tool: &str) -> usize {
-    match tool.to_lowercase().as_str() {
-        "read" | "head" | "tail" | "diff" | "skill" | "skill_view" | "skills_list" | "shell" | "task" => usize::MAX,
+    let tool = tool.to_lowercase();
+    if self_bounded(&tool) {
+        return usize::MAX;
+    }
+    match tool.as_str() {
         "grep" => GREP_THRESHOLD,
         "glob" | "list" | "tree" | "find_files" | "code_graph" => DEFAULT_THRESHOLD,
         "bash_session" | "terminal" => SHELL_SESSION_THRESHOLD,
@@ -382,7 +405,7 @@ pub fn threshold(tool: &str) -> usize {
 /// `SETUP_OUTPUT_MAX_BYTES` (`MIXDOG_SETUP_OUTPUT_MAX_BYTES`, 20 KiB): the setup result's cap and its inline-offload threshold.
 fn setup_threshold() -> usize {
     static MAX: std::sync::LazyLock<usize> =
-        std::sync::LazyLock::new(|| mixdog_tools::github::positive_env_int(std::env::var("MIXDOG_SETUP_OUTPUT_MAX_BYTES").ok().as_deref(), 20 * 1024));
+        std::sync::LazyLock::new(|| mixdog_tools::env_int::positive_env_int(std::env::var("MIXDOG_SETUP_OUTPUT_MAX_BYTES").ok().as_deref(), 20 * 1024));
     *MAX
 }
 /// A result's per-tool offload (`force`: whatever its size). Errors stay inline

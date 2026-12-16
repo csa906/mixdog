@@ -9,6 +9,7 @@ import { rehypeSharedHighlight } from './shared-lowlight';
 import {
   htmlLineBreaksToBreaks,
   linkifyLocalPaths,
+  linkifySessionLinks,
   repairAdjacentStrongPunctuation,
   sourceOffsets,
   stripHtmlComments,
@@ -189,11 +190,13 @@ function buildProcessor(mathPlugins?: typeof import('./markdown-math-plugins')):
       .use(mathPlugins.rehypeKatex, { errorColor: 'var(--mx-text-muted)' });
   }
   processor
+    // Code line endings are settled before highlighting, whether or not it runs.
+    .use(trimTrailingCodeNewline)
     // Explicit-language fences only (no auto-detection); unknown languages
     // simply stay unhighlighted, matching the previous plain rendering.
     .use(rehypeSharedHighlight)
-    .use(trimTrailingCodeNewline)
     .use(markTableColumns)
+    .use(linkifySessionLinks)
     .use(linkifyLocalPaths);
   processor.freeze();
   return processor as unknown as MarkdownProcessor;
@@ -241,6 +244,5 @@ export async function parseMarkdownToHastAsync(text: string): Promise<MarkdownAs
   if (containsMarkdownMath(source) && !mathProcessor) {
     await loadMarkdownMathSupport();
   }
-  const processor = mathProcessor && containsMarkdownMath(source) ? mathProcessor : baseProcessor;
-  return runProcessor(processor, source);
+  return parseMarkdownToHast(source);
 }

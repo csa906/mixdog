@@ -415,6 +415,8 @@ pub struct MemStore {
     pub fail_context: AtomicBool,
     /// The catalog lists every session (session_meta answers a bare row, not None).
     pub listed: AtomicBool,
+    /// While set, `indexed` fails with this incident, as the real store's index does when it is behind or refused a write.
+    pub index_fails: Mutex<Option<String>>,
     /// The catalog's list row of a session (its index `summary`), which `session_meta` answers for it.
     pub summaries: Mutex<HashMap<ThreadId, Value>>,
     /// The sessions whose log cannot be read (damaged on disk): reading their header or model context fails, and the
@@ -525,7 +527,7 @@ impl MemStore {
             Slot::Inline(header) => header.clone(),
             _ => Header::new(),
         };
-        // The header fold: each change removes its `unset` keys, then merges its `set`.
+        // The header fold: each change removes its `unset` keys, merges its `set`, then applies its `patch`.
         for (_, record) in &records {
             // A Stop's disposition folds into the header too (`work_stops::apply`).
             if let Record::WorkStop(stop) = record {
@@ -544,6 +546,7 @@ impl MemStore {
             for (key, value) in &change.set {
                 header.insert(key.clone(), value.clone());
             }
+            mixdog_store::header_patch::apply_patches(&mut header, &change.patch);
         }
         Ok(header)
     }
@@ -818,6 +821,11 @@ impl ThreadStore for MemStore {
 
     fn archived_agent_parents(&self, _child: &ThreadId) -> futures::future::BoxFuture<'static, Result<Vec<ThreadId>, CoreError>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn indexed(&self, _id: &ThreadId) -> futures::future::BoxFuture<'static, Result<(), CoreError>> {
+        let failed = lock(&self.index_fails).clone();
+        Box::pin(async move { failed.map_or(Ok(()), |incident| Err(CoreError::Internal { incident_id: incident.into() })) })
     }
 
     fn purge_deleted(&self) -> futures::future::BoxFuture<'static, Result<Vec<String>, CoreError>> {
@@ -1818,18 +1826,21 @@ fn text_item(record: &ItemRecord, body: &Value) -> Option<ThreadItem> {
         let meta = ItemMeta { turn_id: record.turn.as_ref().map(|turn| TurnId::from(turn.as_str())), ..ItemMeta::default() };
         let id = record.iid.as_str().into();
         Some(match record.role.as_ref().map(|role| role.as_str()) {
-            Some("user") => ThreadItem::UserMessage {
-                id,
-                content: vec![UserInput::Text { text: text.clone() }],
-                device: None,
-                client_submission_id: None,
-                checkpoint_id: None,
-                applied_skills: None,
-                display_text: text,
-                counts_for_prompt_history: true,
-                details: Default::default(),
-                meta,
-            },
+            Some("user") => {
+                let text = mixdog_protocol::SharedText::from(text);
+                ThreadItem::UserMessage {
+                    id,
+                    content: vec![UserInput::Text { text: text.clone() }],
+                    device: None,
+                    client_submission_id: None,
+                    checkpoint_id: None,
+                    applied_skills: None,
+                    display_text: text,
+                    counts_for_prompt_history: true,
+                    details: Default::default(),
+                    meta,
+                }
+            }
             _ => ThreadItem::AgentMessage { id, text: MaybeBlob::Inline(text), imported_tool_runs: Vec::new(), meta },
         })
     }
@@ -1857,8 +1868,13 @@ impl RunFactory for ScriptRuns {
     /// of a draft too, is `RunHostFactory`'s.
     fn crashed(&self, run: super::seams::CrashedRun) -> super::seams::CrashedRows {
         lock(&self.crashed).push(run.input.clone());
-        let undrafted =
-            run.draft == super::turn_draft::RunDraft { input: run.draft.input.clone(), context_tokens: run.draft.context_tokens, ..Default::default() };
+        let undrafted = run.draft
+            == super::turn_draft::RunDraft {
+                input: run.draft.input.clone(),
+                context_tokens: run.draft.context_tokens,
+                loop_started_at: run.draft.loop_started_at,
+                ..Default::default()
+            };
         lock(&self.crashed_drafts).push(run.draft);
         if !undrafted {
             return super::seams::CrashedRows::default();
@@ -2248,8 +2264,30 @@ pub struct TestRoomMembers {
     pub hosted: Mutex<std::collections::HashMap<String, bool>>,
     /// The rooms a Stop reached, in order.
     pub stopped: Mutex<Vec<String>>,
+    /// Each room's summary, stamped on its log's row as `agentRoom`.
+    pub summaries: Mutex<std::collections::HashMap<String, Value>>,
     /// Wakes after each event is recorded.
     pub changed: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl super::thread_list::ListRooms for TestRoomMembers {
+    async fn with_rooms(&self, rows: Vec<mixdog_protocol::ThreadSummary>) -> Result<Vec<mixdog_protocol::ThreadSummary>, String> {
+        let summaries = lock(&self.summaries);
+        Ok(rows
+            .into_iter()
+            .map(|mut row| {
+                if let Some(room) = mixdog_core_base::rooms::ids::room_id_of_session(row.id.as_str()) {
+                    row.agent_room = summaries.get(&room).cloned();
+                }
+                row
+            })
+            .collect())
+    }
+
+    async fn room_threads(&self) -> Result<Vec<ThreadId>, String> {
+        Ok(lock(&self.summaries).keys().filter_map(|room| mixdog_core_base::rooms::ids::room_session_id(room)).map(ThreadId::from).collect())
+    }
 }
 
 impl super::RoomMemberEvents for TestRoomMembers {
@@ -2626,12 +2664,30 @@ pub struct Deletes(
     pub Mutex<bool>,
     /// The purge's first hook (`transcriptExport`), when set, tells `.0` it was reached and waits for `.1` before it returns.
     pub Mutex<Option<(Arc<tokio::sync::Notify>, std::sync::mpsc::Receiver<()>)>>,
+    /// Simulated running external (ACP) agent processes by session id: `true` = idle/releasable, `false` = busy.
+    pub Mutex<std::collections::HashMap<String, bool>>,
+    /// The busy agents of `.7` let go of: each is ended once it goes idle ([`Deletes::agent_goes_idle`]).
+    pub Mutex<std::collections::HashSet<String>>,
+    /// When set, the process tree of an agent let go of exits only once it fires; unset, at once.
+    pub Mutex<Option<tokio_util::sync::CancellationToken>>,
 );
 
 impl Deletes {
     fn note(&self, step: String) {
         lock(&self.0).push(step);
         self.1.notify_waiters();
+    }
+
+    /// The busy agent of `session_id` goes idle: one let go of meanwhile is ended then.
+    pub fn agent_goes_idle(&self, session_id: &str) {
+        let mut agents = lock(&self.7);
+        if lock(&self.8).remove(session_id) {
+            agents.remove(session_id);
+            drop(agents);
+            self.note(format!("agentEndedOnceIdle:{session_id}"));
+        } else if let Some(idle) = agents.get_mut(session_id) {
+            *idle = true;
+        }
     }
 }
 
@@ -2668,11 +2724,47 @@ impl super::delete::DeleteSeams for Deletes {
     fn release_agent_process(&self, session_id: &str) {
         self.note(format!("releaseAgentProcess:{session_id}"));
     }
+    fn has_running_agent_process(&self, session_id: &str) -> bool {
+        lock(&self.7).contains_key(session_id)
+    }
     fn release_idle_agent_process(&self, session_id: &str) {
+        let mut agents = lock(&self.7);
+        match agents.get(session_id) {
+            Some(true) => {
+                agents.remove(session_id);
+            }
+            Some(false) => {
+                lock(&self.8).insert(session_id.to_owned());
+            }
+            None => {}
+        }
+        drop(agents);
         self.note(format!("releaseIdleAgentProcess:{session_id}"));
+    }
+    fn release_idle_loaded_agent_process(&self, session_id: &str) -> bool {
+        let mut agents = lock(&self.7);
+        match agents.get(session_id).copied() {
+            Some(false) => {
+                lock(&self.8).insert(session_id.to_owned());
+                self.note(format!("releaseIdleLoadedAgentProcessBusy:{session_id}"));
+                true
+            }
+            Some(true) => {
+                agents.remove(session_id);
+                self.note(format!("releaseIdleLoadedAgentProcess:{session_id}"));
+                true
+            }
+            None => true,
+        }
     }
     fn agent_process_unloaded(&self, session_id: &str) {
         self.note(format!("agentProcessUnloaded:{session_id}"));
+    }
+    async fn agent_process_exited(&self, _session_id: &str) {
+        let exit = lock(&self.9).clone();
+        if let Some(exit) = exit {
+            exit.cancelled().await;
+        }
     }
     fn release_unloaded_runtime(&self, session_id: &str) {
         self.note(format!("unloadMcpScope:{session_id}"));
@@ -2973,6 +3065,7 @@ impl Rig {
             new_tasks: super::new_task::NewTaskReceipts::new(&self._data.path().join("userdata"), tokens.durability_io),
             resumed_tools: self.resumed.clone(),
             room_members: self.room_members.clone(),
+            rooms: self.room_members.clone(),
             wakes: self.wakes.clone(),
             search: self.ingests.clone(),
             memory: self.closes.clone(),
@@ -3163,11 +3256,17 @@ pub async fn eventually_on_until_awaiting<T, E: std::fmt::Debug>(
     }
 }
 
+// Compile the wait loop and its deadline once per result type, not once per probe.
+#[doc(hidden)]
+pub async fn eventually_on_named<T>(what: &'static str, wakes: &[&tokio::sync::Notify], probe: Box<dyn FnMut() -> Option<T> + Send + '_>) -> T {
+    eventually_on_awaiting(|| what.to_owned(), wakes, probe).await
+}
+
 /// Waits until `probe` holds (see `eventually_on_awaiting`); the failure names the probe's own text.
 #[macro_export]
 macro_rules! eventually_on {
     ($wakes:expr, $probe:expr $(,)?) => {
-        $crate::session::testing::eventually_on_awaiting(|| ::std::format!("until {}", ::core::stringify!($probe)), $wakes, $probe)
+        $crate::session::testing::eventually_on_named(::core::concat!("until ", ::core::stringify!($probe)), $wakes, ::std::boxed::Box::new($probe))
     };
 }
 

@@ -27,14 +27,23 @@
       },
       "replace_all": {
         "type": "boolean",
-        "default": false,
-        "description": "Replace all."
+        "default": false
+      },
+      "op": {
+        "type": "string",
+        "enum": [
+          "delete",
+          "move",
+          "overwrite"
+        ],
+        "description": "On an existing file. delete: file_path only; move: with to; overwrite: new_string is the whole file."
+      },
+      "to": {
+        "type": "string"
       }
     },
     "required": [
-      "file_path",
-      "old_string",
-      "new_string"
+      "file_path"
     ],
     "additionalProperties": false
   }

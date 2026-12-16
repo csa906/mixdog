@@ -16,10 +16,10 @@ import {
 import {
   readStudioAssetMask,
   readStudioAssetReferences,
-  removeStudioAssetReferences,
   type StudioKindRoute,
   type StudioReferenceStore,
 } from './studio-draft-cache';
+import { mediaJobHostFor, outputAssetIdsOf, removeHostResults, studioResultInputs } from './studio-media-job-host';
 import {
   type QueuedMediaRequest,
   studioReferenceChip,
@@ -29,9 +29,9 @@ import {
 import {
   cloneStudioDraft,
   resolveStudioReuseRoute,
-  restoreStudioDraft,
   studioAssetExpectedInputs,
   type StudioDraftSnapshot,
+  studioDraftUndoAction,
   studioMarkPictureAsset,
   type StudioReuseRoute,
 } from './studio-pane-asset-routes';
@@ -92,7 +92,7 @@ export async function deleteStudioAsset(
   referenceStore?: StudioReferenceStore
 ): Promise<void> {
   await callCapability(api, 'deleteMediaAsset', [asset.id]);
-  await removeStudioAssetReferences(asset.id, referenceStore);
+  await removeHostResults(mediaJobHostFor(api), [asset.id], referenceStore);
 }
 
 /** A deleted work leaves the gallery at once and the store only when its Undo toast has gone: until then
@@ -151,25 +151,20 @@ export function useStudioDeferredDeletes(
   return { hiddenIds, hide, undo };
 }
 
-/** Remembers queued job requests by job id and landed asset id for the lifetime of this Studio pane,
- *  so Regenerate of a clip-based work created in this session still has its clips after the job settles. */
-export function useStudioCompletedJobRequests(jobs: readonly StudioMediaJob[]) {
-  const byJobId = useRef(new Map<string, QueuedMediaRequest>());
-  const byAssetId = useRef(new Map<string, QueuedMediaRequest>());
-  for (const job of jobs) {
-    if (!job.request) continue;
-    byJobId.current.set(job.id, job.request);
-    if (job.assetId) byAssetId.current.set(job.assetId, job.request);
-    if (Array.isArray(job.assetIds)) {
-      for (const id of job.assetIds) {
-        if (id) byAssetId.current.set(id, job.request);
-      }
-    }
-  }
+/** What Regenerate and Reuse need of a result: the request of its run while this pane lists it, else the inputs its
+ *  host keeps on the result for every pane (the clips the asset store cannot give back; its pictures and mask are on
+ *  the result in the reference store). */
+export function useStudioCompletedJobRequests(jobs: readonly StudioMediaJob[], api: StudioApi | undefined) {
+  const jobsRef = useRef(jobs);
+  jobsRef.current = jobs;
   return useCallback(
-    (asset: Pick<MediaAsset, 'id' | 'jobId'>): QueuedMediaRequest | null =>
-      byAssetId.current.get(asset.id) ?? (asset.jobId ? byJobId.current.get(asset.jobId) : undefined) ?? null,
-    []
+    (asset: Pick<MediaAsset, 'id' | 'jobId'>): QueuedMediaRequest | null => {
+      for (const job of jobsRef.current) {
+        if (job.request && (job.id === asset.jobId || outputAssetIdsOf(job).includes(asset.id))) return job.request;
+      }
+      return api ? studioResultInputs(mediaJobHostFor(api), asset) : null;
+    },
+    [api]
   );
 }
 
@@ -217,8 +212,8 @@ export function createStudioAssetActions({
   promptRef: RefObject<HTMLTextAreaElement | null>;
   readOriginalMedia: ReturnType<typeof createStudioMediaActions>['readOriginalMedia'];
   referenceStore?: StudioReferenceStore;
-  /** Records assetId -> base64 once a gallery picture's bytes are read so duplicates show disabled. */
-  rememberPicture?: (assetId: string, base64: string) => void;
+  /** Records a gallery picture once its bytes are read, so a shown copy of it can be told and shows disabled. */
+  rememberPicture?: (asset: MediaAsset, base64: string) => void;
   selected: MediaAsset | null;
   setAttachments: Dispatch<SetStateAction<StudioAttachments<StudioReference>>>;
   setError(error: ScreenNotice): void;
@@ -238,19 +233,15 @@ export function createStudioAssetActions({
 
   const undoAction = (previous: StudioDraftSnapshot | null) =>
     previous
-      ? {
-          label: t('Undo'),
-          run: () =>
-            restoreStudioDraft(previous, {
-              setKind,
-              setLaneId,
-              setModel,
-              setRoutes,
-              setOptions,
-              setPrompt,
-              setAttachments,
-            }),
-        }
+      ? studioDraftUndoAction(previous, {
+          setKind,
+          setLaneId,
+          setModel,
+          setRoutes,
+          setOptions,
+          setPrompt,
+          setAttachments,
+        })
       : undefined;
 
   const remove = (asset: MediaAsset) => {
@@ -350,93 +341,91 @@ export function createStudioAssetActions({
     return previous;
   };
 
+  const warnReuseEdit = (asset: MediaAsset, text: string) =>
+    showToast(text, 'warn', { groupKey: `studio-reuse-edit:${asset.id}` });
+
+  const reuseRetouch = async (asset: MediaAsset, edit: NonNullable<MediaAsset['edit']>) => {
+    const route = lanes?.length
+      ? resolveStudioReuseRoute(lanes, { kind: 'image', lane: asset.lane, model: asset.model })
+      : null;
+    if (route && !route.available) {
+      warnReuseEdit(
+        asset,
+        t('Sign in to {{provider}} or another provider to reuse this.', { provider: route.originalLaneLabel })
+      );
+      return;
+    }
+    const targetLaneId = route?.available ? route.lane : asset.lane;
+    const targetModel = route?.available ? route.model : asset.model;
+    if (route?.available && lanes?.length) {
+      const targetLane = lanes.find((entry) => entry.id === targetLaneId) ?? null;
+      const room = studioModelRoom(modelControls(laneSpec(targetLane, 'image'), targetModel), 'image');
+      if (room.image <= 0) {
+        warnReuseEdit(
+          asset,
+          t("Can't restore {{edit}}: {{model}} doesn't support reference images.", {
+            edit: studioEditLabel('retouch'),
+            model: route.modelLabel,
+          })
+        );
+        return;
+      }
+    }
+    let sourcePicture: StudioReference;
+    const sourceAsset: MediaAsset = { ...asset, id: edit.assetId, kind: 'image' };
+    try {
+      sourcePicture = await readStudioReference(mediaFile(sourceAsset, await readOriginalMedia(sourceAsset)));
+    } catch {
+      warnReuseEdit(
+        asset,
+        t("Can't restore {{edit}}: original image is missing.", { edit: studioEditLabel('retouch') })
+      );
+      return;
+    }
+    if (sourcePicture.base64) rememberPicture?.(sourceAsset, sourcePicture.base64);
+    const previous = replaceComposerDraft({
+      kind: 'image',
+      laneId: targetLaneId,
+      model: targetModel,
+      options: asset.options,
+      prompt: edit.instruction || asset.prompt,
+      references: [{ ...sourcePicture, assetId: edit.assetId }],
+      clips: [],
+    });
+    const switched = switchedRouteNotice(route);
+    const parts = [
+      ...(switched ? [switched] : []),
+      t('Loaded the original image and prompt instead. Generating will run a normal image generation.'),
+    ];
+    showToast(parts.join(' '), 'warn', {
+      groupKey: 'studio-draft-replace',
+      action: undoAction(previous),
+    });
+  };
+
   // Reuse restores the recipe into the composer — prompt, route, options and
   // references — to edit before the next run instead of repeating it as is.
   const reusePrompt = async (asset: MediaAsset) => {
+    if (asset.edit?.id === 'retouch') {
+      await reuseRetouch(asset, asset.edit);
+      return;
+    }
     if (asset.edit) {
-      if (asset.edit.id === 'retouch') {
-        const route = lanes?.length
-          ? resolveStudioReuseRoute(lanes, { kind: 'image', lane: asset.lane, model: asset.model })
-          : null;
-        if (route && !route.available) {
-          showToast(
-            t('Sign in to {{provider}} or another provider to reuse this.', {
-              provider: route.originalLaneLabel,
-            }),
-            'warn',
-            { groupKey: `studio-reuse-edit:${asset.id}` }
-          );
-          return;
-        }
-        const targetLaneId = route?.available ? route.lane : asset.lane;
-        const targetModel = route?.available ? route.model : asset.model;
-        if (route?.available && lanes?.length) {
-          const targetLane = lanes.find((entry) => entry.id === targetLaneId) ?? null;
-          const room = studioModelRoom(modelControls(laneSpec(targetLane, 'image'), targetModel), 'image');
-          if (room.image <= 0) {
-            showToast(
-              t("Can't restore {{edit}}: {{model}} doesn't support reference images.", {
-                edit: studioEditLabel('retouch'),
-                model: route.modelLabel,
-              }),
-              'warn',
-              { groupKey: `studio-reuse-edit:${asset.id}` }
-            );
-            return;
-          }
-        }
-        let sourcePicture: StudioReference;
-        try {
-          const sourceAsset: MediaAsset = { ...asset, id: asset.edit.assetId, kind: 'image' };
-          sourcePicture = await readStudioReference(mediaFile(sourceAsset, await readOriginalMedia(sourceAsset)));
-        } catch {
-          showToast(
-            t("Can't restore {{edit}}: original image is missing.", {
-              edit: studioEditLabel('retouch'),
-            }),
-            'warn',
-            { groupKey: `studio-reuse-edit:${asset.id}` }
-          );
-          return;
-        }
-        if (sourcePicture.base64) rememberPicture?.(asset.edit.assetId, sourcePicture.base64);
-        const previous = replaceComposerDraft({
-          kind: 'image',
-          laneId: targetLaneId,
-          model: targetModel,
-          options: asset.options,
-          prompt: asset.edit.instruction || asset.prompt,
-          references: [{ ...sourcePicture, assetId: asset.edit.assetId }],
-          clips: [],
-        });
-        const switched = switchedRouteNotice(route);
-        const parts = [
-          ...(switched ? [switched] : []),
-          t('Loaded the original image and prompt instead. Generating will run a normal image generation.'),
-        ];
-        showToast(parts.join(' '), 'warn', {
-          groupKey: 'studio-draft-replace',
-          action: undoAction(previous),
-        });
-        return;
-      }
-      showToast(
+      warnReuseEdit(
+        asset,
         t("{{edit}} can't be loaded here. Use Regenerate or edit the original image.", {
           edit: studioEditLabel(asset.edit.id),
-        }),
-        'warn',
-        { groupKey: `studio-reuse-edit:${asset.id}` }
+        })
       );
       return;
     }
 
     if (asset.model.startsWith('edit:')) {
-      showToast(
+      warnReuseEdit(
+        asset,
         t("{{edit}} can't be loaded here. Open the original to edit again.", {
           edit: studioReworkLabel(asset.model) ?? t('Edit'),
-        }),
-        'warn',
-        { groupKey: `studio-reuse-edit:${asset.id}` }
+        })
       );
       return;
     }
@@ -484,7 +473,7 @@ export function createStudioAssetActions({
     try {
       const file = mediaFile(asset, await readOriginalMedia(asset));
       const picture = await readStudioReference(file);
-      if (picture.base64) rememberPicture?.(asset.id, picture.base64);
+      if (picture.base64) rememberPicture?.(asset, picture.base64);
       const liveDraft = readDraft();
       const duplicate = Boolean(liveDraft && picture.base64 && studioShowsPicture(liveDraft.attachments, picture));
       await addFiles([file], false, target, held);
@@ -502,7 +491,7 @@ export function createStudioAssetActions({
   const startVideoFrom = async (asset: MediaAsset, target: { lane: string; model: string }) => {
     try {
       const picture = await readStudioReference(mediaFile(asset, await readOriginalMedia(asset)));
-      if (picture.base64) rememberPicture?.(asset.id, picture.base64);
+      if (picture.base64) rememberPicture?.(asset, picture.base64);
       const liveDraft = readDraft();
       const previous = liveDraft ? cloneStudioDraft(liveDraft) : null;
       const targetLane = lanes?.find((entry) => entry.id === target.lane) ?? null;
@@ -574,7 +563,9 @@ export function createStudioAssetActions({
       if (sessionRequest) {
         const restarted = await startQueuedRequest({
           ...sessionRequest,
-          references: sessionRequest.references.map((ref) => ({ ...ref })),
+          references: sessionRequest.references.length
+            ? sessionRequest.references.map((ref) => ({ ...ref }))
+            : await assetReferences(asset),
           ...(sessionRequest.clips?.length ? { clips: sessionRequest.clips.map((clip) => ({ ...clip })) } : {}),
         });
         if (restarted) {

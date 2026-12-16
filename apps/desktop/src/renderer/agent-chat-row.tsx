@@ -20,8 +20,8 @@ import { OPEN_TASK_SESSION_EVENT } from './agent-task-events';
 import type { TranscriptItem } from './desktop-types';
 import { showLocalizedErrorToast } from './desktop-toasts';
 import { registerIdleReclaim } from './idle-reclaim';
-import { t, uiFormatLocale } from './i18n';
-import { timeFormatOptions } from './time-format-preference';
+import { t } from './i18n';
+import { messageClockText, messageDayText, useClockStyle } from './transcript-message-time';
 import MarkdownBody from './MarkdownBody';
 import { CopyControl } from './transcript-primitives';
 import { oneLine } from './text-format';
@@ -29,9 +29,7 @@ import { ChromeReimportButton, routineLoginRequiredSite, signInAgainOn } from '.
 import { routineFailureLine, routineHumanNeededLine } from './routine-notice';
 import './agent-chat.css';
 
-const timeText = (at: number) =>
-  at ? new Date(at).toLocaleTimeString(uiFormatLocale(), { timeStyle: 'short', ...timeFormatOptions() }) : '';
-const dayText = (at: number) => new Date(at).toLocaleDateString(uiFormatLocale(), { dateStyle: 'full' });
+const timeText = (at: number) => (at ? messageClockText(at) : '');
 
 /** Show `sessionId`'s 루틴 tab, where each routine's runs are listed. */
 function openRoutines(sessionId: string) {
@@ -108,8 +106,12 @@ export function _clearLiveRunAtForTest(): void {
   mountedLiveRuns.clear();
 }
 
+function routineRunId(item: TranscriptItem): string {
+  return String((item.routine as { runId?: unknown } | undefined)?.runId ?? '');
+}
+
 function routineAt(item: TranscriptItem): number {
-  const runId = String((item.routine as { runId?: unknown } | undefined)?.runId ?? '');
+  const runId = routineRunId(item);
   if (typeof item.at === 'number' && item.at > 0) {
     if (runId) liveRunAt.delete(runId);
     return item.at;
@@ -196,10 +198,7 @@ function invokeRoutineCapability(capability: string, args: unknown[]): void {
 export function AgentRoutineCard({ runs, sessionId }: { runs: readonly TranscriptItem[]; sessionId: string }) {
   const [opened, setOpened] = useState<number | null>(null);
   const liveRunKey = runs
-    .map((run) => {
-      if (!chatRoutineOf(run)?.running) return '';
-      return String((run.routine as { runId?: unknown } | undefined)?.runId ?? '');
-    })
+    .map((run) => (chatRoutineOf(run)?.running ? routineRunId(run) : ''))
     .filter(Boolean)
     .join('\0');
   useEffect(() => {
@@ -462,6 +461,7 @@ export function AgentChatRow({
   faceState,
   band = false,
   after,
+  copyText = '',
   children,
 }: {
   /** The typing band: its name line is one fixed line (agent-chat.css). */
@@ -476,8 +476,11 @@ export function AgentChatRow({
   card?: boolean;
   /** The face's motion (the typing bubble's head-bob). */
   faceState?: AvatarMotionState;
+  /** What the reply's Copy response writes (the coding transcript's response footer copy). */
+  copyText?: string;
   children?: ReactNode;
 }) {
+  useClockStyle();
   if (place?.side === 'hidden') return null;
   const side = place?.side ?? 'aside';
   const lead = side === 'agent' && place?.first && member;
@@ -485,11 +488,16 @@ export function AgentChatRow({
   // The hand-off block takes the time onto its first line.
   const sharesTime = Boolean(time) && isValidElement(after) && after.type === AgentHandoffBlock;
   const timedAfter = sharesTime ? cloneElement(after as ReactElement<{ time?: string }>, { time }) : null;
+  const copy = copyText ? (
+    <CopyControl value={copyText} label="Copy response" className="message-actions response-copy mx-chat-copy" />
+  ) : null;
+  // Copy ends the time's line under the bubble; with no time line of its own it sits beside the bubble's foot.
+  const footed = Boolean(copy && time && !sharesTime);
   return (
     <>
       {place?.newDay && (
         <div className="mx-chat-day">
-          <span>{dayText(place.at)}</span>
+          <span>{messageDayText(place.at)}</span>
         </div>
       )}
       <div
@@ -511,8 +519,18 @@ export function AgentChatRow({
               {place?.bot && <span className="mx-chat-bot-tag">{t('Bot message')}</span>}
             </div>
           )}
-          <div className="mx-chat-line">{children}</div>
-          {timedAfter ?? (time && <time className="mx-chat-time">{time}</time>)}
+          <div className="mx-chat-line">
+            {children}
+            {footed ? null : copy}
+          </div>
+          {footed ? (
+            <div className="mx-chat-foot">
+              <time className="mx-chat-time">{time}</time>
+              {copy}
+            </div>
+          ) : (
+            (timedAfter ?? (time && <time className="mx-chat-time">{time}</time>))
+          )}
           {sharesTime ? null : after}
         </div>
       </div>

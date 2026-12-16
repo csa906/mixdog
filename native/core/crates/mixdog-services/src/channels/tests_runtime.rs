@@ -10,7 +10,7 @@ use chrono_tz::Tz;
 use mixdog_core_api::call::CallContext;
 use mixdog_core_api::ids::{Method, OpId};
 use mixdog_core_api::{CoreError, CoreRequest, DomainService, Reply};
-use mixdog_protocol::DomainErrorDetail;
+use mixdog_protocol::{DomainErrorDetail, ScheduleCronInvalidReason};
 use mixdog_rt::testing::tokens;
 use mixdog_store::state::CoreState;
 use serde_json::{Value, json};
@@ -267,8 +267,17 @@ async fn a_bad_save_is_refused_with_the_reason() {
         refuse(json!({"name": "a", "instructions": "x", "time": "0 9 * * *", "at": "2031-01-01"})).await,
         "provide either `time` (recurring) or `at` (one-shot), not both"
     );
-    assert_eq!(refuse(json!({"name": "a", "instructions": "x", "time": "0 9 *"})).await, "time must be a 5- or 6-field cron expression");
-    assert_eq!(refuse(json!({"name": "a", "instructions": "x", "time": "61 9 * * *"})).await, "invalid cron expression \"61 9 * * *\"");
+    let refuse_cron = |time: &'static str| {
+        let admin = e.admin.clone();
+        async move {
+            match admin.save_schedule(&json!({"name": "a", "instructions": "x", "time": time})).await.unwrap_err() {
+                AdminError::Schedule(error) => error.to_string(),
+                other => panic!("not a schedule error: {other:?}"),
+            }
+        }
+    };
+    assert_eq!(refuse_cron("0 9 *").await, "invalid cron expression \"0 9 *\": expected 5 or 6 fields");
+    assert_eq!(refuse_cron("61 9 * * *").await, "invalid cron expression \"61 9 * * *\"");
     assert_eq!(
         refuse(json!({"name": "a", "instructions": "x", "time": "0 9 * * *", "timezone": "Mars/Base"})).await,
         "invalid schedule timezone \"Mars/Base\""
@@ -606,6 +615,18 @@ async fn automation_is_present_while_something_enabled_exists() {
     assert!(e.admin.has_active_automation().await);
 }
 
+/// A finished one-shot keeps its switch on and is never armed again, so the worker's start decision does not count it, as
+/// the worker's arming does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_one_shot_is_not_active_automation() {
+    let e = env().await;
+    e.schedules.upsert(&sched("once")).await.unwrap();
+    assert!(e.admin.active_automation().await.unwrap(), "a schedule still to run is active");
+    e.schedules.mark_done("once").await.unwrap();
+    assert!(e.schedules.get("once").await.unwrap().unwrap().enabled, "finishing leaves the switch on");
+    assert!(!e.admin.active_automation().await.unwrap());
+}
+
 /// All or nothing (routines-db.mjs: one statement): a purge that fails partway leaves every
 /// routine of the bot, its webhook's delivery log included; names come back sorted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -671,6 +692,22 @@ async fn the_service_answers_admin_methods_and_maps_refusals_to_domain_errors() 
     assert_eq!((&*domain, code.as_deref()), ("channel", Some("SCHEDULE_NAME_TAKEN")));
     assert!(message.is_some_and(|m| !m.is_empty()), "Node's message travels with the typed detail");
     assert_eq!(detail.as_deref(), Some(&DomainErrorDetail::ScheduleNameTaken { name: "a".into() }));
+
+    let bad_cron = ask(&svc, "channel/saveSchedule", json!({"entry": {"name": "b", "instructions": "x", "time": "61 9 * * *"}})).await.unwrap_err();
+    let CoreError::DomainError { domain, code, message, detail } = bad_cron else { panic!("a coded cron error") };
+    assert_eq!((&*domain, code.as_deref()), ("channel", Some("SCHEDULE_CRON_INVALID")));
+    assert_eq!(message.as_deref(), Some("invalid cron expression \"61 9 * * *\""));
+    assert_eq!(detail.as_deref(), Some(&DomainErrorDetail::ScheduleCronInvalid { expression: "61 9 * * *".into(), reason: None }));
+
+    let bad_fields = ask(&svc, "channel/saveSchedule", json!({"entry": {"name": "b", "instructions": "x", "time": "0 9 *"}})).await.unwrap_err();
+    let CoreError::DomainError { domain, code, message, detail } = bad_fields else { panic!("a coded cron field-count error") };
+    assert_eq!((&*domain, code.as_deref()), ("channel", Some("SCHEDULE_CRON_INVALID")));
+    assert_eq!(message.as_deref(), Some("invalid cron expression \"0 9 *\": expected 5 or 6 fields"));
+    assert_eq!(
+        detail.as_deref(),
+        Some(&DomainErrorDetail::ScheduleCronInvalid { expression: "0 9 *".into(), reason: Some(ScheduleCronInvalidReason::FieldCount) })
+    );
+
     let refused = ask(&svc, "channel/saveSchedule", json!({"entry": {"name": "b"}})).await.unwrap_err();
     assert_eq!(
         refused,
@@ -809,34 +846,11 @@ struct LoopbackServer {
     service: Arc<WebhookService>,
     tunnels: Arc<dyn TunnelStarter>,
     server: tokio::sync::Mutex<Option<WebhookServer>>,
-    /// Notified once the receiver is bound and its tunnel started (the relay identity is persisted).
-    bound: tokio::sync::Notify,
-    /// Notified once a stop has closed the receiver.
-    stopped: tokio::sync::Notify,
-    /// The save's reload held as [`LateReloads`] holds it, when the test holds it.
-    reloads: Option<Arc<LateReloads>>,
-    /// Set by the test: the next start is announced on `at_relisten` and waits for a `relisten_go` permit.
-    hold_relisten: std::sync::atomic::AtomicBool,
-    at_relisten: tokio::sync::Notify,
-    relisten_go: tokio::sync::Semaphore,
-    /// Set by the test: the receiver binds the settings' port (walking up as Node does) instead of an ephemeral one.
-    settings_port: std::sync::atomic::AtomicBool,
 }
 
 impl LoopbackServer {
-    fn new(service: Arc<WebhookService>, tunnels: Arc<dyn TunnelStarter>, reloads: Option<Arc<LateReloads>>) -> Self {
-        Self {
-            service,
-            tunnels,
-            server: tokio::sync::Mutex::new(None),
-            bound: Default::default(),
-            stopped: Default::default(),
-            reloads,
-            hold_relisten: Default::default(),
-            at_relisten: Default::default(),
-            relisten_go: tokio::sync::Semaphore::new(0),
-            settings_port: Default::default(),
-        }
+    fn new(service: Arc<WebhookService>, tunnels: Arc<dyn TunnelStarter>) -> Self {
+        Self { service, tunnels, server: tokio::sync::Mutex::new(None) }
     }
 
     async fn listening(&self) -> bool {
@@ -846,24 +860,13 @@ impl LoopbackServer {
 
 #[async_trait]
 impl WebhookListener for LoopbackServer {
-    async fn start(&self, settings: &WebhookSettings) -> Result<(), String> {
-        if self.hold_relisten.swap(false, Ordering::SeqCst) {
-            self.at_relisten.notify_one();
-            self.relisten_go.acquire().await.expect("the gate stays open").forget();
-        }
-        let port = if self.settings_port.load(Ordering::SeqCst) { settings.port.as_u64().expect("a numeric port") as u16 } else { 0 };
-        let mut server = WebhookServer::new(self.service.clone(), self.tunnels.clone(), port);
+    async fn start(&self, _: &WebhookSettings) -> Result<(), String> {
+        let mut server = WebhookServer::new(self.service.clone(), self.tunnels.clone(), 0);
         server.start().await?;
         let replaced = self.server.lock().await.replace(server);
         if let Some(mut old) = replaced {
             old.stop().await;
         }
-        if let Some(reloads) = &self.reloads {
-            // A reload still held goes on now; it finds the runtime up and the port kept, so the
-            // receiver goes on listening.
-            reloads.release_late();
-        }
-        self.bound.notify_one();
         Ok(())
     }
     async fn stop(&self) -> Result<(), String> {
@@ -871,93 +874,7 @@ impl WebhookListener for LoopbackServer {
         if let Some(mut server) = server {
             server.stop().await;
         }
-        self.stopped.notify_one();
         Ok(())
-    }
-}
-
-struct LateReloads {
-    inner: Arc<StateScheduleStore>,
-    init_released: std::sync::atomic::AtomicBool,
-    /// Notified when a read is held.
-    arrived: tokio::sync::Notify,
-    /// The held reads go on.
-    open: tokio::sync::watch::Sender<bool>,
-}
-
-impl LateReloads {
-    /// Lets the held reload go at the start's bind.
-    fn release_late(&self) {
-        self.open.send_replace(true);
-    }
-}
-
-#[async_trait]
-impl ScheduleStore for LateReloads {
-    async fn get(&self, name: &str) -> Result<Option<Schedule>, ScheduleError> {
-        self.inner.get(name).await
-    }
-    async fn list(&self) -> Result<Vec<Schedule>, ScheduleError> {
-        if !self.init_released.load(Ordering::SeqCst) {
-            self.arrived.notify_one();
-            self.open.subscribe().wait_for(|open| *open).await.expect("the gate lives as long as the store");
-        }
-        self.inner.list().await
-    }
-    async fn mark_fired(&self, name: &str, at: chrono::DateTime<chrono::Utc>) -> Result<(), ScheduleError> {
-        self.inner.mark_fired(name, at).await
-    }
-    async fn set_next_fire(&self, name: &str, at: Option<chrono::DateTime<chrono::Utc>>) -> Result<(), ScheduleError> {
-        self.inner.set_next_fire(name, at).await
-    }
-    async fn advance_cursor(&self, name: &str, s: chrono::DateTime<chrono::Utc>, next: Option<chrono::DateTime<chrono::Utc>>) -> Result<bool, ScheduleError> {
-        self.inner.advance_cursor(name, s, next).await
-    }
-    async fn claim_run(
-        &self,
-        name: &str,
-        s: chrono::DateTime<chrono::Utc>,
-        started: chrono::DateTime<chrono::Utc>,
-        next: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<bool, ScheduleError> {
-        self.inner.claim_run(name, s, started, next).await
-    }
-    async fn mark_success(&self, name: &str, at: chrono::DateTime<chrono::Utc>) -> Result<(), ScheduleError> {
-        self.inner.mark_success(name, at).await
-    }
-    async fn mark_failure(&self, name: &str, at: chrono::DateTime<chrono::Utc>) -> Result<(), ScheduleError> {
-        self.inner.mark_failure(name, at).await
-    }
-    async fn mark_skipped(&self, name: &str, at: chrono::DateTime<chrono::Utc>) -> Result<(), ScheduleError> {
-        self.inner.mark_skipped(name, at).await
-    }
-    async fn mark_done(&self, name: &str) -> Result<(), ScheduleError> {
-        self.inner.mark_done(name).await
-    }
-    async fn set_deferred(&self, name: &str, until: Option<chrono::DateTime<chrono::Utc>>) -> Result<(), ScheduleError> {
-        self.inner.set_deferred(name, until).await
-    }
-    async fn set_skipped_until(&self, name: &str, until: Option<chrono::DateTime<chrono::Utc>>) -> Result<(), ScheduleError> {
-        self.inner.set_skipped_until(name, until).await
-    }
-}
-
-#[async_trait]
-impl ScheduleRecords for LateReloads {
-    async fn upsert(&self, def: &Schedule) -> Result<Schedule, ScheduleError> {
-        self.inner.upsert(def).await
-    }
-    async fn rename(&self, old: &str, def: &Schedule, timing_changed: bool) -> Result<Option<Schedule>, ScheduleError> {
-        self.inner.rename(old, def, timing_changed).await
-    }
-    async fn delete(&self, name: &str) -> Result<bool, ScheduleError> {
-        self.inner.delete(name).await
-    }
-    async fn set_enabled(&self, name: &str, enabled: bool) -> Result<Option<Schedule>, ScheduleError> {
-        self.inner.set_enabled(name, enabled).await
-    }
-    async fn record_delivery(&self, name: &str, run_id: &str, entry: Option<Value>) -> Result<(), ScheduleError> {
-        self.inner.record_delivery(name, run_id, entry).await
     }
 }
 
@@ -989,7 +906,7 @@ async fn saving_a_webhook_leaves_the_hook_identity_and_the_setup_shows_the_publi
         Arc::new(|| 0),
     ));
     let tunnels = Arc::new(RelayTunnelStarter::new(tokens().durability_io, data.path().to_path_buf(), Some(relay.into())));
-    let listener = Arc::new(LoopbackServer::new(service.clone(), tunnels, None));
+    let listener = Arc::new(LoopbackServer::new(service.clone(), tunnels));
     let automation = Arc::new(WebhookAutomation::new(e.settings.clone(), service, listener));
     let scheduler =
         Scheduler::new(e.schedules.clone(), Arc::new(HomeScheduleRunner::new(e.routines.clone())), Arc::new(SystemClock), e.work.clone(), Tz::UTC, Vec::new());
@@ -1036,7 +953,7 @@ async fn the_receiver_follows_what_is_registered_unless_the_settings_say_otherwi
         Arc::new(|| 0),
     ));
     let tunnels = Arc::new(RelayTunnelStarter::new(tokens().durability_io, data.path().to_path_buf(), Some("off".into())));
-    let listener = Arc::new(LoopbackServer::new(service.clone(), tunnels, None));
+    let listener = Arc::new(LoopbackServer::new(service.clone(), tunnels));
     let automation = WebhookAutomation::new(e.settings.clone(), service, listener.clone());
     *e.settings.webhook.lock().unwrap() = WebhookSettings::default();
 

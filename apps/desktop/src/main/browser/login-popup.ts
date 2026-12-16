@@ -36,6 +36,8 @@ export interface BrowserLoginPopupDeps {
   parent(): BrowserWindow | null;
   /** The Browser Use partition's session (persist:mixdog-browser). */
   session(): Session;
+  /** Settles once that partition's saved cookies are restored; the sign-in page loads only then. */
+  partitionReady?(): Promise<unknown>;
   urlPolicy: BrowserUrlPolicy;
   /** Human control ready for takeover `id` (takeover-gate.ts). */
   ready(sessionId: string, id: string): Promise<boolean>;
@@ -56,11 +58,6 @@ interface Entry {
   window: BrowserWindow | null;
   ended: { promise: Promise<BrowserLoginStatus>; resolve(status: BrowserLoginStatus): void } | null;
   settling: boolean;
-}
-
-/** The shell preload. */
-function shellPreloadPath(): string {
-  return builtPreloadPath('browser-login.js');
 }
 
 const escapeHtml = (text: string): string => text.replace(/[&<>"']/gu, (char) => `&#${char.charCodeAt(0)};`);
@@ -126,7 +123,7 @@ function openLoginWindow(deps: Pick<BrowserLoginPopupDeps, 'parent' | 'preloadPa
     title: nativeT('Sign in'),
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#18181b' : '#f7f7f7',
     webPreferences: {
-      preload: deps.preloadPath ?? shellPreloadPath(),
+      preload: deps.preloadPath ?? builtPreloadPath('browser-login.js'),
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
@@ -345,7 +342,10 @@ export function createBrowserLoginPopup(deps: BrowserLoginPopupDeps) {
       if (!window.isDestroyed()) window.show();
     });
     void window.loadURL(`data:text/html;base64,${Buffer.from(shellHtml()).toString('base64')}`);
-    void site.loadURL(url).catch(() => {});
+    // A page loaded before the restore ends would ask to sign in again, and the late restore would overwrite this sign-in.
+    void Promise.resolve(deps.partitionReady?.())
+      .then(() => (site.isDestroyed() ? undefined : site.loadURL(url)))
+      .catch(() => {});
   }
 
   return {

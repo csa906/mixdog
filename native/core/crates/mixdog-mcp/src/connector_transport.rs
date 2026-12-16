@@ -9,17 +9,17 @@ use async_trait::async_trait;
 use mixdog_rt::{Liveness, MaintenanceIo, TaskClass};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-
-/// Many requests hold it shared while they run and close takes it alone: every request is admitted at once, none queues behind a count,
-/// and close waits for those in flight.
-#[allow(clippy::disallowed_types, reason = "the running gate is a many-readers/one-closer lock; a permit count would queue the request past its capacity")]
-type RunningGate = tokio::sync::RwLock<()>;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::McpServerConfig;
 use crate::connector_accounts::{AccountHealth, AccountReport, AccountSeed, ConnectorAccounts};
 use crate::server::{McpServer, ServerState};
 use crate::transport::{CloseCause, Incoming, IncomingRx, IncomingTx, Transport, TransportError};
+
+/// Many requests hold it shared while they run and close takes it alone: every request is admitted at once, none queues behind a count,
+/// and close waits for those in flight.
+#[allow(clippy::disallowed_types, reason = "the running gate is a many-readers/one-closer lock; a permit count would queue the request past its capacity")]
+type RunningGate = tokio::sync::RwLock<()>;
 
 pub struct AccountRuntime {
     pub health: Arc<AccountHealth>,
@@ -403,8 +403,11 @@ impl AccountGroup {
         };
         let server = self.servers.iter().find(|server| server.name() == chosen.name).expect("chosen connection");
         let progress = params["_meta"].get("progressToken").cloned().map(|token| progress_relay(token, tx));
+        // The account's own sign-in issued the token its answer may echo: the connector has none to scrub it with.
+        let _secrets = server.hold_secrets();
         let mut result = match server.call_account(conversation, tool, args, cancel, progress).await {
-            Ok(result) => {
+            Ok(mut result) => {
+                server.scrub_reported(&mut result);
                 self.choice.record(&chosen.name, &AccountReport::default());
                 if result.get("isError") != Some(&Value::Bool(true)) {
                     let parts = result["content"]

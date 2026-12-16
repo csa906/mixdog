@@ -26,7 +26,6 @@ use super::process::ProcessManager;
 use crate::turn_review::TurnReviewApi;
 use mixdog_protocol::ToolCallId;
 
-// A private name for the existing callback type; no wrapper or allocation change.
 type ToolNotifyCallback = dyn Fn(&str, &JsonValue) -> bool + Send + Sync;
 
 /// Tool annotations as published in `tool-schemas.json`.
@@ -451,6 +450,15 @@ pub struct CallOptions {
     /// `edit` inside a tool batch: skip the per-call post-edit syntax check so the batch judges
     /// each edited file once on its final state against its pre-batch content.
     pub defer_edit_syntax_check: bool,
+    /// The call is the user's own explicit skill selection, not the model's: `Skill` then loads a skill reserved for the user.
+    pub user_invoked: bool,
+    /// The model response the call came in, numbered by the agent's loop in increasing order across the process: `read`
+    /// notes it with the rows its answer delivers, and `edit` takes line numbers without `view` only from a read that an
+    /// earlier response delivered. `None`, a caller that does not number responses, gets no such edit.
+    pub response: Option<u64>,
+    /// Passive tool waits (`shell` foreground hold, `task wait`) ignore queued `UserInput` wakes because the active
+    /// caller cannot receive mid-turn user steering (for example, an ACP agent without `_meta.steering.supported`).
+    pub ignore_user_input_wake: bool,
 }
 
 /// Post-edit syntax check payload handed from a deferred `edit` call to its enclosing batch.
@@ -627,6 +635,12 @@ pub trait Tool: Send + Sync {
     /// Typed outbound classification for the policy (replaces the name list):
     /// the action kind this call performs outside the machine, if any.
     fn outbound_kind(&self, _args: &JsonValue) -> Option<ActionKind> {
+        None
+    }
+
+    /// The action kind this call performs outside the machine where a bot acts or a run owns the session (a schedule, a
+    /// webhook, a room), the only sessions the policy judges it in; an interactive coding session's call stays unclassified.
+    fn bot_outbound_kind(&self, _args: &JsonValue) -> Option<ActionKind> {
         None
     }
 

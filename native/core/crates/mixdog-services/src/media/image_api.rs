@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use mixdog_js::{slice_utf16, value_to_string};
+use mixdog_js::value_to_string;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -15,7 +15,7 @@ use super::catalog_fetch::Auth;
 use super::download::{AdapterError, Limits, PublicFetch, download_public_media};
 use super::lanes::LaneError;
 use super::references::{References, Target, account_of};
-use super::upstream::{decode_base64_media, upstream_error};
+use super::upstream::{Headers, decode_base64_media, upstream_error_with_headers};
 use super::usage::{image_api_usage, reported_usage};
 
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -53,15 +53,7 @@ pub fn raster_mime(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-pub(super) fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(_) => true,
-    }
-}
+pub(super) use mixdog_js::truthy_opt as truthy;
 
 fn media(message: String, code: &'static str, status: u16) -> AdapterError {
     LaneError { message, code, status }.into()
@@ -107,7 +99,7 @@ pub async fn generate_image(
         Err(failure) => return Err(AdapterError::from_http(failure)),
     };
     if !(200..300).contains(&reply.status) {
-        return Err(upstream_error(label, reply.status, &slice_utf16(&reply.body, 400)).into());
+        return Err(upstream_error_with_headers(label, reply.status, &Headers(&reply.headers), &reply.body));
     }
     let data = serde_json::from_str::<Value>(&reply.body).unwrap_or(Value::Null);
     let usage = image_api_usage(&data);

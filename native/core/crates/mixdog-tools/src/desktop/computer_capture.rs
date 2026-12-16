@@ -19,14 +19,18 @@ use tokio_util::sync::CancellationToken;
 
 use super::computer_backend::ProcessComputerBackend;
 use super::computer_backend::Reply;
+use super::computer_backend::error_text;
 use super::computer_backend::parts_of;
 use super::computer_command::text;
 use super::computer_delta::DeltaOptions;
 use super::computer_delta::capture_baseline_key_in_space;
+use super::computer_delta::truthy;
 use super::computer_desktop_host::element_line;
 use super::computer_frames::Frame;
 use super::computer_frames::InputIdle;
 use super::computer_frames::USER_INPUT_DURING_CAPTURE;
+use super::computer_frames::canonical_window_id;
+use super::computer_frames::covered_content_message;
 use super::computer_frames::project_box_in_space;
 use super::computer_marks_draw::Mark;
 use super::computer_marks_draw::MarkSource;
@@ -133,7 +137,7 @@ impl ProcessComputerBackend {
             }
         }
         if let Some(failure) = &read.failure
-            && (mode == "ax" || truthy(command, "continuation"))
+            && (mode == "ax" || truthy(command.get("continuation")))
         {
             // Paging depends on the accessibility read: swallowing its error would answer a stale token with page one. The cache
             // still learns that the provider stalls.
@@ -147,10 +151,10 @@ impl ProcessComputerBackend {
         let geometry = pixels.as_ref().and_then(|pixels| geometry_of(&pixels.result));
         let mut view = View::of(&read, geometry);
         // A fresh first answer of chrome alone earns one more read of the content (`shouldRereadContent`).
-        let filtered = truthy(command, "query") || truthy(command, "role");
+        let filtered = truthy(command.get("query")) || truthy(command.get("role"));
         if !resolved.hit
             && !replacement
-            && !truthy(command, "continuation")
+            && !truthy(command.get("continuation"))
             && should_reread(mode, view.semantic, &read.error, view.total, command.get("include_ocr") == Some(&Value::Bool(true)), filtered)
         {
             read = self.read_accessibility(command, &window_id, budget, &Resolved::default(), cancel).await?;
@@ -161,12 +165,23 @@ impl ProcessComputerBackend {
         }
 
         // The frame's geometry can show a tree of menu chrome alone, which only the settled view knows: its capture asks again.
-        let ocr = computer_ocr::ask(command, mode, view.semantic)?;
+        let parked_so_far = !self.frames.covers(&window_id, &delivered(pixels.as_ref(), &read)).is_empty();
+        let ocr = computer_ocr::ask(command, mode, view.semantic)?.filter(|_| !parked_so_far);
         if let Some(ask) = &ocr
             && ocr_asked.is_none()
             && pixels.is_some()
         {
             pixels = Some(self.read_pixels(&window_id, max_width, quality, Some(ask), cancel).await?);
+        }
+        // Each reply is judged for the window it speaks of: pixels read through a popup's owner speak of the owner, whose page is
+        // the one parked, so the warning and its recovery name the owner, and the popup's own tree is not withheld for it.
+        let covered_windows = self.frames.judge_covered(&window_id, &delivered(pixels.as_ref(), &read));
+        let covered = covered_windows.first().map(|window| covered_content_message(window));
+        let tree_covered = covered_windows.contains(&window_id);
+        if covered.is_some()
+            && let Some(pixels) = pixels.as_mut()
+        {
+            pixels.result.shift_remove("ocr");
         }
 
         let after = self.read_input(&window_id, cancel).await?;
@@ -196,11 +211,15 @@ impl ProcessComputerBackend {
             self.frames.remember_idle(window_id.clone(), related.clone(), idle);
         }
         let capture = computer_ocr::Capture { command, mode, ask: ocr.as_ref(), accessibility: read.result.as_ref().filter(|_| read.error.is_empty()), budget };
-        self.observe(&mut parts, command, mode, &window_id, &related, &read, &resolved, budget, ocr_content, frame.as_ref(), space);
+        let shown = frame.as_ref().filter(|_| covered.is_none());
+        self.observe(&mut parts, command, mode, &window_id, &related, &read, &resolved, budget, ocr_content, shown, tree_covered, space);
+        if let (Some(warning), None) = (&covered, &pixels) {
+            parts.push(ToolPart::Text(warning.clone()));
+        }
         if let Some(pixels) = pixels {
-            let marked = frame.clone().filter(|_| mode == "som");
+            let marked = frame.clone().filter(|_| mode == "som" && covered.is_none());
             let from = parts.len();
-            parts.extend(self.pixel_parts(&pixels.result, frame, quality, &capture, space)?);
+            parts.extend(self.pixel_parts(&pixels.result, frame, quality, &capture, covered, space)?);
             if let Some(frame) = marked
                 && let Some(overlay) = mark_frame(&mut parts[from..], capture.accessibility, &self.frames.ocr_boxes(&frame), &frame, quality)
             {
@@ -227,6 +246,7 @@ impl ProcessComputerBackend {
         budget: i64,
         ocr_content: bool,
         frame: Option<&Frame>,
+        covered: bool,
         space: CoordinateSpace,
     ) {
         let Some(snapshot) = read.result.as_ref().filter(|_| mode != "vision" && read.error.is_empty() && !resolved.hit) else {
@@ -235,17 +255,27 @@ impl ProcessComputerBackend {
             return;
         };
         let rows = snapshot.get("elements").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        if covered {
+            // A parked page keeps an old tree: none of its elements is handed out, and it is no baseline.
+            self.shared.delta.forget_delta(&self.config.session_id);
+            if let Some(ToolPart::Text(shown)) = parts.first_mut()
+                && let Some(stripped) = replace_element_lines(shown, rows, Vec::new)
+            {
+                *shown = stripped;
+            }
+            return;
+        }
         let session = &self.config.session_id;
         let key = capture_baseline_key_in_space(command, mode, budget.max(0) as u64, space);
         let changes = self.shared.delta.record_baseline(session, window_id, &key, rows);
-        let paged = truthy(command, "continuation") || snapshot.get("continuation").is_some_and(|token| !token.is_null());
+        let paged = truthy(command.get("continuation")) || snapshot.get("continuation").is_some_and(|token| !token.is_null());
         let options = DeltaOptions {
             observation_delta: command.get("observation_delta") == Some(&Value::Bool(true)) && mode != "som" && !ocr_content && !paged,
             recordable: !ocr_content,
             baseline_key: key,
             related_window_ids: related.to_vec(),
         };
-        let outcome = self.shared.delta.observe(session, window_id, snapshot, None, &options);
+        let outcome = self.shared.delta.observe(session, window_id, snapshot, &options);
         let Some(ToolPart::Text(shown)) = parts.first_mut() else { return };
         if let Some(delta) = &outcome.delta {
             if let Some(replaced) = with_delta(shown, rows, delta, frame, space) {
@@ -282,7 +312,7 @@ impl ProcessComputerBackend {
         if window_id.is_empty() && mode != "vision" {
             return Err(ComputerError::Failed { code: "computer_failed".into(), message: format!("{mode} capture requires an exact target window") });
         }
-        Ok((window_id, related))
+        Ok((canonical_window_id(&window_id), related))
     }
 
     /// The bounded snapshot of a window (`readAccessibilitySnapshot`), or the cache's answer for one whose provider stalls. A
@@ -301,8 +331,7 @@ impl ProcessComputerBackend {
         match self.call_with(snapshot_command(command, window_id, budget), ACCESSIBILITY_TIMEOUT, cancel).await {
             Ok(result) => Ok(Accessibility { ran: true, result: Some(result), ..Accessibility::default() }),
             Err(failure @ ComputerError::Failed { .. }) => {
-                let error = if let ComputerError::Failed { message, .. } = &failure { message.clone() } else { String::new() };
-                Ok(Accessibility { ran: true, error, failure: Some(failure), ..Accessibility::default() })
+                Ok(Accessibility { ran: true, error: error_text(&failure), failure: Some(failure), ..Accessibility::default() })
             }
             Err(other) => Err(other),
         }
@@ -379,28 +408,44 @@ impl ProcessComputerBackend {
         frame: Option<Frame>,
         quality: i64,
         ocr: &computer_ocr::Capture,
+        covered: Option<String>,
         space: CoordinateSpace,
     ) -> Result<Vec<ToolPart>, ComputerError> {
         let mut parts = parts_of(result)?;
         let issued = frame.clone();
+        let described = matches!(parts.get(1), Some(ToolPart::Image { .. })) && frame.is_some();
         if let (Some(frame), Some(ToolPart::Image { mime, data, width, height })) = (frame, parts.get_mut(1)) {
             let bytes = if let ImageData::Bytes(bytes) = data { bytes.len() } else { 0 };
             let title = result.get("title").and_then(Value::as_str).filter(|title| !title.is_empty());
             let subject = title.or(frame.window_id.as_deref()).unwrap_or_default();
             let encoding = if mime.as_str() == "image/jpeg" { format!("JPEG quality {quality}") } else { "PNG".to_string() };
             let window = frame.window_id.as_deref().map(|id| format!(" window_id={id}")).unwrap_or_default();
-            let description = format!(
-                "Screenshot of window \"{subject}\" ({}x{}, {bytes} bytes, {encoding}); frame_id={}{window}; {}",
-                frame.capture_width,
-                frame.capture_height,
-                frame.id,
-                space.description_clause()
-            );
-            (*width, *height) = (u32::try_from(frame.capture_width).ok(), u32::try_from(frame.capture_height).ok());
+            let (width_px, height_px) = (frame.capture_width, frame.capture_height);
+            let description = match &covered {
+                // The image keeps a name for `image_output: "file"`; it is no frame to act in.
+                Some(warning) => {
+                    format!("Screenshot of window \"{subject}\" ({width_px}x{height_px}, {bytes} bytes, {encoding}); image_id={}{window}\n{warning}", frame.id)
+                }
+                None => format!(
+                    "Screenshot of window \"{subject}\" ({width_px}x{height_px}, {bytes} bytes, {encoding}); frame_id={}{window}; {}",
+                    frame.id,
+                    space.description_clause()
+                ),
+            };
+            (*width, *height) = (u32::try_from(width_px).ok(), u32::try_from(height_px).ok());
             parts[0] = ToolPart::Text(description);
-            self.frames.remember(frame);
+            match &covered {
+                Some(warning) => self.frames.remember_covered(frame, warning.clone()),
+                None => self.frames.remember(frame),
+            }
         }
-        computer_ocr::augment(&self.frames, ocr, result, issued.as_ref(), space, &mut parts);
+        match covered {
+            Some(warning) if !described => parts.push(ToolPart::Text(warning)),
+            Some(_) => {}
+            None => {
+                computer_ocr::augment(&self.frames, ocr, result, issued.as_ref(), space, &mut parts);
+            }
+        }
         Ok(parts)
     }
 
@@ -486,45 +531,39 @@ fn format_element_line(row: &Value, frame: Option<&Frame>, space: CoordinateSpac
 /// Rewrites the helper's element lines into the documented `#mark [ref] Role "name" ... @x,y,width,height actions` shape,
 /// using `space` coordinates whenever a frame is present. `None` when the text holds no element lines to replace.
 fn format_snapshot_lines(shown: &str, rows: &[Value], frame: Option<&Frame>, space: CoordinateSpace) -> Option<String> {
-    let refs: HashSet<&str> = rows.iter().filter_map(|row| row.get("ref").and_then(Value::as_str)).collect();
-    let is_element = |line: &str| line_ref(line).is_some_and(|reference| refs.contains(reference));
-    let lines: Vec<&str> = shown.split('\n').collect();
-    let first = lines.iter().position(|line| is_element(line))?;
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
-    for (index, line) in lines.iter().enumerate() {
-        if index == first {
-            out.extend(rows.iter().filter_map(|row| format_element_line(row, frame, space)));
-        }
-        if !is_element(line) {
-            out.push((*line).to_owned());
-        }
-    }
-    Some(out.join("\n"))
+    replace_element_lines(shown, rows, || rows.iter().filter_map(|row| format_element_line(row, frame, space)).collect())
 }
 
 /// The text of a capture with the delta in place of its element lines: unchanged/removed refs appear as compact ranges on the
 /// `Elements delta:` line, and each added row is emitted on its own formatted element line instead of raw JSON.
 fn with_delta(shown: &str, rows: &[Value], delta: &Value, frame: Option<&Frame>, space: CoordinateSpace) -> Option<String> {
+    replace_element_lines(shown, rows, || {
+        let ranges = |key: &str| -> Option<String> {
+            let items: Vec<&str> = delta.get(key).and_then(Value::as_array)?.iter().filter_map(Value::as_str).collect();
+            (!items.is_empty()).then(|| format!("{key}={}", items.join(", ")))
+        };
+        let mut header_parts: Vec<String> = [ranges("unchanged"), ranges("removed")].into_iter().flatten().collect();
+        if header_parts.is_empty() {
+            header_parts.push("unchanged=none".to_owned());
+        }
+        let mut lines = vec![format!("Elements delta: {}", header_parts.join(" "))];
+        lines.extend(delta.get("added").and_then(Value::as_array).into_iter().flatten().filter_map(|row| format_element_line(row, frame, space)));
+        lines
+    })
+}
+
+/// `shown` without its element lines (those naming a ref of `rows`), with `insert`'s lines where the first of them stood; `None`
+/// when it holds no element line.
+fn replace_element_lines(shown: &str, rows: &[Value], insert: impl FnOnce() -> Vec<String>) -> Option<String> {
     let refs: HashSet<&str> = rows.iter().filter_map(|row| row.get("ref").and_then(Value::as_str)).collect();
     let is_element = |line: &str| line_ref(line).is_some_and(|reference| refs.contains(reference));
     let lines: Vec<&str> = shown.split('\n').collect();
     let first = lines.iter().position(|line| is_element(line))?;
-    let ranges = |key: &str| -> Option<String> {
-        let items: Vec<&str> = delta.get(key).and_then(Value::as_array)?.iter().filter_map(Value::as_str).collect();
-        (!items.is_empty()).then(|| format!("{key}={}", items.join(", ")))
-    };
-    let mut header_parts: Vec<String> = [ranges("unchanged"), ranges("removed")].into_iter().flatten().collect();
-    if header_parts.is_empty() {
-        header_parts.push("unchanged=none".to_owned());
-    }
-    let header = format!("Elements delta: {}", header_parts.join(" "));
-    let added: Vec<String> =
-        delta.get("added").and_then(Value::as_array).into_iter().flatten().filter_map(|row| format_element_line(row, frame, space)).collect();
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut inserted = insert();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + inserted.len());
     for (index, line) in lines.iter().enumerate() {
         if index == first {
-            out.push(header.clone());
-            out.extend(added.iter().cloned());
+            out.append(&mut inserted);
         }
         if !is_element(line) {
             out.push((*line).to_owned());
@@ -592,13 +631,7 @@ fn word_marks(words: &[(i64, [i64; 4])], frame: &Frame) -> Vec<Mark> {
     words
         .iter()
         .filter_map(|(number, [x, y, width, height])| {
-            let (x, y, width, height) = (*x as f64, *y as f64, (*width).max(1) as f64, (*height).max(1) as f64);
-            let (frame_width, frame_height) = (frame.capture_width as f64, frame.capture_height as f64);
-            if x + width <= 0.0 || y + height <= 0.0 || x >= frame_width || y >= frame_height {
-                return None;
-            }
-            let (left, top) = (x.max(0.0), y.max(0.0));
-            let bounds = [left, top, (frame_width - left).min(width - (left - x)).max(1.0), (frame_height - top).min(height - (top - y)).max(1.0)];
+            let bounds = clip_to_frame(*x as f64, *y as f64, (*width).max(1) as f64, (*height).max(1) as f64, frame)?;
             Some(Mark { mark: u32::try_from(*number).ok()?, bounds, source: MarkSource::Ocr })
         })
         .collect()
@@ -616,16 +649,7 @@ fn som_marks(snapshot: &Map<String, Value>, frame: &Frame) -> Vec<Mark> {
             let y = scale(number("y"), frame.origin_y, frame.capture_height, frame.physical_height);
             let width = scale(number("width"), 0, frame.capture_width, frame.physical_width).max(1.0);
             let height = scale(number("height"), 0, frame.capture_height, frame.physical_height).max(1.0);
-            if x + width <= 0.0 || y + height <= 0.0 || x >= frame.capture_width as f64 || y >= frame.capture_height as f64 {
-                return None;
-            }
-            let (left, top) = (x.max(0.0), y.max(0.0));
-            let bounds = [
-                left,
-                top,
-                (frame.capture_width as f64 - left).min(width - (left - x)).max(1.0),
-                (frame.capture_height as f64 - top).min(height - (top - y)).max(1.0),
-            ];
+            let bounds = clip_to_frame(x, y, width, height, frame)?;
             Some(Mark {
                 mark: u32::try_from(row.get("mark").and_then(Value::as_i64)?).ok()?,
                 bounds,
@@ -633,6 +657,16 @@ fn som_marks(snapshot: &Map<String, Value>, frame: &Frame) -> Vec<Mark> {
             })
         })
         .collect()
+}
+
+/// A box in the frame's pixels clipped to them, at least a pixel each way; `None` when it lies entirely outside.
+fn clip_to_frame(x: f64, y: f64, width: f64, height: f64, frame: &Frame) -> Option<[f64; 4]> {
+    let (frame_width, frame_height) = (frame.capture_width as f64, frame.capture_height as f64);
+    if x + width <= 0.0 || y + height <= 0.0 || x >= frame_width || y >= frame_height {
+        return None;
+    }
+    let (left, top) = (x.max(0.0), y.max(0.0));
+    Some([left, top, (frame_width - left).min(width - (left - x)).max(1.0), (frame_height - top).min(height - (top - y)).max(1.0)])
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -649,17 +683,6 @@ fn observation_unavailable() -> ComputerError {
 
 fn cleanup_failed() -> ComputerError {
     ComputerError::Failed { code: "capture_cleanup_failed".into(), message: CLEANUP_FAILED_MESSAGE.into() }
-}
-
-/// A field a capture's input carries as JS truthiness reads it (`command.query`, `command.continuation`).
-fn truthy(command: &Map<String, Value>, key: &str) -> bool {
-    match command.get(key) {
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(Value::Bool(flag)) => *flag,
-        Some(Value::Number(number)) => number.as_f64().is_some_and(|number| number != 0.0),
-        Some(Value::Array(_) | Value::Object(_)) => true,
-        _ => false,
-    }
 }
 
 /// `screenshotInteger`: an absent value is the fallback; a present one must be an integer inside the bounds.
@@ -705,6 +728,12 @@ fn snapshot_command(command: &Map<String, Value>, window_id: &str, budget: i64) 
 /// The pixels a window capture returned, with the geometry of the window they cover.
 struct Pixels {
     result: Map<String, Value>,
+}
+
+/// The helper's replies a capture delivers, each saying whether the window's browser stopped drawing its page: the pixels and the
+/// tree.
+fn delivered<'a>(pixels: Option<&'a Pixels>, read: &'a Accessibility) -> Vec<&'a Map<String, Value>> {
+    pixels.map(|pixels| &pixels.result).into_iter().chain(read.result.as_ref()).collect()
 }
 
 /// The window's top edge and height the pixels cover, where the helper reports them.
@@ -860,9 +889,9 @@ fn visual_only_eligible(command: &Map<String, Value>, mode: &str, window_id: &st
     let flag = |key: &str| command.get(key) == Some(&Value::Bool(true));
     !window_id.is_empty()
         && (matches!(mode, "state" | "som") || (mode == "ax" && flag("observation_after")))
-        && !truthy(command, "query")
-        && !truthy(command, "role")
-        && !truthy(command, "continuation")
+        && !truthy(command.get("query"))
+        && !truthy(command.get("role"))
+        && !truthy(command.get("continuation"))
         && !flag("include_noninteractive")
         && !flag("include_structure")
 }
@@ -1116,6 +1145,183 @@ mod tests {
         assert_eq!((click["x"].clone(), click["y"].clone()), (json!(300), json!(80)));
         assert_eq!((click["observed_input_monitor_id"].clone(), click["observed_input_user_sequence"].clone()), (json!("m1"), json!(4)));
         assert_eq!(click["allowed_window_ids"], json!(["hwnd:0x2", "hwnd:0x9"]));
+    }
+
+    /// A covered Chromium window (the helper reports its page parked) is captured with the warning and its window id, no element of
+    /// its tree, no frame id and no OCR; a page click relying on that frame is refused with the same warning. A window the
+    /// helper reports drawing (unfocused or partly covered), even with the same image twice, gets a frame and no warning, and no
+    /// capture raises or restores anything.
+    #[tokio::test]
+    async fn a_covered_browser_window_is_captured_with_a_warning_and_no_page_frame() {
+        let snapshot = |parked: bool| {
+            json!({"text": "Window: T [hwnd:0x2]\n[e1] Button \"Back\" @120,100,50,20", "window_id": "hwnd:0x2", "total_elements": 1,
+                "content_parked": parked,
+                "elements": [{"ref": "e1", "role": "Button", "name": "Back", "enabled": true, "x": 120, "y": 100, "width": 50, "height": 20, "actions": ["click"]}]})
+        };
+        let ocr = json!({"available": true, "words": [{"text": "STATE", "x": 10, "y": 10, "width": 40, "height": 10, "line": 1}]});
+        let manager = window(snapshot(true), pixels(json!({"image_width": 200, "image_height": 100, "content_parked": true, "ocr": ocr})));
+        let backend = state("capture-covered", &manager);
+        let parts = backend.capture(command(json!({"mode": "state", "include_ocr": true})), "", &CancellationToken::new()).await.unwrap();
+        let text = texts(&parts);
+        let warning = covered_content_message("hwnd:0x2");
+        assert!(text.iter().any(|line| line.contains(&warning) && line.contains("window_id=hwnd:0x2")), "{text:?}");
+        assert!(warning.contains("window focus with window_id=hwnd:0x2"));
+        assert!(text.iter().all(|line| !line.contains("frame_id=") && !line.contains("STATE")), "{text:?}");
+        assert!(!text[0].contains("[e1]"), "{text:?}");
+        assert!(parts.iter().any(|part| matches!(part, ToolPart::Image { .. })), "the old pixels are still shown");
+        let latest = backend.frames.lookup(None, Instant::now()).unwrap().expect("the frame is held to refuse it").id;
+        let mut click = object(json!({"action": "click", "x": 100, "y": 50, "frame_id": latest}));
+        let refused = map_step(&backend.frames, &mut click).unwrap_err();
+        assert!(matches!(&refused, ComputerError::Failed { code, message } if code == "covered_content" && *message == warning), "{refused:?}");
+
+        let drawn = window(snapshot(false), pixels(json!({"image_width": 200, "image_height": 100, "content_parked": false})));
+        let backend = state("capture-drawn", &drawn);
+        for _ in 0..2 {
+            let parts = backend.capture(command(json!({"mode": "state"})), "", &CancellationToken::new()).await.unwrap();
+            let text = texts(&parts);
+            assert!(text.iter().all(|line| !line.contains("covered_content")), "{text:?}");
+            assert!(text.iter().any(|line| line.contains("frame_id=")), "{text:?}");
+        }
+        for manager in [&manager, &drawn] {
+            assert!(["focus_window", "window_state", "move_window"].iter().all(|action| lines(manager, action).is_empty()));
+        }
+    }
+
+    /// A helper whose snapshots and pixels answer in turn (the last one repeating), as a window covered between two reads would.
+    fn in_turn(snapshots: Vec<Value>, captures: Vec<Value>) -> Arc<Scripted> {
+        let (snapshot_count, capture_count) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+        let next = |answers: &[Value], count: &std::sync::atomic::AtomicUsize| {
+            answers[count.fetch_add(1, std::sync::atomic::Ordering::SeqCst).min(answers.len() - 1)].clone()
+        };
+        Scripted::new(move |request| match request["action"].as_str() {
+            Some("window_bounds") => Ok(json!({"window_id": "hwnd:0x2", "title": "T", "related_window_ids": ["hwnd:0x2"]})),
+            Some("input_idle_state") => Ok(json!({"observer_ready": true, "monitor": "m1", "sequence": 4, "target_sequence": 4})),
+            Some("snapshot") => Ok(next(&snapshots, &snapshot_count)),
+            Some("window_capture") => Ok(next(&captures, &capture_count)),
+            _ => Ok(json!({"text": "ok"})),
+        })
+    }
+
+    fn tree(parked: bool, name: &str, y: i64) -> Value {
+        json!({"text": format!("Window: T [hwnd:0x2]\n[e1] Button \"{name}\" @120,{y},50,20"), "window_id": "hwnd:0x2", "total_elements": 1,
+            "content_parked": parked,
+            "elements": [{"ref": "e1", "role": "Button", "name": name, "enabled": true, "x": 120, "y": y, "width": 50, "height": 20, "actions": ["click"]}]})
+    }
+
+    /// What a capture delivers is what is judged: parked pixels beside a tree read while the page was drawn, or a parked tree that
+    /// still holds the old page, hand out no element of it; a window covered between the pixels and the reread of its tree gets
+    /// the warning and no frame.
+    #[tokio::test]
+    async fn a_window_covered_between_reads_is_judged_by_what_is_delivered() {
+        let drawn = pixels(json!({"image_width": 200, "image_height": 100, "content_parked": false}));
+        let parked = pixels(json!({"image_width": 200, "image_height": 100, "content_parked": true}));
+
+        for (name, tree_parked) in [("covered-after-tree", false), ("covered-old-tree", true)] {
+            let manager = in_turn(vec![tree(tree_parked, "Alpha button", 100)], vec![parked.clone()]);
+            let parts = state(name, &manager).capture(command(json!({"mode": "state"})), "", &CancellationToken::new()).await.unwrap();
+            let text = texts(&parts).join("\n");
+            assert!(!text.contains("Alpha button") && text.contains("covered_content") && !text.contains("frame_id="), "{text}");
+        }
+
+        let manager = in_turn(vec![tree(false, "Back", -10), tree(true, "Back", -10)], vec![drawn]);
+        let parts = state("covered-before-reread", &manager).capture(command(json!({"mode": "state"})), "", &CancellationToken::new()).await.unwrap();
+        let text = texts(&parts).join("\n");
+        assert_eq!(lines(&manager, "snapshot").len(), 2, "a tree of browser controls alone is read again");
+        assert!(text.contains("covered_content") && !text.contains("frame_id=") && !text.contains("[e1]"), "{text}");
+    }
+
+    /// A zoom of a frame taken before the window was covered, whose crop comes back parked, shows the crop with the warning: no
+    /// OCR, no frame to act in, and a click on the crop is refused.
+    #[tokio::test]
+    async fn a_zoom_of_a_covered_window_issues_no_frame() {
+        let crop = json!({"text": "cap", "x": 100, "y": -20, "width": 200, "height": 100, "image_width": 200, "image_height": 100,
+            "surface": {"x": 100, "y": -20, "width": 400, "height": 200}, "image_base64": "aGk=", "content_parked": true,
+            "ocr": {"language": "en-US", "lines": [{"x": 1, "y": 2, "width": 30, "height": 9, "text": "STATE"}]}});
+        let manager = in_turn(vec![tree(false, "Alpha button", 100)], vec![pixels(json!({"image_width": 200, "image_height": 100})), crop]);
+        let backend = state("zoom-covered", &manager);
+        let parts = backend.capture(command(json!({"mode": "state"})), "", &CancellationToken::new()).await.unwrap();
+        let id = texts(&parts)[1].split("frame_id=").nth(1).and_then(|rest| rest.split(' ').next()).unwrap().to_string();
+
+        let zoom = object(json!({"action": "zoom", "frame_id": id, "region": [0, 0, 100, 50], "include_ocr": true}));
+        let parts = super::super::computer_zoom::zoom(&backend, zoom, CoordinateSpace::FramePixels, &CancellationToken::new()).await.unwrap();
+        let text = texts(&parts).join("\n");
+        assert!(text.contains(&covered_content_message("hwnd:0x2")) && !text.contains("frame_id=") && !text.contains("STATE"), "{text}");
+        assert!(parts.iter().any(|part| matches!(part, ToolPart::Image { .. })));
+        let latest = backend.frames.lookup(None, Instant::now()).unwrap().expect("the crop is held to refuse it").id;
+        let refused = map_step(&backend.frames, &mut object(json!({"action": "click", "x": 10, "y": 10, "frame_id": latest}))).unwrap_err();
+        assert!(matches!(&refused, ComputerError::Failed { code, .. } if code == "covered_content"), "{refused:?}");
+    }
+
+    /// `image_output: "file"` writes a covered window's pixels to a file as it does any capture's, without a frame to name it.
+    #[tokio::test]
+    async fn a_covered_capture_writes_its_image_to_a_file() {
+        let data = tempfile::tempdir().unwrap();
+        let config = ComputerConfig { data_dir: Some(data.path().to_path_buf()), ..ComputerConfig::new("helper", "covered-file") };
+        let manager = in_turn(vec![tree(true, "Back", -10)], vec![pixels(json!({"image_width": 200, "image_height": 100, "content_parked": true}))]);
+        let backend = ProcessComputerBackend::new(config, manager.clone());
+        let parts = backend.capture(command(json!({"mode": "state", "image_output": "file"})), "", &CancellationToken::new()).await.unwrap();
+        assert!(parts.iter().all(|part| !matches!(part, ToolPart::Image { .. })), "the pixels left the reply: {parts:?}");
+        let text = texts(&parts).join("\n");
+        assert!(text.contains("written to") && text.contains("covered_content") && !text.contains("frame_id="), "{text}");
+    }
+
+    /// Once a capture found the page covered, nothing addresses the window (a mark the model kept from before, a ref), and later
+    /// captures whose replies cannot tell (the renderer not yet back after a focus whose check ran out) keep the warning and issue
+    /// no frame; the first reply that finds the page drawn ends it. Replies that cannot tell never warn a window that had none.
+    #[tokio::test]
+    async fn a_covered_window_stays_covered_until_a_capture_finds_its_page_drawn() {
+        let untold = || {
+            let mut untold = tree(false, "Alpha button", 100);
+            if let Some(tree) = untold.as_object_mut() {
+                tree.shift_remove("content_parked");
+            }
+            untold
+        };
+        let (parked, unknown) =
+            (pixels(json!({"image_width": 200, "image_height": 100, "content_parked": true})), pixels(json!({"image_width": 200, "image_height": 100})));
+        let manager = in_turn(vec![tree(true, "Alpha button", 100), untold(), tree(false, "Alpha button", 100)], vec![parked, unknown.clone()]);
+        let backend = state("covered-standing", &manager);
+        let cancel = CancellationToken::new();
+        let capture = || backend.capture(command(json!({"mode": "state"})), "", &cancel);
+        let step = |value: Value| map_step(&backend.frames, &mut object(value));
+        let refused = |outcome: Result<(), ComputerError>| matches!(outcome, Err(ComputerError::Failed { code, .. }) if code == "covered_content");
+        for _ in 0..2 {
+            let text = texts(&capture().await.unwrap()).join("\n");
+            assert!(text.contains("covered_content") && !text.contains("frame_id=") && !text.contains("Alpha button"), "{text}");
+            assert!(refused(step(json!({"action": "click", "element": 1, "window_id": "hwnd:0x2"}))));
+            assert!(refused(step(json!({"action": "invoke", "ref": "e1", "window_id": "hwnd:0x2"}))));
+        }
+        let text = texts(&capture().await.unwrap()).join("\n");
+        assert!(!text.contains("covered_content") && text.contains("frame_id=") && text.contains("Alpha button"), "{text}");
+        step(json!({"action": "click", "element": 1, "window_id": "hwnd:0x2"})).unwrap();
+
+        let never = in_turn(vec![untold()], vec![unknown]);
+        let parts = state("never-warned", &never).capture(command(json!({"mode": "state"})), "", &CancellationToken::new()).await.unwrap();
+        let text = texts(&parts).join("\n");
+        assert!(!text.contains("covered_content") && text.contains("frame_id=") && text.contains("Alpha button"), "{text}");
+    }
+
+    /// A popup whose pixels were read through its owner, whose page is parked, is captured with the owner's warning and recovery and
+    /// no frame, and keeps its own tree and input; once its own pixels come back telling nothing, it is captured as any window.
+    #[tokio::test]
+    async fn a_popup_read_through_its_covered_owner_warns_the_owner() {
+        let mut popup = tree(false, "Alpha button", 100);
+        if let Some(popup) = popup.as_object_mut() {
+            popup.shift_remove("content_parked");
+        }
+        let through_owner =
+            pixels(json!({"image_width": 200, "image_height": 100, "window_id": "hwnd:0x1", "requested_window_id": "hwnd:0x2", "content_parked": true}));
+        let own = pixels(json!({"image_width": 200, "image_height": 100, "window_id": "hwnd:0x2"}));
+        let manager = in_turn(vec![popup], vec![through_owner, own]);
+        let backend = state("popup-through-owner", &manager);
+        let cancel = CancellationToken::new();
+        let text = texts(&backend.capture(command(json!({"mode": "state"})), "", &cancel).await.unwrap()).join("\n");
+        assert!(text.contains(&covered_content_message("hwnd:0x1")) && !text.contains(&covered_content_message("hwnd:0x2")), "{text}");
+        assert!(!text.contains("frame_id=") && text.contains("Alpha button"), "{text}");
+        map_step(&backend.frames, &mut object(json!({"action": "click", "element": 1, "window_id": "hwnd:0x2"}))).unwrap();
+        assert!(map_step(&backend.frames, &mut object(json!({"action": "key", "keys": "a", "window_id": "hwnd:0x1"}))).is_err());
+        let text = texts(&backend.capture(command(json!({"mode": "state"})), "", &cancel).await.unwrap()).join("\n");
+        assert!(!text.contains("covered_content") && text.contains("frame_id="), "{text}");
     }
 
     /// Other modes ask for 200 elements, and a capture without the image's own size covers the physical one.

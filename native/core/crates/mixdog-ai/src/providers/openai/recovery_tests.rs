@@ -192,6 +192,126 @@ async fn public_websocket_reloads_in_band_401_once_and_never_after_visible_outpu
 }
 
 #[tokio::test]
+async fn compaction_recovers_an_unexplained_oauth_upgrade_refusal_without_resending_the_payload() {
+    let mut compact = request();
+    compact.options.request_kind = Some("compaction".into());
+    let rejected = || Dialed::Rejected { status: 403, body: String::new() };
+    let pace = Arc::new(crate::oauth::pace::FakePace::default());
+    let ctx = Arc::new(SessionContext::with_sources(|| 0, || "request-id".into()).with_var(|_| None).with_retry_pace(pace.clone()));
+    let keys = Arc::new(Keys::default());
+    let http = Arc::new(Http::default());
+    let retries = super::super::policy::retry_policy().midstream.schedule.max_retries as usize;
+    let mut script = vec![rejected(), socket(&[DONE])];
+    script.extend(std::iter::repeat_with(rejected).take(retries + 1));
+    script.push(socket(&[DONE]));
+    let dial = ScriptedDial::with(script);
+    let adapter = codex_adapter(TransportMode::Auto, ctx, keys.clone(), dial.clone(), http.clone());
+
+    compact.options.transport_scope = Some("scope#compact:first".into());
+    let (lines, _guard) = mixdog_rt::node_log::capture_trace();
+    let (_, error) = result(&adapter, compact.clone()).await;
+    assert!(error.is_none(), "a new socket should recover the summary");
+    assert!(
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, _, line)| { line.contains("status=403") && line.contains("delivery=NotSent") && line.contains("ws_phase=Some(Handshake)") })
+    );
+    assert_eq!(pace.waits.lock().unwrap().len(), 1);
+    assert!(http.requests.lock().unwrap().is_empty());
+    compact.options.transport_scope = None;
+    http.replies.lock().unwrap().push_back((200, sse(&[DONE])));
+    assert!(result(&adapter, compact.clone()).await.1.is_none());
+    assert_eq!(pace.waits.lock().unwrap().len(), 1 + retries);
+    assert_eq!(http.requests.lock().unwrap().len(), 1);
+    assert!(lines.lock().unwrap().iter().any(|(_, _, line)| line.contains("bare_upgrade=true") && line.contains("action=http")));
+    assert!(result(&adapter, request()).await.1.is_none());
+    assert_eq!(dial.wire().iter().filter(|w| matches!(w, SocketWire::Frame(_))).count(), 2);
+    assert_eq!(keys.0.load(Ordering::SeqCst), 0);
+
+    let ctx = Arc::new(SessionContext::with_sources(|| 0, || "request-id".into()).with_var(|_| None).with_retry_pace(pace));
+    let dial = ScriptedDial::with(std::iter::repeat_with(rejected).take(retries + 1).collect());
+    let adapter = codex_adapter(TransportMode::WsFull, ctx, keys, dial, http.clone());
+    let error = result(&adapter, compact).await.1.unwrap();
+    assert_eq!((error.kind, error.status, error.delivery), (ErrorKind::Permission, Some(403), DeliveryState::NotSent));
+    assert_eq!(http.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn compaction_honors_denials_even_when_the_upgrade_body_is_empty() {
+    use base64::Engine;
+
+    let denial = base64::engine::general_purpose::STANDARD.encode(r#"{"error":{"code":"invalid_workspace_selected","message":"private detail"}}"#);
+    for (name, value, expected) in [
+        ("x-error-json", denial, Some("invalid_workspace_selected")),
+        ("x-openai-authorization-error", "private detail".into(), None),
+        ("x-should-retry", "false".into(), None),
+    ] {
+        let mut compact = request();
+        compact.options.request_kind = Some("compaction".into());
+        let dial = ScriptedDial::with(vec![Dialed::RejectedWithHeader { status: 403, name, value }, socket(&[DONE])]);
+        let http = Arc::new(Http::default());
+        let adapter = codex_adapter(TransportMode::Auto, context(None), Arc::new(Keys::default()), dial.clone(), http.clone());
+        let (lines, _guard) = mixdog_rt::node_log::capture_trace();
+        let (_, error) = result(&adapter, compact).await;
+        let error = error.expect("an explicit header denial must end the send before another dial");
+        assert_eq!((error.kind, error.code.as_deref()), (ErrorKind::Permission, expected));
+        assert_eq!(dial.wire().len(), 1);
+        assert!(http.requests.lock().unwrap().is_empty());
+        crate::service::error_text::trace_compaction_error("s", "openai-oauth", "m", "fork", &error);
+        let lines = lines.lock().unwrap();
+        assert!(lines.iter().all(|(_, _, line)| !line.contains("private detail")));
+        assert!(lines.iter().any(|(_, _, line)| line.contains("bare_upgrade=false") && line.contains("action=stop")));
+        if let Some(code) = expected {
+            assert!(lines.iter().any(|(_, _, line)| line.contains(code)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn compaction_does_not_repeat_a_denied_or_already_submitted_request() {
+    for (compact, refusal) in [
+        (false, Dialed::Rejected { status: 403, body: String::new() }),
+        (true, Dialed::Rejected { status: 403, body: r#"{"error":{"code":"request_authorization_denied"}}"#.into() }),
+        (true, Dialed::Rejected { status: 403, body: "Forbidden".into() }),
+        (true, socket(&[r#"{"type":"error","status":403,"error":{"code":"permission_denied"}}"#])),
+    ] {
+        let mut req = request();
+        if compact {
+            req.options.request_kind = Some("compaction".into());
+        }
+        let http = Arc::new(Http::default());
+        let keys = Arc::new(Keys::default());
+        let dial = ScriptedDial::with(vec![refusal]);
+        let adapter = codex_adapter(TransportMode::Auto, context(None), keys.clone(), dial.clone(), http.clone());
+        let (_, error) = result(&adapter, req).await;
+        let error = error.unwrap();
+        assert_eq!(error.status, Some(403));
+        if compact && error.ws_phase == Some(WsPhase::Handshake) {
+            assert_eq!(error.delivery, DeliveryState::NotSent);
+        }
+        assert_eq!(dial.wire().iter().filter(|w| matches!(w, SocketWire::Upgrade { .. })).count(), 1);
+        assert!(http.requests.lock().unwrap().is_empty());
+        assert_eq!(keys.0.load(Ordering::SeqCst), 0);
+    }
+
+    let mut compact = request();
+    compact.options.request_kind = Some("compaction".into());
+    let dial = ScriptedDial::with(vec![socket(&[AUTH]), Dialed::Rejected { status: 403, body: String::new() }, socket(&[DONE])]);
+    let http = Arc::new(Http::default());
+    let keys = Arc::new(Keys::default());
+    let adapter = codex_adapter(TransportMode::Auto, context(None), keys.clone(), dial.clone(), http.clone());
+    let (lines, _guard) = mixdog_rt::node_log::capture_trace();
+    let (_, error) = result(&adapter, compact).await;
+    assert_eq!(dial.wire().iter().filter(|w| matches!(w, SocketWire::Frame(_))).count(), 1, "an in-band 401 already took the summary frame");
+    assert_eq!(error.unwrap().status, Some(403));
+    assert_eq!(keys.0.load(Ordering::SeqCst), 1);
+    assert!(http.requests.lock().unwrap().is_empty());
+    assert!(lines.lock().unwrap().iter().any(|(_, _, line)| line.contains("[compact] provider-failure") && line.contains("status=401")));
+}
+
+#[tokio::test]
 async fn oauth_401_renewal_is_shared_by_websocket_and_http_fallback() {
     let http = Arc::new(Http::default());
     http.replies.lock().unwrap().push_back((200, sse(&[AUTH])));
@@ -579,4 +699,332 @@ async fn a_401_on_a_reused_socket_is_of_the_login_that_opened_it() {
     assert_eq!(upgrades[0], "Bearer token-of-grant-a");
     assert_eq!(source.served.load(Ordering::SeqCst), 2, "the second request was served the second login");
     assert_eq!(*source.rejected.lock().unwrap(), ["grant-a"]);
+}
+
+// persistent reasoning's deadline
+
+struct PersistentFacts;
+
+impl ModelFactsSource for PersistentFacts {
+    fn facts(&self, _: &str) -> ModelFacts {
+        ModelFacts { reasoning: Some(true), persistent_reasoning: true, ..ModelFacts::default() }
+    }
+}
+
+const DEADLINE_AT: &str = "2026-12-08T14:00:00Z";
+const HOUR_MS: u64 = 60 * 60 * 1000;
+
+fn deadline_ms() -> u64 {
+    mixdog_js::time::date_parse(DEADLINE_AT) as u64
+}
+
+fn persistent_adapter(now_ms: u64, http: Arc<Http>) -> OpenAiAdapter {
+    let context = Arc::new(SessionContext::with_sources(move || now_ms, || "request-id".into()));
+    OpenAiAdapter::new(
+        ProviderId::from("openai"),
+        OpenAiCodec::new(OpenAiConfig::api_key(true, Arc::new(PersistentFacts), context.clone()), TransportKind::Http1),
+        AdapterLinks {
+            http,
+            dial: ScriptedDial::with(Vec::new()),
+            context,
+            credentials: Arc::new(Keys::default()),
+            compress_lane: mixdog_rt::testing::tokens().cpu_bulk,
+            listing: ListingLookup::new(),
+        },
+    )
+    .with_mode(TransportMode::Auto)
+}
+
+/// One model step that called `lookup` and its result; `deadline` is the `reasoning_deadline` its response reported.
+fn step(n: usize, deadline: Option<(&str, &str)>) -> [ChatMessage; 2] {
+    let id = format!("call_{n}");
+    let mut call = ChatMessage::new(Role::Assistant, Content::Text(String::new().into()));
+    call.tool_calls.push(mixdog_core_api::domain::provider::ToolCall { id: id.clone(), name: "lookup".into(), arguments: json!({}), native_type: None });
+    let mut items = Vec::new();
+    if let Some((at, reason)) = deadline {
+        items.push(json!({"type": "reasoning_deadline", "id": format!("rd_{n}"), "deadline": at, "reason": reason}));
+    }
+    items.push(json!({"type": "function_call", "id": format!("fc_{n}"), "call_id": id, "name": "lookup", "arguments": "{}"}));
+    call.push_replay(mixdog_core_api::domain::provider::ProviderReplay {
+        owner: ProviderId::from(super::super::config::REPLAY_OWNER),
+        items: Value::Array(items),
+    });
+    let mut result = ChatMessage::new(Role::Tool, Content::Text("42".into()));
+    result.tool_call_id = Some(id);
+    [call, result]
+}
+
+fn persistent_turn(steps: impl IntoIterator<Item = [ChatMessage; 2]>) -> ModelRequest {
+    let mut messages = vec![ChatMessage::new(Role::User, Content::Text("migrate the schema".into()))];
+    messages.extend(steps.into_iter().flatten());
+    ModelRequest {
+        model: "gpt-6.3-astra".into(),
+        messages,
+        tools: Vec::new(),
+        options: RequestOptions { effort: Some("persistent".into()), session_id: Some("scope".into()), ..RequestOptions::default() },
+    }
+}
+
+fn input_types(body: &Value) -> Vec<String> {
+    body["input"].as_array().unwrap().iter().map(|item| item["role"].as_str().or(item["type"].as_str()).unwrap_or_default().to_owned()).collect()
+}
+
+fn renewal() -> Value {
+    json!({"type": "configuration_update", "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}}})
+}
+
+fn ended_at_deadline(events: &[StreamEvent]) -> bool {
+    matches!(events.last(), Some(StreamEvent::Completed { stop: Some(mixdog_core_api::domain::provider::StopReason::Other(stop)), .. }) if stop == "reasoning_deadline_exceeded")
+}
+
+fn texts(events: &[StreamEvent]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::TextDelta(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A deadline that runs out ends the turn finished, with what the model produced and a plain statement, whether the
+/// response says so as an incomplete response or as an error naming it; nothing is sent again.
+#[tokio::test]
+async fn a_turn_whose_persistent_deadline_runs_out_ends_finished_and_says_so() {
+    const INCOMPLETE: &str = r#"{"type":"response.incomplete","response":{"id":"r","status":"incomplete","incomplete_details":{"reason":"reasoning_deadline_exceeded"},"output":[]}}"#;
+    const NAMED: &str = r#"{"type":"error","error":{"code":"reasoning_deadline_exceeded","message":"Reasoning deadline exceeded."}}"#;
+    for end in [INCOMPLETE, NAMED] {
+        let http = Arc::new(Http::default());
+        http.replies.lock().unwrap().push_back((200, sse(&[CREATED, TEXT, end])));
+        let adapter = persistent_adapter(deadline_ms(), http.clone());
+        let (events, error) = result(&adapter, persistent_turn([])).await;
+        assert!(error.is_none(), "{end}: {error:?}");
+        let shown = texts(&events);
+        assert_eq!(shown[0], "visible", "{end}");
+        assert_eq!(shown[1], format!("\n\n{}", persistent::DEADLINE_REACHED), "{end}");
+        assert!(ended_at_deadline(&events), "{end}");
+        assert_eq!(http.requests.lock().unwrap().len(), 1, "{end}: never sent again");
+    }
+}
+
+/// Tool results refused (HTTP 400) as sent after the deadline go once more, followed by the renewal, and the turn goes on;
+/// a refusal of the renewed request is the send's answer as the API gave it, never a deadline the turn reached.
+#[tokio::test]
+async fn late_tool_results_are_renewed_once_and_a_refusal_of_the_renewal_surfaces() {
+    let refused = || (400, json!({"error": {"type": "invalid_request_error", "message": "The reasoning deadline has passed."}}).to_string());
+    let http = Arc::new(Http::default());
+    http.replies.lock().unwrap().extend([refused(), (200, sse(&[CREATED, TEXT, DONE]))]);
+    let adapter = persistent_adapter(deadline_ms() + HOUR_MS, http.clone());
+    let (events, error) = result(&adapter, persistent_turn([step(1, None)])).await;
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(texts(&events), ["visible"], "the turn goes on");
+    {
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(input_types(&requests[0]).last().map(String::as_str), Some("function_call_output"));
+        let mut renewed = requests[1]["input"].as_array().unwrap().clone();
+        assert_eq!(renewed.pop(), Some(renewal()), "the renewal follows the tool result");
+        assert_eq!(Value::Array(renewed), requests[0]["input"], "and nothing else changed");
+    }
+
+    let http = Arc::new(Http::default());
+    http.replies.lock().unwrap().extend([refused(), refused()]);
+    let adapter = persistent_adapter(deadline_ms() + HOUR_MS, http.clone());
+    let (events, error) = result(&adapter, persistent_turn([step(1, None)])).await;
+    let error = error.expect("the renewed request's refusal surfaces");
+    assert_eq!((error.status, error.kind), (Some(400), ErrorKind::InvalidRequest));
+    assert!(error.message.contains("The reasoning deadline has passed."), "{}", error.message);
+    assert!(texts(&events).is_empty(), "no deadline is said to be reached");
+    assert_eq!(http.requests.lock().unwrap().len(), 2, "renewed once, never again");
+
+    // A refusal that does not name the deadline, or names another part of the request, is the error it is.
+    for body in [
+        json!({"error": {"type": "invalid_request_error", "message": "Invalid request."}}),
+        json!({"error": {"type": "invalid_request_error", "message": "Invalid reasoning_deadline item.", "param": "input[1]"}}),
+    ] {
+        let http = Arc::new(Http::default());
+        http.replies.lock().unwrap().push_back((400, body.to_string()));
+        let adapter = persistent_adapter(deadline_ms() + HOUR_MS, http.clone());
+        let (events, error) = result(&adapter, persistent_turn([step(1, None)])).await;
+        assert_eq!(error.map(|e| (e.status, e.kind)), Some((Some(400), ErrorKind::InvalidRequest)), "{body}");
+        assert!(texts(&events).is_empty(), "{body}");
+        assert_eq!(http.requests.lock().unwrap().len(), 1, "{body}");
+    }
+}
+
+/// A refusal is weighed by its status, kind and wording, and the request by what its encoding recorded, before the
+/// request is read: it is parsed only to renew it, and then once, whichever part of the request the refusal names. A
+/// request that is not persistent, continues no turn or already renews its deadline is never read.
+#[tokio::test]
+async fn a_refusal_parses_the_request_only_to_renew_it_and_then_once() {
+    let refusal = |message: &str, param: Option<&str>| {
+        let mut error = json!({"type": "invalid_request_error", "message": message});
+        if let Some(param) = param {
+            error["param"] = json!(param);
+        }
+        json!({ "error": error }).to_string()
+    };
+    let late = || refusal("The reasoning deadline has passed.", None);
+    let continuing = || persistent_turn([step(1, None)]);
+    let mut plain = continuing();
+    plain.options.effort = Some("max".into());
+    let cases = [
+        ("unrelated", refusal("Invalid request.", None), continuing(), false, 0),
+        ("unrelated part", refusal("Invalid request.", Some("input[0]")), continuing(), false, 0),
+        ("other part", refusal("Invalid reasoning_deadline item.", Some("input[0]")), continuing(), false, 0),
+        ("not persistent", late(), plain, false, 0),
+        ("no tool results", late(), persistent_turn([]), false, 0),
+        ("renewed already", late(), persistent_turn([step(1, Some((DEADLINE_AT, "turn_start")))]), false, 0),
+        ("late", late(), continuing(), true, 1),
+        ("late result", refusal("The reasoning deadline has passed.", Some("input[2]")), continuing(), true, 1),
+    ];
+    for (case, body, request, renews, parses) in cases {
+        let http = Arc::new(Http::default());
+        http.replies.lock().unwrap().push_back((400, body));
+        if renews {
+            http.replies.lock().unwrap().push_back((200, sse(&[CREATED, TEXT, DONE])));
+        }
+        let adapter = persistent_adapter(deadline_ms() + HOUR_MS, http.clone());
+        REQUEST_PARSES.with(|count| count.set(0));
+        let (_, error) = result(&adapter, request).await;
+        assert_eq!(error.is_none(), renews, "{case}: {error:?}");
+        assert_eq!(REQUEST_PARSES.with(std::cell::Cell::get), parses, "{case}");
+        assert_eq!(http.requests.lock().unwrap().len(), if renews { 2 } else { 1 }, "{case}");
+    }
+}
+
+/// Tool results that continue a turn renew its deadline once half of it has passed (and when it has passed), as the
+/// server last reported it; a renewal the server acknowledged goes again where it went; a request that is not
+/// persistent carries none.
+#[tokio::test]
+async fn a_long_turn_renews_its_deadline_from_half_way() {
+    let sent = |now: u64, request: ModelRequest| async move {
+        let http = Arc::new(Http::default());
+        http.replies.lock().unwrap().push_back((200, sse(&[CREATED, DONE])));
+        let (_, error) = result(&persistent_adapter(now, http.clone()), request).await;
+        assert!(error.is_none(), "{error:?}");
+        http.requests.lock().unwrap().remove(0)
+    };
+    let first = || persistent_turn([step(1, Some((DEADLINE_AT, "turn_start")))]);
+
+    let body = sent(deadline_ms() - 13 * HOUR_MS, first()).await;
+    assert_eq!(input_types(&body).last().map(String::as_str), Some("function_call_output"), "more than half left: no renewal");
+    for now in [deadline_ms() - 11 * HOUR_MS, deadline_ms() + HOUR_MS] {
+        let body = sent(now, first()).await;
+        assert_eq!(body["input"].as_array().unwrap().last(), Some(&renewal()), "{now}");
+        assert_eq!(body["tools"], json!([{"type": "clock"}]), "the clock goes with every request of the deadline");
+    }
+
+    // The second step's response acknowledged the renewal sent after the first step's result.
+    let later = "2026-12-09T03:00:00Z";
+    let body = sent(deadline_ms() - 11 * HOUR_MS, persistent_turn([step(1, Some((DEADLINE_AT, "turn_start"))), step(2, Some((later, "updated")))])).await;
+    assert_eq!(
+        input_types(&body),
+        [
+            "user",
+            "reasoning_deadline",
+            "function_call",
+            "function_call_output",
+            "configuration_update",
+            "reasoning_deadline",
+            "function_call",
+            "function_call_output"
+        ],
+        "restored before the response that acknowledged it; the new deadline has more than half left"
+    );
+    assert_eq!(body["input"][4], renewal());
+
+    let mut plain = first();
+    plain.options.effort = Some("max".into());
+    let body = sent(deadline_ms() + HOUR_MS, plain).await;
+    assert!(input_types(&body).iter().all(|kind| kind != "configuration_update"));
+    assert!(body.get("tools").is_none());
+    assert_eq!(body["reasoning"]["effort"], "max");
+}
+
+#[tokio::test]
+async fn stateful_veto_does_not_fire_for_store_true_without_conversation_or_background() {
+    use mixdog_core_api::domain::retry::{JitterSamples, RetryClass, RetryDecider, RetryState, Verdict};
+
+    let http = Arc::new(Http::default());
+    http.replies.lock().unwrap().push_back((200, sse(&[CREATED])));
+    let adapter = adapter(TransportKind::Http1, TransportMode::Auto, context(None), Arc::new(Keys::default()), ScriptedDial::with(vec![]), http.clone());
+    let (_events, err) = result(&adapter, request()).await;
+    let err = err.expect("truncated stream after response.created");
+    assert_eq!(http.requests.lock().unwrap()[0]["store"], json!(true));
+    assert_eq!(err.transport, Some(TransportFault::TruncatedStream));
+    assert!(!err.unsafe_to_retry, "store:true alone must not trigger stateful veto");
+    assert_ne!(err.should_retry, Some(false));
+    let decider = crate::retry::StandardRetryDecider;
+    let state = RetryState::new(RetryClass::Midstream, "gpt-5.4");
+    let decision = decider.verdict(&err, &state, adapter.retry_policy(), JitterSamples { step: 0.5, advice: 0.5 });
+    assert!(matches!(decision.verdict, Verdict::Retry { .. }), "expected Retry, got {:?}", decision.verdict);
+}
+
+#[tokio::test]
+async fn ws_warm_continuation_and_late_results_renewal_preserve_encrypted_reasoning_after_body_release() {
+    const CREATED1: &str = r#"{"type":"response.created","response":{"id":"r1","model":"gpt-6.3-astra"}}"#;
+    const REASONING_DONE: &str =
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","encrypted_content":"ENC_SECRET","summary":[]}}"#;
+    const CALL_DONE: &str = r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":"{}","status":"completed"}}"#;
+    const COMPLETED1: &str = r#"{"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"reasoning","id":"rs_1","encrypted_content":"ENC_SECRET","summary":[]},{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":"{}","status":"completed"}]}}"#;
+    const LATE_FAILED: &str =
+        r#"{"type":"response.failed","response":{"error":{"status":400,"type":"invalid_request_error","message":"The reasoning deadline has passed."}}}"#;
+
+    let now_ms = deadline_ms() + HOUR_MS;
+    let ctx = Arc::new(SessionContext::with_sources(move || now_ms, || "request-id".into()));
+    let dial = ScriptedDial::with(vec![socket(&[CREATED1, REASONING_DONE, CALL_DONE, COMPLETED1, LATE_FAILED]), socket(&[CREATED, TEXT, DONE])]);
+    let adapter = OpenAiAdapter::new(
+        ProviderId::from("openai"),
+        OpenAiCodec::new(OpenAiConfig::api_key(true, Arc::new(PersistentFacts), ctx.clone()), TransportKind::WebSocket),
+        AdapterLinks {
+            http: Arc::new(Http::default()),
+            dial: dial.clone(),
+            context: ctx,
+            credentials: Arc::new(Keys::default()),
+            compress_lane: mixdog_rt::testing::tokens().cpu_bulk,
+            listing: ListingLookup::new(),
+        },
+    )
+    .with_mode(TransportMode::WsDelta);
+
+    // Turn 1: cold full frame anchors encrypted reasoning + function_call on the pooled socket.
+    assert!(result(&adapter, persistent_turn([])).await.1.is_none());
+
+    // Turn 2: replays encrypted reasoning + function_call + tool output -> sends delta on warm socket,
+    // gets late-results 400 after ws.body was released, rebuilds full body with renewal on a fresh socket.
+    let mut call = ChatMessage::new(Role::Assistant, Content::Text(String::new().into()));
+    call.tool_calls.push(mixdog_core_api::domain::provider::ToolCall { id: "call_1".into(), name: "lookup".into(), arguments: json!({}), native_type: None });
+    call.push_replay(mixdog_core_api::domain::provider::ProviderReplay {
+        owner: ProviderId::from(super::super::config::REPLAY_OWNER),
+        items: json!([
+            {"type": "reasoning", "id": "rs_1", "encrypted_content": "ENC_SECRET", "summary": []},
+            {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "lookup", "arguments": "{}"}
+        ]),
+    });
+    let mut tool_out = ChatMessage::new(Role::Tool, Content::Text("42".into()));
+    tool_out.tool_call_id = Some("call_1".into());
+    let (events, error) = result(&adapter, persistent_turn([[call, tool_out]])).await;
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(texts(&events), ["visible"]);
+
+    let wire = dial.wire();
+    let upgrades = wire.iter().filter(|entry| matches!(entry, SocketWire::Upgrade { .. })).count();
+    assert_eq!(upgrades, 2, "turn 2 delta reuses socket 1; renewal retry opens socket 2");
+    let frames: Vec<Value> = wire
+        .into_iter()
+        .filter_map(|entry| match entry {
+            SocketWire::Frame(text) => Some(serde_json::from_str(&text).unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(frames.len(), 3);
+    assert!(frames[0].get("previous_response_id").is_none());
+    assert_eq!(frames[1]["previous_response_id"], "r1");
+    assert_eq!(frames[1]["input"].as_array().unwrap().len(), 1);
+    assert_eq!(frames[1]["input"][0]["type"], "function_call_output");
+    assert!(frames[2].get("previous_response_id").is_none(), "renewal retry sends a full frame on a fresh socket");
+    assert_eq!(input_types(&frames[2]), ["user", "reasoning", "function_call", "function_call_output", "configuration_update"]);
+    assert_eq!(frames[2]["input"][1]["encrypted_content"], "ENC_SECRET");
+    assert_eq!(frames[2]["input"][4], renewal());
 }

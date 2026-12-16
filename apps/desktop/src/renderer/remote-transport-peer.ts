@@ -1,4 +1,9 @@
-import { RELAY_E2EE_RELAY_LANE, type RelayE2EEChannel, type RelayE2EEControlLane } from '../shared/remote-e2ee';
+import {
+  packRelayE2EEPlaintext,
+  RELAY_E2EE_RELAY_LANE,
+  type RelayE2EEChannel,
+  type RelayE2EEControlLane,
+} from '../shared/remote-e2ee';
 import {
   REMOTE_TRANSPORT_MAX_DETAIL_CHARS,
   REMOTE_TRANSPORT_BUFFER_HIGH_BYTES,
@@ -14,7 +19,9 @@ import {
   REMOTE_TRANSPORT_NEGOTIATION_TIMEOUT_MS,
   REMOTE_TRANSPORT_PING_MS,
   REMOTE_TRANSPORT_VERSION,
+  REMOTE_TRANSPORT_PART_TAG,
   RemoteTransportMessageAssembler,
+  RemoteTransportPartAssembler,
   RemoteTransportPathMonitor,
   RemoteTransportReceiver,
   RemoteTransportSender,
@@ -23,9 +30,12 @@ import {
   encodeRemoteTransportControl,
   encodeRemoteTransportRecord,
   readRemoteTransportControl,
+  readRemoteTransportMediaRecord,
+  readRemoteTransportMessage,
   remoteTransportAck,
   remoteTransportCarrierFits,
   remoteTransportPing,
+  remoteTransportRecords,
   remoteTransportRepair,
   splitRemoteTransportPayload,
   type RemoteTransportAdmission,
@@ -167,9 +177,14 @@ export interface RemoteTransportPeerOptions {
   /** The E2EE challenge (the signals' `sessionId`, the media lane's `sid`). */
   sessionId: string;
   relay: RemoteTransportRelayCarrier;
-  /** One whole application message, in order. The first one of a session
-   *  must be `e2ee-ready`; the caller confirms it and then calls `confirm()`. */
+  /** One whole application message, in the order the messages completed: on a
+   *  binary-record session a one-record message may complete while a large one
+   *  sent before it is still arriving. The first one of a session must be
+   *  `e2ee-ready`; the caller confirms it and then calls `confirm()`. */
   deliver(payload: unknown): void;
+  /** One media frame of a binary-record session (`REMOTE_TRANSPORT_MEDIA_TAG`), for the media adapter's stream `id`; it
+   *  stands for a `transport-media` `chunk` that `deliver` would have carried. Dropped when absent. */
+  deliverMedia?(id: string, frame: Uint8Array): void;
   /** One newly authenticated application record has arrived, before it is assembled into a message: called once per record when it
    *  is accepted, and not again when a held fragment is retried. Never for the relay's pong, an acknowledgement or repair request,
    *  a copy that failed authentication, or a record already accepted (a replay). The protocol client's health machine reads it as
@@ -231,6 +246,13 @@ export interface RemoteTransportPeer {
   /** Background suspension: `close{suspended}` to the PC, then the peer closes; a connected direct
    *  connection is left for the PC to close, so the PC learns the reason before its teardown. */
   suspend(): Promise<void>;
+  /** The relay leg goes away and the session is kept for the next one: with `tell` (the leg still takes a frame) the PC hears
+   *  `close{suspended}` first; the direct carrier closes, and nothing is written to the relay or timed until `resumeRelay`. Sends
+   *  meanwhile are sealed and retained. */
+  park(tell: boolean): Promise<void>;
+  /** A new relay leg carries the kept session (the relay socket behind `relay` was replaced): the resume point is acknowledged at
+   *  once, and what the PC has not acknowledged goes again from its resume ack (or one relay PTO). */
+  resumeRelay(): void;
   close(): void;
   diagnostics(): RemoteTransportPeerDiagnostics;
 }
@@ -382,6 +404,9 @@ const createPingBook = () => {
   };
 };
 
+/** One opened record: a legacy session's parsed payload, or a binary-record session's plaintext. */
+type Opened = { value: unknown } | { record: Uint8Array };
+
 /** Everything the parts of one peer share: the collaborators, the paths and the mutable session state. */
 interface PeerState {
   readonly options: RemoteTransportPeerOptions;
@@ -393,6 +418,10 @@ interface PeerState {
   readonly receiver: RemoteTransportReceiver;
   /** The page's own assembler on the process pool (this page is one session). */
   readonly assembler: RemoteTransportMessageAssembler;
+  /** Both peers declared binary records: large messages travel as parts, media frames as bytes. */
+  readonly binary: boolean;
+  /** The parts of a large message on a binary-record session. */
+  readonly parts: RemoteTransportPartAssembler;
   readonly relayPath: Path;
   readonly early: Array<[Uint8Array, RemoteTransportCarrierId]>;
   readonly roomWaiters: Array<() => void>;
@@ -410,7 +439,7 @@ interface PeerState {
   sending: Promise<unknown>;
   fragmentId: number;
   /** An opened payload the process pool could not take yet (`wait`). */
-  held: { value: unknown } | null;
+  held: Opened | null;
   ackPending: boolean;
   hiddenSeen: boolean;
   /** Since this wake, nothing is proven until a wake ping is answered: record
@@ -434,6 +463,8 @@ interface PeerState {
   lastRef: RemoteTransportSignalRef | null;
   /** Signals that arrived while `holdSignals` was pending; null once it settled (or when none was given). */
   heldSignals: RemoteTransportSignal[] | null;
+  /** The relay leg is gone and the session is kept for the next (`park`): nothing goes to the relay until `resumeRelay`. */
+  relayParked: boolean;
 }
 
 const createPeerState = (options: RemoteTransportPeerOptions): PeerState => {
@@ -452,6 +483,8 @@ const createPeerState = (options: RemoteTransportPeerOptions): PeerState => {
     sender,
     receiver,
     assembler,
+    binary: channel.binaryRecords,
+    parts: new RemoteTransportPartAssembler(),
     relayPath,
     early: [],
     roomWaiters: [],
@@ -482,6 +515,7 @@ const createPeerState = (options: RemoteTransportPeerOptions): PeerState => {
     highestHanded: 0,
     lastRef: null,
     heldSignals: options.holdSignals ? [] : null,
+    relayParked: false,
   };
 };
 
@@ -545,7 +579,7 @@ const carrierSend = (s: PeerState, path: Path, kind: 'app' | 'control', message:
   s.bytesSent += message.byteLength;
 };
 
-const ref = (s: PeerState, d: Direct): RemoteTransportSignalRef => ({
+const ref = (s: PeerState, d: Pick<Direct, 'connectionId' | 'generation'>): RemoteTransportSignalRef => ({
   v: REMOTE_TRANSPORT_VERSION,
   sessionId: s.sessionId,
   connectionId: d.connectionId,
@@ -564,6 +598,11 @@ const wakeRoom = (s: PeerState): void => {
   for (const resolve of s.roomWaiters.splice(0)) resolve();
 };
 const waitForRoom = (s: PeerState): Promise<void> => new Promise((resolve) => s.roomWaiters.push(resolve));
+
+const clearTimer = (s: PeerState): void => {
+  if (s.timer !== null) s.timers.clearTimeout(s.timer);
+  s.timer = null;
+};
 
 const schedule = (s: PeerState): void => {
   if (s.ended || !s.options.visible()) return;
@@ -591,6 +630,7 @@ const sendControl = async (
   onSent?: () => void
 ): Promise<void> => {
   if (!s.confirmed || s.ended || (path !== s.relayPath && path !== s.direct)) return;
+  if (path === s.relayPath && s.relayParked) return;
   assertRemoteTransportControlFits(message);
   if (path === s.relayPath) {
     const box = await s.channel.sealControl(message, RELAY_E2EE_RELAY_LANE);
@@ -714,7 +754,7 @@ const departure = (s: PeerState, sequence: number): Promise<void> =>
   });
 
 const flush = (s: PeerState): void => {
-  if (!s.confirmed || s.ended) return;
+  if (!s.confirmed || s.ended || s.relayParked) return;
   const path = s.current;
   const now = s.clock();
   // A validating (not current) direct lane still drains its held control.
@@ -1063,31 +1103,39 @@ const onControl = async (s: PeerState, box: Uint8Array, carrier: RemoteTransport
       else if (message.sessionId === s.sessionId) {
         s.heldSignals.push(message);
         // A suspension while the offer waits still names it, so the PC drops its side at once.
-        if (message.t === 'offer') {
-          s.lastRef = {
-            v: REMOTE_TRANSPORT_VERSION,
-            sessionId: s.sessionId,
-            connectionId: message.connectionId,
-            generation: message.generation,
-          };
-        }
+        if (message.t === 'offer') s.lastRef = ref(s, message);
       }
   }
 };
 
-const offerPayload = (s: PeerState, value: unknown, now: number): void => {
-  const result = s.assembler.accept(value, now);
-  if (result.state === 'wait') s.held = { value };
-  else if (result.state === 'complete') s.options.deliver(result.payload);
+const offerPayload = (s: PeerState, opened: Opened, now: number): void => {
+  if ('value' in opened) {
+    const result = s.assembler.accept(opened.value, now);
+    if (result.state === 'wait') s.held = opened;
+    else if (result.state === 'complete') s.options.deliver(result.payload);
+    return;
+  }
+  const record = opened.record;
+  if (record[0] === REMOTE_TRANSPORT_PART_TAG) {
+    const result = s.parts.accept(record, now);
+    if (result.state === 'wait') s.held = opened;
+    else if (result.state === 'complete') s.options.deliver(readRemoteTransportMessage(result.bytes));
+    return;
+  }
+  const media = readRemoteTransportMediaRecord(record);
+  if (media) s.options.deliverMedia?.(media.id, media.frame);
+  else s.options.deliver(readRemoteTransportMessage(record));
 };
 
 const pump = async (s: PeerState, carrier: RemoteTransportCarrierId): Promise<void> => {
   while (s.held === null && !s.ended) {
     const next = s.receiver.next();
     if (!next) return;
-    let value: unknown;
+    let opened: Opened;
     try {
-      value = await s.channel.decryptJson(next.box);
+      opened = s.binary
+        ? { record: await s.channel.decryptRecord(next.box) }
+        : { value: await s.channel.decryptJson(next.box) };
     } catch {
       // Failed authentication: that copy goes; `repairDue` asks again.
       s.receiver.discard(next.sequence);
@@ -1099,7 +1147,7 @@ const pump = async (s: PeerState, carrier: RemoteTransportCarrierId): Promise<vo
     pathOf(s, carrier)?.monitor.inbound(now);
     s.ackPending = true;
     s.options.progress?.();
-    offerPayload(s, value, now);
+    offerPayload(s, opened, now);
     if (s.confirmed) ack(s, now);
   }
 };
@@ -1163,14 +1211,14 @@ const directTick = (s: PeerState, d: Direct, now: number): void => {
 
 const tick = (s: PeerState): void => {
   s.timer = null;
-  // No timer work while hidden: everything is re-proven on wake.
-  if (s.ended || !s.options.visible()) return;
+  // No timer work while hidden or kept without a relay leg: everything is re-proven on wake or on the new leg.
+  if (s.ended || s.relayParked || !s.options.visible()) return;
   if (!s.confirmed) {
     schedule(s);
     return;
   }
   const now = s.clock();
-  if (s.assembler.stalled(now)) {
+  if (s.assembler.stalled(now) || s.parts.stalled(now)) {
     end(s, new Error('Relay transport message stalled.'));
     return;
   }
@@ -1190,9 +1238,9 @@ const tick = (s: PeerState): void => {
     s.inbound = s.inbound
       .then(async () => {
         if (s.held === null || s.ended) return;
-        const value = s.held.value;
+        const held = s.held;
         s.held = null;
-        offerPayload(s, value, s.clock());
+        offerPayload(s, held, s.clock());
         await pump(s, RELAY);
       })
       .catch((e) => end(s, e));
@@ -1204,34 +1252,44 @@ const tick = (s: PeerState): void => {
 };
 
 // --- Outbound messages: admit, enqueue and the public send flavours ---
+//
+// Every message of the phone keeps its place, a large one included: a later message may depend on an earlier one without
+// waiting for its answer (a cancel that names it, a call the core runs on the same lane in arrival order), and no message of a
+// conforming page is larger than one record (the core refuses an inbound frame above its `maxInboundFrameBytes`, 256 KiB).
 
-/** Seals and pushes one message; the last sequence it took, or null when
- *  a droppable message found no room (nothing sealed). */
+/** Seals and pushes one message's `records` (a legacy session's payloads, or a binary-record session's unpacked records, deflated
+ *  only when `deflate`: an attached message's never are); the last sequence it took, or null when a droppable message found no
+ *  room (nothing sealed). */
 const admit = async (
   s: PeerState,
-  payload: unknown,
+  records: () => unknown[],
   sendOptions: RemoteTransportSendOptions,
-  claim?: (sequence: number) => void
+  claim?: (sequence: number) => void,
+  deflate = true
 ): Promise<number | null> => {
   if (s.ended) throw new Error('Relay transport session ended.');
-  s.fragmentId += 1;
   // Refuses an oversize message BEFORE anything is sealed.
-  const parts = splitRemoteTransportPayload(payload, s.fragmentId);
+  const parts = records();
   let last = 0;
   for (let index = 0; index < parts.length; index += 1) {
     const admission = (): RemoteTransportAdmission =>
-      sendOptions.stream === undefined ? {} : { stream: sendOptions.stream, bufferedAmount: load(s, s.current) };
-    while (!s.sender.canAdmit(admission())) {
+      sendOptions.stream !== undefined ? { stream: sendOptions.stream, bufferedAmount: load(s, s.current) } : {};
+    for (;;) {
+      if (s.sender.canAdmit(admission())) break;
       // Dropped before sealing: the next sequence is untouched.
       if (sendOptions.droppable && index === 0) return null;
       schedule(s);
       await waitForRoom(s);
       if (s.ended) throw new Error('Relay transport session ended.');
     }
+    const packed = s.binary
+      ? await packRelayE2EEPlaintext(parts[index] as Uint8Array, s.channel.compressionEnabled && deflate)
+      : null;
+    if (s.ended) throw new Error('Relay transport session ended.');
     const now = s.clock();
     let box: Uint8Array;
     try {
-      box = await s.channel.encryptBinary(parts[index]);
+      box = packed ? await s.channel.encryptPacked(packed) : await s.channel.encryptBinary(parts[index]);
     } catch (error) {
       // Sealing failed after its sequence was assigned: the stream is broken.
       end(s, error);
@@ -1246,20 +1304,41 @@ const admit = async (
   return last;
 };
 
+const chain = (s: PeerState, run: () => Promise<number | null>): Promise<number | null> => {
+  s.pendingSends += 1;
+  const result = s.sending.then(run).finally(() => {
+    s.pendingSends -= 1;
+  });
+  s.sending = result.catch(() => undefined);
+  return result;
+};
+
 const enqueue = (
   s: PeerState,
   payload: unknown,
   sendOptions: RemoteTransportSendOptions,
   claim?: (sequence: number) => void
 ): Promise<number | null> => {
-  s.pendingSends += 1;
-  const result = s.sending
-    .then(() => admit(s, payload, sendOptions, claim))
-    .finally(() => {
-      s.pendingSends -= 1;
-    });
-  s.sending = result.catch(() => undefined);
-  return result;
+  if (!s.binary) {
+    return chain(s, () =>
+      admit(
+        s,
+        () => {
+          s.fragmentId += 1;
+          return splitRemoteTransportPayload(payload, s.fragmentId);
+        },
+        sendOptions,
+        claim
+      )
+    );
+  }
+  let prepared: ReturnType<typeof remoteTransportRecords>;
+  try {
+    prepared = remoteTransportRecords(payload);
+  } catch (error) {
+    return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+  }
+  return chain(s, () => admit(s, () => prepared.records, sendOptions, claim, prepared.deflate));
 };
 
 const sendDeparting = async (s: PeerState, payload: unknown): Promise<{ departed: Promise<void> }> => {
@@ -1300,8 +1379,7 @@ function closeSession(s: PeerState, told: RemoteTransportSignalRef | null = null
   for (const waiter of s.handWaiters.values()) waiter.fail(new Error('Relay transport session ended.'));
   s.handWaiters.clear();
   for (const carrier of s.departures.values()) carrier.end();
-  if (s.timer !== null) s.timers.clearTimeout(s.timer);
-  s.timer = null;
+  clearTimer(s);
   const d = s.direct;
   if (d) {
     const leave =
@@ -1309,6 +1387,7 @@ function closeSession(s: PeerState, told: RemoteTransportSignalRef | null = null
     closePeer(s, d, 'session-ended', leave ? leaveToPc : closeDirectConnection);
   }
   s.assembler.close();
+  s.parts.close();
   s.held = null;
   wakeRoom(s);
   s.options.log(
@@ -1329,8 +1408,7 @@ const confirm = (s: PeerState): void => {
 
 const hidden = (s: PeerState): void => {
   s.hiddenSeen = true;
-  if (s.timer !== null) s.timers.clearTimeout(s.timer);
-  s.timer = null;
+  clearTimer(s);
 };
 
 const wake = (s: PeerState): void => {
@@ -1370,6 +1448,38 @@ const suspend = async (s: PeerState): Promise<void> => {
     }).catch(() => {});
   }
   closeSession(s, told);
+};
+
+const park = async (s: PeerState, tell: boolean): Promise<void> => {
+  if (s.ended || s.relayParked) return;
+  const target = s.direct ? ref(s, s.direct) : s.lastRef;
+  if (tell && target && s.confirmed) {
+    await sendControl(s, { ...target, t: 'close', reason: 'suspended' }, s.relayPath).catch(() => {});
+  }
+  if (s.ended) return;
+  s.relayParked = true;
+  if (s.direct) closePeer(s, s.direct, 'suspended');
+  clearTimer(s);
+};
+
+const resumeRelay = (s: PeerState): void => {
+  if (s.ended || !s.relayParked) return;
+  s.relayParked = false;
+  const now = s.clock();
+  s.sender.carrierFailed(s.relayPath.carrier, now, s.relayPath.monitor.ptoMs());
+  s.sender.restartProgress(now);
+  s.assembler.restartIdle(now);
+  s.parts.restartIdle(now);
+  s.relayPath.monitor.reset(now);
+  s.relayPath.epoch += 1;
+  s.pings.dropCarrier(s.relayPath.carrier);
+  s.wakeAt = null;
+  s.hiddenSeen = false;
+  s.receiver.carrierChanged(now);
+  s.ackPending = true;
+  s.options.log('[mixdog-remote-transport] path=relay reason=resumed');
+  ack(s, now);
+  flush(s);
 };
 
 const settled = async (s: PeerState): Promise<void> => {
@@ -1423,6 +1533,8 @@ export function createRemoteTransportPeer(options: RemoteTransportPeerOptions): 
     hidden: () => hidden(s),
     wake: () => wake(s),
     suspend: () => suspend(s),
+    park: (tell) => park(s, tell),
+    resumeRelay: () => resumeRelay(s),
     settled: () => settled(s),
     close: () => closeSession(s),
     diagnostics: () => diagnostics(s),

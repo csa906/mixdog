@@ -70,6 +70,7 @@ use super::effort::EffortProjection;
 use super::effort_retry::{EffortUpdateSupport, SentUpdates};
 use super::hedge;
 use super::models::OpenAiModels;
+use super::persistent;
 use super::pool::Checkout;
 use super::pool::Compat;
 use super::pool::WsPool;
@@ -186,6 +187,7 @@ struct TurnState {
     turn: String,
     value: Option<String>,
     owner: Option<u64>,
+    persistent_start: Option<u64>,
 }
 
 #[derive(Default)]
@@ -296,7 +298,7 @@ impl SessionContext {
             }
             states.order.push_back(scope.to_owned());
         }
-        states.by_scope.insert(scope.to_owned(), TurnState { turn: turn.to_owned(), value: None, owner });
+        states.by_scope.insert(scope.to_owned(), TurnState { turn: turn.to_owned(), value: None, owner, persistent_start: None });
         None
     }
 
@@ -351,6 +353,20 @@ impl super::pool::SocketEvents for SessionContext {
 }
 
 impl WireContext for SessionContext {
+    fn persistent_start(&self, request: &ModelRequest, budget: super::config::CodexPersistent, now: u64) -> u64 {
+        let thread = request.options.thread.as_ref();
+        let start = thread.and_then(|t| t.turn_started_at_ms).unwrap_or(now);
+        let Some((scope, turn)) = request_scope(request).zip(thread.and_then(|t| t.turn.as_ref())) else {
+            return budget.anchor(start, now);
+        };
+        let mut states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::activate_locked(&mut states, scope, turn.as_str(), None);
+        let current = states.by_scope.get_mut(scope).expect("activated turn");
+        let anchor = budget.anchor(current.persistent_start.unwrap_or(start), now);
+        current.persistent_start = Some(anchor);
+        anchor
+    }
+
     fn request_id(&self) -> String {
         (self.sources.request_id)()
     }
@@ -668,50 +684,54 @@ impl OpenAiAdapter {
     }
 
     /// One exchange on a pooled socket. `handshake` carries the upgrade headers
-    /// for a new socket and `body` is the pre-built `response.create` payload map;
+    /// for a new socket and `ws` holds the `response.create` payload map (rebuilt lazily on retry);
     /// the frame actually sent is the delta against the socket's last response when it extends it.
-    #[allow(clippy::too_many_arguments)]
     async fn open_ws(
         &self,
         request: &ModelRequest,
         handshake: WireRequest,
-        body: Arc<serde_json::Map<String, Value>>,
-        speed: &'static str,
-        known_tools: std::collections::HashSet<String>,
+        ws: &mut super::codec::WsEncoded,
         credential: &Attempt,
         force_fresh: bool,
     ) -> Result<Opened, ProviderError> {
         // Every operation on a socket is an attempt of the driver (a fallback, a refresh resume, a retry included): the head
         // wait counts from here, the acquire and the request frame within it, and the driver bounds each read after it.
         let attempt = self.model_call(request, true).begin();
-        let sent = match attempt.bound(self.ws_submit(request, handshake, body, credential, force_fresh)).await {
-            // The request frame went out on the socket: only now does this attempt carry its tier.
-            Ok(Ok(Submitted::Sent(sent))) => {
-                request.options.send_identity.note_dispatched_speed_tier(speed);
-                sent
+        let speed = speed_tier(ws.service_tier);
+        let sent = {
+            let body = ws.body_or_build(&self.codec, request);
+            match attempt.bound(self.ws_submit(request, handshake, body, credential, force_fresh)).await {
+                // The request frame went out on the socket: only now does this attempt carry its tier.
+                Ok(Ok(Submitted::Sent(sent))) => {
+                    request.options.send_identity.note_dispatched_speed_tier(speed);
+                    sent
+                }
+                Ok(Ok(Submitted::Rejected(refusal))) => {
+                    attempt.fail();
+                    return Ok(Opened::Rejected(refusal));
+                }
+                Ok(Err(error)) => {
+                    attempt.fail();
+                    return Err(error);
+                }
+                Err(expiry) => return Err(attempt.error(expiry, DeliveryState::Ambiguous, Exposure::default())),
             }
-            Ok(Ok(Submitted::Rejected(refusal))) => {
-                attempt.fail();
-                return Ok(Opened::Rejected(refusal));
-            }
-            Ok(Err(error)) => {
-                attempt.fail();
-                return Err(error);
-            }
-            Err(expiry) => return Err(attempt.error(expiry, DeliveryState::Ambiguous, Exposure::default())),
         };
-        let Sent { checkout, body, owner, scope_turn, token, updates } = *sent;
+        // The request frame is on the wire and its compact anchor is captured; drop the lowered JSON tree
+        // before awaiting the response so waiting/streaming retains no second copy of the prompt.
+        ws.release_body();
+        let Sent { checkout, anchor, owner, scope_turn, token, updates } = *sent;
         // The socket took the request: that is this exchange's head, and the first payload is awaited from here.
         attempt.head_received();
         // A refusal on this socket is of the login its upgrade was authorized with, which a reused socket did not get
         // from this request.
         let authenticated = checkout.auth.clone();
-        let mut stream = ResponsesStream::socket_shared(
+        let mut stream = ResponsesStream::socket_anchored(
             checkout,
-            self.codec.responses_decoder_with_tools(known_tools),
+            self.codec.responses_decoder_with_tools(ws.known_tools.clone()),
             request.options.send_identity.clone(),
             attempt,
-            body,
+            anchor,
         );
         stream.credential = authenticated;
         stream.updates = updates;
@@ -731,7 +751,7 @@ impl OpenAiAdapter {
         &self,
         request: &ModelRequest,
         handshake: WireRequest,
-        body: Arc<serde_json::Map<String, Value>>,
+        body: &serde_json::Map<String, Value>,
         credential: &Attempt,
         force_fresh: bool,
     ) -> Result<Submitted, ProviderError> {
@@ -810,31 +830,36 @@ impl OpenAiAdapter {
         Ok(None)
     }
 
-    async fn send_frame(&self, request: &ModelRequest, checkout: Checkout, body: Arc<serde_json::Map<String, Value>>) -> Result<Submitted, ProviderError> {
-        let framed = delta::compute(self.mode.delta(), &checkout.chain, &body);
+    async fn send_frame(&self, request: &ModelRequest, mut checkout: Checkout, body: &serde_json::Map<String, Value>) -> Result<Submitted, ProviderError> {
         // `_withCodexWsClientMetadata`: the frame activates its turn under the session's pool key, with this socket as
         // the turn state's owner.
         let scope_turn = request_scope(request).zip(self.codec.ws_turn(request));
         let token = scope_turn.as_ref().and_then(|(scope, turn)| self.context.activate(scope, turn, Some(checkout.owner)));
-        let frame = self.codec.ws_frame(request, framed.frame, token.as_deref());
-        let updates = SentUpdates::of(frame.get("input"));
-        let text = serde_json::to_string(&Value::Object(frame)).map_err(|_| ProviderError::new(ErrorKind::Unknown, DeliveryState::NotSent))?;
+        let (updates, text, sans_hash, matched_prefix) = {
+            let plan = delta::plan(self.mode.delta(), &checkout.chain, body);
+            let client_metadata = self.codec.ws_client_metadata(request, body.get("client_metadata"), token.as_deref());
+            let updates = SentUpdates::of_slice(plan.sent_input(body));
+            let text = delta::serialize_response_create_string(body, plan.previous_response_id, plan.input_override, client_metadata.as_ref())
+                .map_err(|_| ProviderError::new(ErrorKind::Unknown, DeliveryState::NotSent))?;
+            (updates, text, plan.sans_hash(), plan.matched_prefix())
+        };
         let socket = checkout.socket.as_ref().expect("a checked-out socket");
         socket.send(Message::text(text)).await.map_err(|fault| {
             let mut error = ProviderError::transport(fault, DeliveryState::Ambiguous);
             error.ws_phase = Some(WsPhase::Stream);
             error
         })?;
+        let anchor = checkout.keeps_chain().then(|| delta::RequestAnchor::from_plan(body, sans_hash, matched_prefix, &mut checkout.chain));
         let owner = checkout.owner;
         let scope_turn = scope_turn.map(|(scope, turn)| (scope.to_owned(), turn));
-        Ok(Submitted::Sent(Box::new(Sent { checkout, body, owner, scope_turn, token, updates })))
+        Ok(Submitted::Sent(Box::new(Sent { checkout, anchor, owner, scope_turn, token, updates })))
     }
 }
 
 /// A WebSocket operation's request on the wire: the socket that took it and what the stream built over it needs.
 struct Sent {
     checkout: Checkout,
-    body: Arc<serde_json::Map<String, Value>>,
+    anchor: Option<delta::RequestAnchor>,
     owner: u64,
     /// The turn's pool scope and turn id, where the response's turn state is to be captured.
     scope_turn: Option<(String, String)>,
@@ -848,11 +873,11 @@ enum Submitted {
     Rejected(ErrorResponse),
 }
 
-/// The request a pooled socket's response answers, for the next delta.
+/// Compact anchor of a pooled socket's request and response, for the next delta.
 struct Anchor {
-    body: Arc<serde_json::Map<String, Value>>,
+    request: delta::RequestAnchor,
     response_id: Option<String>,
-    items: Vec<Value>,
+    response_items: Vec<delta::ResponseItem>,
 }
 
 /// The outcome of opening one exchange.
@@ -878,7 +903,16 @@ async fn read_failure(response: crate::transport::link::HttpResponse) -> Result<
         match chunk {
             Ok(bytes) if body.len() < ERROR_BODY_LIMIT => body.extend_from_slice(&bytes),
             Ok(_) => {}
-            Err(fault) => return Err(ProviderError::transport(fault, DeliveryState::Accepted)),
+            Err(fault) => {
+                let mut err = stream.expired(Exposure::default()).unwrap_or_else(|| ProviderError::transport(fault, DeliveryState::Accepted));
+                if err.connection.is_none() {
+                    err.connection = stream.connection();
+                }
+                if err.h2_end.is_none() {
+                    err.h2_end = stream.h2_end().map(Box::new);
+                }
+                return Err(err);
+            }
         }
     }
     Ok(ErrorResponse { status: Some(status), headers, body })
@@ -945,7 +979,7 @@ impl ProviderAdapter for OpenAiAdapter {
         let refresh = Arc::new(RefreshOnce::default());
         let mut auth = AuthRetry::default();
         match self.attempt_once(request.clone(), &refresh, &mut auth).await {
-            Err(error) if self.unknown_model(&error) && refresh.take() => {}
+            Err(error) if self.unknown_model(&error) && refresh.take() => self.trace_compact_refresh(&request, &error),
             sent => return sent,
         }
         mixdog_rt::node_stderr!("[openai-oauth-ws] unknown model — refreshing catalog + 1 retry");
@@ -967,6 +1001,13 @@ impl RefreshOnce {
 }
 
 impl OpenAiAdapter {
+    fn trace_compact_refresh(&self, request: &ModelRequest, error: &ProviderError) {
+        if let Some(session) = compaction_session(request) {
+            let transport = if error.ws_phase.is_some() { "ws" } else { "http" };
+            crate::service::error_text::trace_compaction_error(session, self.id.as_str(), &request.model, transport, error);
+        }
+    }
+
     fn unknown_model(&self, error: &ProviderError) -> bool {
         self.codec.route() == Route::Codex
             && crate::providers::rejections::names_unknown_model(error.status, &error.message)
@@ -984,9 +1025,10 @@ impl OpenAiAdapter {
             adapter: self.clone(),
             retry: mixdog_core_api::domain::retry::RetryState::new(mixdog_core_api::domain::retry::RetryClass::Midstream, request.model.clone()),
             request,
-            wire,
+            wire: Some(wire),
             stream: None,
             first_failure: None,
+            may_have_submitted: false,
             output_exposed: false,
             reasoning_exposed: false,
             visible_progress: false,
@@ -994,6 +1036,9 @@ impl OpenAiAdapter {
             auth: std::mem::take(auth),
             effort_reissued: false,
             refresh: Arc::clone(refresh),
+            closing: std::collections::VecDeque::new(),
+            deadline_renewed: false,
+            calls_exposed: false,
         };
         match send.resume(None, false).await {
             Ok(()) => Ok(Box::new(send)),
@@ -1030,15 +1075,21 @@ enum Wire {
 
 struct Failed {
     error: ProviderError,
-    handshake: bool,
+    bare_compact_upgrade: bool,
     effort_rejected: bool,
+    /// The refusal names a part of the request other than a tool result it sent.
+    names_other: bool,
 }
 
 impl From<ProviderError> for Failed {
     fn from(error: ProviderError) -> Self {
-        let handshake = error.ws_phase == Some(WsPhase::Handshake);
-        Self { error, handshake, effort_rejected: false }
+        Self { error, bare_compact_upgrade: false, effort_rejected: false, names_other: false }
     }
+}
+
+fn compaction_session(request: &ModelRequest) -> Option<&str> {
+    let options = &request.options;
+    (options.request_kind.as_deref() == Some("compaction")).then(|| options.usage_session_id.as_deref().or(options.session_id.as_deref()).unwrap_or("unknown"))
 }
 
 fn replay_safe(error: &ProviderError) -> bool {
@@ -1071,10 +1122,12 @@ impl AuthRetry {
 struct ResponsesSend {
     adapter: OpenAiAdapter,
     request: Arc<ModelRequest>,
-    wire: EncodedWire,
+    wire: Option<EncodedWire>,
     stream: Option<ResponsesStream>,
     retry: mixdog_core_api::domain::retry::RetryState,
     first_failure: Option<ProviderError>,
+    // Refreshes can replace the stream without spending the reconnect ladder or setting first_failure.
+    may_have_submitted: bool,
     output_exposed: bool,
     reasoning_exposed: bool,
     wire_kind: Wire,
@@ -1083,6 +1136,13 @@ struct ResponsesSend {
     effort_reissued: bool,
     /// The send's one catalog refresh, spent by a refusal before the stream opened or by one inside it.
     refresh: Arc<RefreshOnce>,
+    /// The events that end the turn in place of a stream: a persistent deadline that ran out.
+    closing: std::collections::VecDeque<StreamEvent>,
+    /// The send went again with its deadline renewed after tool results the API refused as late: it renews no more, and a
+    /// refusal of it is its answer.
+    deadline_renewed: bool,
+    /// The response handed over calls: a deadline that ends it leaves the statement to the loop that runs them.
+    calls_exposed: bool,
 }
 
 impl ResponsesSend {
@@ -1091,24 +1151,38 @@ impl ResponsesSend {
     async fn resend_after_refresh(&mut self) -> Result<(), ProviderError> {
         mixdog_rt::node_stderr!("[openai-oauth-ws] unknown model — refreshing catalog + 1 retry");
         self.adapter.codec.facts().refresh().await;
-        self.wire = self.adapter.encode(self.wire_kind, &self.request)?;
+        self.wire = Some(self.adapter.encode(self.wire_kind, &self.request)?);
         self.resume(None, false).await
     }
 
     fn note_exposure(&mut self, event: &StreamEvent) {
         self.reasoning_exposed |=
             matches!(event, StreamEvent::ReasoningDelta(text) if !text.is_empty()) || matches!(event, StreamEvent::Progress(ProgressKind::Reasoning));
+        self.calls_exposed |= matches!(event, StreamEvent::ToolCallDone(_)) || matches!(event, StreamEvent::ReturnedCalls(calls) if !calls.is_empty());
         self.output_exposed |= matches!(event,
             StreamEvent::TextDelta(text) | StreamEvent::FinalContent(text)
                 if !text.is_empty()
         ) || matches!(event, StreamEvent::ToolCallDone(_));
         self.visible_progress |= matches!(event, StreamEvent::Progress(kind) if kind.is_visible());
+        if self.output_exposed || self.reasoning_exposed {
+            self.wire = None;
+        }
     }
 
     /// A failure inside the stream: the credential renewal, the catalog refresh or the reconnect ladder takes it; `Err` is
     /// the send's answer.
-    async fn recover_from(&mut self, mut error: ProviderError, effort_rejected: bool, rejected_key: Option<Attempt>) -> Result<(), ProviderError> {
+    async fn recover_from(
+        &mut self,
+        mut error: ProviderError,
+        effort_rejected: bool,
+        names_other: bool,
+        rejected_key: Option<Attempt>,
+    ) -> Result<(), ProviderError> {
         error.unsafe_to_retry |= self.output_exposed;
+        if persistent::ends_turn(&error) {
+            self.end_at_deadline(error);
+            return Ok(());
+        }
         if self.reasoning_exposed {
             // Shown reasoning rules out this send's own reconnect and refresh; whether the cut is replayed
             // is the loop's decision, which can withdraw what was shown (`latchExposure` marks it unsafe
@@ -1124,6 +1198,7 @@ impl ResponsesSend {
                 && !self.visible_progress
                 && let Some(key) = rejected_key
             {
+                self.adapter.trace_compact_refresh(&self.request, &error);
                 if let Err(refresh_error) = self.auth.renew(self.adapter.credentials.as_ref(), &key).await {
                     return Err(if self.adapter.codec.route() == Route::ApiKey || error.partial_usage.is_some() { error } else { refresh_error });
                 }
@@ -1134,32 +1209,54 @@ impl ResponsesSend {
                 sent.note_dispatched_speed_tier("");
                 if self.wire_kind == Wire::Http {
                     sent.restart_attempts();
-                    self.adapter.renew_request_id(self.wire_kind, &mut self.wire);
+                    if let Some(wire) = self.wire.as_mut() {
+                        self.adapter.renew_request_id(self.wire_kind, wire);
+                    }
                 }
                 return self.resume(None, true).await;
             }
         }
         if self.wire_kind == Wire::Ws && self.adapter.unknown_model(&error) && self.refresh.take() {
+            self.adapter.trace_compact_refresh(&self.request, &error);
             return self.resend_after_refresh().await;
         }
-        self.resume(Some(Failed { error, handshake: false, effort_rejected }), false).await
+        self.resume(Some(Failed { error, bare_compact_upgrade: false, effort_rejected, names_other }), false).await
     }
 
     async fn resume(&mut self, mut failed: Option<Failed>, mut fresh: bool) -> Result<(), ProviderError> {
         loop {
-            if let Some(Failed { mut error, handshake, effort_rejected }) = failed.take() {
+            if let Some(Failed { mut error, bare_compact_upgrade, effort_rejected, names_other }) = failed.take() {
+                self.may_have_submitted |= error.delivery != DeliveryState::NotSent;
                 error.unsafe_to_retry |= self.output_exposed;
+                if persistent::ends_turn(&error) {
+                    self.end_at_deadline(error);
+                    return Ok(());
+                }
+                if self.deadline_renewed && error.status == Some(400) {
+                    // The renewed request's own refusal: neither renewed again nor taken for a refused effort update, which
+                    // would send the request again without its renewal.
+                    return Err(error);
+                }
                 if effort_rejected {
                     self.reissue_without_effort_updates(error)?;
+                    fresh = true;
+                } else if self.renew_late_results(&error, names_other) {
+                    self.deadline_renewed = true;
+                    self.request.options.send_identity.restart_attempts();
+                    if let Some(wire) = self.wire.as_mut() {
+                        self.adapter.renew_request_id(self.wire_kind, wire);
+                    }
                     fresh = true;
                 } else if self.wire_kind == Wire::Http || error.partial_usage.is_some() {
                     return Err(error);
                 } else {
-                    fresh |= self.reconnect_after(error, handshake).await?;
+                    fresh |= self.reconnect_after(error, bare_compact_upgrade).await?;
                 }
             }
-            match self.adapter.exchange(self.wire_kind, &self.request, &mut self.wire, fresh, &mut self.auth).await {
+            let wire = self.wire.as_mut().expect("encoded wire retained while replay is possible");
+            match self.adapter.exchange(self.wire_kind, &self.request, wire, fresh, &mut self.auth).await {
                 Ok(stream) => {
+                    self.may_have_submitted = true;
                     self.stream = Some(stream);
                     return Ok(());
                 }
@@ -1190,19 +1287,93 @@ impl ResponsesSend {
         self.first_failure = None;
         sent.restart_attempts();
         self.wire_kind = if self.adapter.starts_on_http(&self.request) { Wire::Http } else { Wire::Ws };
-        self.wire = self.adapter.encode(self.wire_kind, &self.request)?;
+        self.wire = Some(self.adapter.encode(self.wire_kind, &self.request)?);
         Ok(())
+    }
+
+    /// Adds the deadline renewal after the request's tool results when `error` refuses them as sent after the deadline,
+    /// which the same results followed by a renewal answer once, while nothing of the response was shown. Never a transient
+    /// failure to send again unchanged. The request is read only once the refusal itself says so.
+    fn renew_late_results(&mut self, error: &ProviderError, names_other: bool) -> bool {
+        if !replay_safe(error) || self.visible_progress || error.partial_usage.is_some() || !persistent::names_late_results(error, names_other) {
+            return false;
+        }
+        match self.wire.as_mut() {
+            Some(EncodedWire::Ws(ws)) => ws.mark_deadline_renewal(),
+            Some(EncodedWire::Http(http)) => {
+                if !http.renewable {
+                    return false;
+                }
+                let Some(mut body) = parsed_request(&http.wire.body) else {
+                    return false;
+                };
+                if !persistent::add_renewal(&mut body) {
+                    return false;
+                }
+                http.wire.body = serde_json::to_vec(&Value::Object(body)).expect("a JSON object with string keys always serializes");
+                http.renewable = false;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Ends the turn at its deadline: what the refusal billed, the statement (the loop's, after calls it runs) and the
+    /// stop, in place of an error.
+    fn end_at_deadline(&mut self, error: ProviderError) {
+        self.stream = None;
+        self.wire = None;
+        if let Some(usage) = error.partial_usage.as_deref() {
+            self.closing.push_back(StreamEvent::Usage(usage.clone()));
+        }
+        if !self.calls_exposed {
+            self.closing.push_back(persistent::statement(self.output_exposed));
+        }
+        self.closing.push_back(StreamEvent::Completed { stop: Some(persistent::stop()), pricing_model: None, request_ms: None });
     }
 
     /// Falls back to HTTP or waits out the retry the ladder allows; `Ok(true)` when the next exchange is a retry on a fresh
     /// connection, `Ok(false)` when it is the HTTP fallback.
-    async fn reconnect_after(&mut self, error: ProviderError, handshake: bool) -> Result<bool, ProviderError> {
+    async fn reconnect_after(&mut self, mut error: ProviderError, bare_compact_upgrade: bool) -> Result<bool, ProviderError> {
         use mixdog_core_api::domain::retry::{RetryDecider, Verdict};
 
+        let handshake = error.ws_phase == Some(WsPhase::Handshake);
+        // The upgrade precedes response.create. Only a still-unsent summary can spend the WS ladder on a bare refusal.
+        let retry_upgrade = bare_compact_upgrade && !self.may_have_submitted;
+        let original_kind = error.kind;
+        if retry_upgrade {
+            error.kind = ErrorKind::Transient;
+        }
         let decision = crate::retry::StandardRetryDecider.verdict(&error, &self.retry, &self.adapter.policy, self.adapter.context.retry_samples());
+        error.kind = original_kind;
         let exhausted = matches!(decision.verdict, Verdict::Exhausted);
-        if let Some(fallback) = self.adapter.http_fallback_enabled().then(|| switch::decide(self.adapter.codec.route(), &error, handshake, exhausted)).flatten()
-        {
+        let fallback = if retry_upgrade && exhausted {
+            Some(switch::Fallback { sticky: false })
+        } else {
+            switch::decide(self.adapter.codec.route(), &error, handshake, exhausted)
+        };
+        let fallback = fallback.filter(|_| self.adapter.http_fallback_enabled());
+        if let Some(session) = compaction_session(&self.request) {
+            let retry = matches!(decision.verdict, Verdict::Retry { .. });
+            let action = if fallback.is_some() {
+                "http"
+            } else if retry {
+                "reconnect"
+            } else {
+                "stop"
+            };
+            if self.first_failure.is_none() && (retry || fallback.is_some()) {
+                crate::service::error_text::trace_compaction_error(session, self.adapter.id.as_str(), &self.request.model, "ws", &error);
+            }
+            mixdog_rt::turn_trace!(
+                "[compact] ws-recovery session={session} model={} status={} bare_upgrade={bare_compact_upgrade} may_have_submitted={} retries={} action={action}",
+                self.request.model,
+                error.status.map_or_else(|| "-".to_owned(), |status| status.to_string()),
+                self.may_have_submitted,
+                self.retry.count(None).retries,
+            );
+        }
+        if let Some(fallback) = fallback {
             if fallback.sticky
                 && let Some(scope) = request_scope(&self.request)
             {
@@ -1214,7 +1385,7 @@ impl ResponsesSend {
             self.wire_kind = Wire::Http;
             // What the fallback answers is not the roster's to refresh (Node's refresh check precedes the fallback).
             self.refresh.take();
-            self.wire = self.adapter.encode(Wire::Http, &self.request)?;
+            self.wire = Some(self.adapter.encode(Wire::Http, &self.request)?);
             return Ok(false);
         }
         let Verdict::Retry { delay, .. } = decision.verdict else {
@@ -1266,18 +1437,28 @@ impl ResponsesSend {
 impl ModelStream for ResponsesSend {
     async fn next(&mut self) -> Option<Result<StreamEvent, ProviderError>> {
         loop {
+            if let Some(event) = self.closing.pop_front() {
+                return Some(Ok(event));
+            }
             let stream = self.stream.as_mut()?;
-            let event = stream.next().await?;
+            let Some(event) = stream.next().await else {
+                self.stream = None;
+                self.wire = None;
+                return None;
+            };
             match event {
                 Ok(event) => {
                     self.note_exposure(&event);
                     return Some(Ok(event));
                 }
                 Err(error) => {
-                    let effort_rejected = stream.updates.rejected(&error, stream.decoder.failure_param());
+                    let param = stream.decoder.failure_param();
+                    let effort_rejected = stream.updates.rejected(&error, param);
+                    let names_other = stream.updates.names_other(param);
                     let rejected_key = stream.credential.take();
                     self.stream = None;
-                    if let Err(error) = self.recover_from(error, effort_rejected, rejected_key).await {
+                    if let Err(error) = self.recover_from(error, effort_rejected, names_other, rejected_key).await {
+                        self.wire = None;
                         return Some(Err(error));
                     }
                 }
@@ -1433,18 +1614,19 @@ impl ResponsesStream {
         attempt: ModelAttempt,
         body: serde_json::Map<String, Value>,
     ) -> Self {
-        Self::socket_shared(checkout, decoder, identity, attempt, Arc::new(body))
+        let request = checkout.keeps_chain().then(|| delta::RequestAnchor::of(&body));
+        Self::socket_anchored(checkout, decoder, identity, attempt, request)
     }
 
-    fn socket_shared(
+    fn socket_anchored(
         checkout: Checkout,
         decoder: ResponsesDecoder,
         identity: mixdog_core_api::domain::provider::SendIdentity,
         attempt: ModelAttempt,
-        body: Arc<serde_json::Map<String, Value>>,
+        request: Option<delta::RequestAnchor>,
     ) -> Self {
         let mut stream = Self::new(Source::Ws { checkout, pending: None }, decoder).with_bound(identity, attempt);
-        stream.anchor = Some(Anchor { body, response_id: None, items: Vec::new() });
+        stream.anchor = request.map(|request| Anchor { request, response_id: None, response_items: Vec::new() });
         stream
     }
 
@@ -1515,7 +1697,7 @@ impl ResponsesStream {
             if let (StreamEvent::ReasoningReplay(replay), Some(anchor)) = (event, self.anchor.as_mut())
                 && let Value::Array(items) = &replay.items
             {
-                anchor.items.clone_from(items);
+                anchor.response_items = delta::snapshot_response_items(items);
             }
         }
         self.queue.extend(events);
@@ -1599,9 +1781,9 @@ impl ResponsesStream {
             Some(Source::Ws { checkout, .. }) => checkout.socket.as_ref().and_then(|socket| socket.ending()),
             _ => None,
         };
-        let connection = match &self.source {
-            Some(Source::Http(body)) => body.connection(),
-            _ => None,
+        let (connection, h2_end) = match &self.source {
+            Some(Source::Http(body)) => (body.connection(), body.h2_end().map(Box::new)),
+            _ => (None, None),
         };
         self.source = None;
         // What `ws` emitted first, as `socket-handlers.mjs` takes it: a close is `wsClosedError(code,
@@ -1617,6 +1799,7 @@ impl ResponsesStream {
             None => ProviderError::transport(fault, DeliveryState::Accepted),
         };
         err.connection = connection;
+        err.h2_end = h2_end;
         err.exposure = self.decoder.exposure();
         self.failed = Some(err);
     }
@@ -1648,7 +1831,7 @@ impl ResponsesStream {
         if let Some(anchor) = self.anchor.take()
             && let Some(id) = anchor.response_id
         {
-            chain.anchor(&id, &anchor.body, &anchor.items);
+            chain.anchor_snapshots(id, anchor.request, anchor.response_items);
         }
         checkout.finish(chain);
     }
@@ -2119,12 +2302,65 @@ mod idle_tests {
         let mut parsed: serde_json::Map<String, Value> = serde_json::from_slice(&wire.body).unwrap();
         parsed.shift_remove("type");
         parsed.shift_remove("client_metadata");
-        let direct_keys: Vec<&String> = encoded.body.keys().collect();
+        let body = encoded.body.as_ref().expect("initial ws body");
+        let direct_keys: Vec<&String> = body.keys().collect();
         let parsed_keys: Vec<&String> = parsed.keys().collect();
         assert_eq!(direct_keys, parsed_keys, "exact wire key ordering must match");
-        assert_eq!(*encoded.body, parsed);
+        assert_eq!(*body, parsed);
         assert_eq!(speed_tier(encoded.service_tier), speed_tier(parsed.get("service_tier").and_then(Value::as_str)));
-        assert_eq!(super::super::codec::map_rejection_tool_names(&encoded.body), crate::providers::rejections::wire_tool_names(&wire.body));
+        assert_eq!(encoded.tool_names, crate::providers::rejections::wire_tool_names(&wire.body));
+        assert_eq!(super::super::codec::map_rejection_tool_names(body), crate::providers::rejections::wire_tool_names(&wire.body));
+    }
+
+    #[test]
+    fn ws_encoded_releases_body_and_rebuilds_identically_without_re_reporting_exclusions() {
+        use std::sync::atomic::AtomicU64;
+
+        use mixdog_core_api::domain::provider::{ToolDefinition, ToolExclusionSink};
+
+        let clock = Arc::new(AtomicU64::new(1_790_000_000_000));
+        let clock_read = Arc::clone(&clock);
+        let context = Arc::new(SessionContext::with_sources(move || clock_read.load(Ordering::SeqCst), || "req-id".into()));
+        let identity =
+            super::super::config::CodexIdentity { installation_id: "i".into(), user_agent: "ua".into(), version: "1".into(), beta_features: "b".into() };
+        let config = super::super::config::OpenAiConfig::codex(false, identity, Arc::new(super::super::config::NoFacts), context);
+        let codec = OpenAiCodec::new(config, TransportKind::WebSocket);
+        let exclusions = Arc::new(AtomicUsize::new(0));
+        let exclusions_sink = Arc::clone(&exclusions);
+        let send_identity = SendIdentity::default();
+        let mut req = request(&send_identity);
+        req.tools = vec![
+            ToolDefinition {
+                name: "ok_tool".into(),
+                description: "valid".into(),
+                input_schema: serde_json::json!({ "type": "object", "properties": { "q": { "type": "string" } } }),
+                defer_loading: false,
+                freeform: None,
+            },
+            ToolDefinition {
+                name: "bad_tool".into(),
+                description: "invalid".into(),
+                input_schema: serde_json::json!({ "type": "array" }),
+                defer_loading: false,
+                freeform: None,
+            },
+        ];
+        req.options.on_tool_excluded = Some(ToolExclusionSink(Arc::new(move |_| {
+            exclusions_sink.fetch_add(1, Ordering::SeqCst);
+        })));
+        let effort = super::super::effort::EffortProjection { initial_effort: "low".into(), updates: std::collections::BTreeMap::new() };
+        let mut encoded = codec.encode_ws_with(&req, Some(&effort));
+        assert_eq!(exclusions.load(Ordering::SeqCst), 1, "exclusion reported once on initial encode");
+        let original = encoded.body.as_ref().expect("initial ws body").clone();
+        let original_keys: Vec<String> = original.keys().cloned().collect();
+
+        encoded.release_body();
+        assert!(encoded.body.is_none());
+        clock.fetch_add(60_000, Ordering::SeqCst);
+        let rebuilt = encoded.body_or_build(&codec, &req);
+        assert_eq!(rebuilt.keys().cloned().collect::<Vec<_>>(), original_keys);
+        assert_eq!(*rebuilt, original);
+        assert_eq!(exclusions.load(Ordering::SeqCst), 1, "rebuild on retry must not re-report tool exclusions");
     }
 
     #[test]
@@ -2161,9 +2397,66 @@ mod idle_tests {
             assert_eq!(encoded.tool_names, crate::providers::rejections::wire_tool_names(&encoded.wire.body));
         }
     }
+
+    #[tokio::test]
+    async fn read_failure_preserves_connection_and_h2_end_on_mid_body_fault() {
+        use mixdog_core_api::domain::provider::{ConnectionInfo, H2EndDetail, H2FrameSender};
+
+        struct FaultErrorBody {
+            connection: ConnectionInfo,
+            h2_end: H2EndDetail,
+            fault: Option<TransportFault>,
+        }
+
+        #[async_trait]
+        impl BodyStream for FaultErrorBody {
+            async fn next(&mut self) -> Option<Result<Bytes, TransportFault>> {
+                self.fault.take().map(Err)
+            }
+            fn connection(&self) -> Option<ConnectionInfo> {
+                Some(self.connection)
+            }
+            fn h2_end(&self) -> Option<H2EndDetail> {
+                Some(self.h2_end.clone())
+            }
+        }
+
+        let connection = ConnectionInfo { id: 17, protocol: "h2" };
+        let detail = H2EndDetail {
+            sender: Some(H2FrameSender::Peer),
+            code: 11,
+            local_reason: None,
+            connection_id: Some(17),
+            open_streams: Some(2),
+            headers_received: Some(true),
+        };
+        let response = HttpResponse {
+            status: 503,
+            headers: Vec::new(),
+            body: Box::new(FaultErrorBody { connection, h2_end: detail.clone(), fault: Some(TransportFault::H2GoAway { code: 11 }) }),
+        };
+        let err = read_failure(response).await.expect_err("faulting error body returns transport error");
+        assert_eq!(err.transport, Some(TransportFault::H2GoAway { code: 11 }));
+        assert_eq!(err.connection, Some(connection));
+        assert_eq!(err.h2_end.as_deref(), Some(&detail));
+    }
 }
 
-/// A failed attempt; `handshake` when the WebSocket upgrade itself was refused.
+/// The HTTP request as sent, parsed anew: its whole body, megabytes for a long conversation.
+fn parsed_request(body: &[u8]) -> Option<serde_json::Map<String, Value>> {
+    #[cfg(test)]
+    REQUEST_PARSES.with(|parses| parses.set(parses.get() + 1));
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(body)) => Some(body),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REQUEST_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `refusal` with the credential its request carried redacted from its body.
 fn scrub_refusal(mut refusal: ErrorResponse, credential: &Credential) -> ErrorResponse {
     let text = String::from_utf8_lossy(&refusal.body);
@@ -2214,8 +2507,8 @@ impl OpenAiAdapter {
         Ok(Box::new(stream))
     }
 
-    /// The failure a refused request is: classified, labelled for its wire, its message free of the credential, and whether
-    /// the refusal names the effort updates the request carried.
+    /// The failure a refused request is: classified, labelled for its wire, its message free of the credential, whether
+    /// the refusal names the effort updates the request carried, and whether it names a part other than its tool results.
     fn refusal_failure(
         &self,
         wire_kind: Wire,
@@ -2227,19 +2520,18 @@ impl OpenAiAdapter {
     ) -> Failed {
         let mut err = self.codec_for(wire_kind).classify(rejected);
         let handshake = wire_kind == Wire::Ws;
-        let effort_rejected = !handshake && request.options.effort_projection.is_some() && rejected.status == Some(400) && {
-            let body = serde_json::from_slice::<Value>(&rejected.body).ok();
-            let param = body.as_ref().and_then(|b| b.get("error").unwrap_or(b).get("param")).and_then(Value::as_str);
-            http_updates.rejected(&err, param)
+        let body = (rejected.status == Some(400)).then(|| serde_json::from_slice::<Value>(&rejected.body).ok()).flatten();
+        let param = body.as_ref().and_then(|b| b.get("error").unwrap_or(b).get("param")).and_then(Value::as_str);
+        let effort_rejected = !handshake && request.options.effort_projection.is_some() && rejected.status == Some(400) && http_updates.rejected(&err, param);
+        // A refused upgrade refuses no tool results.
+        let names_other = match wire {
+            EncodedWire::Http(_) => http_updates.names_other(param),
+            EncodedWire::Ws(_) => true,
         };
         // `rejectedToolSchema`: a 400 that names one of the tools this body carried.
-        let ws_tools;
         let tools: &[Option<String>] = match wire {
             EncodedWire::Http(http) => &http.tool_names,
-            EncodedWire::Ws(ws) => {
-                ws_tools = super::codec::map_rejection_tool_names(&ws.body);
-                &ws_tools
-            }
+            EncodedWire::Ws(ws) => &ws.tool_names,
         };
         crate::providers::rejections::mark_tool_schema(&mut err, &rejected.body, tools);
         // `_wsErrLabel` for the upgrade (`openai-ws-handshake.mjs:107`), `httpLabel` for the HTTP/SSE request.
@@ -2256,7 +2548,12 @@ impl OpenAiAdapter {
         if handshake {
             err.ws_phase = Some(WsPhase::Handshake);
         }
-        Failed { error: err, handshake, effort_rejected }
+        let compact = self.codec.route() == Route::Codex && request.options.request_kind.as_deref() == Some("compaction");
+        if compact && handshake {
+            err.delivery = DeliveryState::NotSent;
+        }
+        let bare_compact_upgrade = compact && err.status == Some(403) && super::error::classify_compact_403(rejected, &mut err) && handshake;
+        Failed { error: err, bare_compact_upgrade, effort_rejected, names_other }
     }
 
     async fn exchange(
@@ -2285,17 +2582,7 @@ impl OpenAiAdapter {
                 // The acquire and the upgrade are the handshake; a failure past the socket is stamped where it happens.
                 EncodedWire::Ws(ws) => {
                     let authorized = self.authorize(ws.handshake.clone(), &credential);
-                    self.open_ws(
-                        request,
-                        authorized,
-                        Arc::clone(&ws.body),
-                        speed_tier(ws.service_tier),
-                        ws.known_tools.clone(),
-                        &credential,
-                        force_fresh || resending,
-                    )
-                    .await
-                    .map_err(|mut error| {
+                    self.open_ws(request, authorized, ws, &credential, force_fresh || resending).await.map_err(|mut error| {
                         error.ws_phase.get_or_insert(WsPhase::Handshake);
                         error
                     })?
@@ -2319,6 +2606,10 @@ impl OpenAiAdapter {
             // body's error text), the upgrade rejection included.
             let rejected = scrub_refusal(rejected, &credential);
             if rejected.status == Some(401) && !auth.spent {
+                if compaction_session(request).is_some() {
+                    let failure = self.refusal_failure(wire_kind, request, wire, &rejected, &http_updates, auth);
+                    self.trace_compact_refresh(request, &failure.error);
+                }
                 // `openai-oauth-dispatch.mjs:205` (HTTP/SSE) and `openai-oauth.mjs:285` (WebSocket).
                 if self.codec.route() == Route::Codex {
                     match wire_kind {

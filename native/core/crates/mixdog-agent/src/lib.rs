@@ -32,7 +32,6 @@ pub mod native_search;
 mod no_tool;
 pub mod offload;
 pub mod one_shot;
-pub mod persistent;
 pub mod prefix_guard;
 pub mod project;
 pub mod recovery;
@@ -57,6 +56,7 @@ pub mod tail_rules;
 pub mod text;
 pub mod text_only;
 pub mod todo;
+pub mod tool_args_preview;
 pub mod tools;
 pub mod web_route;
 

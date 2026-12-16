@@ -209,45 +209,9 @@ mod prefix_guard_tests {
 
 /// The thread a Codex request names. Node's `codexWireSendOpts` fixes the wire window at `<wire id>:0` whatever the
 /// compaction count, and `buildRequestSendOptions` sends the turn's start as the stamp its id was minted from.
-pub(crate) fn wire_thread(id: ThreadId, turn: Option<mixdog_core_api::ids::TurnId>) -> RequestThread {
+fn wire_thread(id: ThreadId, turn: Option<mixdog_core_api::ids::TurnId>) -> RequestThread {
     let turn_started_at_ms = turn.as_ref().and_then(|t| mixdog_ai::providers::openai::client_meta::v7_stamp(t.as_str()));
     RequestThread { id, window: 0, turn, turn_started_at_ms }
-}
-
-/// Whether the turn a session with `header` runs can be under the persistent harness: a person's own Lead turn
-/// (`harness_session`: no agent's session, no narrowed profile but the headless exec's), of no hidden role and of no
-/// session marked as a heartbeat run. Such a turn alone is given the harness's rows and its tool.
-fn harness_turn(header: &Header, hidden: bool, heartbeat: bool) -> bool {
-    !hidden && !heartbeat && mixdog_tools::policy::surface::harness_session(header)
-}
-
-/// The persistent harness of a turn that can run under it (`facts` is the catalog's, `None` for any other turn): read
-/// from `facts` at each of its requests, with the client `sleep` tool where the turn's surface holds one. The turn began
-/// at the stamp its id was minted from, else now.
-fn persistent_turn(
-    facts: Option<&mixdog_agent::persistent::FactsOf>,
-    tool: Option<Arc<dyn Tool>>,
-    turn: Option<&mixdog_core_api::ids::TurnId>,
-    now_ms: i64,
-) -> Option<mixdog_agent::persistent::PersistentTurn> {
-    let started_ms =
-        turn.and_then(|turn| mixdog_ai::providers::openai::client_meta::v7_stamp(turn.as_str())).unwrap_or_else(|| u64::try_from(now_ms).unwrap_or_default());
-    Some(mixdog_agent::persistent::PersistentTurn { tool, ..mixdog_agent::persistent::PersistentTurn::new(facts?.clone(), started_ms) })
-}
-
-/// The tools of the request a turn starts with: `tools`, which hold no harness tool, and after them the tool of the turn's
-/// harness exactly when that request is under the harness. The decision is the one the run makes for every request it
-/// sends ([`mixdog_agent::persistent::in_force_at`]), on the effort this request carries on `provider`'s route: the one
-/// the route's `wiring` projects, else the request's own `effort`. The effort the session saved decides nothing.
-fn harnessed_tools(
-    tools: ToolSet,
-    turn: Option<&mixdog_agent::persistent::PersistentTurn>,
-    provider: &str,
-    wiring: Option<&mixdog_agent::effort::EffortWiring>,
-    effort: Option<&str>,
-) -> ToolSet {
-    let tool = turn.and_then(|turn| turn.tool.as_ref()).filter(|_| mixdog_agent::persistent::in_force_at(provider, wiring, effort, &[]));
-    tools.harnessed(mixdog_tools::exec::SLEEP_TOOL_NAME, tool)
 }
 
 /// `isUuidV7`: the canonical 8-4-4-4-12 form of a version 7, variant `[89ab]` id.
@@ -263,15 +227,15 @@ fn is_uuid_v7(value: &str) -> bool {
 /// (`codexWireSessionId`, `ensureCodexWireSessionId`), which is not the thread's id, as the id of every request of the
 /// session, compaction summaries included; any other route names the thread itself. A Codex header with no valid stored
 /// identity falls back to the thread id only for requests built outside a turn; `assemble` mints and stores one first.
-pub(crate) fn request_identity(thread: &ThreadId, header: &Header, turn: Option<mixdog_core_api::ids::TurnId>) -> RequestThread {
+fn request_identity(thread: &ThreadId, header: &Header, turn: Option<mixdog_core_api::ids::TurnId>) -> RequestThread {
     let stored = text(header, "codexWireSessionId").to_lowercase();
     let wire = (text(header, "provider") == "openai-oauth" && is_uuid_v7(&stored)).then(|| ThreadId::from(stored.as_str()));
     wire_thread(wire.unwrap_or_else(|| thread.clone()), turn)
 }
 
-/// The identity fields of a request's options, shared by the turn's assembly and the parity test: Node's
-/// `codexSessionId`, thread and cache key are all the stored wire identity (`cache-strategy.mjs:312`).
-pub(crate) fn apply_identity(
+/// The identity fields of a request's options: Node's `codexSessionId`, thread and cache key are all the stored wire
+/// identity (`cache-strategy.mjs:312`).
+pub(super) fn apply_identity(
     options: &mut mixdog_core_api::domain::provider::RequestOptions,
     thread: &ThreadId,
     header: &Header,
@@ -280,6 +244,13 @@ pub(crate) fn apply_identity(
     let identity = request_identity(thread, header, turn);
     options.session_id = Some(identity.id.to_string());
     options.thread = Some(identity);
+    if text(header, "provider") == "openai-oauth" {
+        options.parent_session_id = Some(text(header, "parentSessionId").to_owned()).filter(|parent| !parent.is_empty());
+    }
+    let cwd = text(header, "cwd");
+    if !cwd.is_empty() && options.cwd.is_none() {
+        options.cwd = Some(cwd.to_owned());
+    }
     // The spend belongs to the thread, whatever id the provider sees: a Codex request's `session_id` is its wire id, which
     // the ledger and the session's header do not know. An attribution set upstream stays.
     options.usage_session_id.get_or_insert_with(|| thread.as_str().to_owned());
@@ -288,7 +259,7 @@ pub(crate) fn apply_identity(
 /// `...session.providerCacheOpts`, spread last into every send's options (`ask-turn-loop-options.mjs:74-77`): the
 /// session's cache policy. Its `cacheStrategy` is what the Anthropic body reads as `model_parameters.cacheStrategy`
 /// (a lead session's message breakpoints are `1h`), its `promptCacheScope` the request's cache scope.
-pub(crate) fn apply_cache_opts(options: &mut mixdog_core_api::domain::provider::RequestOptions, header: &Header) {
+fn apply_cache_opts(options: &mut mixdog_core_api::domain::provider::RequestOptions, header: &Header) {
     let Some(opts) = header.get("providerCacheOpts").and_then(Value::as_object) else { return };
     for key in [
         "cacheStrategy",
@@ -308,10 +279,7 @@ pub(crate) fn apply_cache_opts(options: &mut mixdog_core_api::domain::provider::
         "promptCacheLaneSeed",
     ] {
         if let Some(value) = opts.get(key).filter(|v| key != "cacheStrategy" || v.is_object()) {
-            let parameters = options.model_parameters.get_or_insert_with(|| Value::Object(serde_json::Map::new()));
-            if let Some(parameters) = parameters.as_object_mut() {
-                parameters.insert(key.to_owned(), value.clone());
-            }
+            insert_model_parameter(options, key, value.clone());
         }
     }
     if let Some(scope) = opts.get("promptCacheScope").and_then(Value::as_str) {
@@ -324,9 +292,10 @@ fn apply_route_options(options: &mut mixdog_core_api::domain::provider::RequestO
     options.fast = header.get("fast").and_then(Value::as_bool) == Some(true);
     options.prompt_cache_key = Some(text(header, "promptCacheKey").to_owned()).filter(|k| !k.is_empty());
     options.model_parameters = header.get("modelParameters").filter(|v| v.is_object()).cloned();
+    options.account_pin = Some(text(header, "account").to_owned()).filter(|account| !account.is_empty());
     apply_cache_opts(options, header);
     apply_selected_window(options, header);
-    options.wire_pin = wire_pin_of(header.get("wireRoute"));
+    options.wire_pin = header.get("wireRoute").and_then(mixdog_core_api::domain::provider::WirePin::from_route);
 }
 
 /// Resolves the request effort for a turn or hop through the single core effort resolver.
@@ -339,11 +308,7 @@ fn resolve_request_effort_with(
 ) -> Option<String> {
     let provider_id = text(header, "provider");
     let model_id = text(header, "model");
-    let route_effort = if header.contains_key("effort") {
-        Some(text(header, "effort")).filter(|e| !e.is_empty())
-    } else {
-        header.get("preset").and_then(|preset| preset.get("effort")).and_then(Value::as_str).map(mixdog_js::js_trim).filter(|e| !e.is_empty())
-    };
+    let route_effort = route_effort(header);
     let meta = (!provider_id.is_empty() && !model_id.is_empty()).then(|| model_meta(provider_id, model_id));
     let configured = (!provider_id.is_empty()).then(|| provider_effort(provider_id)).flatten();
     let rejected = (!provider_id.is_empty() && !model_id.is_empty()).then(|| effort_rejection(provider_id, model_id)).flatten();
@@ -377,14 +342,25 @@ fn resolve_request_effort(header: &Header, judged: Option<&str>, facts: &dyn mix
 /// key is the one source; a falsy window is not passed.
 fn apply_selected_window(options: &mut mixdog_core_api::domain::provider::RequestOptions, header: &Header) {
     let Some(window) = header.get("selectedContextWindow").filter(|v| v.as_f64().is_some_and(|n| n > 0.0)) else { return };
+    insert_model_parameter(options, "selectedContextWindow", window.clone());
+}
+
+fn insert_model_parameter(options: &mut mixdog_core_api::domain::provider::RequestOptions, key: &str, value: Value) {
     let parameters = options.model_parameters.get_or_insert_with(|| Value::Object(serde_json::Map::new()));
     if let Some(parameters) = parameters.as_object_mut() {
-        parameters.insert("selectedContextWindow".to_owned(), window.clone());
+        parameters.insert(key.to_owned(), value);
     }
 }
 
 fn text<'a>(header: &'a Header, key: &str) -> &'a str {
     header.get(key).and_then(Value::as_str).map_or("", mixdog_js::js_trim)
+}
+
+/// The effort the route asks for: the header's own `effort` when it has the key (a `null` one asks for none), else its
+/// preset's.
+pub(super) fn route_effort(header: &Header) -> Option<&str> {
+    let effort = if header.contains_key("effort") { header.get("effort") } else { header.get("preset").and_then(|preset| preset.get("effort")) };
+    effort.and_then(Value::as_str).map(mixdog_js::js_trim).filter(|e| !e.is_empty())
 }
 
 /// `snapshotProviderRequestTools` at a request boundary: `tools` as the provider is sent them, with the catalog tools the
@@ -405,11 +381,6 @@ pub(crate) fn boundary_tools(
     let provider = text(header, "provider").to_lowercase();
     let referenced = native.iter().flat_map(|record| super::context_world::native_references(Some(record), &provider)).collect();
     super::context_world::snapshot_tools(header, tools, referenced, &provider)
-}
-
-/// The session's `wireRoute` as the pin a gateway's send reads; `None` without one.
-fn wire_pin_of(route: Option<&Value>) -> Option<mixdog_core_api::domain::provider::WirePin> {
-    mixdog_core_api::domain::provider::WirePin::from_route(route?)
 }
 
 /// A provider no family serves is one that is not there: a custom provider just removed has no entry for the readiness to build
@@ -438,8 +409,8 @@ fn preflight_failure_error(failure: PreflightFailure, notice: Option<mixdog_agen
         mixdog_core_session::session::failure_record::attach_failure_notice(&mut data, &notice);
     }
     match failure.reason {
-        PreflightReason::QuotaExhausted { reset_at, scope, .. } => {
-            mixdog_core_session::session::failure_record::quota_turn_error(message, &failure.provider, &failure.model, reset_at, scope, data)
+        PreflightReason::QuotaExhausted { reset_at, scope, hold, .. } => {
+            mixdog_core_session::session::failure_record::held_quota_turn_error(message, &failure.provider, &failure.model, reset_at, scope, hold, data)
         }
         PreflightReason::Unauthenticated { .. } => mixdog_core_session::session::failure_record::auth_turn_error(message, &failure.provider, data),
         PreflightReason::Unavailable { .. } => TurnError { message, data, provider_error: None },
@@ -467,7 +438,7 @@ fn not_available(
 /// or a cold heir does not carry the source's, `cold-heir.mjs:70`) mints one and stores it before its first request.
 /// `Some` is the session's header as stored afterwards; `None` when the session needed none.
 #[allow(clippy::result_large_err, reason = "Preserve the canonical structured core/provider failure by value without boxing or changing this call contract")]
-pub(crate) async fn ensure_codex_wire_id(
+async fn ensure_codex_wire_id(
     directory: &mixdog_core_session::session::SessionDirectory,
     thread: &ThreadId,
     header: &Header,
@@ -638,9 +609,6 @@ struct RequestSource<'a> {
     turn: Option<mixdog_core_api::ids::TurnId>,
     /// The generation of the history `prior` is, read with it ([`mixdog_ai::cache_tail::Books::generation`]).
     generation: u64,
-    /// The turn can run under the persistent harness ([`HostRunParts::harness_turn`]); `surface` then has the harness's
-    /// tool ride along for [`harnessed_tools`] to keep or leave out.
-    harness: bool,
 }
 
 /// The messages of the next main request: the system prompt and the stored rows, with the pre-send
@@ -709,7 +677,7 @@ mod identity_tests {
         assert_eq!(request_of(&thread, &header).session_id, options.session_id);
     }
 
-    /// What creation recorded is what the request carries: a worker's message tail (`5m`), a tool-free one-shot
+    /// What creation recorded is what the request carries: a worker's message tail (`1h`), a tool-free one-shot
     /// maintenance role (`cycle1-agent`) no message tail at all, and a maintenance role whose header exposes tools a `5m`
     /// message tail — both maintenance forms on the shared prompt-cache scope.
     #[test]
@@ -728,7 +696,7 @@ mod identity_tests {
             options
         };
         let worker = options_of("worker", None);
-        assert_eq!(worker.model_parameters.unwrap()["cacheStrategy"]["messages"], "5m");
+        assert_eq!(worker.model_parameters.unwrap()["cacheStrategy"]["messages"], "1h");
         let cycle = options_of("cycle1-agent", None);
         assert_eq!(cycle.model_parameters.unwrap()["cacheStrategy"]["messages"], "none");
         assert_eq!(cycle.prompt_cache_scope.as_deref(), Some("shared"));
@@ -910,9 +878,12 @@ mod identity_tests {
     #[test]
     fn a_sub_agent_session_sends_its_own_stored_identity_not_its_parents() {
         let (parent, parent_header) = stored("thread_parent", "openai-oauth", json!("0190f0a0-1c2d-7e3f-8a4b-5c6d7e8f9a0d"));
-        let (child, child_header) = stored("thread_child", "openai-oauth", json!("0190f0a1-2222-7333-9444-555566667777"));
+        let (child, mut child_header) = stored("thread_child", "openai-oauth", json!("0190f0a1-2222-7333-9444-555566667777"));
+        child_header.insert("parentSessionId".into(), json!(parent.as_str()));
         assert_eq!(request_of(&parent, &parent_header).session_id.as_deref(), Some("0190f0a0-1c2d-7e3f-8a4b-5c6d7e8f9a0d"));
-        assert_eq!(request_of(&child, &child_header).session_id.as_deref(), Some("0190f0a1-2222-7333-9444-555566667777"));
+        let options = request_of(&child, &child_header);
+        assert_eq!(options.session_id.as_deref(), Some("0190f0a1-2222-7333-9444-555566667777"));
+        assert_eq!(options.parent_session_id.as_deref(), Some(parent.as_str()));
     }
 
     #[test]
@@ -1081,23 +1052,8 @@ struct RequestParts {
     tool_set: ToolSet,
     settings: RunSettings,
     options: mixdog_core_api::domain::provider::RequestOptions,
-    /// The turn's persistent harness, for a turn that can run under it.
-    persistent: Option<mixdog_agent::persistent::PersistentTurn>,
 }
 impl HostRunParts {
-    /// [`harness_turn`] of the session `header` of `thread`, by the role's own entry; the role's settings are read with
-    /// the request's parts.
-    fn harness_turn(&self, thread: &ThreadId, header: &Header) -> bool {
-        let agent = header.get("agent").and_then(Value::as_str).filter(|a| !a.is_empty());
-        harness_turn(header, self.services.seams.hidden_agent(agent), self.services.settings.heartbeats.is_heartbeat(thread.as_str()))
-    }
-
-    /// `surface` as a turn's tools are built on it: with the harness's tool riding along where the turn can run under
-    /// the harness.
-    fn harness_surface(surface: &mixdog_tools::policy::SessionSurface, harness: bool) -> mixdog_tools::policy::SessionSurface {
-        mixdog_tools::policy::SessionSurface { persistent_harness: harness, ..surface.clone() }
-    }
-
     /// The tools a run calls: the surface's own and the registry behind them, the whole registry on a bridge
     /// session, its connected servers' tools and its deferred catalog on any other. A deferred tool is not in the request, but a call
     /// to it (through `call_tool`, or by its name) runs it, as Node's executor dispatches by registry
@@ -1127,19 +1083,16 @@ impl HostRunParts {
         let s = &self.services;
         let worktree_root = header.get("isolatedWorktreeRoot").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
         let build_dir = header.get("isolatedBuildDir").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-        let processes: Arc<dyn ProcessManager> = match worktree_root {
-            Some(worktree_root) => Arc::new(super::isolated_processes::IsolatedProcessManager::new(
-                s.processes.clone(),
-                PathBuf::from(worktree_root),
-                build_dir.map(PathBuf::from),
-            )),
-            None => s.processes.clone(),
-        };
-        let files: Arc<dyn mixdog_core_api::domain::fs::FileService> = match worktree_root {
-            Some(worktree_root) => {
-                Arc::new(super::isolated_processes::IsolatedFileService::new(s.files.clone(), PathBuf::from(worktree_root), build_dir.map(PathBuf::from)))
-            }
-            None => s.files.clone(),
+        let (processes, files): (Arc<dyn ProcessManager>, Arc<dyn FileService>) = match worktree_root {
+            Some(worktree_root) => (
+                Arc::new(super::isolated_processes::IsolatedProcessManager::new(
+                    s.processes.clone(),
+                    PathBuf::from(worktree_root),
+                    build_dir.map(PathBuf::from),
+                )),
+                Arc::new(super::isolated_processes::IsolatedFileService::new(s.files.clone(), PathBuf::from(worktree_root), build_dir.map(PathBuf::from))),
+            ),
+            None => (s.processes.clone(), s.files.clone()),
         };
         Ok(ToolEnv {
             thread_id: input.thread.clone(),
@@ -1160,7 +1113,11 @@ impl HostRunParts {
 
     /// `beginTodoTurn(session, { genuine: !turnPromptSource?.source })` over the cycle state the record carries.
     async fn turn_guards(&self, input: &AssembleInput<'_>, header: &Header, hidden: bool) -> Arc<dyn TurnGuards> {
-        let todo_guards = Arc::new(TodoGuards::new(self.services.seams.todo_view(input.thread, header), hidden).with_saved(header.get("todoCheck")));
+        let todo_guards = Arc::new(
+            TodoGuards::new(self.services.seams.todo_view(input.thread, header), hidden)
+                .delegated(super::compaction_world::is_agent_owner(header))
+                .with_saved(header.get("todoCheck")),
+        );
         todo_guards.start_turn(!input.injected).await;
         todo_guards
     }
@@ -1216,8 +1173,7 @@ impl HostRunParts {
         let s = &self.services;
         let (thread, header) = (source.thread, source.header);
         let cwd = cwd_of(header)?;
-        let offered = Self::harness_surface(source.surface, source.harness);
-        let tools_fut = self.run_tools(thread, header, &offered);
+        let tools_fut = self.run_tools(thread, header, source.surface);
         let judged_fut = async {
             match (&s.settings.first_auto_effort, source.first_send) {
                 (Some(auto), Some(cancel)) => auto.first_request_effort(thread.as_str(), header, source.prior, source.request, source.injected, cancel).await,
@@ -1246,10 +1202,7 @@ impl HostRunParts {
         let s = &self.services;
         let (thread, header) = (source.thread, source.header);
         let effort = judged.map(|(effort, _)| effort);
-        // The harness's tool is no part of the session's own tools: it joins them below, once the request's effort is known.
-        let harness_tool = tool_set.get(mixdog_tools::exec::SLEEP_TOOL_NAME).cloned();
-        let tool_set = tool_set.harnessed(mixdog_tools::exec::SLEEP_TOOL_NAME, None);
-        let mut settings = super::settings::merge_settings(
+        let settings = super::settings::merge_settings(
             base_settings,
             &s.settings,
             &super::settings::TurnFacts {
@@ -1265,20 +1218,9 @@ impl HostRunParts {
             judged,
         );
         let mut options = mixdog_core_api::domain::provider::RequestOptions::default();
-        apply_identity(&mut options, thread, header, source.turn.clone());
+        apply_identity(&mut options, thread, header, source.turn);
         apply_route_options(&mut options, header);
         options.effort = resolve_request_effort(header, effort, &*s.facts);
-        let facts = s.settings.persistent.as_ref().filter(|_| source.harness && !settings.hidden_agent);
-        let persistent = persistent_turn(facts, harness_tool, source.turn.as_ref(), s.clock.now_ms());
-        let tool_set = harnessed_tools(tool_set, persistent.as_ref(), provider.id().as_str(), settings.effort.as_ref(), options.effort.as_deref());
-        // The reserve was priced on the session's own tools: a request under the harness sends its tool too.
-        if tool_set.get(mixdog_tools::exec::SLEEP_TOOL_NAME).is_some()
-            && let Some(compact) = settings.compact.as_mut()
-        {
-            compact.request_reserve_tokens = mixdog_agent::compact::tool_schema::estimate_request_reserve_tokens(
-                &mixdog_agent::compact::tool_schema::RequestTools { native: &[], defined: &tool_set.definitions() },
-            );
-        }
         options.model_max_output_tokens = settings.model_max_output_tokens;
         options.provider_state = source.provider_state;
         let directory = s.directory.upgrade().ok_or_else(|| refuse("the session directory is gone"))?;
@@ -1305,7 +1247,8 @@ impl HostRunParts {
         // The generation of the history `source` loaded, read with its rows: the run moves it on only for its own rewrite (or
         // a reload of the stored history), so an attempt built after a rewrite it did not make is refused, never re-stamped.
         options.tail_generation = Some(source.generation);
-        Ok(RequestParts { provider, cwd, tool_set, settings, options, persistent })
+        options.cwd = Some(cwd.to_string_lossy().into_owned());
+        Ok(RequestParts { provider, cwd, tool_set, settings, options })
     }
 
     fn route_hop_with_bus(
@@ -1380,15 +1323,13 @@ impl HostRunParts {
         Some((Arc::new(hop), switch_bus))
     }
 
-    /// The gate is built by the factory from the run's observer and token, which exist only after assembly. `harness` is
-    /// what the run of a turn that can be under the persistent harness decides of it; no other turn's gate has it in force.
+    /// The gate is built by the factory from the run's observer and token, which exist only after assembly.
     fn gate_builder(
         &self,
         directory: &SessionDirectory,
         input: &AssembleInput<'_>,
         cwd: &Path,
         observer: &super::tool_exclusions::ObserverSlot,
-        harness: Option<mixdog_agent::persistent::InForce>,
     ) -> GateBuilder {
         let s = &self.services;
         let thread = input.thread;
@@ -1400,7 +1341,7 @@ impl HostRunParts {
         let approvals = s.approvals.clone();
         Box::new(move |context: GateContext| {
             let _ = observer.set(context.observer.clone());
-            let gate = mixdog_agent::env::PolicyGate::new(mixdog_agent::env::PolicyGateParts {
+            Arc::new(mixdog_agent::env::PolicyGate::new(mixdog_agent::env::PolicyGateParts {
                 policy,
                 connectors,
                 session,
@@ -1412,11 +1353,7 @@ impl HostRunParts {
                 thread_id: thread,
                 cwd,
                 cancel: context.cancel,
-            });
-            Arc::new(match harness {
-                Some(in_force) => gate.with_harness(in_force),
-                None => gate,
-            })
+            }))
         })
     }
 
@@ -1488,20 +1425,8 @@ impl HostRunParts {
             return None;
         }
         let provider_state = header.get("providerState").and_then(|state| serde_json::from_value(state.clone()).ok());
-        let harness = self.harness_turn(thread, header);
-        let source = RequestSource {
-            thread,
-            header,
-            surface,
-            prior: &rows,
-            request: "",
-            injected: false,
-            first_send: None,
-            provider_state,
-            turn: None,
-            generation,
-            harness,
-        };
+        let source =
+            RequestSource { thread, header, surface, prior: &rows, request: "", injected: false, first_send: None, provider_state, turn: None, generation };
         let provider = self.ready_provider(thread, header).await.ok().flatten()?;
         let parts = self.request_parts(source, provider).await.ok()?;
         let mut messages = rebuilt_messages(header, &rows)?;
@@ -1708,7 +1633,7 @@ async fn pin_wire_route(
         set.insert("providerCacheOpts".into(), opts.clone());
     }
     if let Some(pin) = pin {
-        options.wire_pin = wire_pin_of(Some(&pin));
+        options.wire_pin = mixdog_core_api::domain::provider::WirePin::from_route(&pin);
         set.insert("wireRoute".into(), pin);
     }
     input
@@ -1724,6 +1649,14 @@ impl RunParts for HostRunParts {
     fn live_header(&self, thread: &ThreadId) -> Option<Header> {
         let directory = self.services.directory.upgrade()?;
         Some((*directory.live_header(thread).header()).clone())
+    }
+
+    async fn start_on_ready_route(&self, thread: &ThreadId) {
+        let Some(header) = self.live_header(thread) else { return };
+        let Some(host) = self.services.seams.hop_host(thread, &header).filter(|host| host.session().is_some()) else { return };
+        if let Err(error) = RouteHop::new(host).start_on_ready_route().await {
+            tracing::warn!(thread = thread.as_str(), "[route] the new session stays on the route it was created on: {error}");
+        }
     }
 
     async fn reconcile_turn(&self, thread: &ThreadId, admitted: Header, conversation: bool) -> Result<Header, TurnError> {
@@ -1934,12 +1867,7 @@ impl RunParts for HostRunParts {
         // The turn-start fold ran before assembly: consume the one-shot compaction intent here so later outside turns
         // do not keep re-folding the prompt.
         if header.get("pendingCacheBreakIntent").and_then(Value::as_str).is_some() {
-            let change = mixdog_store::schema::record::HeaderChange {
-                set: serde_json::Map::new(),
-                unset: vec!["pendingCacheBreakIntent".into()],
-                patch: Default::default(),
-            };
-            input.port.save_header(change).await.map_err(|_| refuse("the session's pending cache break could not be taken"))?;
+            drop_cache_break_intent(&input).await?;
             header.shift_remove("pendingCacheBreakIntent");
         }
         let header = &header;
@@ -1966,7 +1894,7 @@ impl RunParts for HostRunParts {
             judged,
             tool_env: self.tool_env(&input, header, &cwd)?,
             guards,
-            gate: self.gate_builder(&directory, &input, &cwd, &Arc::default(), None),
+            gate: self.gate_builder(&directory, &input, &cwd, &Arc::default()),
             hooks: Some(self.tool_hooks(&input, header, &cwd, hidden)),
             reuse: Some(s.reuses.run(s.io, thread.as_str(), s.clock.clone())),
             worktree: cwd.to_string_lossy().into_owned(),
@@ -2094,9 +2022,7 @@ impl HostRunParts {
         let base_settings = seams.run_settings(thread, header);
         let (overlay_dir, overlay_thread) = (seams.data_dir(), thread.as_str().to_owned());
         let provider_state_fut = input.port.provider_state();
-        let harness = self.harness_turn(thread, header);
-        let offered = Self::harness_surface(&input.surface, harness);
-        let tools_fut = self.run_tools(thread, header, &offered);
+        let tools_fut = self.run_tools(thread, header, &input.surface);
         let judged_fut = async {
             match &s.settings.first_auto_effort {
                 Some(auto) => auto.first_request_effort(thread.as_str(), header, input.prior, input.request, input.injected, input.cancel).await,
@@ -2118,7 +2044,7 @@ impl HostRunParts {
         };
         let (provider_state, tool_set, judged, image_overlay, ()) = tokio::join!(provider_state_fut, tools_fut, judged_fut, overlay_fut, fallbacks_fut);
         let tool_set = tool_set?;
-        let RequestParts { provider, cwd, tool_set, settings, mut options, persistent } = self.finish_request_parts(
+        let RequestParts { provider, cwd, tool_set, settings, mut options } = self.finish_request_parts(
             RequestSource {
                 thread,
                 header,
@@ -2130,7 +2056,6 @@ impl HostRunParts {
                 provider_state,
                 turn: Some(input.turn.clone()),
                 generation: input.generation,
-                harness,
             },
             provider,
             cwd,
@@ -2153,7 +2078,6 @@ impl HostRunParts {
 
         let mut config = RunConfig::new(thread.clone(), input.turn.clone(), text(header, "model"));
         // `send-phase.mjs:117`: the adapters report the tools they leave out of a request here.
-        let mut options = options;
         options.on_tool_excluded = Some(super::tool_exclusions::sink(s.exclusions.clone(), thread.clone(), observer.clone(), s.directory.clone()));
         // Each provider attempt of the loop, whatever provider a route hop moved it to, begins a new set;
         // a side question's attempts do not (Node's `send-phase` is the loop's).
@@ -2171,9 +2095,6 @@ impl HostRunParts {
         config.vision = settings.vision;
         config.effort = settings.effort;
         config.step_auto_effort = None;
-        // The gate of the turn's calls reads what the run decides of the harness for each request.
-        let harness_gate = persistent.as_ref().map(|turn| turn.in_force.clone());
-        config.persistent = persistent;
         let step_judge = None;
         config.text_only = settings.text_only;
         config.attachments = settings.attachments;
@@ -2184,15 +2105,10 @@ impl HostRunParts {
         // drops it.
         if let Some(intent) = header.get("pendingCacheBreakIntent").and_then(Value::as_str) {
             config.cache_break_intent = Some(intent.to_owned());
-            let change = mixdog_store::schema::record::HeaderChange {
-                set: serde_json::Map::new(),
-                unset: vec!["pendingCacheBreakIntent".into()],
-                patch: Default::default(),
-            };
-            input.port.save_header(change).await.map_err(|_| refuse("the session's pending cache break could not be taken"))?;
+            drop_cache_break_intent(&input).await?;
         }
 
-        let gate = self.gate_builder(&directory, &input, &cwd, &observer, harness_gate);
+        let gate = self.gate_builder(&directory, &input, &cwd, &observer);
         config.slot = input.slot;
         let session_id = thread.as_str();
         // The reaction facts are read off the stored bodies the run holds, as Node reads `meta`.
@@ -2291,83 +2207,18 @@ impl HostRunParts {
     }
 }
 
+/// Drops the one-shot compaction intent from the stored record.
+#[allow(clippy::result_large_err, reason = "Preserve the canonical structured core/provider failure by value without boxing or changing this call contract")]
+async fn drop_cache_break_intent(input: &AssembleInput<'_>) -> Result<(), TurnError> {
+    let change =
+        mixdog_store::schema::record::HeaderChange { set: serde_json::Map::new(), unset: vec!["pendingCacheBreakIntent".into()], patch: Default::default() };
+    input.port.save_header(change).await.map(|_| ()).map_err(|_| refuse("the session's pending cache break could not be taken"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use mixdog_core_api::domain::provider::QuotaLimitScope;
-
-    fn harness_facts() -> mixdog_agent::persistent::FactsOf {
-        Arc::new(|provider: &str, model: &str| mixdog_ai::persistent::PersistentFacts { instructions: Some(format!("{provider}/{model}")), turn_budget: None })
-    }
-
-    /// A turn that can run under the persistent harness has it, its budget's clock at the stamp the turn's id was
-    /// minted from; a turn that cannot (no facts are handed for it) and a host without the catalog's facts have none.
-    #[test]
-    fn a_turn_that_can_run_under_the_harness_reads_the_catalog_from_its_start() {
-        let facts = harness_facts();
-        let minted = mixdog_core_api::ids::TurnId::from("0193a1b2-c3d4-7abc-8def-0123456789ab");
-        let lead = persistent_turn(Some(&facts), None, Some(&minted), 5).expect("a Lead turn");
-        assert_eq!(lead.started_ms, 0x0193_a1b2_c3d4);
-        assert_eq!((lead.facts)("openai-oauth", "gpt-6.3-astra").instructions.as_deref(), Some("openai-oauth/gpt-6.3-astra"));
-        assert!(lead.tool.is_none() && !lead.in_force.get());
-        let plain = mixdog_core_api::ids::TurnId::from("turn-1");
-        assert_eq!(persistent_turn(Some(&facts), None, Some(&plain), 5).map(|turn| turn.started_ms), Some(5));
-        assert!(persistent_turn(None, None, Some(&minted), 5).is_none());
-    }
-
-    /// A person's own Lead turn can run under the persistent harness. A heartbeat wake's turn, which inherits the Main
-    /// route and its effort and runs as owner `cli`, agent `lead`, cannot; nor an agent's session, a hidden role's turn or
-    /// a session marked as a heartbeat run.
-    #[test]
-    fn only_a_persons_own_lead_turn_can_run_under_the_persistent_harness() {
-        use mixdog_core_session::session::heartbeat_host::hidden_session_header;
-        let main = json!({ "provider": "openai-oauth", "model": "gpt-6.3-astra", "effort": "persistent" });
-        let lead = hidden_session_header(&main, &json!({}), 1);
-        assert!(harness_turn(&lead, false, false));
-        let wake = hidden_session_header(&main, &json!({ "ownerAgentId": "lead", "sourceType": "exec", "sourceName": "heartbeat" }), 1);
-        assert_eq!((text(&wake, "owner"), text(&wake, "agent"), text(&wake, "provider"), text(&wake, "effort")), ("cli", "lead", "openai-oauth", "persistent"));
-        assert!(!harness_turn(&wake, false, false));
-        let mut agent = lead.clone();
-        agent.insert("owner".into(), json!("agent"));
-        assert!(!harness_turn(&agent, false, false));
-        // A named bot's home or room session, where its scheduled fires run too: a Lead's tool policy (`write_header`
-        // of the default options) under the bot's own agent name.
-        let mut bot = Header::new();
-        bot.extend(main.as_object().unwrap().clone());
-        mixdog_core_session::session::session_options::write_header(&Default::default(), &mut bot);
-        assert!(harness_turn(&bot, false, false), "a session with a Lead's tool policy and no agent name");
-        bot.insert("agent".into(), json!("bob"));
-        assert!(!harness_turn(&bot, false, false), "a named bot's session");
-        let mut fork = lead.clone();
-        fork.insert("parentSessionId".into(), json!("sess_parent"));
-        assert!(harness_turn(&fork, false, false), "a visible fork of a Lead session");
-        assert!(!harness_turn(&lead, true, false), "a hidden role's turn");
-        assert!(!harness_turn(&lead, false, true), "a session marked as a heartbeat run");
-    }
-
-    /// The effort a turn's request carries decides whether it is sent the harness's tool, as it decides the harness's
-    /// rows, and the effort the session saved does not: a turn Auto effort judged at another effort is sent no `sleep`
-    /// though its route's saved effort is persistent, and a turn that runs persistent by the provider's configured effort
-    /// is sent it though its header names none. A turn that cannot run under the harness is sent none.
-    #[test]
-    fn the_effort_a_turns_request_carries_decides_the_harness_tool() {
-        let sleep: Arc<dyn Tool> = Arc::new(mixdog_tools::exec::SleepTool::new(mixdog_tools::exec::WakeHub::new()));
-        let turn = persistent_turn(Some(&harness_facts()), Some(sleep), None, 5);
-        let meta = json!({ "id": "gpt-6.3-astra", "provider": "openai-oauth", "reasoningLevels": ["low", "high", "max", "ultra", "persistent"] });
-        let sent = |header: Value, judged: Option<&str>, configured: Option<&str>, turn: Option<&mixdog_agent::persistent::PersistentTurn>| {
-            let header: Header = header.as_object().unwrap().clone();
-            let effort = resolve_request_effort_with(&header, judged, |_, _| meta.clone(), |_| configured.map(str::to_owned), |_, _| None);
-            let tools = harnessed_tools(ToolSet::new(Vec::new()), turn, "openai-oauth", None, effort.as_deref());
-            (effort.unwrap_or_default(), tools.definitions().into_iter().map(|tool| tool.name).collect::<Vec<_>>())
-        };
-        let saved = json!({ "provider": "openai-oauth", "model": "gpt-6.3-astra", "effort": "persistent" });
-        assert_eq!(sent(saved.clone(), None, None, turn.as_ref()), ("persistent".to_owned(), vec!["sleep".to_owned()]));
-        assert_eq!(sent(saved.clone(), Some("high"), None, turn.as_ref()), ("high".to_owned(), Vec::new()), "the judged effort is the turn's");
-        let unset = json!({ "provider": "openai-oauth", "model": "gpt-6.3-astra" });
-        assert_eq!(sent(unset.clone(), None, Some("persistent"), turn.as_ref()), ("persistent".to_owned(), vec!["sleep".to_owned()]));
-        assert_eq!(sent(unset, None, None, turn.as_ref()).1, Vec::<String>::new());
-        assert_eq!(sent(saved, None, None, None), ("persistent".to_owned(), Vec::new()), "a turn that cannot run under the harness");
-    }
 
     #[test]
     fn preflight_failure_error_preserves_known_reset_time_and_scope() {
@@ -2377,6 +2228,7 @@ mod tests {
                     refusal: "No applicable account has quota for this model.".into(),
                     reset_at: Some(1_900_000_000_000),
                     scope: Some(QuotaLimitScope::Account),
+                    hold: None,
                 },
                 provider: "anthropic-oauth".into(),
                 model: "claude-opus-4-6".into(),

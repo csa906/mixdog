@@ -240,12 +240,20 @@ pub struct ModelSelection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(type = "number"))]
     pub context_tokens: Option<i64>,
+    /// The account the route's primary model is pinned to; `null` clears the pin, absent keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::tool_modules::null_or_value")]
+    pub account: Option<Option<String>>,
     /// The Lead's ordered fallback models; `[]` clears, absent keeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallbacks: Option<Vec<ModelSelection>>,
     /// Compare-and-set: applied only while the target route has no model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only_if_empty: Option<bool>,
+}
+
+/// `PromptPart::Image::paste_id` as it is read: a positive integer, else none (the field is a client's hint, never a refusal).
+fn paste_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?.as_u64().filter(|id| *id > 0))
 }
 
 /// One part of a prompt (today's `DesktopPromptContent` array form).
@@ -292,6 +300,11 @@ pub enum PromptPart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "codegen", ts(optional))]
         filename: Option<String>,
+        /// The id of the `pastedImages` entry this image is: what ties the entry's name and place to it, whatever order
+        /// either is in. Anything but a positive integer names no entry and is left out.
+        #[serde(default, deserialize_with = "paste_id", skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional, type = "number"))]
+        paste_id: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
     File {
@@ -800,6 +813,15 @@ pub enum DomainErrorDetail {
     /// is the new name). `SCHEDULE_RENAME_UNCERTAIN` carries no detail.
     #[serde(rename_all = "camelCase")]
     ScheduleRenameReloadFailed { name: String },
+    /// `SCHEDULE_CRON_INVALID`: the schedule's cron expression is not valid (`expression` is the
+    /// rejected expression; `reason` is `"fieldCount"` when it does not have 5 or 6 fields).
+    #[serde(rename_all = "camelCase")]
+    ScheduleCronInvalid {
+        expression: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional))]
+        reason: Option<ScheduleCronInvalidReason>,
+    },
     /// `MERGE_CONFLICT`: the conflicted files, as git listed them.
     #[serde(rename_all = "camelCase")]
     MergeConflict { files: Vec<String> },
@@ -818,6 +840,15 @@ pub enum DomainErrorDetail {
     /// or mutations blocked while an undo is pending (`domain: "session"`).
     #[serde(rename_all = "camelCase")]
     UndoError { reason: UndoErrorCode },
+}
+
+/// Closed reason why a schedule's cron expression was refused (`SCHEDULE_CRON_INVALID`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum ScheduleCronInvalidReason {
+    /// The expression does not have 5 or 6 whitespace-separated fields.
+    FieldCount,
 }
 
 /// Closed operational error code for `thread/undo` / `thread/undo/abandon` and pending-undo guards.

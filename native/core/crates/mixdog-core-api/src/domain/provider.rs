@@ -267,6 +267,10 @@ impl Boundary {
     }
 }
 
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 static ATTEMPT_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SUBMISSION_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -429,6 +433,10 @@ pub struct Usage {
 }
 
 impl Usage {
+    pub fn is_context_only(&self) -> bool {
+        self.raw.as_ref().is_some_and(|raw| raw.get("context_only") == Some(&JsonValue::Bool(true)) && raw.get("context_tokens").is_some_and(JsonValue::is_u64))
+    }
+
     /// `reasoningUsage(usage).reasoningTokensComplete` for a usage that carries its figure:
     /// a figure is present and was not marked incomplete.
     pub fn reasoning_complete(&self) -> bool {
@@ -552,8 +560,6 @@ impl StreamTimeoutPhase {
     }
 }
 
-/// One attempt's event stream. Ends with `Ok(Completed)` or one `Err`.
-/// Dropping it aborts the attempt.
 /// A provider's first-response budget (`{ transportMs, semanticMs }`), both positive.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FirstResponseBudget {
@@ -933,6 +939,8 @@ impl SentOn {
 /// content: two identities always compare equal.
 #[derive(Clone, Default, Debug)]
 pub struct SendIdentity {
+    /// A parked tool outlives the response stream, but not its owning turn.
+    pub turn_cancel: Option<tokio_util::sync::CancellationToken>,
     id: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// The wire a gateway's latest attempt of this send went out on: the send's own route (Node keeps it per send,
     /// `wire-route.mjs` `sendOnRoute`), so concurrent sends of one model on different wires never share it.
@@ -1100,7 +1108,7 @@ impl Drop for LocalWork {
         if spent.is_zero() {
             return;
         }
-        let mut ctx = self.identity.attempt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ctx = lock(&self.identity.attempt);
         if ctx.id != self.attempt || ctx.phase == AttemptPhase::Retired {
             return;
         }
@@ -1141,12 +1149,12 @@ impl AttemptHandle {
 impl SendIdentity {
     /// The first-byte timeouts this send has met.
     pub fn first_byte_timeouts(&self) -> FirstByteTimeouts {
-        *self.first_byte.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        *lock(&self.first_byte)
     }
 
     /// An attempt of this send timed out in a first-byte window of `window_ms`: the totals with it counted.
     pub fn note_first_byte_timeout(&self, window_ms: u64) -> FirstByteTimeouts {
-        let mut met = self.first_byte.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut met = lock(&self.first_byte);
         met.count += 1;
         met.waited_ms += window_ms;
         *met
@@ -1155,11 +1163,15 @@ impl SendIdentity {
     /// Raises a display stage from inside an attempt. `transport` is not a stage: it is the transport mark
     /// ([`Self::raise_transport`]) and never enters the stage list.
     pub fn raise_stage(&self, stage: &'static str) {
+        self.push_stage(stage, None);
+    }
+
+    fn push_stage(&self, stage: &'static str, payload: Option<serde_json::Value>) {
         if stage == "transport" {
             self.raise_transport();
             return;
         }
-        self.stages.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((stage, None));
+        lock(&self.stages).push((stage, payload));
     }
 
     /// The response's bytes arrived (the head, a chunk): transport health for the run's watchdog, which moves it from its
@@ -1189,7 +1201,7 @@ impl SendIdentity {
         let silence_from = (first == AttemptPhase::Head).then_some(started);
         let mut ctx = AttemptContext { id, submission, windows, attempt_started: Some(started), silence_from, ..AttemptContext::default() };
         ctx.enter(first);
-        *self.attempt.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ctx;
+        *lock(&self.attempt) = ctx;
         self.publish(submission, id, Boundary::AttemptStarted);
         AttemptHandle { identity: self.clone(), id }
     }
@@ -1210,7 +1222,7 @@ impl SendIdentity {
 
     /// Outer transport retries must not start the same account's credential-rejection ladder again.
     pub fn claim_refresh(&self, account: String) -> bool {
-        self.refreshed_accounts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(account)
+        lock(&self.refreshed_accounts).insert(account)
     }
 
     /// The xAI send switched from WebSocket to HTTP; retries stay on HTTP for this send.
@@ -1224,7 +1236,7 @@ impl SendIdentity {
 
     /// The current attempt's clock.
     pub fn attempt_context(&self) -> AttemptContext {
-        *self.attempt.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        *lock(&self.attempt)
     }
 
     /// Publishes a boundary of the current attempt, as the send future observes it.
@@ -1240,7 +1252,7 @@ impl SendIdentity {
     }
 
     fn renew_idle(&self, id: u64) {
-        let mut ctx = self.attempt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ctx = lock(&self.attempt);
         if ctx.id != id || !matches!(ctx.phase, AttemptPhase::FirstOutput | AttemptPhase::Idle) {
             return;
         }
@@ -1253,13 +1265,13 @@ impl SendIdentity {
 
     fn publish(&self, submission: u64, attempt: u64, boundary: Boundary) {
         mixdog_rt::node_log::provider_boundary(submission, attempt, boundary.name());
-        self.boundaries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((submission, attempt, boundary));
+        lock(&self.boundaries).push((submission, attempt, boundary));
     }
 
     /// Moves the current attempt (or, with `only`, that attempt if it is still current) to the phase `boundary` enters, publishing
     /// each boundary it passes: a payload that carries output makes both transitions at once.
     fn apply(&self, only: Option<u64>, boundary: Boundary) {
-        let mut ctx = self.attempt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ctx = lock(&self.attempt);
         if only.is_some_and(|id| id != ctx.id) || ctx.phase == AttemptPhase::Retired {
             return;
         }
@@ -1315,7 +1327,7 @@ impl SendIdentity {
 
     /// [Self::take_boundaries] with the submission each boundary's attempt began in.
     pub fn take_published(&self) -> Vec<(u64, u64, Boundary)> {
-        std::mem::take(&mut *self.boundaries.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        std::mem::take(&mut *lock(&self.boundaries))
     }
 
     /// Whether a transport mark was raised since the last call.
@@ -1325,24 +1337,20 @@ impl SendIdentity {
 
     /// Raises a display stage that carries a payload.
     pub fn raise_stage_with(&self, stage: &'static str, payload: serde_json::Value) {
-        if stage == "transport" {
-            self.raise_transport();
-            return;
-        }
-        self.stages.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((stage, Some(payload)));
+        self.push_stage(stage, Some(payload));
     }
 
     /// Raises the transcript notice `message` (tone `warn` or `info`) once for the whole send: a later attempt that raises the
     /// same text raises nothing.
     pub fn raise_notice_once(&self, message: String, warn: bool) {
-        if self.noticed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(message.clone()) {
+        if lock(&self.noticed).insert(message.clone()) {
             self.raise_stage_with("notice", serde_json::json!({ "tone": if warn { "warn" } else { "info" }, "message": message }));
         }
     }
 
     /// Raises a coded transcript notice once for the whole send: a later attempt with the same fallback text raises nothing.
     pub fn raise_coded_notice_once(&self, message: String, warn: bool, notice: NoticePayload) {
-        if self.noticed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(message.clone()) {
+        if lock(&self.noticed).insert(message.clone()) {
             let mut payload = serde_json::json!({
                 "tone": if warn { "warn" } else { "info" },
                 "message": message,
@@ -1372,7 +1380,7 @@ impl SendIdentity {
 
     /// The stages raised inside the attempt that ended, in order.
     pub fn take_stages(&self) -> Vec<RaisedStage> {
-        std::mem::take(&mut *self.stages.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        std::mem::take(&mut *lock(&self.stages))
     }
 
     /// Hands every stage and transport mark raised so far to `deliver`, in the order raised (the transport mark last).
@@ -1414,54 +1422,54 @@ impl SendIdentity {
 
     /// A request carrying `tier` (empty: standard speed) is being handed to the transport for the current attempt.
     pub fn note_dispatched_speed_tier(&self, tier: &str) {
-        tier.clone_into(&mut self.dispatched_tier.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        tier.clone_into(&mut lock(&self.dispatched_tier));
     }
 
     /// The speed tier of the request the current attempt dispatched last; empty when none went out.
     pub fn dispatched_speed_tier(&self) -> String {
-        self.dispatched_tier.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        lock(&self.dispatched_tier).clone()
     }
 
     /// The send's id, minted with `mint` by the first caller.
     pub fn get_or_mint(&self, mint: impl FnOnce() -> String) -> String {
-        self.id.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(mint).clone()
+        lock(&self.id).get_or_insert_with(mint).clone()
     }
 
     /// The send's id is minted anew by the next caller of [`Self::get_or_mint`]: a request the adapter makes of its own, as Node
     /// calls `send` again (Grok's version gate).
     pub fn remint(&self) {
-        *self.id.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *lock(&self.id) = None;
     }
 
     /// Records the wire an attempt of this send went out on.
     pub fn set_wire(&self, wire: &'static str) {
-        *self.wire.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(wire);
+        *lock(&self.wire) = Some(wire);
     }
 
     /// The wire the send's latest attempt went out on, once one did.
     pub fn wire(&self) -> Option<&'static str> {
-        *self.wire.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        *lock(&self.wire)
     }
 
     /// Records the roster row an attempt of this send went out on, and the row it attributed unstamped history to.
     pub fn set_account(&self, sent: SentOn) {
-        *self.account.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sent);
+        *lock(&self.account) = Some(sent);
     }
 
     /// Where the send's latest attempt went out, once one did.
     pub fn account(&self) -> Option<SentOn> {
-        self.account.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        lock(&self.account).clone()
     }
 
     /// Records what the provider pinned the attempt going out now to, replacing the previous attempt's; `None` records
     /// that it pinned nothing.
     pub fn set_pin(&self, pin: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>) {
-        *self.pin.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = pin;
+        *lock(&self.pin) = pin;
     }
 
     /// The pin of the send's latest attempt, when one was recorded and it is a `T`.
     pub fn pin<T: std::any::Any + Send + Sync>(&self) -> Option<std::sync::Arc<T>> {
-        self.pin.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()?.downcast().ok()
+        lock(&self.pin).clone()?.downcast().ok()
     }
 }
 impl PartialEq for SendIdentity {
@@ -1476,6 +1484,8 @@ impl Eq for SendIdentity {}
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct RequestOptions {
     pub session_id: Option<String>,
+    /// Working directory of the session, when known; used by local CLI providers (`agy acp`).
+    pub cwd: Option<String>,
     /// Connection pool key; `session_id` when absent.
     pub transport_scope: Option<String>,
     pub effort: Option<String>,
@@ -1547,9 +1557,6 @@ pub struct RequestOptions {
     /// Node `session.wireRoute`: the wire the session pinned for a provider and model. A gateway sends on it while
     /// it names the gateway and the request's model and the model is still offered there (`sendWireRoute`).
     pub wire_pin: Option<WirePin>,
-    /// The roster account every attempt of this send goes out on: the provider's account pool sends on it alone, with no
-    /// walk to another account and whatever the roster selects. `None`: the pool chooses.
-    pub account_pin: Option<String>,
     /// The send these options belong to, for the ids Node mints once per send.
     pub send_identity: SendIdentity,
     /// The owner of the session's transcript-cache book, asked to admit each attempt immediately before transport.
@@ -1562,6 +1569,9 @@ pub struct RequestOptions {
     pub tail_generation: Option<u64>,
     /// The leave a failed rewrite handed the caller that owned it, carried by the one request it was decided for.
     pub tail_unreduced: Option<super::cache_tail::Unreduced>,
+    /// The provider account the route is pinned to: the send goes out on that account alone, never another and never
+    /// changing the provider's selected account. `None`: the provider's own account policy picks.
+    pub account_pin: Option<String>,
 }
 /// The session's saved provider-native state (Node `session.providerState`).
 #[derive(Clone, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -2026,6 +2036,36 @@ pub struct ConnectionInfo {
     pub id: u64,
     pub protocol: &'static str,
 }
+/// Who sent an HTTP/2 connection- or stream-ending frame (`GOAWAY` or `RST_STREAM`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum H2FrameSender {
+    Peer,
+    Local,
+}
+/// Frame-level facts of an HTTP/2 `GOAWAY` or `RST_STREAM` failure. `local_reason` holds only `h2`'s own static reason
+/// text when this side sent the frame; peer debug bytes are never stored.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct H2EndDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<H2FrameSender>,
+    pub code: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_streams: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers_received: Option<bool>,
+}
+impl H2EndDetail {
+    /// `local_reason` only for a locally sent frame; peer debug bytes are never exposed.
+    pub fn sanitized_local_reason(&self) -> Option<&str> {
+        (self.sender == Some(H2FrameSender::Local)).then_some(self.local_reason.as_deref()).flatten().filter(|reason| !reason.is_empty())
+    }
+}
 /// What a quota exhaustion covers on the exhausted provider: the whole account (every model on
 /// that provider hits the same limit), a model-scoped bucket matching `models`/`except` tokens
 /// by the same boundary rule as `quota_window_applies_to_model`, or a boolean combination across
@@ -2054,6 +2094,20 @@ pub enum QuotaLimitScope {
 pub struct QuotaExhaustionInfo {
     pub reset_at: Option<u64>,
     pub limit_scope: Option<QuotaLimitScope>,
+    /// What stops the route short of the provider's own limit, when something does.
+    pub hold: Option<QuotaHold>,
+}
+
+/// A stop the user's own settings make, not the provider's limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum QuotaHold {
+    /// Every account that could serve is at the usage cap set on it (the lowest such cap, percent).
+    Cap { percent: u8 },
+    /// The route is pinned to an account the provider no longer has.
+    PinMissing,
+    /// The route is pinned to an account that reached the provider's limit, whatever its siblings have left.
+    PinnedLimit,
 }
 
 /// Classified once at the adapter boundary; downstream reads fields only. The record sits behind one box, so a `Result<_, ProviderError>`
@@ -2079,6 +2133,7 @@ impl std::fmt::Debug for ProviderError {
             delivery,
             transport,
             connection,
+            h2_end,
             message,
             partial_usage,
             partial_model,
@@ -2093,6 +2148,7 @@ impl std::fmt::Debug for ProviderError {
             timed_out,
             quota_limit,
             quota_limit_scope,
+            quota_hold,
             finish_reason,
             timeout_phase,
             ws_phase,
@@ -2117,6 +2173,7 @@ impl std::fmt::Debug for ProviderError {
             .field("delivery", delivery)
             .field("transport", transport)
             .field("connection", connection)
+            .field("h2_end", h2_end)
             .field("message", message)
             .field("partial_usage", partial_usage)
             .field("partial_model", partial_model)
@@ -2131,6 +2188,7 @@ impl std::fmt::Debug for ProviderError {
             .field("timed_out", timed_out)
             .field("quota_limit", quota_limit)
             .field("quota_limit_scope", quota_limit_scope)
+            .field("quota_hold", quota_hold)
             .field("finish_reason", finish_reason)
             .field("timeout_phase", timeout_phase)
             .field("ws_phase", ws_phase)
@@ -2182,6 +2240,8 @@ pub struct ProviderErrorFields {
     pub transport: Option<TransportFault>,
     /// The connection the failed request rode, where the transport knows it.
     pub connection: Option<ConnectionInfo>,
+    /// Frame-level facts when an HTTP/2 GOAWAY or RST_STREAM ended the request or stream.
+    pub h2_end: Option<Box<H2EndDetail>>,
     /// Provider message for logs; matched only by the agent's image-strip
     /// recovery (`isImageProcessingError` reads the same text).
     pub message: String,
@@ -2242,6 +2302,8 @@ pub struct ProviderErrorFields {
     /// carried from the account pool or refusal claim so the stop record states whether another
     /// model on the same provider escapes the limit.
     pub quota_limit_scope: Option<QuotaLimitScope>,
+    /// The quota stop is the user's own setting (a usage cap, a pinned account gone), not the provider's limit.
+    pub quota_hold: Option<QuotaHold>,
     /// The wire's finish reason of a turn that ended on one other than a clean stop (Node `finishReason` of a
     /// `ProviderIncompleteError`), as sent; `None` for every other failure.
     pub finish_reason: Option<Box<str>>,
@@ -2310,6 +2372,7 @@ impl ProviderError {
             delivery,
             transport: None,
             connection: None,
+            h2_end: None,
             message: String::new(),
             partial_usage: None,
             partial_model: None,
@@ -2323,6 +2386,7 @@ impl ProviderError {
             timed_out: false,
             quota_limit: None,
             quota_limit_scope: None,
+            quota_hold: None,
             ws_phase: None,
             failing_image: None,
             notices: Vec::new(),
@@ -2379,6 +2443,11 @@ pub trait WireDecoder: Send {
     fn payload_seen(&self) -> bool {
         false
     }
+    /// The provider has shown it began the response the request asked for. A record that names no response (a gateway's
+    /// heartbeat) is a payload and not this.
+    fn response_began(&self) -> bool {
+        self.payload_seen()
+    }
 }
 /// Pure wire translation for one provider family: no I/O, no clock.
 // See `WireDecoder`: the `ProviderError` size is fixed by the contract.
@@ -2401,6 +2470,8 @@ pub trait WireCodec: Send + Sync {
     /// The single classification point for a failed response.
     fn classify(&self, response: &ErrorResponse) -> ProviderError;
 }
+/// One attempt's event stream. Ends with `Ok(Completed)` or one `Err`.
+/// Dropping it aborts the attempt.
 #[async_trait]
 pub trait ModelStream: Send {
     async fn next(&mut self) -> Option<Result<StreamEvent, ProviderError>>;
@@ -2420,13 +2491,14 @@ pub trait ProviderAdapter: Send + Sync {
 
     /// Local quota evidence for a new, unsent request. `Some(true)` proves at least one account can
     /// serve the model, `Some(false)` proves all applicable accounts exhausted, and `None` is unknown.
-    /// This must not prepare a send, refresh auth, or probe the wire.
-    async fn quota_eligibility(&self, _model: &str) -> Option<bool> {
+    /// This must not prepare a send, refresh auth, or probe the wire. `account_pin` is the account the route is pinned
+    /// to ([`RequestOptions::account_pin`]): the verdict is that account's alone.
+    async fn quota_eligibility(&self, _model: &str, _account_pin: Option<&str>) -> Option<bool> {
         None
     }
 
     /// What limit and earliest reset time hold an exhausted route (`quota_eligibility(model) == Some(false)`), when known.
-    async fn quota_exhaustion_info(&self, _model: &str) -> Option<QuotaExhaustionInfo> {
+    async fn quota_exhaustion_info(&self, _model: &str, _account_pin: Option<&str>) -> Option<QuotaExhaustionInfo> {
         None
     }
     fn retry_policy(&self) -> &RetryPolicy;
@@ -2791,9 +2863,6 @@ pub struct ModelRecord {
     pub raw: Option<JsonValue>,
     /// What the catalog lookup made of this row (`enrichModels`), for the roster row a provider persists.
     pub enriched: EnrichedRow,
-    /// The persistent-mode entries of the provider catalog's `model_messages` (Codex `persistent_instructions`,
-    /// `persistent_turn_budget`) as the row states them; `None` when it states neither.
-    pub persistent_messages: Option<JsonValue>,
 }
 impl ModelRecord {
     pub fn new(id: impl Into<String>) -> Self {
@@ -2831,7 +2900,6 @@ impl ModelRecord {
             wire: None,
             raw: None,
             enriched: EnrichedRow::default(),
-            persistent_messages: None,
         }
     }
 }

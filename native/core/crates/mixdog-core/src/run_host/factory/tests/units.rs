@@ -193,23 +193,6 @@ fn a_draftless_crash_is_finalized_as_the_reconnect_recovery_finalizes_it() {
     assert_eq!(shape(&added), shape(&reconnect));
 }
 
-/// The rows the persistent harness authors are committed as the model's alone: under the developer role and listed by no
-/// transcript, where every other role's row is listed (a user's by what it says).
-#[test]
-fn a_harness_row_is_committed_under_its_own_role_and_listed_nowhere() {
-    use mixdog_agent::persistent::{Request, rows_for};
-    let facts = mixdog_ai::persistent::PersistentFacts { instructions: Some("Keep going.".into()), turn_budget: None };
-    let request = Request { in_force: true, facts: &facts, turn: "t", turn_started_ms: 0, budget_clock_ms: None, now_ms: 1_796_652_000_000 };
-    let rows = rows_for(&[AgentMessage::user("go")], &request).rows;
-    assert_eq!(rows.len(), 2, "the time and the instructions");
-    for row in &rows {
-        assert_eq!(row_class(row.role()), ("developer", false), "{}", row.text());
-    }
-    assert_eq!(row_class(AgentMessage::assistant("ok", Vec::new()).role()), ("assistant", true));
-    assert_eq!(row_class(AgentMessage::tool_text("c1", "done", mixdog_agent::message::ToolKind::Normal).role()), ("tool", true));
-    assert_eq!(row_class(AgentMessage::user("go").role()), ("user", true));
-}
-
 /// A run whose first submission is Google's (its chunks report progress, its deltas none) and whose second is a provider that
 /// reports text only as text deltas: the second's text is progress again, its first delta stamping the visible text.
 #[test]

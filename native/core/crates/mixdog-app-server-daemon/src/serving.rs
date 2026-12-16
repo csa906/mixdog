@@ -92,7 +92,7 @@ pub struct Serving {
     /// The app feed's section publisher, the one producer of the feed.
     pub sections: Arc<SectionFeedState>,
     pub release: Arc<ReleaseSlot>,
-    /// The discovery writer: lush blocks until what was published is on disk.
+    /// The discovery writer: `flush` blocks until what was published is on disk.
     pub discovery: Arc<DiscoveryPublication>,
     core_port: Arc<LateCorePort>,
     runtime_root: PathBuf,
@@ -179,6 +179,8 @@ pub struct StartIn {
     pub runtime_root: PathBuf,
     pub exiter: Arc<dyn Exiter>,
     pub update_text: String,
+    /// The launcher owns the core and holds the other end of its stdin pipe (`serve --owner-stdin`): the core ends with that process.
+    pub owner: bool,
 }
 
 /// The lifecycle's `CorePort` while the core is not yet composed (LR §3 steps 2 to 5 run before composition: the control listener must answer a blocked verdict
@@ -189,47 +191,41 @@ struct LateCorePort {
     core: OnceLock<RuntimeCore>,
 }
 
+impl LateCorePort {
+    fn bound(&self, step: impl FnOnce(&RuntimeCore)) {
+        if let Some(core) = self.core.get() {
+            step(core);
+        }
+    }
+}
+
 impl crate::lifecycle::CorePort for LateCorePort {
     fn drain_notice(&self, notice: &crate::lifecycle::DrainNotice) {
-        if let Some(core) = self.core.get() {
-            core.drain_notice(notice);
-        }
+        self.bound(|core| core.drain_notice(notice));
     }
 
     fn serving(&self) {
-        if let Some(core) = self.core.get() {
-            core.serving();
-        }
+        self.bound(|core| core.serving());
     }
 
     fn health(&self, stalled_ms: u64) {
-        if let Some(core) = self.core.get() {
-            core.health(stalled_ms);
-        }
+        self.bound(|core| core.health(stalled_ms));
     }
 
     fn lane_health(&self, lane: &str, wedged: usize) {
-        if let Some(core) = self.core.get() {
-            core.lane_health(lane, wedged);
-        }
+        self.bound(|core| core.lane_health(lane, wedged));
     }
 
     fn cancel_running(&self, running: &[crate::lifecycle::Running]) {
-        if let Some(core) = self.core.get() {
-            core.cancel_running(running);
-        }
+        self.bound(|core| core.cancel_running(running));
     }
 
     fn cut_new_tasks(&self) {
-        if let Some(core) = self.core.get() {
-            core.cut_new_tasks();
-        }
+        self.bound(|core| core.cut_new_tasks());
     }
 
     fn reopen_new_tasks(&self) {
-        if let Some(core) = self.core.get() {
-            core.reopen_new_tasks();
-        }
+        self.bound(|core| core.reopen_new_tasks());
     }
 
     fn release_decision(&self, pid: u32) {
@@ -237,39 +233,27 @@ impl crate::lifecycle::CorePort for LateCorePort {
     }
 
     fn release_started(&self, reason: &str) {
-        if let Some(core) = self.core.get() {
-            core.release_started(reason);
-        }
+        self.bound(|core| core.release_started(reason));
     }
 
     fn final_barriers(&self) {
-        if let Some(core) = self.core.get() {
-            core.final_barriers();
-        }
+        self.bound(|core| core.final_barriers());
     }
 
     fn close_connections(&self) {
-        if let Some(core) = self.core.get() {
-            core.close_connections();
-        }
+        self.bound(|core| core.close_connections());
     }
 
     fn close_ext_host(&self) {
-        if let Some(core) = self.core.get() {
-            core.close_ext_host();
-        }
+        self.bound(|core| core.close_ext_host());
     }
 
     fn close_data_handles(&self, drain: &crate::lifecycle::ManagedDrain) {
-        if let Some(core) = self.core.get() {
-            core.close_data_handles(drain);
-        }
+        self.bound(|core| core.close_data_handles(drain));
     }
 
     fn flush_log(&self) {
-        if let Some(core) = self.core.get() {
-            core.flush_log();
-        }
+        self.bound(|core| core.flush_log());
     }
 }
 
@@ -287,7 +271,7 @@ pub struct Booting {
 /// LR §3 step 2: binds the control listener, builds the one `Lifecycle` and starts serving the control socket. The lifecycle is `booting`; the verdict, the barrier and the
 /// migration (`startup::start`) run next, and `attach` opens the RPC listener once the core is composed.
 pub async fn begin(tokens: &LaneTokens, given: StartIn) -> Result<Booting, ServingError> {
-    let StartIn { runtime_root, exiter, update_text } = given;
+    let StartIn { runtime_root, exiter, update_text, owner } = given;
     let release = Arc::new(ReleaseSlot::default());
 
     let root = runtime_root;
@@ -307,7 +291,7 @@ pub async fn begin(tokens: &LaneTokens, given: StartIn) -> Result<Booting, Servi
         .and_then(|queried| queried)
         .map_err(ServingError::StartTime)?
         .map_or(0, |info| info.identity.start_ms);
-    let version = env!("CARGO_PKG_VERSION");
+    let version = mixdog_rt::app_version();
     let instance_id = new_instance_id();
     let build = crate::server_ensure::running_build();
     let base = discovery::Discovery {
@@ -352,6 +336,9 @@ pub async fn begin(tokens: &LaneTokens, given: StartIn) -> Result<Booting, Servi
         lifecycle.clone(),
     )
     .map_err(ServingError::Control)?;
+    if owner {
+        lifecycle.watch_launcher(blocking(tokens, crate::lifecycle::launcher).await.and_then(|launcher| launcher));
+    }
     Ok(Booting { lifecycle, release, discovery, core_port, runtime_root: root, token, control })
 }
 
@@ -448,10 +435,12 @@ mod tests {
         let tokens = mixdog_rt::testing::tokens();
         let (exited, _exit) = oneshot::channel();
         let root = dir.path().join("runtime");
-        let booting =
-            begin(&tokens, StartIn { runtime_root: root.clone(), exiter: Arc::new(RecordedExit(Mutex::new(Some(exited)))), update_text: "Update.".into() })
-                .await
-                .unwrap();
+        let booting = begin(
+            &tokens,
+            StartIn { runtime_root: root.clone(), exiter: Arc::new(RecordedExit(Mutex::new(Some(exited)))), update_text: "Update.".into(), owner: false },
+        )
+        .await
+        .unwrap();
         booting.lifecycle.set_serving().unwrap();
         let writer = booting.discovery.clone();
         tokio::task::spawn_blocking(move || writer.flush()).await.unwrap();
@@ -517,7 +506,12 @@ mod tests {
                     &tokens,
                     core,
                     outgoing,
-                    StartIn { runtime_root: root.clone(), exiter: Arc::new(RecordedExit(Mutex::new(Some(exited)))), update_text: "Update.".into() },
+                    StartIn {
+                        runtime_root: root.clone(),
+                        exiter: Arc::new(RecordedExit(Mutex::new(Some(exited)))),
+                        update_text: "Update.".into(),
+                        owner: false,
+                    },
                 )
                 .await
                 .unwrap();

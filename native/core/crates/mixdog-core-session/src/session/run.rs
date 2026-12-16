@@ -205,7 +205,6 @@ pub(super) async fn fold_context_until<T: Default + Send + 'static>(
     visit: impl Fn(&mut T, Vec<(ItemId, Value)>) -> bool + Send + 'static,
 ) -> Result<T, CoreError> {
     let token = CancellationToken::new();
-    let (dropped, refused) = (context_dropped, context_refused);
     let mut read = None;
     let (mut acc, mut visit) = (T::default(), visit);
     loop {
@@ -218,9 +217,9 @@ pub(super) async fn fold_context_until<T: Default + Send + 'static>(
                 read => store_io.context_io(lane, &thread, read),
             })
             .await
-            .map_err(refused)?
+            .map_err(context_refused)?
             .await
-            .map_err(|_| dropped())??;
+            .map_err(|_| context_dropped())??;
         let store_cpu = store.clone();
         let held;
         (acc, visit, read, held) = lanes
@@ -242,9 +241,9 @@ pub(super) async fn fold_context_until<T: Default + Send + 'static>(
                 Ok::<_, CoreError>((acc, visit, next, held))
             })
             .await
-            .map_err(refused)?
+            .map_err(context_refused)?
             .await
-            .map_err(|_| dropped())??;
+            .map_err(|_| context_dropped())??;
         if held || read.is_none() {
             return Ok(acc);
         }
@@ -395,7 +394,7 @@ pub enum CallMark {
     ToolPhaseCompleted,
 }
 
-/// What a compaction pass's summary model used (ccumulateCompactUsage).
+/// What a compaction pass's summary model used (`accumulateCompactUsage`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompactUsageReport {
     pub iteration: u32,
@@ -422,6 +421,9 @@ pub struct Settled {
     pub transcript: Vec<mixdog_agent::message::AgentMessage>,
     /// `result.usage`: the ask's aggregate.
     pub usage: mixdog_core_api::domain::provider::Usage,
+    /// `usage` over the ask's chat requests alone: its compaction summaries reach the usage log on their own
+    /// ([`RunPort::summaries_spent`]).
+    pub chat_usage: mixdog_core_api::domain::provider::Usage,
     /// `result.lastTurnUsage`.
     pub last_turn_usage: mixdog_core_api::domain::provider::Usage,
     /// `result.toolCallsTotal`.
@@ -888,44 +890,40 @@ impl ArmedSteerPermit {
     /// (and, for `Flushed`, durably committed) the transition.
     pub fn finish(mut self, outcome: DeliveryOutcome) -> oneshot::Receiver<Result<Vec<SteerInput>, RunError>> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        if let Some(shared) = self.shared.take() {
-            let mut phase = shared.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if matches!(*phase, PermitPhase::Armed { .. }) {
-                *phase = PermitPhase::Settled;
-                drop(phase);
-                shared.send_finish(outcome, Some(reply_tx));
-            } else {
+        match self.take_armed() {
+            Some(shared) => shared.send_finish(outcome, Some(reply_tx)),
+            None => {
                 let _ = reply_tx.send(Ok(Vec::new()));
             }
-        } else {
-            let _ = reply_tx.send(Ok(Vec::new()));
         }
         reply_rx
     }
 
     /// Settles the attempt with `outcome` without waiting for a reply.
     pub fn finish_detached(mut self, outcome: DeliveryOutcome) {
-        if let Some(shared) = self.shared.take() {
-            let mut phase = shared.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if matches!(*phase, PermitPhase::Armed { .. }) {
-                *phase = PermitPhase::Settled;
-                drop(phase);
-                shared.send_finish(outcome, None);
-            }
+        if let Some(shared) = self.take_armed() {
+            shared.send_finish(outcome, None);
         }
+    }
+
+    /// The attempt's shared state when the permit is still armed, settled now: only its taker sends the attempt's finish.
+    fn take_armed(&mut self) -> Option<Arc<PermitShared>> {
+        let shared = self.shared.take()?;
+        let mut phase = shared.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(*phase, PermitPhase::Armed { .. }) {
+            return None;
+        }
+        *phase = PermitPhase::Settled;
+        drop(phase);
+        Some(shared)
     }
 }
 
 impl Drop for ArmedSteerPermit {
     fn drop(&mut self) {
-        if let Some(shared) = self.shared.take() {
-            let mut phase = shared.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if matches!(*phase, PermitPhase::Armed { .. }) {
-                *phase = PermitPhase::Settled;
-                drop(phase);
-                let outcome = if shared.exposed.load(Ordering::Acquire) { DeliveryOutcome::PossiblySent } else { DeliveryOutcome::NotSent };
-                shared.send_finish(outcome, None);
-            }
+        if let Some(shared) = self.take_armed() {
+            let outcome = if shared.exposed.load(Ordering::Acquire) { DeliveryOutcome::PossiblySent } else { DeliveryOutcome::NotSent };
+            shared.send_finish(outcome, None);
         }
     }
 }
@@ -949,6 +947,13 @@ pub(crate) enum ProducerMsg {
         /// `item/agentMessage/delta` or `item/reasoning/textDelta`.
         method: &'static str,
         params: Bytes,
+    },
+    /// A started call's streaming subject (bounded and redacted by the run), shown on its provisional card at the
+    /// session's next frame.
+    ToolArgs {
+        turn: TurnId,
+        item: ItemId,
+        preview: Value,
     },
     /// A streamed call settled before its batch (Node's `__earlyNotify`): its result row as it will be stored, which closes
     /// the call's card now; the row itself is committed later, in call order.
@@ -986,6 +991,7 @@ pub(crate) enum ProducerMsg {
     CanSendNow {
         turn: TurnId,
         qid: QueuedId,
+        interrupt: bool,
         reply: oneshot::Sender<bool>,
     },
     ReserveSteers {
@@ -1140,10 +1146,12 @@ pub(crate) enum RunShown {
     Pass(Box<mixdog_agent::env::CompactPass>),
     /// A tool call's arguments streamed or completed in the provider stream (markSessionStreamDelta('tool')).
     ToolStream,
-    /// The summary model's usage of a compaction pass (ccumulateCompactUsage).
+    /// The summary model's usage of a compaction pass (`accumulateCompactUsage`).
     CompactUsage(CompactUsageReport),
     /// The ask's end (`applyAskTerminalUsageTotals`, `recordProviderContextBaseline`).
     Settled(Settled),
+    /// The billed compaction summary requests of a run, however it ended: each an event of the usage log.
+    SummariesSpent(Vec<mixdog_agent::env::SummarySpend>),
     /// A hosted web search's spend (`onNativeWebSearchUsage`): the delta `reportNativeWebSearchUsage` hands the turn.
     SearchUsage(Value),
     /// A stage the client shows as its status (`onStageChange(stage, detail)` relayed to `applyStageChange`).
@@ -1233,7 +1241,13 @@ impl RunPort {
     /// prioritized for immediate send-now in this turn (never already carried, steered, held, or dequeued).
     pub async fn can_send_now(&self, qid: &QueuedId) -> bool {
         let (reply, rx) = oneshot::channel();
-        matches!(self.call(ProducerMsg::CanSendNow { turn: self.turn.clone(), qid: qid.clone(), reply }, rx).await, Ok(true))
+        matches!(self.call(ProducerMsg::CanSendNow { turn: self.turn.clone(), qid: qid.clone(), interrupt: false, reply }, rx).await, Ok(true))
+    }
+
+    pub async fn interrupt_for_send_now(&self, qid: QueuedId) -> bool {
+        let (reply, rx) = oneshot::channel();
+        // Acceptance cancels this run before the actor replies.
+        self.send(ProducerMsg::CanSendNow { turn: self.turn.clone(), qid, interrupt: true, reply }).await.is_ok() && rx.await.unwrap_or(false)
     }
 
     /// Notified when a queued entry becomes durable on this thread.
@@ -1391,6 +1405,12 @@ impl RunPort {
         self.item_delta(item, text, "item/reasoning/textDelta").await
     }
 
+    /// What the call whose provisional card is `item` shows of its streaming arguments (not persisted; the card's
+    /// `item/started` carries it as the card's input, at most once a frame).
+    pub async fn tool_args(&self, item: ItemId, preview: Value) -> Result<(), RunError> {
+        self.send(ProducerMsg::ToolArgs { turn: self.turn.clone(), item, preview }).await
+    }
+
     async fn item_delta(&self, item: ItemId, text: String, method: &'static str) -> Result<(), RunError> {
         self.mark_shown();
         let params =
@@ -1500,6 +1520,15 @@ impl RunPort {
     pub async fn settled(&self, settled: Settled) -> Result<(), RunError> {
         self.prepare_meters(&settled.transcript).await;
         self.shown(RunShown::Settled(settled)).await
+    }
+
+    /// The billed compaction summary requests of a run, completed, failed or cancelled: each reaches the usage log under
+    /// the route that served it. None sends nothing.
+    pub async fn summaries_spent(&self, spends: Vec<mixdog_agent::env::SummarySpend>) -> Result<(), RunError> {
+        if spends.is_empty() {
+            return Ok(());
+        }
+        self.shown(RunShown::SummariesSpent(spends)).await
     }
 
     /// A hosted web search's spend (`onNativeWebSearchUsage`): `thread/tokenUsage/updated` with the search's own
@@ -1650,7 +1679,35 @@ impl RunPort {
     /// Atomically claims, dequeues, and commits transcript rows for ready entries named in `qids`
     /// in a single durable journal unit, resolving once the unit is durable.
     pub async fn consume_steers(&self, request: DrainRequest, qids: Vec<QueuedId>, now_ms: i64) -> Result<Vec<SteerInput>, RunError> {
-        self.consume_steers_inner(request, qids, now_ms, self.cancel.clone(), None).await
+        if qids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.cancel.is_cancelled() {
+            return Err(RunError::Cancelled);
+        }
+        let gate = Arc::new(SteerConsumeGate::new());
+        let (reply, mut rx) = oneshot::channel();
+        let msg =
+            ProducerMsg::ConsumeSteers { turn: self.turn.clone(), request, qids, now_ms, before: None, cancel: self.cancel.clone(), gate: gate.clone(), reply };
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(RunError::Cancelled),
+            sent = self.tx.send(msg) => sent.map_err(|_| RunError::Closed)?,
+        }
+        let (inputs, durable) = tokio::select! {
+            biased;
+            res = &mut rx => res.map_err(|_| RunError::Closed)??,
+            () = self.cancel.cancelled() => {
+                if gate.try_cancel() {
+                    return Err(RunError::Cancelled);
+                }
+                rx.await.map_err(|_| RunError::Closed)??
+            }
+        };
+        if let Some(durable) = durable {
+            durable.await.map_err(|_| RunError::Closed)??;
+        }
+        Ok(inputs)
     }
 
     /// Creates an actor-owned steer reservation in one atomic transition: validates turn, route,
@@ -1727,51 +1784,6 @@ impl RunPort {
         let (reply, rx) = oneshot::channel();
         self.tx.send(ProducerMsg::FinishSteerAttempt { attempt_id, outcome, reply: Some(reply) }).await.map_err(|_| RunError::Closed)?;
         rx.await.map_err(|_| RunError::Closed)?
-    }
-
-    async fn consume_steers_inner(
-        &self,
-        request: DrainRequest,
-        qids: Vec<QueuedId>,
-        now_ms: i64,
-        cancel: CancellationToken,
-        before: Option<Box<ItemCommit>>,
-    ) -> Result<Vec<SteerInput>, RunError> {
-        if qids.is_empty() {
-            return Ok(Vec::new());
-        }
-        if self.cancel.is_cancelled() || cancel.is_cancelled() {
-            return Err(RunError::Cancelled);
-        }
-        let gate = Arc::new(SteerConsumeGate::new());
-        let (reply, mut rx) = oneshot::channel();
-        let msg = ProducerMsg::ConsumeSteers { turn: self.turn.clone(), request, qids, now_ms, before, cancel: cancel.clone(), gate: gate.clone(), reply };
-        tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => return Err(RunError::Cancelled),
-            () = cancel.cancelled() => return Err(RunError::Cancelled),
-            sent = self.tx.send(msg) => sent.map_err(|_| RunError::Closed)?,
-        }
-        let (inputs, durable) = tokio::select! {
-            biased;
-            res = &mut rx => res.map_err(|_| RunError::Closed)??,
-            () = self.cancel.cancelled() => {
-                if gate.try_cancel() {
-                    return Err(RunError::Cancelled);
-                }
-                rx.await.map_err(|_| RunError::Closed)??
-            }
-            () = cancel.cancelled() => {
-                if gate.try_cancel() {
-                    return Err(RunError::Cancelled);
-                }
-                rx.await.map_err(|_| RunError::Closed)??
-            }
-        };
-        if let Some(durable) = durable {
-            durable.await.map_err(|_| RunError::Closed)??;
-        }
-        Ok(inputs)
     }
 
     #[cfg(test)]

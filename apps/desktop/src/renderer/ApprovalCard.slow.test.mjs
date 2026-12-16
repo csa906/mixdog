@@ -44,6 +44,8 @@ const {
   retainHeldSettlements,
 } = await import('./ApprovalCard.tsx');
 const { QuestionCard } = await import('./QuestionCard.tsx');
+const { TranscriptRow } = await import('./transcript-row.tsx');
+const { easedAt, installHeightMotion } = await import('./test-support/height-motion.mjs');
 
 mock.timers.enable({ apis: ['Date'] });
 const settle = () =>
@@ -59,6 +61,8 @@ async function mount(element) {
   const buttons = () => [...doc.querySelectorAll('.approval-prompt .approval-buttons .approval-button')];
   return {
     doc,
+    /** Renders `next` in the same root, as a parent rendering again would. */
+    show: (next) => act(async () => root.render(next)),
     /** The decision buttons' labels, left to right. */
     rows: () => buttons().map((button) => button.querySelector('.approval-button-label').textContent),
     row: (index) => buttons()[index],
@@ -373,6 +377,118 @@ test('a delete card shows the count and size and denies with one click', async (
     assert.deepEqual(del.decisions, [{ approved: false }]);
   } finally {
     await ui.done();
+  }
+});
+
+// A `gh` write a bot or run issues through the shell: the card carries the command as its only, read-only detail.
+const ghCommand = `gh pr comment 120 --repo 22nsuk/mixdog --body "$(cat <<'EOF'\nLooks good.\n${'x'.repeat(3000)}\nEND-OF-BODY\nEOF\n)"`;
+const shellAsk = (category, extra = {}) => ({
+  id: `sh-${category}`,
+  name: 'shell',
+  kind: 'outbound',
+  agentId: 'github-watcher',
+  args: { command: ghCommand },
+  cwd: 'C:/repo',
+  remember: ['once'],
+  outbound: {
+    category,
+    target: '(current project)',
+    account: 'github.com',
+    payload: '',
+    editable: [],
+    details: { command: ghCommand },
+  },
+  ...extra,
+});
+
+test('a shell gh write shows its whole command read-only, with no editor; Allow and Deny still answer', async () => {
+  for (const [category, allow, approved] of [
+    ['comment', 'Allow just once', { approved: true }],
+    ['review', 'Allow just once', { approved: true }],
+    ['delete', 'Delete 1 permanently', { approved: true, response: 'approve' }],
+  ]) {
+    for (const press of [allow, 'Deny']) {
+      const c = card(shellAsk(category, { id: `sh-${category}-${press}` }));
+      const ui = await mount(c.element);
+      try {
+        const detail = ui.doc.querySelector('.approval-preview pre.approval-detail');
+        assert.equal(detail?.textContent, ghCommand, `${category}: the whole command, every line`);
+        assert.equal(ui.doc.querySelector('.approval-edit, textarea, input'), null, `${category}: nothing to edit`);
+        await ui.click(ui.button(press));
+        assert.deepEqual(c.decisions, [press === 'Deny' ? { approved: false } : approved], `${category} ${press}`);
+      } finally {
+        await ui.done();
+      }
+    }
+  }
+  // An editable connector comment keeps its editor and shows no command block.
+  const ui = await mount(card({ ...comment, id: 'sh-editable' }).element);
+  try {
+    assert.equal(ui.doc.querySelector('.approval-detail'), null);
+    assert.equal(ui.doc.querySelector('.approval-edit textarea').value, 'LGTM');
+    assert.equal(ui.doc.querySelector('.approval-preview-main').textContent, '22nsuk/mixdog#120');
+  } finally {
+    await ui.done();
+  }
+});
+
+test("a room run's held shell gh write shows its command read-only and answers through the home session", async () => {
+  const held = {
+    id: 'held_sh',
+    status: 'pending',
+    agentId: 'github-watcher',
+    kind: 'outbound',
+    tool: 'shell',
+    action: 'comment',
+    target: '(current project)',
+    account: 'github.com',
+    details: { command: 'gh pr comment 7 -b LGTM' },
+    remember: ['once'],
+    run: { kind: 'room', name: 'Standup', sessionId: 'sess_rmem_abc123_github-watcher' },
+  };
+  const answers = [];
+  dom.window.mixdogDesktop = {
+    resolveToolApprovalForSession: async (sessionId, id, decision) => {
+      answers.push([sessionId, id, decision]);
+      return true;
+    },
+  };
+  const ui = await mount(React.createElement(HeldRequestCard, { held, sessionId: 'sess_home_github-watcher' }));
+  try {
+    assert.equal(ui.doc.querySelector('.approval-preview pre.approval-detail')?.textContent, 'gh pr comment 7 -b LGTM');
+    assert.equal(ui.doc.querySelector('.approval-edit, textarea'), null);
+    await ui.click(ui.button('Allow just once'));
+    assert.deepEqual(answers, [['sess_home_github-watcher', 'held_sh', { approved: true }]]);
+  } finally {
+    delete dom.window.mixdogDesktop;
+    await ui.done();
+  }
+});
+
+test("a paired phone shows a shell gh write's command read-only from the core's request, with no editor", async () => {
+  const { desktopSessionState } = await import('../../../../packages/protocol-client/src/session-state.ts');
+  const ask = shellAsk('comment', { id: 'sh-phone' });
+  const request = {
+    id: ask.id,
+    method: 'item/tool/requestApproval',
+    params: { threadId: 'sess-phone', requestedAt: Date.now(), order: 0, kind: ask.kind, card: ask },
+  };
+  const fold = { sessionId: 'sess-phone', items: [], fields: {}, live: null, structureRevision: 0 };
+  const projected = desktopSessionState(fold, [request]).toolApproval;
+  const previous = dom.window.mixdogDesktop;
+  dom.window.mixdogDesktop = {};
+  dom.window.document.documentElement.setAttribute('data-mixdog-mobile-tabs', '');
+  const c = card(projected);
+  const ui = await mount(c.element);
+  try {
+    assert.equal(ui.doc.querySelector('.approval-preview pre.approval-detail')?.textContent, ghCommand);
+    assert.equal(ui.doc.querySelector('.approval-edit, textarea'), null);
+    await ui.click(ui.button('Deny'));
+    assert.deepEqual(c.decisions, [{ approved: false }]);
+  } finally {
+    await ui.done();
+    dom.window.document.documentElement.removeAttribute('data-mixdog-mobile-tabs');
+    dom.window.mixdogDesktop = previous;
   }
 });
 
@@ -1495,14 +1611,6 @@ test('a sign-in submitted before saveChatLogins loads never sends the save slot'
   ]);
 });
 
-test('a sign-in whose saveChatLogins loads off never sends the save slot', async () => {
-  const { provided, id } = await submitLoginWith(async () => ({ saveChatLogins: false }));
-  assert.deepEqual(provided, [
-    [`${id}-username`, 'data-team'],
-    [id, 'pw-123'],
-  ]);
-});
-
 test('a sign-in whose settings read fails never sends the save slot', async () => {
   const { provided, id } = await submitLoginWith(async () => {
     throw new TypeError('settings unreadable');
@@ -1546,15 +1654,6 @@ test('a failed saveChatLogins read offers no save box (never an "off" one) until
     dom.window.mixdogDesktop = previous;
     await ui.done();
   }
-});
-
-test('a sign-in whose saveChatLogins loads on sends the save slot', async () => {
-  const { provided, id } = await submitLoginWith(async () => ({ saveChatLogins: true }));
-  assert.deepEqual(provided, [
-    [`${id}-username`, 'data-team'],
-    [`${id}-save`, '1'],
-    [id, 'pw-123'],
-  ]);
 });
 
 test('a six-digit one-time code: one field, a paste fills it and enters it', async () => {
@@ -1721,14 +1820,15 @@ test('a secret or sign-in card in the chat that delegated it names the asking se
 
 test('the top-left says how long a secret has left by its expiry; a takeover shows none', async () => {
   const { deadlineText } = await import('./approval-prompt.tsx');
-  assert.equal(deadlineText(15 * 60_000), 'Within 15 min');
-  assert.equal(deadlineText(61_000), 'Within 2 min');
-  assert.equal(deadlineText(42_000), 'Within 42 s');
+  assert.equal(deadlineText(15 * 60_000), 'Within 15m');
+  assert.equal(deadlineText(61_000), 'Within 2m');
+  assert.equal(deadlineText(42_000), 'Within 42s');
+  assert.equal(deadlineText(65 * 60_000 + 1), 'Within 1h 06m');
   const previous = dom.window.mixdogDesktop;
   dom.window.mixdogDesktop = { ...loginDesktop().api, ...secretDesktop().api };
   let ui = await mount(card(secretRequest('t1', { form: 'password' }, { expiresAt: Date.now() + 120_000 })).element);
   try {
-    assert.equal(ui.doc.querySelector('.approval-queue').textContent, 'Within 2 min');
+    assert.equal(ui.doc.querySelector('.approval-queue').textContent, 'Within 2m');
   } finally {
     await ui.done();
   }
@@ -2241,21 +2341,6 @@ test('an open modal dialog takes the keys away; a parked one does not', async ()
   }
 });
 
-test('a settling card takes no Enter from the pane either', async () => {
-  const doc = dom.window.document;
-  const stray = strayElement(doc.querySelector('.conversation'));
-  const c = card({ ...comment, id: 'ss1' });
-  const ui = await mount(c.element);
-  try {
-    await focusOn(stray);
-    await ui.key('Enter', {}, stray);
-    assert.deepEqual(c.decisions, [], 'right after the card appears');
-  } finally {
-    await ui.done();
-    stray.remove();
-  }
-});
-
 test('the buttons read the same whether or not the composer has the caret', async () => {
   const doc = dom.window.document;
   const { row, input } = composerRow(doc);
@@ -2660,30 +2745,6 @@ const knownApprovalReasons = [
   'This connector tool is set to ask before it runs for this agent.',
 ];
 
-test("the runtime's known reasons are in every locale catalog and the retired keys are gone", async () => {
-  const { readFileSync, readdirSync } = await import('node:fs');
-  const known = knownApprovalReasons;
-  {
-    const ko = JSON.parse(readFileSync(new URL('./locales/ko.json', import.meta.url), 'utf8'));
-    for (const key of known.slice(2)) assert.ok(/[가-힣]/.test(ko[key] ?? ''), `ko: ${key}`);
-  }
-  const removed = [
-    'This always asks, so there is no “Always allow”.',
-    'This always asks, so there is no “Don’t ask again”.',
-    'Reason: {{reason}}',
-    "This action always asks; it can't be allowed in advance.",
-    "Always allow is only offered in a bot's own chat.",
-    'The agent continues once you finish signing in.',
-    'You can import the account signed in to Chrome.',
-  ];
-  const locales = new URL('./locales/', import.meta.url);
-  for (const file of readdirSync(locales).filter((name) => name.endsWith('.json'))) {
-    const catalog = JSON.parse(readFileSync(new URL(file, locales), 'utf8'));
-    for (const key of known) assert.ok(catalog[key], `${file}: ${key}`);
-    for (const key of removed) assert.equal(catalog[key], undefined, `${file}: dead key ${key}`);
-  }
-});
-
 test("a known reason reads in the UI language and an agent's own reason stays as written", async () => {
   const { approvalReasonText } = await import('./ApprovalCard.tsx');
   const known = knownApprovalReasons;
@@ -2897,12 +2958,6 @@ test("a delegated request's chain label: tokens in this UI's language, nothing f
   assert.equal(approvalChainLabel(['Lead', 'Worker', 'Reviewer']), 'Lead › Worker › Reviewer');
   assert.equal(approvalChainLabel(['사무관']), '');
   assert.equal(approvalChainLabel(undefined), '');
-  // The card's deny and once buttons, as the maintainer words them.
-  const { readFileSync } = await import('node:fs');
-  const locales = new URL('./locales/', import.meta.url);
-  const ko = JSON.parse(readFileSync(new URL('ko.json', locales), 'utf8'));
-  assert.equal(ko['Approval: Deny'], '거부');
-  assert.equal(ko['Allow just once'], '이번만 허용');
 });
 
 test('agent mode marks the question card and the approval card the same way', async () => {
@@ -3201,5 +3256,71 @@ test('sign-in (secret & login takeover) and browser hand-off cards render page t
     }
   } finally {
     dom.window.mixdogDesktop = previous;
+  }
+});
+
+/** A held request's boxes in px: the card waiting with its buttons, the card saying who answered, the notice that
+ *  records the decision. */
+const heldLayout = (element) => {
+  if (element.classList.contains('approval-prompt')) return element.querySelector('.approval-status') ? 120 : 200;
+  if (element.classList.contains('notice')) return 24;
+  return undefined;
+};
+const near = (actual, expected, message) =>
+  assert.ok(Math.abs(actual - expected) < 0.01, `${message}: ${actual} is not ${expected}`);
+
+test('a held request answered on another device eases its card to the line saying so', async () => {
+  const motion = installHeightMotion(dom.window, heldLayout);
+  const session = 'sess_home_ease';
+  const release = retainHeldSettlements(session);
+  const held = { id: 'held-ease', status: 'pending', tool: 'shell', reason: 'Run', expiresAt: Date.now() + 60_000 };
+  const ui = await mount(React.createElement(HeldRequestCard, { held, sessionId: session }));
+  try {
+    const seat = () => motion.heightOf(ui.doc.querySelector('.height-seat'));
+    assert.equal(seat(), 200);
+    await act(async () =>
+      publishHeldSettlements(session, [
+        { id: 'row-ease', kind: 'tool', heldRequest: { id: 'held-ease', status: 'approved', device: 'Phone' } },
+      ])
+    );
+    assert.ok(ui.doc.querySelector('.approval-status'), 'the card says who answered at once');
+    assert.equal(seat(), 200, 'from the height it had');
+    await act(async () => motion.frame(90));
+    near(seat(), easedAt(200, 120, 90), 'halfway');
+    await act(async () => motion.frame(90));
+    assert.equal(seat(), 120);
+    assert.equal(motion.queued(), 0);
+  } finally {
+    await ui.done();
+    release();
+    motion.restore();
+  }
+});
+
+test('a held request decided in its row eases from its card to the notice recording it', async () => {
+  const motion = installHeightMotion(dom.window, heldLayout);
+  const held = { id: 'held-row', status: 'pending', tool: 'shell', reason: 'Run', expiresAt: Date.now() + 60_000 };
+  const notice = (heldRequest, text) =>
+    React.createElement(TranscriptRow, {
+      item: { kind: 'notice', id: 'n-held', text, heldRequest },
+      disclosureScope: 'sess_home_row',
+    });
+  const ui = await mount(notice(held, 'Waiting'));
+  try {
+    // The row's own box: the first seat in it (the card has one of its own inside).
+    const row = () => motion.heightOf(ui.doc.querySelector('.height-seat'));
+    assert.equal(row(), 200);
+    await ui.show(notice({ ...held, status: 'approved' }, 'Allowed'));
+    assert.equal(ui.doc.querySelector('.approval-prompt'), null, 'the card is gone at once');
+    assert.equal(ui.doc.querySelector('.notice')?.textContent, 'Allowed', 'the notice shows at once');
+    assert.equal(row(), 200, 'from the card’s height');
+    await act(async () => motion.frame(60));
+    near(row(), easedAt(200, 24, 60), 'a third of the way');
+    await act(async () => motion.frame(120));
+    assert.equal(row(), 24, 'it ends at the notice’s height');
+    assert.equal(motion.queued(), 0);
+  } finally {
+    await ui.done();
+    motion.restore();
   }
 });

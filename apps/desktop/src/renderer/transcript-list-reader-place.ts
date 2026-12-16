@@ -1,8 +1,24 @@
 // Where the reader of a session is in a pane, kept apart from the rows that show it: the list that shows the session
 // tells it as the reader moves and when it leaves, and the same list coming back on screen puts the reader back there
 // before it is presented. A session entered anew follows its end and lets go of the place (`useSessionEntry`).
-import { type MutableRefObject, useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
-import { historyPositionOf } from '../../../../packages/protocol-client/src/rows.ts';
+import {
+  createContext,
+  createElement,
+  type MutableRefObject,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+} from 'react';
+import {
+  hiddenPositionsAfter,
+  hiddenPositionsBefore,
+  historyPositionOf,
+} from '../../../../packages/protocol-client/src/rows.ts';
 import { usePaneKey } from './pane-key-context';
 import { useSurfaceActive } from './surface-activity';
 import { transcriptDockInset } from './transcript-list-dock-inset';
@@ -31,6 +47,9 @@ interface Kept {
   /** Told from outside the list that shows it (a list that left, a jump): the list that shows the session puts the
    *  reader there, and tells nothing of its own until it has. */
   pending: boolean;
+  /** Put as near as the rows allowed, and still owed: the list puts it again as the rows under it grow
+   *  (TranscriptList.tsx `landOwedPlace`). */
+  owed?: boolean;
 }
 
 /** By pane, then by session. An entry lives while its pane holds a tab of the session (`keepReaderPlaces`). */
@@ -51,12 +70,17 @@ const readVersion = (): number => version;
  *  save must belong to. */
 let tabsNow: ReadonlyMap<string, ReadonlySet<string>> | null = null;
 
+/** The reader places of conversations outside the panes' tabs (a dock's sub-agent panel), by their scope's key: the
+ *  session each shows while it is mounted. */
+const scopes = new Map<string, string>();
+const scopeHolds = (pane: string, session: string): boolean => scopes.get(pane) === session;
+
 const kept = (pane: string, session: string): Kept | undefined => places.get(pane)?.get(session);
 function keep(pane: string, session: string, entry: Kept | null): void {
-  // A surface outside the panes has no tab to come back to.
+  // A surface outside the panes and any reader scope has no place to come back to.
   if (!pane || !session) return;
   // A save for a place its pane let go (the tab was closed) arrives late: it is dropped.
-  if (entry && tabsNow && !tabsNow.get(pane)?.has(session)) return;
+  if (entry && tabsNow && !tabsNow.get(pane)?.has(session) && !scopeHolds(pane, session)) return;
   let ofPane = places.get(pane);
   if (!entry) {
     ofPane?.delete(session);
@@ -81,6 +105,12 @@ export function pendingReaderPlace(pane: string, session: string): ReaderPlace |
   return entry?.pending ? entry.place : null;
 }
 
+/** Whether the list that shows the session put its reader as near its place as its rows allowed and still owes it:
+ *  standing at the end then is no return to the end (use-transcript-follow.ts). */
+export function owedReaderPlace(pane: string, session: string): boolean {
+  return kept(pane, session)?.owed === true;
+}
+
 /** Opens the pane's view of the session at a record: the rows around it are read if they are not held, and the reader
  *  is put on its row. */
 export function openReaderPlace(pane: string, session: string, place: ReaderPlace): void {
@@ -100,9 +130,53 @@ export function keepReaderPlaces(tabs: ReadonlyMap<string, ReadonlySet<string>>)
   tabsNow = tabs;
   for (const [pane, ofPane] of places) {
     const sessions = tabs.get(pane);
-    for (const session of [...ofPane.keys()]) if (!sessions?.has(session)) ofPane.delete(session);
+    for (const session of [...ofPane.keys()]) {
+      if (!sessions?.has(session) && !scopeHolds(pane, session)) ofPane.delete(session);
+    }
     if (ofPane.size === 0) places.delete(pane);
   }
+}
+
+/** A conversation outside the panes' tabs reads its places under its scope's key instead of its pane's. */
+const ReaderPlaceScopeContext = createContext('');
+
+/** The key a conversation's reader places are kept under: its reader scope's, else its pane's. */
+export function useReaderPane(): string {
+  const scope = useContext(ReaderPlaceScopeContext);
+  const pane = usePaneKey();
+  return scope || pane;
+}
+
+/** Lets go of the place a reader scope holds (its find closed, its panel hidden); a pane's places are kept. */
+export function releaseReaderScope(pane: string): void {
+  if (scopes.has(pane) && places.delete(pane)) changed();
+}
+
+/** Gives the conversation of `session` below it a place to be opened at (a dock's sub-agent panel, which is no tab of
+ *  any pane), so its find opens matches as a pane's does. The scope keeps no place of its reader's own: covered and
+ *  shown again, its mounted list stands where the reader left it, as it always has. */
+export function ReaderPlaceScope({
+  session,
+  shown,
+  children,
+}: {
+  session: string;
+  shown: boolean;
+  children: ReactNode;
+}): ReactNode {
+  const scope = `reader-scope:${useId()}`;
+  useLayoutEffect(() => {
+    scopes.set(scope, session);
+    return () => {
+      scopes.delete(scope);
+      if (places.delete(scope)) changed();
+    };
+  }, [scope, session]);
+  // After the list below let go of its view (its layout effects run first).
+  useLayoutEffect(() => {
+    if (!shown) releaseReaderScope(scope);
+  }, [scope, shown]);
+  return createElement(ReaderPlaceScopeContext.Provider, { value: scope }, children);
 }
 
 export function readerPlaceCount(): number {
@@ -121,7 +195,7 @@ export function sessionHasTab(session: string): boolean | null {
 /** The conversation of a pane comes to show `session`: it enters it at its end, so the place a list of the session left
  *  in the pane is let go in the render that enters it, before anything below reads it. */
 export function useSessionEntry(session: string): void {
-  const pane = usePaneKey();
+  const pane = useReaderPane();
   const entered = useRef<string | null>(null);
   if (entered.current === session) return;
   entered.current = session;
@@ -148,11 +222,15 @@ function rowPosition(row: TranscriptRowModel | undefined): string | undefined {
   return undefined;
 }
 
+/** Whether `item` stands at the record at `position`: its own, or one drawn as nothing right before it. */
+const standsAt = (item: unknown, position: string): boolean =>
+  historyPositionOf(item) === position ||
+  historyPositionOf(item, 'after') === position ||
+  hiddenPositionsBefore(item).includes(position);
+
 /** Whether `row` shows the record at `position`. */
 function rowShowsPosition(row: TranscriptRowModel, position: string): boolean {
-  return itemsOf(row).some(
-    (item) => historyPositionOf(item) === position || historyPositionOf(item, 'after') === position
-  );
+  return itemsOf(row).some((item) => standsAt(item, position));
 }
 
 /** The row of `rows` the place names: by its key when that row still shows the record, else by the record, else the
@@ -166,6 +244,52 @@ export function rowOfPlace(rows: readonly TranscriptRowModel[], place: ReaderPla
   if (own >= 0 || place.next === undefined) return own;
   const next = place.next;
   return rows.findIndex((row) => rowShowsPosition(row, next));
+}
+
+/** Where a place whose record `items` holds but no row of `rows` shows (a record the rows hide) puts its reader: on the
+ *  row of the first record after it that one shows, at that row's top, else at the end (a record hidden after the last
+ *  row included). Null for a place with a row, or whose record `items` does not hold. */
+export function placeOffRows(
+  rows: readonly TranscriptRowModel[],
+  items: readonly unknown[],
+  place: ReaderPlace
+): ReaderPlace | 'end' | null {
+  if (rowOfPlace(rows, place) >= 0) return null;
+  const at = items.findIndex(
+    (item) => standsAt(item, place.position) || hiddenPositionsAfter(item).includes(place.position)
+  );
+  if (at < 0) return null;
+  const shown = new Set<string>();
+  for (const row of rows) {
+    for (const item of itemsOf(row)) {
+      const position = historyPositionOf(item);
+      if (position !== undefined) shown.add(position);
+    }
+  }
+  for (let index = at + 1; index < items.length; index += 1) {
+    const position = historyPositionOf(items[index]);
+    if (position !== undefined && shown.has(position)) return { position, top: place.top === 'center' ? 'center' : 0 };
+  }
+  return 'end';
+}
+
+/** Which rows of a list paint (transcript-list-row-nodes.ts): one definition for the list's gaps and its reader's places. */
+export interface PaintedRows {
+  paints(index: number): boolean;
+  /** The nearest row below `index` that paints, or the rows' count. */
+  below(index: number): number;
+}
+
+/** The row the list puts a reader at `place` on: the place's row (`rowOfPlace`) when it paints, else the first row under
+ *  it that does. The rows' count when none under it paints (the reader is at the end); -1 when no row shows the place. */
+export function paintedRowOfPlace(
+  rows: readonly TranscriptRowModel[],
+  place: ReaderPlace,
+  painted: PaintedRows
+): number {
+  const index = rowOfPlace(rows, place);
+  if (index < 0 || painted.paints(index)) return index;
+  return painted.below(index);
 }
 
 /** The rows in a reader's view, by index, for each mounted list's viewport. */
@@ -211,6 +335,8 @@ export interface FlowReaderHost {
    *  dock-visible viewport), returning the resolved numeric `top` once mounted and landed,
    *  or `null` when the row must be mounted first. */
   landReaderPlace(index: number, key: unknown, top: number | 'center'): number | null;
+  /** Whether the place last landed was out of the rows' reach, and is still owed. */
+  owesReaderPlace?(): boolean;
 }
 
 /** Normal-Flow reader-place integration: zero render-phase scroll mutations.
@@ -223,6 +349,7 @@ export function useFlowReaderPlace({
   hostRef,
   deviation,
   syncDockInset,
+  painted,
 }: {
   sessionKey: string;
   viewport: { readonly current: HTMLDivElement | null };
@@ -230,12 +357,30 @@ export function useFlowReaderPlace({
   hostRef: MutableRefObject<FlowReaderHost>;
   deviation: { amount(): number };
   syncDockInset: () => boolean;
-}): { pendingIndex: number; pendingPlace: ReaderPlace | null; landPendingPlace: () => boolean } {
-  const pane = usePaneKey();
+  /** The rows the list paints; without it every row does. */
+  painted?: { readonly current: PaintedRows | null };
+}): {
+  pendingIndex: number;
+  pendingPlace: ReaderPlace | null;
+  landPendingPlace: () => boolean;
+  /** The list no longer owes the place it landed short of: reached, or let go. */
+  settleOwedPlace: () => void;
+} {
+  const pane = useReaderPane();
   const active = useSurfaceActive();
   useReaderPlaceVersion();
   const pendingPlace = active ? pendingReaderPlace(pane, sessionKey) : null;
-  const pendingIndex = pendingPlace ? rowOfPlace(rowsRef.current, pendingPlace) : -1;
+  const placeRow = useCallback(
+    (place: ReaderPlace): number => {
+      const rows = rowsRef.current;
+      const paints = painted?.current;
+      return paints ? paintedRowOfPlace(rows, place, paints) : rowOfPlace(rows, place);
+    },
+    [painted, rowsRef]
+  );
+  const placedAt = pendingPlace ? placeRow(pendingPlace) : -1;
+  // A place with no painted row under it is at the end: there is no row to mount for it.
+  const pendingIndex = placedAt < rowsRef.current.length ? placedAt : -1;
 
   const attachedRef = useRef<{
     element: HTMLDivElement;
@@ -303,7 +448,10 @@ export function useFlowReaderPlace({
       };
     };
     const tell = (pending: boolean): void => {
-      if (kept(pane, sessionKey)?.pending) return;
+      // A reader scope's list keeps no place of its own: only a place opened in it (a find's match) is held.
+      // A place the list still owes is the reader's until it is reached or let go (`settleOwedPlace`).
+      const entry = kept(pane, sessionKey);
+      if (scopes.has(pane) || entry?.pending || entry?.owed) return;
       const place = capture();
       if (place === undefined) return;
       keep(pane, sessionKey, place ? { place, pending } : null);
@@ -341,19 +489,33 @@ export function useFlowReaderPlace({
     const vh = host.getViewportHeight() || (element?.clientHeight ?? 0);
     if (host.isFollowing() || vh <= 0) return false;
     const rows = rowsRef.current;
-    const index = rowOfPlace(rows, place);
+    const index = placeRow(place);
+    // Only rows that paint nothing stand at or after the place's row: its reader is at the end.
+    if (index >= rows.length) {
+      voidReaderPlace(pane, sessionKey);
+      return false;
+    }
     const row = rows[index];
     if (!row) return false;
     syncDockInset();
     const landedTop = host.landReaderPlace(index, row.key, place.top);
     if (landedTop !== null) {
       noteReaderPlaced(hostRef, row.key);
-      keep(pane, sessionKey, { place: { ...place, key: String(row.key), top: landedTop }, pending: false });
+      keep(pane, sessionKey, {
+        place: { ...place, key: String(row.key), top: landedTop },
+        pending: false,
+        owed: host.owesReaderPlace?.() === true,
+      });
       return true;
     }
     keep(pane, sessionKey, { place: { ...place, key: String(row.key) }, pending: true });
     return false;
-  }, [active, hostRef, pane, rowsRef, sessionKey, syncDockInset, viewport]);
+  }, [active, hostRef, pane, placeRow, rowsRef, sessionKey, syncDockInset, viewport]);
 
-  return { pendingIndex, pendingPlace, landPendingPlace };
+  const settleOwedPlace = useCallback((): void => {
+    const entry = kept(pane, sessionKey);
+    if (entry?.owed) keep(pane, sessionKey, { ...entry, owed: false });
+  }, [pane, sessionKey]);
+
+  return { pendingIndex, pendingPlace, landPendingPlace, settleOwedPlace };
 }

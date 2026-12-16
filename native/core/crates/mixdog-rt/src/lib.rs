@@ -59,6 +59,7 @@ pub mod serial;
 pub mod ticker;
 pub mod time;
 pub mod tokens;
+mod version;
 #[cfg(feature = "virtual-clock")]
 pub mod virtual_clock;
 pub mod write_marks;
@@ -116,6 +117,10 @@ pub use serial::SerialChain;
 pub use ticker::Ticker;
 pub use ticker::TimerHandle;
 pub use ticker::ticker;
+#[cfg(any(test, feature = "test-support"))]
+pub use version::TEST_APP_VERSION;
+pub use version::app_version;
+pub use version::set_app_version;
 pub use write_marks::WriteMarks;
 
 pub use exec::job_progress;
@@ -130,6 +135,7 @@ pub use lanes::QueuedJob;
 pub use lanes::SubmitWaitError;
 pub use lanes::ThreadKind;
 pub use lanes::Ticket;
+pub use lanes::ToolLabel;
 pub use lanes::in_tool_call;
 pub use lanes::tool_label;
 pub use liveness::Deadline;
@@ -336,10 +342,11 @@ where
     spawned
 }
 
-struct Instrumented<F> {
+// Tokio's task harness is shared by output type instead of being generated for every async block.
+struct Instrumented<T> {
     name: &'static str,
     class: TaskClass,
-    inner: Pin<Box<F>>,
+    inner: Pin<Box<dyn Future<Output = T> + Send>>,
 }
 
 struct PollGuard {
@@ -355,10 +362,10 @@ impl Drop for PollGuard {
     }
 }
 
-impl<F: Future> Future for Instrumented<F> {
-    type Output = F::Output;
+impl<T> Future for Instrumented<T> {
+    type Output = T;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
         let this = self.get_mut();
         let active = PollGuard { class: this.class, active: backend().begin_poll(this.name, this.class) };
         let started = Instant::now();

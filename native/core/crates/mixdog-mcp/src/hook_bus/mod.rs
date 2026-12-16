@@ -44,6 +44,7 @@ use self::rules::if_condition_passes;
 use self::runners::CommandContext;
 use self::runners::CommandRunner;
 use crate::hook_runner::run_mcp_tool_handler;
+use crate::hooks::HookGroup;
 use crate::hooks::HookHandler;
 use crate::hooks::NO_MATCHER_EVENTS;
 use crate::hooks::SUPPORTED_HANDLER_TYPES;
@@ -352,8 +353,8 @@ impl HookBus {
 
     fn emit_load_errors(&self, loaded: &SharedLoaded) {
         if loaded.fresh_errors_pending.swap(false, Ordering::AcqRel) {
-            for (file, problem) in &loaded.config.errors {
-                self.emit("hook:error", json!({"error": format!("failed to parse hooks file {}: {problem}", file.display())}));
+            for error in loaded.config.problem_errors() {
+                self.emit("hook:error", error);
             }
         }
     }
@@ -391,7 +392,7 @@ impl HookBus {
             let fast = hooks_io::run(move || config::load_config_fast(&sources_for_fast, &data_dir, &cwd_owned, env_owned.as_deref(), previous_for_fast)).await;
             let loaded = match fast {
                 Ok(FastLoad::Ready(loaded)) => Ok(loaded),
-                Ok(FastLoad::NeedsRecovery) => {
+                Ok(FastLoad::NeedsRecovery(_)) => {
                     let (data_dir, cwd_rec, env_rec) = (self.data_dir.clone(), key.cwd.clone(), key.env_file.clone());
                     let job = self
                         .maintenance
@@ -409,7 +410,7 @@ impl HookBus {
                 Err(error) => Err(error),
             };
             let shared = loaded.map(|loaded| SharedLoaded {
-                fresh_errors_pending: Arc::new(AtomicBool::new(loaded.fresh && !loaded.config.errors.is_empty())),
+                fresh_errors_pending: Arc::new(AtomicBool::new(loaded.fresh && !loaded.config.problems.is_empty())),
                 config: loaded.config,
                 project_exists: loaded.project_exists,
             });
@@ -443,14 +444,9 @@ impl HookBus {
         let field = match_field(event, payload);
         let mut seen = std::collections::HashSet::new();
         let mut handlers = Vec::new();
-        for group in groups {
-            if NO_MATCHER_EVENTS.contains(&event) || group.matcher.fires(field.unwrap_or_default()) {
-                for handler in &group.handlers {
-                    if seen.insert(dedupe_key(handler)) {
-                        handlers.push(handler);
-                    }
-                }
-            }
+        let fires = |group: &&HookGroup| NO_MATCHER_EVENTS.contains(&event) || group.matcher.fires(field.unwrap_or_default());
+        for group in groups.iter().filter(fires) {
+            handlers.extend(group.handlers.iter().filter(|handler| seen.insert(dedupe_key(handler))));
         }
         handlers
     }
@@ -860,6 +856,7 @@ impl HookBus {
         Outcome { action: "deny", name: None, args: None, reason: Some(reason) }
     }
 }
+
 /// Reads a `prompt` handler: a model's verdict is JSON (`ok: false` denies) or plain text.
 async fn run_prompt(runner: &dyn PromptRunner, handler: &HookHandler, payload: &Value, event: &str, cancel: &CancellationToken) -> HandlerRun {
     let timeout = handler_timeout(&handler.raw, event);

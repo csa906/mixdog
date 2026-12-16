@@ -1,4 +1,5 @@
 import { useCallback, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import type { DesktopLocalPathEntry } from '../shared/contract';
 import { attachmentMenuItems, type AttachmentMenuActions, type AttachmentMenuSource } from './attachment-menu';
 import { showErrorToast } from './desktop-toasts';
 import { startFileDownload } from './file-download-panel';
@@ -11,6 +12,7 @@ import {
   elementMenuPoint,
   isContextMenuKey,
   pointerMenuPoint,
+  type ScmContextMenuItem,
   type ScmContextMenuState,
 } from './ScmContextMenu';
 import { copyTextToClipboard } from './text-format';
@@ -30,37 +32,64 @@ async function pngBlob(dataUrl: string): Promise<Blob> {
   );
 }
 
+function clipboardTakesImages(): boolean {
+  return typeof ClipboardItem !== 'undefined' && typeof navigator.clipboard?.write === 'function';
+}
+
+async function copyImageToClipboard(url: string): Promise<void> {
+  const blob = await pngBlob(url);
+  await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+}
+
+/** "Copy image" of a stored image whose original this window does not hold: it copies the host's file. */
+function storedImageCopyItem(source: AttachmentMenuSource, actions: AttachmentMenuActions): ScmContextMenuItem | null {
+  const read = window.mixdogDesktop?.readSessionAttachment;
+  if (source.kind !== 'image' || source.dataUrl || !source.stored || !read || !clipboardTakesImages()) return null;
+  const { sessionId, id } = source.stored;
+  return {
+    id: 'copy-image',
+    label: t('Copy image'),
+    onSelect: () =>
+      void read(sessionId, id)
+        .then((attachment) => copyImageToClipboard(attachment.dataUrl))
+        .catch((error) => actions.reportError?.(error)),
+  };
+}
+
+/** The menu items of `source`, Copy image of a stored image included. */
+function menuItemsOf(source: AttachmentMenuSource, actions: AttachmentMenuActions): ScmContextMenuItem[] {
+  const items = attachmentMenuItems(source, actions);
+  const copy = items.some((item) => item.id === 'copy-image') ? null : storedImageCopyItem(source, actions);
+  return copy ? [...items, copy] : items;
+}
+
 /** The editor-pane opener chat file links use (`MarkdownOpenFileContext`). */
 export type AttachmentOpenFile = (project: string, rel: string, line?: number, accessToken?: string) => void;
 
 export function desktopAttachmentActions(onOpenFile?: AttachmentOpenFile | null): AttachmentMenuActions {
   const api = window.mixdogDesktop;
   const remote = isRemoteHostRenderer();
+  const openRow = (row: DesktopLocalPathEntry | undefined) => {
+    if (!row?.projectPath || !row.relPath || !onOpenFile) throw new Error(t('Action failed'));
+    onOpenFile(row.projectPath, row.relPath, undefined, row.accessToken);
+  };
   return {
     // Main writes the bytes to the session's attachment temp file and answers
     // its path; the side panel previews that file like any file link. A paired
     // device has no such file on the PC (and nothing to stage into).
     openInApp:
       !remote && api?.stageAttachmentFile && onOpenFile
-        ? async (url, name) => {
-            const row = await api.stageAttachmentFile!(url, name);
-            if (!row.projectPath || !row.relPath) throw new Error(t('Action failed'));
-            onOpenFile(row.projectPath, row.relPath, undefined, row.accessToken);
-          }
+        ? async (url, name) => openRow(await api.stageAttachmentFile!(url, name))
         : undefined,
     openStored: async (stored, name) => {
       if (remote) {
-        const row = await api?.openSessionAttachment?.(stored.sessionId, stored.id);
-        if (!row?.projectPath || !row.relPath || !onOpenFile) throw new Error(t('Action failed'));
-        onOpenFile(row.projectPath, row.relPath, undefined, row.accessToken);
+        openRow(await api?.openSessionAttachment?.(stored.sessionId, stored.id));
         return;
       }
       const attachment = await api?.readSessionAttachment?.(stored.sessionId, stored.id);
       if (!attachment) throw new Error(t('Action failed'));
       if (api?.stageAttachmentFile && onOpenFile) {
-        const row = await api.stageAttachmentFile(attachment.dataUrl, attachment.name || name);
-        if (!row.projectPath || !row.relPath) throw new Error(t('Action failed'));
-        onOpenFile(row.projectPath, row.relPath, undefined, row.accessToken);
+        openRow(await api.stageAttachmentFile(attachment.dataUrl, attachment.name || name));
         return;
       }
       await openImageLightbox({ src: attachment.dataUrl, name });
@@ -91,13 +120,7 @@ export function desktopAttachmentActions(onOpenFile?: AttachmentOpenFile | null)
       (async (source, name) => {
         await api.saveFileAs!(source, name);
       }),
-    copyImage:
-      typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write
-        ? async (url) => {
-            const blob = await pngBlob(url);
-            await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-          }
-        : undefined,
+    copyImage: clipboardTakesImages() ? copyImageToClipboard : undefined,
     copyText: copyTextToClipboard,
     reportError: (error) => showErrorToast(t('Action failed'), error),
   };
@@ -122,10 +145,29 @@ export function openAttachmentSource(source: AttachmentMenuSource, onOpenFile?: 
 export function useAttachmentContextMenu(onOpenFile?: AttachmentOpenFile | null) {
   const [menu, setMenu] = useState<ScmContextMenuState | null>(null);
   const close = useCallback(() => setMenu(null), []);
-  const menuProps = (sourceOf: AttachmentMenuSource | (() => AttachmentMenuSource)) => {
+  /** `load`: the source holds stand-in bytes, and the bytes are read when an item is picked (the item then acts on what
+   *  `load` returns). */
+  const menuProps = (
+    sourceOf: AttachmentMenuSource | (() => AttachmentMenuSource),
+    load?: () => Promise<AttachmentMenuSource>
+  ) => {
     const resolve = () => {
       const source = typeof sourceOf === 'function' ? sourceOf() : sourceOf;
-      const items = attachmentMenuItems(source, desktopAttachmentActions(onOpenFile));
+      const actions = desktopAttachmentActions(onOpenFile);
+      let items = menuItemsOf(source, actions);
+      if (load) {
+        items = items.map((item) => ({
+          ...item,
+          onSelect: () =>
+            void load().then(
+              (loaded) =>
+                menuItemsOf(loaded, actions)
+                  .find((entry) => entry.id === item.id)
+                  ?.onSelect?.(),
+              (error) => actions.reportError?.(error)
+            ),
+        }));
+      }
       return items.length ? { label: source.name, items } : null;
     };
     const open = (point: { x: number; y: number }) => {

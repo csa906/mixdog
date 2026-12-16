@@ -81,6 +81,7 @@ use mixdog_core_api::ids::ThreadId;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
+use self::restart::is_unnotified_restart_failure;
 pub use self::rows::Row;
 use self::rows::*;
 use self::views::Maps;
@@ -162,6 +163,25 @@ pub trait WorkerStore: Send + Sync {
     }
     /// Every session's `worker` map, newest session first.
     async fn worker_maps(&self) -> Result<Vec<(String, Row)>, String>;
+    /// Candidate worker maps that could change under stale-worker settlement (`dead_only`, `own_pid`).
+    /// Stores may narrow the read to a sound superset; defaults to [`Self::worker_maps`].
+    async fn settlement_worker_maps(&self, _dead_only: bool, _own_pid: u64) -> Result<Vec<(String, Row)>, String> {
+        self.worker_maps().await
+    }
+    /// Candidate worker maps failed with `process-restart` (`unnotified_only`: still awaiting notice).
+    /// Stores may narrow the read to a sound superset; defaults to [`Self::worker_maps`].
+    async fn restart_failure_worker_maps(&self, _unnotified_only: bool) -> Result<Vec<(String, Row)>, String> {
+        self.worker_maps().await
+    }
+    /// Candidate worker maps whose `ownerSessionId` may match `owner` and whose restart notice is unset.
+    /// Stores may narrow the read to a sound superset; defaults to [`Self::worker_maps`].
+    async fn owner_notice_worker_maps(&self, _owner: &str) -> Result<Vec<(String, Row)>, String> {
+        self.worker_maps().await
+    }
+    /// Worker maps for `sessions`, newest session first. Defaults to [`Self::worker_maps`].
+    async fn worker_maps_by_ids(&self, _sessions: &[String]) -> Result<Vec<(String, Row)>, String> {
+        self.worker_maps().await
+    }
     /// The agent-only sessions' list rows, closed ones included, most recent activity first.
     async fn agent_sessions(&self) -> Result<Vec<Row>, String>;
     /// [`Self::agent_sessions`] of the sessions not closed.
@@ -227,6 +247,11 @@ pub trait WorkerStore: Send + Sync {
     async fn settled(&self) -> Result<(), String> {
         Ok(())
     }
+    /// Whether the last [`write`](Self::write) of `session` was not stored and none of the session is queued or at its
+    /// put since: the registry's map of it is ahead of the store. A store whose writes are its storage refuses none.
+    fn refused(&self, _session: &str) -> bool {
+        false
+    }
     /// While the guard lives, a [`write`](Self::write) of these sessions is not announced as it is made: what is owed is
     /// announced once the last hold over them ends. A store that announces nothing holds nothing.
     fn hold_signals(&self, _sessions: &[String]) -> Box<dyn Send> {
@@ -250,6 +275,11 @@ pub trait LiveSessions: Send + Sync {
     fn has_live_work(&self, session: &str) -> bool;
     /// `runtime.stage`.
     fn runtime_stage(&self, session: &str) -> Option<String>;
+    /// `Some(admitted pick)` while a turn of `session` runs (the `turn` of
+    /// [`mixdog_agent::agent_tool::flow::seams::shown_route`]).
+    fn running_pick(&self, _session: &str) -> Option<Option<Value>> {
+        None
+    }
     /// Runs `at` while no run of `session` is registered at its start gate, under the lock every start takes; `false`
     /// when a run is, and `at` did not run.
     fn while_idle(&self, session: &str, at: &mut dyn FnMut() -> bool) -> bool;
@@ -293,6 +323,8 @@ pub struct AgentRegistry {
     loads: Mutex<Loads>,
     /// The restart notices this process has begun to queue and not yet stamped (`restart::notify_restart_failures`).
     restart_notices: Mutex<HashMap<String, restart::RestartNotice>>,
+    /// The previous process the stall watchdog ended, and what its interrupted work is told ([`Self::note_watchdog_exit`]).
+    watchdog_exit: std::sync::OnceLock<(u64, String)>,
     /// `descriptor.parked` (`agent-tree.mjs`): the idle agents the idle release parked, until a turn starts on them. Of
     /// this process only, as Node's descriptors are.
     parked: Mutex<HashSet<String>>,
@@ -707,6 +739,29 @@ fn released_at(map: &Row, now: f64) -> bool {
 /// descriptor, in memory only, loses (a scan then builds the closed agent an open idle row again).
 const CANCELLED_KEY: &str = "cancelledAt";
 
+/// The fields a scan moves by reading a session rather than by finding it changed: its clock's `updatedAt`, and the
+/// `lastUsedAt` and counts a listing row holds apart from the row the worker's own turn wrote. A scan that changes only
+/// these writes nothing, unless the session's own activity time is later than every one the row holds ([`scanned_activity`]):
+/// retention reads the row's.
+const SCAN_TOUCHED: [&str; 4] = ["updatedAt", "lastUsedAt", "messages", "tools"];
+
+/// What an upsert of a worker row is.
+#[derive(Clone, Copy)]
+enum Upsert {
+    Made,
+    /// A scan's row of a session; `stamped`: its `updatedAt` is the scan's clock, not a time the session holds.
+    Scanned {
+        stamped: bool,
+    },
+}
+
+/// The latest activity time of its session that a scan's row `map` holds: its `lastUsedAt`, and its `updatedAt` unless the
+/// scan stamped it.
+fn scanned_activity(map: &Row, stamped: bool) -> f64 {
+    let updated = if stamped { 0.0 } else { stamp_ms(map.get("updatedAt")) };
+    stamp_ms(map.get("lastUsedAt")).max(updated)
+}
+
 /// `agentDescriptor`: a session whose running turn a close stopped reads `cancelled`, its stage too (`closeRuntime`,
 /// `agent-cancel.mjs`), so a scan builds it no open idle row; a closed one keeps its own. The close is held by this
 /// process and by the session's worker row, until a turn starts on it.
@@ -797,6 +852,7 @@ impl AgentRegistry {
             rearm: Arc::default(),
             loads: Mutex::default(),
             restart_notices: Mutex::default(),
+            watchdog_exit: std::sync::OnceLock::new(),
             parked: Mutex::default(),
             cancelled: Mutex::default(),
             sweeper: std::sync::OnceLock::new(),
@@ -1038,14 +1094,21 @@ impl AgentRegistry {
         st.put(id, Some(map));
     }
 
+    /// Whether this process's last write of `session`'s map was refused by the store ([`WorkerStore::refused`]): the map
+    /// it holds is no longer owed, and what the store shows stands. A release not known stored is recovered by its own
+    /// receipt ([`State::releases`]), on the map it carries.
+    fn write_refused(&self, st: &State, session: &str) -> bool {
+        !st.releases.contains_key(session) && self.store.refused(session)
+    }
+
     /// The maps the store wrote since the held revision, each compared with the one held; a map this process wrote that the
-    /// store does not show yet stays as written.
+    /// store does not show yet stays as written, unless its write was refused ([`Self::write_refused`]).
     fn apply_delta(&self, st: &mut State, maps: Vec<(String, Option<(Place, Row)>)>) {
         for (id, entry) in maps {
             #[cfg(any(test, feature = "test-support"))]
             work::note(|c| c.maps_compared += 1);
             if let Some(held) = st.pending.get(&id) {
-                if held.as_ref() != entry.as_ref().map(|(_, map)| map) {
+                if held.as_ref() != entry.as_ref().map(|(_, map)| map) && !self.write_refused(st, &id) {
                     continue;
                 }
                 st.pending.remove(&id);
@@ -1066,7 +1129,8 @@ impl AgentRegistry {
         }
     }
 
-    /// Every map the store lists, with this process's writes it does not show yet applied on top.
+    /// Every map the store lists, with this process's writes it does not show yet applied on top, but for those the store
+    /// refused ([`Self::write_refused`]).
     fn load_maps(&self, st: &mut State, maps: Vec<(String, Place, Row)>) {
         let mut next = Maps::from_entries(maps, st.maps.front());
         // A map the store does not list stays where it is held, when that place is free.
@@ -1076,14 +1140,20 @@ impl AgentRegistry {
         };
         let pending: Vec<(String, Option<Row>)> = st.pending.drain().collect();
         let mut still = Vec::new();
+        let mut refused = HashSet::new();
         for (session, map) in pending {
             if next.get(&session) == map.as_ref() {
+                continue;
+            }
+            if self.write_refused(st, &session) {
+                refused.insert(session);
                 continue;
             }
             held_place(&mut next, &session, map.clone());
             still.push((session, map));
         }
-        let gone: Vec<(String, Row)> = st.maps.iter().filter(|(id, _)| next.get(id).is_none()).map(|(id, map)| (id.clone(), map.clone())).collect();
+        let gone: Vec<(String, Row)> =
+            st.maps.iter().filter(|(id, _)| next.get(id).is_none() && !refused.contains(*id)).map(|(id, map)| (id.clone(), map.clone())).collect();
         for (id, map) in gone {
             self.store.keep(&id, Some(map.clone()));
             held_place(&mut next, &id, Some(map.clone()));
@@ -1388,10 +1458,11 @@ impl AgentRegistry {
         described(&self.cancelled.lock().unwrap_or_else(|p| p.into_inner()), st, row)
     }
 
-    // ---- writes ------------------------------------------------------------------------
-
-    /// `upsertWorkerRow`: the row joins the tag maps and replaces the session's row.
-    fn upsert_row(&self, st: &mut State, row: &Row) {
+    /// `upsertWorkerRow`: the row joins the tag maps and replaces the session's row. A scan's row is stored only when it
+    /// changes a field other than the ones a scan's own reading moves ([`SCAN_TOUCHED`]), carries a later activity of the
+    /// session than the row ([`scanned_activity`]), or the session's last write was refused: a row a scan finds as it is
+    /// is not written again, and one whose write was refused is written again.
+    fn upsert_row_if(&self, st: &mut State, row: &Row, upsert: Upsert) {
         let Some(normalized) = normalize_row(row) else { return };
         let session = clean(normalized.get("sessionId"));
         st.bind(&clean(normalized.get("tag")), &session, &clean(normalized.get("agent")), &clean(normalized.get("cwd")));
@@ -1405,15 +1476,31 @@ impl AgentRegistry {
                 None => map.shift_remove(key),
             };
         }
+        fn untouched(row: &Row) -> std::collections::BTreeMap<&str, &Value> {
+            row.iter().filter(|(key, _)| !SCAN_TOUCHED.contains(&key.as_str())).map(|(key, value)| (key.as_str(), value)).collect()
+        }
+        if let Upsert::Scanned { stamped } = upsert
+            && prev_row.is_some()
+            && untouched(&map) == untouched(&prev)
+            && scanned_activity(&map, stamped) <= session_activity_at(&prev)
+            && !self.store.refused(&session)
+        {
+            return;
+        }
         self.persist(st, &session, Some(map));
     }
 
     /// `upsertWorkerSessionDeferred(session, tag, extra)`.
     fn upsert_session(&self, st: &mut State, session: &Row, tag: &str, extra: &Row) {
+        self.upsert_session_if(st, session, tag, extra, Upsert::Made);
+    }
+
+    fn upsert_session_if(&self, st: &mut State, session: &Row, tag: &str, extra: &Row, upsert: Upsert) {
         let id = clean(session.get("id"));
         let stage = self.live.runtime_stage(&id);
-        if let Some(row) = row_from_session(session, tag, extra, stage.as_deref(), &iso(self.now())) {
-            self.upsert_row(st, &row);
+        let turn = self.live.running_pick(&id);
+        if let Some(row) = row_from_session(session, tag, extra, stage.as_deref(), turn.as_ref().map(Option::as_ref), &iso(self.now())) {
+            self.upsert_row_if(st, &row, upsert);
         }
     }
 
@@ -1635,8 +1722,6 @@ impl AgentRegistry {
         }
     }
 
-    // ---- refresh -----------------------------------------------------------------------
-
     /// `resolveTombstoneOwners`.
     fn resolve_owners(&self, st: &mut State) {
         let now = self.now();
@@ -1725,7 +1810,9 @@ impl AgentRegistry {
             return true;
         }
         let extra = self.terminal_scan_extra(st, session).unwrap_or_default();
-        self.upsert_session(st, session, tag, &extra);
+        // `row_from_session` stamps the scan's clock as `updatedAt` unless `extra` names the session's own.
+        let stamped = clean(extra.get("updatedAt")).is_empty();
+        self.upsert_session_if(st, session, tag, &extra, Upsert::Scanned { stamped });
         true
     }
 
@@ -1900,7 +1987,7 @@ impl AgentRegistry {
     pub async fn session_entries(&self, scan_sessions: bool, scope: &Scope) -> Vec<(String, Arc<Row>)> {
         let reads = self.read_index_or_held(if scan_sessions { Listed::Open } else { Listed::No }, &[]).await;
         let mut st = self.op(reads);
-        self.entries(&mut st, scan_sessions, scope, false)
+        crate::session::directory::sync_caused_by(scan_cause("agent-list", scope), || self.entries(&mut st, scan_sessions, scope, false))
     }
 
     /// What the agent status lists for `scope` (`agentSessionEntries` as `statusFor` reads it, after
@@ -1965,7 +2052,8 @@ impl AgentRegistry {
                     continue;
                 }
                 add(&mut out, &mut seen, &session, &tag);
-                if !tag.is_empty() {
+                // A listing writes only rows of the scope it lists, as the refresh's scan does.
+                if !tag.is_empty() && matches_scope(&session, scope) {
                     self.scan_upsert(st, &session, &tag, &by_key);
                 }
             }
@@ -2370,7 +2458,7 @@ impl Registry for AgentRegistry {
         self.reload().await?;
         let reads = self.read_index(self.listed_for(scan_sessions), &[]).await?;
         let mut st = self.op(reads);
-        self.refresh(&mut st, scan_sessions, scope);
+        crate::session::directory::sync_caused_by(scan_cause("agent-refresh", scope), || self.refresh(&mut st, scan_sessions, scope));
         Ok(())
     }
 
@@ -2800,6 +2888,10 @@ impl LiveSessions for super::SessionDirectory {
         self.handle(&ThreadId::from(session))?.cell.progress.borrow().stage()
     }
 
+    fn running_pick(&self, session: &str) -> Option<Option<Value>> {
+        self.handle(&ThreadId::from(session))?.cell.running_pick()
+    }
+
     /// The registry reads a loaded session through `header`, `running` and `runtime_stage` alone; the header is published
     /// as a new `Arc` whenever it changes.
     fn stamp(&self, session: &str) -> Option<LiveStamp> {
@@ -2807,6 +2899,11 @@ impl LiveSessions for super::SessionDirectory {
         let header: Arc<dyn std::any::Any + Send + Sync> = handle.cell.header.load_full();
         Some(LiveStamp { header: Arc::downgrade(&header), running: self.running(session), stage: self.runtime_stage(session) })
     }
+}
+
+/// What a registry operation for `scope` names as the cause of the session loads its row writes make.
+fn scan_cause(operation: &str, scope: &Scope) -> Arc<str> {
+    Arc::from(format!("{operation}:{}", scope.caller_session_id.as_deref().unwrap_or("-")))
 }
 
 /// The tag and id a session lists under in `scope`: a tag-bound, open, non-Lead-pool agent session the scope matches; `fallback` is

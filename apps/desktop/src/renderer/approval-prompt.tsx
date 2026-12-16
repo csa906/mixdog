@@ -11,8 +11,16 @@ import {
   useState,
 } from 'react';
 import { OPEN_TASK_SESSION_EVENT } from './agent-task-events';
+import {
+  MAX_FAVICON_URL_CHARS,
+  type ApprovalPageBox,
+  type ApprovalPageSnapshotData,
+  parseApprovalPageSnapshot,
+  safeApprovalImageUrl,
+} from './approval-prompt-media';
 import { ErrorNotice, type ScreenNotice, screenNoticeProps } from './ErrorNotice';
 import { t } from './i18n';
+import { formatCompactElapsed, formatElapsedOrZero } from './text-format';
 import { ImageLightbox } from './image-lightbox';
 import { bindCardKeys, isTypingTarget } from './question-card-keys';
 import { useSurfaceActive } from './surface-activity';
@@ -69,15 +77,7 @@ export function addressOf(url: string): string {
     .replace(/\/$/, '');
 }
 
-import {
-  MAX_FAVICON_URL_CHARS,
-  type ApprovalPageBox,
-  type ApprovalPageSnapshotData,
-  parseApprovalPageSnapshot,
-  safeApprovalImageUrl,
-} from './approval-prompt-media';
 export { type ApprovalPageBox, type ApprovalPageSnapshotData, parseApprovalPageSnapshot, safeApprovalImageUrl };
-
 /** Cropped ask-time page snapshot with an optional target highlight box; clicking enlarges it in the image lightbox. */
 export function ApprovalPageSnapshot({ snapshot, label }: { snapshot: ApprovalPageSnapshotData; label?: string }) {
   const [open, setOpen] = useState(false);
@@ -193,16 +193,13 @@ export interface ApprovalPromptProps {
   children?: ReactNode;
 }
 
-export const clock = (ms: number) => {
-  const seconds = Math.max(0, Math.ceil(ms / 1000));
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
-};
+export const clock = (ms: number) => formatCompactElapsed(Math.ceil(ms / 1000) * 1000);
 
 /** "15분 안에": the time a request has left, in whole minutes (seconds in the last one). */
 export function deadlineText(ms: number): string {
   const seconds = Math.max(0, Math.ceil(ms / 1000));
-  if (seconds < 60) return t('Within {{n}} s', { n: seconds });
-  return t('Within {{n}} min', { n: Math.ceil(seconds / 60) });
+  const shown = seconds < 60 ? seconds : Math.ceil(seconds / 60) * 60;
+  return t('Within {{time}}', { time: formatElapsedOrZero(shown * 1000) });
 }
 
 function useNow(enabled: boolean): number {

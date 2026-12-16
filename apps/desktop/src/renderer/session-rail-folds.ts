@@ -21,7 +21,7 @@ export type SessionRailCategory = (typeof SESSION_RAIL_CATEGORIES)[number];
 /** The categories a session's panel shows folded until the user opens them; the others start open. */
 const FOLDED_BY_DEFAULT: readonly SessionRailCategory[] = ['agents', 'shells', 'changes', 'git'];
 
-export const SESSION_RAIL_ORDER_KEY = 'mixdog.desktop.session-rail-order.v1';
+const SESSION_RAIL_ORDER_KEY = 'mixdog.desktop.session-rail-order.v1';
 
 /** The stored arrangement, completed with the categories it does not name (a
  *  category added since it was written): each takes its default place, right
@@ -45,7 +45,7 @@ export function sessionRailOrder(stored: unknown): SessionRailCategory[] {
 }
 
 /** `moved` placed before or after `target`. */
-export function movedSessionRailOrder(
+function movedSessionRailOrder(
   order: readonly SessionRailCategory[],
   moved: SessionRailCategory,
   target: SessionRailCategory,
@@ -227,11 +227,6 @@ export function releasePointerFocus(event: MouseEvent<HTMLElement>): void {
 
 function isCategoryOpen(folds: SessionFolds, category: SessionRailCategory): boolean {
   return FOLDED_BY_DEFAULT.includes(category) ? folds.opened.includes(category) : !folds.closed.includes(category);
-}
-
-/** Whether a category is open for `sessionId` according to stored folds and defaults. */
-export function isSessionRailCategoryOpen(sessionId: string, category: SessionRailCategory): boolean {
-  return isCategoryOpen(foldsOf(sessionId), category);
 }
 
 export function useSessionRailFolds(sessionId: string) {

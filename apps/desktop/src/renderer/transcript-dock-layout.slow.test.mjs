@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
-import puppeteer from 'puppeteer-core';
+import { build } from './test-support/cached-build.mjs';
+import { freshPage } from './test-support/shared-chrome.mjs';
 
 const HARNESS = `
   import { Suspense, useLayoutEffect, useRef, useState } from 'react';
@@ -10,11 +10,12 @@ const HARNESS = `
   import { flushSync } from 'react-dom';
   import { BtwCard } from './BtwCard';
   import { ComposerDock } from './ComposerDock';
+  import { ComposerTray } from './ComposerTray';
   import { SessionGoalIsland } from './SessionGoalIsland';
   import { TranscriptList } from './TranscriptList';
   import { useTranscriptFollow } from './use-transcript-follow';
   import { PaneKeyContext } from './pane-key-context';
-  import { openReaderPlace } from './transcript-list-reader-place';
+  import { openReaderPlace, owedReaderPlace } from './transcript-list-reader-place';
   import { setHistoryPositions } from '../../../../packages/protocol-client/src/rows';
 
   const root = createRoot(document.getElementById('root'));
@@ -33,12 +34,17 @@ const HARNESS = `
     item: setHistoryPositions({ kind: 'assistant', text: 'Message ' + index }, 'p-' + index, 'p-' + index),
   }));
   window.openPlace = (session, place) => openReaderPlace('pane-1', session, place);
+  window.owedPlace = (session) => owedReaderPlace('pane-1', session);
+  // Room a row's body takes below its content, by row key: what a reply's late parts (a picture loaded, a block laid
+  // out) add to it.
+  const grown = new Map();
   function Body({ id }) {
     if (pending.has(id)) throw pending.get(id).promise;
     return <article data-body={id}>
       <h3>{id}</h3><p>Paragraph with <strong>formatted content</strong>.</p>
       <table><tbody><tr><td>Table</td><td>Stable row</td></tr></tbody></table>
       <pre>const value = 42;<br />return value;</pre>
+      {grown.has(id) && <div style={{ height: grown.get(id) }} />}
     </article>;
   }
   const quotaCard = { resetAt: Date.now() + 3_600_000, otherAccount: false, reserved: false, busy: false };
@@ -78,6 +84,10 @@ const HARNESS = `
           pending.delete(id);
           entry.resolve();
         },
+        grow: (id, px) => {
+          grown.set(id, px);
+          flushSync(() => setState(previous => ({ ...previous, revision: previous.revision + 1 })));
+        },
       };
     });
     return <section className="conversation">
@@ -110,7 +120,9 @@ const HARNESS = `
         quotaCard={state.quota ? quotaCard : null}
         reviewItems={empty} reviewActive reviewBusy={false}
         reviewSessionId={session} reviewCwd="C:/fixture">
-        {state.btw && <BtwCard card={btwCard} onClose={() => {}} onRetry={() => {}} />}
+        <ComposerTray scope={session}>
+          {state.btw && <BtwCard card={btwCard} onClose={() => {}} onRetry={() => {}} />}
+        </ComposerTray>
         <form className="composer">
           <textarea aria-label="Composer" defaultValue="Fixture input" />
         </form>
@@ -120,6 +132,7 @@ const HARNESS = `
   // A pane key keeps the reader's places of the sessions mounted in it.
   window.mountFixture = (session, pane = '') => {
     pending.clear();
+    grown.clear();
     flushSync(() => root.render(<PaneKeyContext.Provider value={pane}>
       <Harness key={session} session={session} />
     </PaneKeyContext.Provider>));
@@ -302,10 +315,10 @@ function dockChanges(page) {
       },
       ISLAND_GRACE,
     ],
-    ['quota card opens', change({ quota: true })],
-    ['quota card closes', change({ quota: false })],
-    ['/btw card opens', change({ btw: true })],
-    ['/btw card closes', change({ btw: false })],
+    ['quota card opens', change({ quota: true }), ISLAND_MOTION],
+    ['quota card closes', change({ quota: false }), ISLAND_MOTION],
+    ['/btw card opens', change({ btw: true }), ISLAND_MOTION],
+    ['/btw card closes', change({ btw: false }), ISLAND_MOTION],
     ['textarea grows', () => page.evaluate(() => window.fixture.type('one\ntwo\nthree\nfour\nfive\nsix'))],
     ['textarea clears', () => page.evaluate(() => window.fixture.type(''))],
   ];
@@ -466,9 +479,10 @@ async function checkScrollFade(page) {
   return fade;
 }
 
+let assets;
 async function openDockPage(t) {
   const resolveDir = fileURLToPath(new URL('.', import.meta.url));
-  const [bundle, styles] = await Promise.all([
+  assets ??= Promise.all([
     build({
       stdin: { resolveDir, loader: 'tsx', contents: HARNESS },
       outfile: 'transcript-dock-layout.js',
@@ -504,12 +518,8 @@ async function openDockPage(t) {
       loader: { '.woff': 'dataurl', '.woff2': 'dataurl', '.ttf': 'dataurl', '.svg': 'dataurl' },
     }),
   ]);
-  const browser = await puppeteer.launch({
-    ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
-    headless: true,
-  });
-  t.after(() => browser.close());
-  const page = await browser.newPage();
+  const [bundle, styles] = await assets;
+  const page = await freshPage(t);
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await page.setContent('<!doctype html><html><head></head><body><div id="root"></div></body></html>');
@@ -533,10 +543,6 @@ async function openDockPage(t) {
 test('dock changes and delayed rich rows preserve real browser geometry', async (t) => {
   const { page, errors } = await openDockPage(t);
 
-  // 640 sat between these two on the same side of the phone breakpoint
-  // (data-mixdog-mobile-tabs below 500), so it only repeated the desktop run.
-  // The pointer-hold and reduced-motion passes are viewport-independent logic
-  // (gesture window, motion preference), so they run once, on the desktop size.
   for (const [width, height] of [
     [1280, 800],
     [390, 844],
@@ -803,5 +809,60 @@ test("a place handed to the list before the dock's observer reports the dock's n
   assert.equal(shown.max, before.max + shown.inset - before.inset, "the end carries the dock's new inset");
   assert.ok(Math.abs(shown.top - target) <= 1, `the reader is put at ${target}, not ${shown.top}`);
   assert.equal(await page.evaluate(() => window.fixture.following()), false);
+  assert.deepEqual(errors, []);
+});
+
+test('a place the rows under it cannot reach yet stays owed while they parse: the reader is put where the place says once they reach it, and a scroll lets it go', async (t) => {
+  const { page, errors } = await openDockPage(t);
+  await page.setViewport({ width: 1280, height: 800 });
+  const offset = (key) => {
+    const view = document.querySelector('.transcript');
+    const pad = Number.parseFloat(getComputedStyle(view.querySelector('.thread')).paddingTop) || 0;
+    const row = view.querySelector(`[data-timeline-key="${key}"]`);
+    return row ? row.getBoundingClientRect().top - view.getBoundingClientRect().top - pad : null;
+  };
+  await page.evaluate(() => window.mountFixture('owed', 'pane-1'));
+  await settle(page);
+  await page.evaluate(() => window.fixture.read());
+  await settle(page);
+  // The last row's body is still to parse. The row before it is handed the top of the view: the last row under it is
+  // too short to let it get there.
+  await page.evaluate(() => window.fixture.suspend('message-39'));
+  await settle(page);
+  await page.evaluate(() => window.openPlace('owed', { position: 'p-38', key: 'message-38', top: 0 }));
+  await settle(page);
+  const clamped = await page.evaluate(offset, 'message-38');
+  t.diagnostic(`message-38 lands ${clamped}px below the place`);
+  assert.ok(clamped > 1, 'the place is out of reach while the rows under it are short');
+  assert.equal(await page.evaluate(() => window.owedPlace('owed')), true, 'the place is still owed');
+  assert.equal(
+    await page.evaluate(() => window.fixture.following()),
+    false,
+    'the reader is at the place, not on the end'
+  );
+  // The last row's body lands taller: the place comes in reach, and the reader is put there.
+  await page.evaluate(async () => {
+    window.fixture.grow('message-39', 2000);
+    window.fixture.resolve('message-39');
+    // React shows a boundary's content again on its own throttle after the promise settles.
+    while (document.querySelector('[data-transcript-pending]')) await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  await settle(page);
+  await settle(page);
+  const reached = await page.evaluate(offset, 'message-38');
+  assert.ok(Math.abs(reached) < 0.5, `message-38 at the place once in reach (${reached}px from it)`);
+  // The reader scrolls: the place is theirs, and a later growth keeps the row where the scroll left it.
+  await page.evaluate(() => {
+    const view = document.querySelector('.transcript');
+    view.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true }));
+    view.scrollTop += 120;
+  });
+  await settle(page);
+  const scrolled = await page.evaluate(offset, 'message-38');
+  await page.evaluate(() => window.fixture.grow('message-39', 2600));
+  await settle(page);
+  await settle(page);
+  const after = await page.evaluate(offset, 'message-38');
+  assert.ok(Math.abs(after - scrolled) < 0.5, `the row stays where the scroll left it (${scrolled} → ${after})`);
   assert.deepEqual(errors, []);
 });

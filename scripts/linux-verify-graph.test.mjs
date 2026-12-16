@@ -110,14 +110,19 @@ function runWorkflow(wf, { inputs = {}, outcomes = {}, cancelled = false, nested
 }
 
 const PROOFS = ['plan', 'tests', 'verify', 'build-next', 'update-path', 'container-smoke'];
+const PACKAGE_PROOFS = ['plan', 'verify', 'build-next', 'update-path', 'container-smoke'];
 const FULL_LANE_ONLY = ['build-next', 'update-path', 'container-smoke'];
 const standalone = (wf = verify, extra = {}) => runWorkflow(wf, { inputs: { full: true }, ...extra }).results;
+const asCalledByReleaseTests = (wf = verify, outcomes = {}) =>
+  runWorkflow(wf, {
+    inputs: callInputs(wf, release.jobs['linux-verify-tests'].with),
+    outcomes,
+  }).results;
 const asCalledByRelease = (wf = verify, outcomes = {}) =>
   runWorkflow(wf, {
     inputs: callInputs(wf, release.jobs['linux-verify-full'].with),
     outcomes,
   }).results;
-
 /** The linux-desktop-verify job conditions as they were before e4c0918d6 (update-path/container-smoke kept implicit success()). */
 const brokenVerify = {
   ...verify,
@@ -136,12 +141,19 @@ const brokenVerify = {
   },
 };
 
-test('release call (native_tools_prebuilt, full): native-tools skipped, every proof job runs', () => {
+test('release call (native_tools_prebuilt, full): native-tools skipped, every proof job runs across the split calls', () => {
+  const testResults = asCalledByReleaseTests();
+  assert.equal(testResults['native-tools'], 'skipped');
+  assert.equal(testResults.plan, 'success');
+  assert.equal(testResults.tests, 'success');
+  for (const name of ['mixdogd', 'server-cores', 'verify', 'build-next', 'update-path', 'container-smoke'])
+    assert.equal(testResults[name], 'skipped', `${name} must stay skipped in tests-only call`);
+
   const results = asCalledByRelease();
   assert.equal(results['native-tools'], 'skipped');
-  for (const name of PROOFS) assert.equal(results[name], 'success', `${name} must run`);
+  assert.equal(results.tests, 'skipped');
+  for (const name of PACKAGE_PROOFS) assert.equal(results[name], 'success', `${name} must run`);
 });
-
 test('standalone dispatch full=true: native-tools builds, every proof job runs', () => {
   const results = standalone();
   assert.equal(results['native-tools'], 'success');
@@ -187,7 +199,8 @@ test('implicit success() needs every ancestor to have succeeded (skipped propaga
 test('regression fixture: before e4c0918d6 the implicit-success proofs were skipped when native-tools was skipped', () => {
   const results = asCalledByRelease(brokenVerify);
   assert.equal(results['native-tools'], 'skipped');
-  for (const name of ['plan', 'tests', 'verify', 'build-next']) assert.equal(results[name], 'success', name);
+  assert.equal(results.tests, 'skipped');
+  for (const name of ['plan', 'verify', 'build-next']) assert.equal(results[name], 'success', name);
   assert.equal(results['update-path'], 'skipped');
   assert.equal(results['container-smoke'], 'skipped');
   // standalone (native-tools builds) was fine, so only the release call was affected
@@ -224,12 +237,14 @@ test('every job downstream of native-tools/tests/verify has an explicit status c
 });
 
 const publishSubgraph = () => [...ancestorsOf(release.jobs, 'publish'), 'publish'];
-const releaseRun = (nestedOutcomes = {}, outcomes = {}) =>
+const releaseRun = (nestedOutcomes = {}, outcomes = {}, nestedTestsOutcomes = {}) =>
   runWorkflow(release, {
     only: publishSubgraph(),
     outcomes,
     nested: {
-      'linux-native-tools': { wf: load('linux-native-tools.yml') },
+      'linux-native-tools-x64': { wf: load('linux-native-tools.yml') },
+      'linux-native-tools-arm64': { wf: load('linux-native-tools.yml') },
+      'linux-verify-tests': { wf: verify, outcomes: nestedTestsOutcomes, nested: {} },
       'linux-verify-full': { wf: verify, outcomes: nestedOutcomes, nested: {} },
     },
   });
@@ -239,45 +254,73 @@ test('release.yml: native tools built once, the full lane consumes them, and pub
     ([, job]) => job.uses === './.github/workflows/linux-native-tools.yml'
   );
   assert.deepEqual(
-    calls.map(([name]) => name),
-    ['linux-native-tools']
+    calls.map(([name, job]) => [name, job.with.arch]),
+    [['linux-native-tools-x64', 'x64'], ['linux-native-tools-arm64', 'arm64']]
   );
+  const testsCall = release.jobs['linux-verify-tests'];
+  assert.equal(testsCall.uses, './.github/workflows/linux-desktop-verify.yml');
+  assert.equal(testsCall.with.native_tools_prebuilt, true);
+  assert.equal(testsCall.with.tests_only, true);
+  assert.equal(testsCall.with.arm64_tests_only, true);
+  assert.ok(needsOf(testsCall).includes('linux-native-tools-arm64'));
+  assert.equal(testsCall.if, undefined, 'a skipped verify-tests would skip publish silently');
+
   const full = release.jobs['linux-verify-full'];
   assert.equal(full.uses, './.github/workflows/linux-desktop-verify.yml');
   assert.equal(full.with.native_tools_prebuilt, true);
   assert.equal(full.with.full, true);
-  assert.ok(needsOf(full).includes('linux-native-tools'));
+  assert.equal(full.with.skip_tests, true);
+  const producers = ancestorsOf(release.jobs, 'linux-verify-full');
+  for (const [name] of calls) assert.ok(producers.has(name), name);
   assert.equal(full.if, undefined, 'a skipped verify-full would skip publish silently');
-  for (const dep of ['linux-verify-full', 'linux-verify-sha-gate'])
-    assert.ok(needsOf(release.jobs.publish).includes(dep), `publish must need ${dep}`);
+  // the draft is sealed, and the refs pushed, only after the proofs; publish follows both
+  for (const dep of ['linux-verify-tests', 'linux-verify-full', 'linux-verify-sha-gate'])
+    assert.ok(needsOf(release.jobs['seal-release']).includes(dep), `seal-release must need ${dep}`);
+  for (const job of ['push-release-refs', 'publish'])
+    assert.ok(needsOf(release.jobs[job]).includes('seal-release'), `${job} must need seal-release`);
+  assert.equal(release.jobs['seal-release'].if, undefined);
   assert.equal(release.jobs.publish.if, undefined);
-  for (const job of ['desktop-linux-x64', 'desktop-linux-arm64'])
-    assert.ok(needsOf(release.jobs[job]).includes('linux-native-tools'), job);
+  for (const [name, job] of calls) {
+    const deps = ancestorsOf(release.jobs, `desktop-linux-${job.with.arch}`);
+    assert.deepEqual([...deps].filter((dep) => dep.startsWith('linux-native-tools-')), [name]);
+  }
   assert.match(read('desktop-package.yml'), /name: native-tools-glibc228-\$\{\{ inputs\.arch \}\}/);
 });
 
 test('release graph (reusable call simulated): publish runs only when every inner proof really ran', () => {
   const ok = releaseRun();
+  assert.equal(ok.results['linux-verify-tests'], 'success');
   assert.equal(ok.results['linux-verify-full'], 'success');
   assert.equal(ok.results.publish, 'success');
+  const innerTests = ok.inner['linux-verify-tests'].results;
+  assert.equal(innerTests['native-tools'], 'skipped');
+  assert.equal(innerTests.plan, 'success');
+  assert.equal(innerTests.tests, 'success');
   const inner = ok.inner['linux-verify-full'].results;
   assert.equal(inner['native-tools'], 'skipped');
-  for (const name of PROOFS) assert.equal(inner[name], 'success', `${name} must have run inside the release call`);
+  assert.equal(inner.tests, 'skipped');
+  for (const name of PACKAGE_PROOFS) assert.equal(inner[name], 'success', `${name} must have run inside the release call`);
+
+  const testsFailed = releaseRun({}, {}, { tests: 'failure' });
+  assert.equal(testsFailed.results['linux-verify-tests'], 'failure');
+  assert.equal(testsFailed.results.publish, 'skipped');
 
   const failed = releaseRun({ 'update-path': 'failure' });
   assert.equal(failed.results['linux-verify-full'], 'failure');
   assert.equal(failed.results.publish, 'skipped');
 
-  const nativeFailed = releaseRun({}, { 'linux-native-tools': 'failure' });
-  assert.equal(nativeFailed.results['linux-verify-full'], 'skipped');
-  assert.equal(nativeFailed.results.publish, 'skipped');
+  for (const arch of ['arm64', 'x64']) {
+    const failed = releaseRun({}, { [`linux-native-tools-${arch}`]: 'failure' });
+    assert.equal(failed.results['linux-verify-tests'], arch === 'arm64' ? 'skipped' : 'success');
+    assert.equal(failed.results['linux-verify-full'], 'skipped');
+    assert.equal(failed.results.publish, 'skipped');
+  }
 
   for (const packager of ['desktop-linux-x64', 'desktop-linux-arm64']) {
     const packageFailed = releaseRun({}, { [packager]: 'failure' });
     assert.equal(packageFailed.results['linux-verify-full'], 'skipped', packager);
     assert.equal(packageFailed.results.publish, 'skipped', packager);
   }
-
   // The packagers start after build-desktop-once and publish blocks on it too.
   const buildFailed = releaseRun({}, { 'desktop-build': 'failure' });
   for (const job of [
@@ -297,7 +340,12 @@ test('release graph (reusable call simulated): publish runs only when every inne
 test('release graph with the pre-fix conditions: publish would have proceeded with the proofs silently skipped', () => {
   const broken = runWorkflow(release, {
     only: publishSubgraph(),
-    nested: { 'linux-native-tools': { wf: load('linux-native-tools.yml') }, 'linux-verify-full': { wf: brokenVerify } },
+    nested: {
+      'linux-native-tools-x64': { wf: load('linux-native-tools.yml') },
+      'linux-native-tools-arm64': { wf: load('linux-native-tools.yml') },
+      'linux-verify-tests': { wf: brokenVerify },
+      'linux-verify-full': { wf: brokenVerify },
+    },
   });
   assert.equal(broken.results['linux-verify-full'], 'success', 'inner skips do not fail the reusable call');
   assert.equal(broken.results.publish, 'success');
@@ -306,8 +354,12 @@ test('release graph with the pre-fix conditions: publish would have proceeded wi
 
 test('a release builds server bundles once and verifies its actual Linux packages', () => {
   assert.equal(release.jobs['server-cores'].uses, './.github/workflows/server-cores-build.yml');
-  assert.ok(!needsOf(release.jobs['server-cores']).includes('mixdogd'), 'server cores wait for the Unix legs only, in-step');
-  assert.ok(needsOf(release.jobs.publish).includes('server-cores'));
+  assert.deepEqual(
+    needsOf(release.jobs['server-cores']).filter((job) => job.startsWith('mixdogd')),
+    ['mixdogd-linux-x64', 'mixdogd-macos-arm64', 'mixdogd-unix-extra'],
+    'server cores need all four Unix legs and no Windows programs'
+  );
+  assert.ok(needsOf(release.jobs['seal-release']).includes('server-cores'));
   for (const name of [
     'desktop-windows',
     'desktop-darwin-arm64',
@@ -323,15 +375,15 @@ test('a release builds server bundles once and verifies its actual Linux package
     assert.equal(prepareJob.secrets, undefined, `${prepareName} receives no signing secrets`);
     assert.ok(needsOf(prepareJob).includes('identity'), `${prepareName} starts after identity`);
     assert.ok(!needsOf(prepareJob).includes('server-cores'), `${prepareName} does not wait on server-cores`);
-    assert.ok(!needsOf(prepareJob).includes('mixdogd'), `${prepareName} does not wait on mixdogd`);
+    assert.ok(!needsOf(prepareJob).some((job) => job.startsWith('mixdogd')), `${prepareName} does not wait on mixdogd`);
     if (name.startsWith('desktop-linux-'))
-      assert.ok(needsOf(prepareJob).includes('linux-native-tools'), `${prepareName} waits for glibc 2.28 native tools`);
+      assert.ok(needsOf(prepareJob).includes(`linux-native-tools-${prepareJob.with.arch}`), `${prepareName} waits for glibc 2.28 native tools`);
     for (const dep of ['prepare-github-release', 'desktop-build', 'server-cores', prepareName])
       assert.ok(needsOf(packageJob).includes(dep), `${name} waits for ${dep}`);
     assert.equal(packageJob.with.phase, 'package', name);
     assert.equal(packageJob.with.prepared_runtime_id, `\${{ needs.${prepareName}.outputs.prepared_runtime_id }}`, name);
     if (name === 'desktop-windows') {
-      assert.ok(needsOf(packageJob).includes('mixdogd'), 'Windows package waits for Windows mixdogd');
+      assert.ok(needsOf(packageJob).includes('mixdogd-windows'), 'Windows package waits for Windows mixdogd');
       assert.equal(
         packageJob.with.windows_runtime_receipt_id,
         `\${{ needs.${prepareName}.outputs.windows_runtime_receipt_id }}`
@@ -346,7 +398,8 @@ test('a release builds server bundles once and verifies its actual Linux package
   const uploads = load('mixdogd-build.yml').jobs.build.steps.map((step) => step.with?.name);
   assert.ok(uploads.indexOf('treerun-${{ matrix.target }}') < uploads.indexOf('mixdogd-${{ matrix.target }}'));
   const desktopPkg = load('desktop-package.yml');
-  assert.equal(desktopPkg.jobs['wait-builds'], undefined, 'no polling wait-builds job');
+  for (const [name, job] of Object.entries(desktopPkg.jobs))
+    assert.doesNotMatch(JSON.stringify(job.steps ?? []), /wait-for-artifact/, `${name} polls for an artifact`);
   assert.equal(desktopPkg.jobs.prepare.if, "inputs.phase == 'prepare'");
   assert.equal(desktopPkg.jobs.package.if, "inputs.phase == 'package'");
   assert.deepEqual(needsOf(desktopPkg.jobs.prepare), []);
@@ -443,8 +496,6 @@ test('release: Linux proofs use the packagers’ immutable artifacts and do not 
 });
 
 test('release: the process-tree helper is built beside mixdogd and the packagers take it', () => {
-  assert.equal(release.jobs['tree-helper'], undefined);
-  assert.equal(release.jobs['core-smoke'], undefined, 'the packagers smoke the staged core on every platform');
   const build = load('mixdogd-build.yml').jobs.build;
   const upload = build.steps.find((step) => step.with?.name === 'treerun-${{ matrix.target }}');
   assert.match(upload.uses, /^actions\/upload-artifact@/);
@@ -456,9 +507,9 @@ test('release: the process-tree helper is built beside mixdogd and the packagers
   assert.match(pack, /treerun-\$\{\{ steps\.helper\.outputs\.target \}\}/);
   assert.doesNotMatch(pack, /wait-for-artifact/, 'the packagers start after their producers, they do not poll');
   const serverCores = JSON.stringify(load('server-cores-build.yml').jobs['server-cores'].steps);
-  assert.match(serverCores, /wait-for-artifact\.sh \\"mixdogd-\$target\\"/);
+  assert.doesNotMatch(serverCores, /wait-for-artifact/, 'server-cores starts after the Unix builds, it does not poll');
   assert.doesNotMatch(serverCores, /pc-windows/);  // Only the x86_64 relay is built and used.
-  const include = load('mixdogd-build.yml').jobs.build.strategy.matrix.include;
+  const include = Object.values(load('mixdogd-build.yml').jobs).flatMap((job) => job.strategy?.matrix.include ?? []);
   assert.deepEqual(
     include.filter((leg) => leg.relay).map((leg) => leg.target),
     ['x86_64-unknown-linux-gnu']

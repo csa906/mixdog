@@ -22,6 +22,7 @@ use crate::git::nul_records;
 use crate::locks::path_key;
 use crate::repo::on_lane;
 use crate::worktree::manager::Worktrees;
+use crate::worktree::now_ms;
 
 /// The least free-space margin kept over the checkout (`disk.mjs:12` `MARGIN_MIN_BYTES`).
 pub const MARGIN_MIN_BYTES: u64 = 64 * 1024 * 1024;
@@ -372,6 +373,19 @@ mod tests {
         assert_eq!(waiter.await.unwrap().unwrap().bytes, 1, "the first walk's own result");
         assert_eq!(again.await.unwrap().unwrap().bytes, 2);
     }
+    /// A list's first measure of a checkout is waited for: it answers while background work holds the maintenance lane full.
+    #[tokio::test]
+    async fn a_requests_first_measure_answers_while_the_maintenance_lane_is_full() {
+        let tokens = mixdog_rt::testing::tokens();
+        let cache = Arc::new(SizeCache::default());
+        let measure: Measure = Arc::new(|_| (9, true));
+        let path = Path::new("/virtual/worktree-size-request-lane");
+        let _full = mixdog_rt::testing::hold_full(mixdog_rt::LaneKind::MaintenanceIo);
+        let cancel = CancellationToken::new();
+        let read = cache.get(tokens.maintenance_io, path, FOLDER_SIZE_TTL, measure, &cancel);
+        let measured = crate::repo::serving(tokens.interactive_io, read).await;
+        assert_eq!(measured.expect("the first measure").bytes, 9);
+    }
     #[tokio::test]
     async fn sizes_are_measured_once_refreshed_in_the_background_when_stale_and_forgotten_on_removal() {
         use std::sync::atomic::AtomicUsize;
@@ -445,9 +459,6 @@ mod tests {
     }
 }
 
-fn epoch_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
-}
 impl SizeCache {
     pub fn forget(&self, path: &Path) {
         if !path.as_os_str().is_empty() {
@@ -473,21 +484,28 @@ impl SizeCache {
     }
 
     /// Runs the walk on its own task: it settles the slot and publishes to `flight` on every outcome,
-    /// and a refresh's `turn` is given back when the walk on the lane ends or is never run.
+    /// and a refresh's `turn` is given back when the walk on the lane ends or is never run. A first measure is awaited by the
+    /// read that starts it and runs on that read's lane; a refresh, which nobody waits for, stays on the maintenance lane.
     #[allow(clippy::too_many_arguments, reason = "the walk's slot identity, its measure and its result channel are independent inputs")]
     fn start(self: &Arc<Self>, lane: MaintenanceIo, path: &Path, key: String, token: u64, measure: Measure, flight: Flight, turn: Option<RefreshTurn>) {
         let (cache, folder) = (self.clone(), path.to_path_buf());
-        tokio::spawn(async move {
+        let awaited = turn.is_none();
+        let task = async move {
             // The walk itself holds the turn: a lane job runs on after the task awaiting it is dropped.
             let walk = move || {
                 let _turn = turn;
                 measure(&folder)
             };
             let walked = on_lane(lane, &CancellationToken::new(), walk).await;
-            let result = walked.map(|(bytes, complete)| Measured { bytes, complete, at: epoch_ms() });
+            let result = walked.map(|(bytes, complete)| Measured { bytes, complete, at: now_ms() });
             cache.finish(&key, token, result.as_ref().ok().copied());
             flight.send_replace(Some(result));
-        });
+        };
+        if awaited {
+            tokio::spawn(crate::repo::carried(task));
+        } else {
+            tokio::spawn(task);
+        }
     }
 
     pub async fn get(
@@ -505,7 +523,7 @@ impl SizeCache {
             let mut slots = self.slots.lock().expect("size cache");
             match slots.get_mut(&key) {
                 Some(Slot { measured: Some(measured), refresh, flight }) => {
-                    let expired = refresh.is_none() && epoch_ms() - measured.at >= ttl.as_millis() as i64;
+                    let expired = refresh.is_none() && now_ms() - measured.at >= ttl.as_millis() as i64;
                     // Only the read that takes the one refresh turn starts a walk.
                     let turn = expired.then(|| RefreshTurn::take(&self.refreshing)).flatten();
                     let stale = turn.is_some();

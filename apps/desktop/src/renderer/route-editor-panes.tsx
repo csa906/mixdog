@@ -1,6 +1,7 @@
 import { Check } from 'lucide-react';
 import { type KeyboardEvent as ReactKeyboardEvent, type ReactNode, useEffect, useRef, useState } from 'react';
 import { formatAutoEffortLabel } from './auto-effort-store';
+import { isPersistentEffort, PersistentLabel } from './persistent-effort';
 import { clampContextTokens, parseContextTokensInput } from './route-editor-context';
 import type { DesktopModelOption } from '../shared/contract';
 import { t, tExisting } from './i18n';
@@ -101,7 +102,10 @@ export interface RouteSessionChoice {
   /** The selected option's value, and the name the row shows for it. */
   value: string;
   valueLabel: string;
-  options: Array<{ value: string; label: string; description?: string }>;
+  /** `warning`: the description says why the option cannot serve now. */
+  options: Array<{ value: string; label: string; description?: string; warning?: boolean }>;
+  /** Why the selected option cannot serve now: a mark beside its name on the row. */
+  problem?: string;
   /** Chosen during a turn: shown now, applied from the next response. */
   pending?: boolean;
   disabled?: boolean;
@@ -136,7 +140,9 @@ export function routeSessionChoicePane({
       >
         <span className="route-sheet-option-copy">
           <span>{option.label}</span>
-          {option.description && <small>{option.description}</small>}
+          {option.description && (
+            <small className={option.warning ? 'route-sheet-option-warning' : undefined}>{option.description}</small>
+          )}
         </span>
         {selected && <RouteSelectionCheck />}
       </button>
@@ -179,8 +185,9 @@ export function moveRouteFocus(
   return true;
 }
 
-// What a route pane SHOWS, given the current route. Where that pane sits,
-// when it opens and which surface hosts it stays with the component.
+export function contextWindowSize(tokens: number): string {
+  return formatContextWindow(tokens).replace(/ Context$/, '');
+}
 
 /** The Auto effort switch below the effort row; null hides it (feature not
  *  installed or the model cannot change effort per turn). */
@@ -234,6 +241,28 @@ export function routeEffortPane({
       </span>
     );
   };
+  const levels = effortOptions.filter((option) => !isPersistentEffort(option.value));
+  const persistent = effortOptions.find((option) => isPersistentEffort(option.value));
+  const levelButton = (option: { value: string; label: string }) => {
+    const selected = option.value === effort && !autoEffortOn;
+    const isPersistent = option === persistent;
+    return (
+      <button
+        type="button"
+        key={option.value}
+        className={isPersistent ? 'route-sheet-option persistent-option' : 'route-sheet-option'}
+        role="menuitemradio"
+        aria-checked={selected}
+        data-effort-option={isPersistent ? option.value : undefined}
+        disabled={tuningDisabled}
+        onClick={() => chooseRouteEffort(option.value, { effort, effortExplicit, autoEffort }, onChangeEffort)}
+        onKeyDown={onOptionKeyDown}
+      >
+        {isPersistent ? <PersistentLabel label={option.label} /> : inked(option.value, option.label)}
+        {selected && <RouteSelectionCheck />}
+      </button>
+    );
+  };
   return (
     <>
       {autoEffort && !autoEffort.unavailable && (
@@ -252,24 +281,9 @@ export function routeEffortPane({
           {autoEffortOn && <RouteSelectionCheck />}
         </button>
       )}
-      {effortOptions.map((option) => {
-        const selected = option.value === effort && !autoEffortOn;
-        return (
-          <button
-            type="button"
-            key={option.value}
-            className="route-sheet-option"
-            role="menuitemradio"
-            aria-checked={selected}
-            disabled={tuningDisabled}
-            onClick={() => chooseRouteEffort(option.value, { effort, effortExplicit, autoEffort }, onChangeEffort)}
-            onKeyDown={onOptionKeyDown}
-          >
-            {inked(option.value, option.label)}
-            {selected && <RouteSelectionCheck />}
-          </button>
-        );
-      })}
+      {levels.map(levelButton)}
+      {persistent && <hr className="route-sheet-separator" key="persistent-separator" />}
+      {persistent && levelButton(persistent)}
     </>
   );
 }
@@ -408,10 +422,9 @@ function RouteContextPane({
     setText(prefill.current);
     fieldRef.current?.focus();
     fieldRef.current?.select();
-    // Prefill once per edit session.
   }, [editing]);
   const atDefault = shownContextPercent === contextDefaultPercent && !contextCustom;
-  const tokensLabel = formatContextWindow(shownContextTokens).replace(/ Context$/, '');
+  const tokensLabel = contextWindowSize(shownContextTokens);
   const unitSuffix = /m$/i.test(text.trim()) ? '' : 'k';
   const tokensClassName = contextCustom ? 'route-context-tokens is-custom' : undefined;
   return (
@@ -453,7 +466,7 @@ function RouteContextPane({
             aria-label={t('Reset to default ({{percent}}%)', { percent: contextDefaultPercent })}
             onClick={onResetDefault}
           >
-            {formatContextWindow(defaultContextTokens).replace(/ Context$/, '')} · {t('Default')}
+            {contextWindowSize(defaultContextTokens)} · {t('Default')}
           </button>
         )}
       </div>

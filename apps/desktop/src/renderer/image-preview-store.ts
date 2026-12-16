@@ -2,11 +2,12 @@ import { registerIdleReclaim } from './idle-reclaim';
 import { loadImage } from './load-image';
 import { isRemoteContentSurface } from './remote-conversation-privacy';
 import { enforceRendererCacheBudget, registerBudgetedCache } from './renderer-cache-budget';
+import { afterStartupReads } from './startup-reads';
 
 const PREVIEW_MAX_SIDE = 320;
 export const PREVIEW_MAX_BYTES = 40 * 1024;
 const PREVIEW_STORE_MAX_BYTES = 50 * 1024 * 1024;
-const HOT_LIMIT = 96;
+export const HOT_LIMIT = 96;
 
 export interface PreviewMeta {
   key: string;
@@ -70,14 +71,14 @@ export function memoryPreviewBackend(): PreviewBackend {
 
 const DB_NAME = 'mixdog-image-previews';
 
-function request<T>(req: IDBRequest<T>): Promise<T> {
+export function request<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
 }
 
-function transactionDone(tx: IDBTransaction): Promise<void> {
+export function transactionDone(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
@@ -156,6 +157,7 @@ let imagePreviewHotSequence = 0;
 export function createImagePreviewStore(backend: PreviewBackend, maxBytes = PREVIEW_STORE_MAX_BYTES) {
   const name = `image-preview-hot-${++imagePreviewHotSequence}`;
   const hot = new Map<string, string>();
+  const reads = new Set<{ key: string }>();
   let hotChars = 0;
   let clock = 0;
   const tick = () => {
@@ -229,7 +231,17 @@ export function createImagePreviewStore(backend: PreviewBackend, maxBytes = PREV
     /** Synchronous read of what this window already loaded or stored. */
     peek: (key: string): string | undefined => hot.get(key),
     async get(key: string): Promise<string | undefined> {
-      const dataUrl = hot.get(key) ?? (await backend.getData(key));
+      let dataUrl = hot.get(key);
+      if (dataUrl === undefined) {
+        const read = { key };
+        reads.add(read);
+        try {
+          dataUrl = await backend.getData(key);
+          if (!reads.has(read)) return undefined;
+        } finally {
+          reads.delete(read);
+        }
+      }
       if (!dataUrl) return undefined;
       remember(key, dataUrl);
       void backend.touch(key, tick()).catch(() => undefined);
@@ -241,7 +253,9 @@ export function createImagePreviewStore(backend: PreviewBackend, maxBytes = PREV
       for (const evictedKey of await backend.evict(maxBytes, key)) forget(evictedKey);
     },
     async deleteSession(session: string): Promise<void> {
-      const own = () => [...hot.keys()].filter((key) => (hotSession.get(key) ?? key.split('|')[0]) === session);
+      const belongs = (key: string) => (hotSession.get(key) ?? key.split('|')[0]) === session;
+      for (const read of reads) if (belongs(read.key)) reads.delete(read);
+      const own = () => [...hot.keys()].filter(belongs);
       for (const key of own()) forget(key);
       for (const key of await backend.removeSession(session)) forget(key);
       for (const key of own()) forget(key);
@@ -296,8 +310,9 @@ export type SessionPreviewsListener = (session: string) => void;
 const deletionListeners = new Set<SessionPreviewsListener>();
 
 /** Called whenever a session's previews are deleted (so in-memory bookkeeping can forget it). */
-export function onSessionPreviewsDeleted(listener: SessionPreviewsListener): void {
+export function onSessionPreviewsDeleted(listener: SessionPreviewsListener): () => void {
   deletionListeners.add(listener);
+  return () => deletionListeners.delete(listener);
 }
 
 export function deleteSessionImagePreviews(session: string): void {
@@ -342,4 +357,8 @@ export function purgeEmptySessionPreviews(
   );
 }
 
-if (typeof indexedDB !== 'undefined' && !isRemoteContentSurface()) void purgeEmptySessionPreviews();
+// Once the boot hold on startup reads lets go, in any window, never during the launch. Asked after the module graph
+// has run, so the entry's hold (taken in the same job) is already in place.
+if (typeof indexedDB !== 'undefined' && !isRemoteContentSurface()) {
+  queueMicrotask(() => afterStartupReads(() => void purgeEmptySessionPreviews()));
+}

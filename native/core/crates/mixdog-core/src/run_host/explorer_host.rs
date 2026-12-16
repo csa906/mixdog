@@ -54,6 +54,7 @@ pub(crate) struct Candidate {
     pub effort: Option<String>,
     pub fast: bool,
     pub model_parameters: Option<Value>,
+    pub account: Option<String>,
     pub fallbacks: Vec<Value>,
 }
 
@@ -88,6 +89,7 @@ pub(crate) fn choose(config: &Map<String, Value>) -> Chosen {
                 effort: (!effort.is_empty()).then_some(effort),
                 fast: route.get("fast") == Some(&Value::Bool(true)),
                 model_parameters: route.get("modelParameters").filter(|p| p.is_object()).cloned(),
+                account: mixdog_ai::service::admin_route::route_account(&Value::Object(route.clone())),
                 fallbacks,
             })
         }
@@ -116,18 +118,22 @@ impl ConfigExplorerHost {
     }
 
     async fn resolve_provider(&self, config: &Obj, provider: &str, model: &str) -> Result<Arc<dyn ProviderAdapter>, String> {
-        // A provider the user switched off is not there, though it may still be registered from before.
-        if provider_switched_off(config, provider) {
-            return Err(not_ready(provider));
-        }
-        // As a turn's hop does: a key-only provider has no enabled entry in the stored map.
-        let providers = ensure_provider_enabled(config, provider);
-        match self.facts.sender(Some(&providers), provider).await? {
+        match sender(&*self.facts, config, provider).await? {
             Some(RouteSender::Provider(adapter)) => Ok(adapter),
             Some(RouteSender::Agent(_)) => Err(on_agent(provider, model)),
             None => Err(not_ready(provider)),
         }
     }
+}
+
+async fn sender(facts: &dyn RouteFacts, config: &Obj, provider: &str) -> Result<Option<RouteSender>, String> {
+    // A provider the user switched off is not there, though it may still be registered from before.
+    if provider_switched_off(config, provider) {
+        return Ok(None);
+    }
+    // As a turn's hop does: a key-only provider has no enabled entry in the stored map.
+    let providers = ensure_provider_enabled(config, provider);
+    facts.sender(Some(&providers), provider).await
 }
 
 fn not_ready(provider: &str) -> String {
@@ -175,6 +181,9 @@ impl ExploreHopHost {
         if let Some(params) = &route.model_parameters {
             session.insert("modelParameters".into(), params.clone());
         }
+        if let Some(account) = &route.account {
+            session.insert("account".into(), Value::String(account.clone()));
+        }
         session.insert("routeFallbacks".into(), Value::Array(route.fallbacks.clone()));
         Self { config, eligibility: RegisteredEligibility(facts.clone()), facts, session: Mutex::new(Value::Object(session)), bots: ExploreNoBots }
     }
@@ -188,7 +197,7 @@ impl HopHost for ExploreHopHost {
         if provider.is_empty() || model.is_empty() {
             return RouteEligibility::Unknown;
         }
-        self.eligibility.eligibility(&provider, &model).await
+        self.eligibility.eligibility(&provider, &model, route.get("account").and_then(Value::as_str)).await
     }
 
     fn session(&self) -> Option<Value> {
@@ -212,16 +221,10 @@ impl HopHost for ExploreHopHost {
     }
 
     async fn runner(&self, provider: &str) -> Result<Option<Runner>, String> {
-        let config = (self.config)();
-        if provider_switched_off(&config, provider) {
-            return Ok(None);
-        }
-        let providers = ensure_provider_enabled(&config, provider);
-        match self.facts.sender(Some(&providers), provider).await? {
-            Some(RouteSender::Provider(adapter)) => Ok(Some(Runner::Loop(adapter))),
-            Some(RouteSender::Agent(_)) => Ok(Some(Runner::Agent)),
-            None => Ok(None),
-        }
+        Ok(sender(&*self.facts, &(self.config)(), provider).await?.map(|sender| match sender {
+            RouteSender::Provider(adapter) => Runner::Loop(adapter),
+            RouteSender::Agent(_) => Runner::Agent,
+        }))
     }
 
     async fn agent_ready(&self, provider: &str, model: &str) -> Result<(), String> {
@@ -309,23 +312,12 @@ impl ExplorerHost for ConfigExplorerHost {
         let resolved_effort = |provider: &str, model: &str, explicit: Option<String>, fast: bool, params: Option<&Value>| -> Option<String> {
             resolve_explorer_effort(&*self.facts, provider, model, explicit.as_deref(), fast, params)
         };
-        if route.fallbacks.is_empty() {
-            let provider = self.resolve_provider(&config, &route.provider, &route.model).await?;
-            let effort = resolved_effort(&route.provider, &route.model, route.effort, route.fast, route.model_parameters.as_ref());
-            return Ok(ExplorerRoute {
-                model: route.model,
-                provider,
-                effort,
-                fast: route.fast,
-                model_parameters: route.model_parameters,
-                // The caller's thread: the explorer takes it from the call.
-                owner_session_id: None,
-                fallback: None,
-            });
-        }
-        let hop_host = Arc::new(ExploreHopHost::new(self.config.clone(), self.facts.clone(), &route));
-        let hop_facts = self.facts.clone();
-        let hop = Arc::new(RouteHop::new(hop_host.clone()).with_request_for_route(move |fields| request_for_explorer_route(&*hop_facts, fields)));
+        let hop = (!route.fallbacks.is_empty()).then(|| {
+            let hop_host = Arc::new(ExploreHopHost::new(self.config.clone(), self.facts.clone(), &route));
+            let hop_facts = self.facts.clone();
+            let hop = Arc::new(RouteHop::new(hop_host.clone()).with_request_for_route(move |fields| request_for_explorer_route(&*hop_facts, fields)));
+            (hop_host, hop)
+        });
         match self.resolve_provider(&config, &route.provider, &route.model).await {
             Ok(provider) => {
                 let effort = resolved_effort(&route.provider, &route.model, route.effort, route.fast, route.model_parameters.as_ref());
@@ -335,32 +327,34 @@ impl ExplorerHost for ConfigExplorerHost {
                     effort,
                     fast: route.fast,
                     model_parameters: route.model_parameters,
+                    account_pin: route.account,
+                    // The caller's thread: the explorer takes it from the call.
+                    owner_session_id: None,
+                    fallback: hop.map(|(_, hop)| hop as Arc<dyn RouteFallback>),
+                })
+            }
+            Err(primary_err) => {
+                let Some((hop_host, hop)) = hop else { return Err(primary_err) };
+                let Some(provider) = hop.unavailable(&primary_err).await? else { return Err(primary_err) };
+                let _ = hop.reconsider(None).await?;
+                let landed = hop_host.session().unwrap_or_default();
+                let landed_provider = trimmed(landed.get("provider"));
+                let landed_model = trimmed(landed.get("model"));
+                let effort = trimmed(landed.get("effort"));
+                let landed_fast = landed.get("fast") == Some(&Value::Bool(true));
+                let landed_params = landed.get("modelParameters").filter(|p| p.is_object()).cloned();
+                let effort = resolved_effort(&landed_provider, &landed_model, (!effort.is_empty()).then_some(effort), landed_fast, landed_params.as_ref());
+                Ok(ExplorerRoute {
+                    model: landed_model,
+                    provider,
+                    effort,
+                    fast: landed_fast,
+                    model_parameters: landed_params,
+                    account_pin: Some(trimmed(landed.get("account"))).filter(|account| !account.is_empty()),
                     owner_session_id: None,
                     fallback: Some(hop as Arc<dyn RouteFallback>),
                 })
             }
-            Err(primary_err) => match hop.unavailable(&primary_err).await? {
-                Some(provider) => {
-                    let _ = hop.reconsider(None).await?;
-                    let landed = hop_host.session().unwrap_or_default();
-                    let landed_provider = trimmed(landed.get("provider"));
-                    let landed_model = trimmed(landed.get("model"));
-                    let effort = trimmed(landed.get("effort"));
-                    let landed_fast = landed.get("fast") == Some(&Value::Bool(true));
-                    let landed_params = landed.get("modelParameters").filter(|p| p.is_object()).cloned();
-                    let effort = resolved_effort(&landed_provider, &landed_model, (!effort.is_empty()).then_some(effort), landed_fast, landed_params.as_ref());
-                    Ok(ExplorerRoute {
-                        model: landed_model,
-                        provider,
-                        effort,
-                        fast: landed_fast,
-                        model_parameters: landed_params,
-                        owner_session_id: None,
-                        fallback: Some(hop as Arc<dyn RouteFallback>),
-                    })
-                }
-                None => Err(primary_err),
-            },
         }
     }
 
@@ -415,6 +409,18 @@ mod key_provider_tests {
         let (_dir, host) = host_over(config, Arc::new(ProviderRegistry::new(Arc::new(StoredKey)))).await;
         let route = host.route().await.expect("the explorer's provider is initialised from the stored key");
         assert_eq!(route.model, "some/model");
+    }
+
+    /// Explore's saved route sends through the account it is pinned to.
+    #[tokio::test]
+    async fn explores_route_carries_its_account_pin_to_the_send() {
+        let config = json!({
+            "enabledAgents": ["explore"], "providers": {},
+            "agents": { "explore": { "provider": "openrouter", "model": "some/model", "account": "key-b" } },
+        });
+        let config = config.as_object().expect("config").clone();
+        let (_dir, host) = host_over(config, Arc::new(ProviderRegistry::new(Arc::new(StoredKey)))).await;
+        assert_eq!(host.route().await.expect("a route").account_pin.as_deref(), Some("key-b"));
     }
 
     /// Explore runs its read-only tools in Mixdog's loop: a saved route an agent serves is refused, saying so, and
@@ -654,6 +660,3 @@ mod key_provider_tests {
         assert_eq!(*fallback.seen_params.lock().unwrap(), [Some(json!({ "serviceTier": "priority" }))]);
     }
 }
-
-#[cfg(test)]
-mod tests {}

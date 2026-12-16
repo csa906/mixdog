@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mixdog_agent::compact::summary_run::{ForkRequest, ForkSource, RouteResolver, RouteStep, SummaryFailure, SummaryResponse, SummaryRoute, SummarySender};
+use mixdog_agent::compact::summary_run::{
+    ForkRequest, ForkSource, RouteCandidate, RouteResolver, RouteStep, SummaryFailure, SummaryResponse, SummaryRoute, SummarySender,
+};
 use mixdog_agent::env::Clock;
 use mixdog_ai::service::routes::{compaction_cache_warm, lighter_subscription_model, request_cache_lifetime};
 use serde_json::Value;
@@ -17,31 +19,16 @@ pub struct SessionRoute {
     /// (`compaction.summaryModel`, else `MIXDOG_AGENT_COMPACT_SUMMARY_MODEL`). The session step
     /// runs on it, on the conversation's own provider; `None` is the conversation's own model.
     pub summary_model: Option<String>,
+    /// The account the session's route is pinned to; its own provider's steps send through it.
+    pub account: Option<String>,
 }
 
-/// The Maintainer's own model: set, and its provider enabled.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MaintainerRoute {
-    pub provider: String,
-    pub model: String,
-    pub fast: bool,
-    /// The route's own effort, trimmed; `low` when it names none (the room Maintainer's step).
-    pub effort: String,
-}
+pub use mixdog_services::bots::beat::maintainer::MaintainerRoute;
 
 /// `String(route.effort || '').trim() || 'low'`: the effort a Maintainer route carries.
 pub fn maintainer_effort(effort: Option<&serde_json::Value>) -> String {
-    use serde_json::Value;
-    let text = match effort {
-        None | Some(Value::Null | Value::Bool(false)) => String::new(),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Number(n)) if n.as_f64() == Some(0.0) => String::new(),
-        Some(other) => mixdog_js::value_to_string(other),
-    };
-    match mixdog_js::js_trim(&text) {
-        "" => "low".to_owned(),
-        trimmed => trimmed.to_owned(),
-    }
+    let trimmed = super::summary_host::trimmed(effort);
+    if trimmed.is_empty() { "low".to_owned() } else { trimmed }
 }
 
 /// What the route plan reads from the runtime around it.
@@ -51,7 +38,7 @@ pub trait SummaryHost: Send + Sync {
     /// `resolveMaintenanceRoute({ agent: 'cycle1-agent', includeDefault: false })` when the route
     /// names a model and `config.providers[provider].enabled !== false`; an unrelated global
     /// default is never borrowed.
-    fn maintainer_route(&self) -> Option<MaintainerRoute>;
+    fn maintainer_routes(&self) -> Vec<MaintainerRoute>;
     /// `getProvider(provider)` can send, after `initProviders(...)` when `init`. An abort
     /// propagates as [`SummaryFailure::Aborted`]; a provider that is not there is `Ok(false)`.
     async fn provider_ready(&self, provider: &str, init: bool) -> Result<bool, SummaryFailure>;
@@ -59,7 +46,8 @@ pub trait SummaryHost: Send + Sync {
     fn whole_window(&self, provider: &str, model: &str) -> u64;
     /// `providerTokenCalibration`.
     fn calibration(&self, provider: &str, model: &str) -> f64;
-    fn sender(&self, provider: &str) -> Arc<dyn SummarySender>;
+    /// The sender of `provider`'s requests, through `account_pin` when the route is pinned.
+    fn sender(&self, provider: &str, account_pin: Option<&str>, model_parameters: Option<Value>) -> Arc<dyn SummarySender>;
     /// The provider's saved account catalog (disk cache, no auth or network on the compaction
     /// path); `None` without one.
     async fn saved_catalog(&self, provider: &str) -> Option<Vec<Value>>;
@@ -78,15 +66,29 @@ impl SummaryRoutes {
         Self { host }
     }
 
-    /// `summaryRoute`: the provider, its model and the window the summary request must fit. Only
-    /// the Maintainer's step initializes providers (`resolveMaintainerRoute`); the session and
-    /// lighter steps run on the conversation's own provider, which is already there.
-    async fn route(&self, step: RouteStep, provider: &str, model: &str, fast: bool, effort: Option<String>) -> Result<SummaryRoute, SummaryFailure> {
+    /// The provider can send `model`: a route without both names, or whose provider is not there, is unavailable. Only the
+    /// Maintainer's step initializes providers (`resolveMaintainerRoute`); the session and lighter steps run on the
+    /// conversation's own provider, which is already there.
+    async fn ensure_ready(&self, step: RouteStep, provider: &str, model: &str) -> Result<(), SummaryFailure> {
         let ready = !provider.is_empty() && !model.is_empty() && self.host.provider_ready(provider, step == RouteStep::Maintainer).await?;
         if !ready {
             let shown = |text: &str| if text.is_empty() { "unknown".to_owned() } else { text.to_owned() };
-            return Err(SummaryFailure::Failed(format!("compact summary route unavailable: {}/{}", shown(provider), shown(model))));
+            let message = format!("compact summary route unavailable: {}/{}", shown(provider), shown(model));
+            return Err(if step == RouteStep::Maintainer { SummaryFailure::NextRoute(message) } else { SummaryFailure::Failed(message) });
         }
+        Ok(())
+    }
+
+    /// `summaryRoute`: the provider, its model and the window the summary request must fit.
+    async fn route(
+        &self,
+        step: RouteStep,
+        provider: &str,
+        model: &str,
+        maintainer: Option<&MaintainerRoute>,
+        account_pin: Option<&str>,
+    ) -> Result<SummaryRoute, SummaryFailure> {
+        self.ensure_ready(step, provider, model).await?;
         let session = self.host.session();
         let same_model = provider == session.provider && model == session.model;
         let context_window = match session.context_window.filter(|w| *w > 0) {
@@ -99,18 +101,25 @@ impl SummaryRoutes {
             model: model.to_owned(),
             context_window,
             calibration: self.host.calibration(provider, model),
-            fast,
-            effort,
-            sender: self.host.sender(provider),
+            fast: maintainer.is_some_and(|route| route.fast),
+            effort: maintainer.map(|route| route.effort.clone()),
+            sender: self.host.sender(provider, account_pin, maintainer.and_then(|route| route.model_parameters.clone())),
         })
     }
 
+    /// `model: resolveHandoffSummaryModel(sessionRef) || model` (`pre-send-compact.mjs`, `compaction-runner.mjs`), then
+    /// `resolveSessionRoute`: the session's provider with that model.
+    fn session_model(session: &SessionRoute) -> &str {
+        session.summary_model.as_deref().filter(|model| !model.is_empty()).unwrap_or(&session.model)
+    }
+
     async fn session_route(&self) -> Result<SummaryRoute, SummaryFailure> {
-        // `model: resolveHandoffSummaryModel(sessionRef) || model` (`pre-send-compact.mjs`, `compaction-runner.mjs`), then
-        // `resolveSessionRoute`: the session's provider with that model. The window is the conversation's own only for its own model.
         let session = self.host.session();
-        let model = session.summary_model.as_deref().filter(|model| !model.is_empty()).unwrap_or(&session.model);
-        self.route(RouteStep::Session, &session.provider, model, false, None).await
+        self.route(RouteStep::Session, &session.provider, Self::session_model(&session), None, session.account.as_deref()).await
+    }
+
+    async fn maintainer(&self, route: MaintainerRoute) -> Result<Option<SummaryRoute>, SummaryFailure> {
+        self.route(RouteStep::Maintainer, &route.provider, &route.model, Some(&route), route.account.as_deref()).await.map(Some)
     }
 }
 
@@ -120,21 +129,33 @@ impl RouteResolver for SummaryRoutes {
         self.host.session_id()
     }
 
+    fn candidates(&self, step: RouteStep) -> Vec<RouteCandidate<'_>> {
+        if step != RouteStep::Maintainer {
+            return vec![self.resolve(step)];
+        }
+        self.host.maintainer_routes().into_iter().map(|route| Box::pin(self.maintainer(route)) as RouteCandidate<'_>).collect()
+    }
+
     async fn resolve(&self, step: RouteStep) -> Result<Option<SummaryRoute>, SummaryFailure> {
         match step {
             RouteStep::Session => self.session_route().await.map(Some),
-            RouteStep::Maintainer => match self.host.maintainer_route() {
+            RouteStep::Maintainer => match self.host.maintainer_routes().into_iter().next() {
                 None => Ok(None),
-                Some(route) => self.route(RouteStep::Maintainer, &route.provider, &route.model, route.fast, Some(route.effort)).await.map(Some),
+                Some(route) => self.maintainer(route).await,
             },
             // The newest lighter model of a subscription provider's saved catalog; none on any
             // other provider, without a saved catalog, when none is listed, or when the
             // conversation already runs on it.
             RouteStep::Lighter => {
-                let session = self.session_route().await?;
-                let catalog = self.host.saved_catalog(&session.provider_name).await.unwrap_or_default();
-                match lighter_subscription_model(&session.provider_name, &catalog) {
-                    Some(lighter) if lighter != session.model => self.route(RouteStep::Lighter, &session.provider_name, &lighter, false, None).await.map(Some),
+                // The session step's route is only compared against: it is checked as that step checks it, and no sender is made for it.
+                let session = self.host.session();
+                let model = Self::session_model(&session);
+                self.ensure_ready(RouteStep::Session, &session.provider, model).await?;
+                let catalog = self.host.saved_catalog(&session.provider).await.unwrap_or_default();
+                match lighter_subscription_model(&session.provider, &catalog) {
+                    Some(lighter) if lighter != model => {
+                        self.route(RouteStep::Lighter, &session.provider, &lighter, None, session.account.as_deref()).await.map(Some)
+                    }
                     _ => Ok(None),
                 }
             }
@@ -202,6 +223,7 @@ impl ForkSource for SessionFork {
             model: r.model.clone(),
             prompt_tokens: r.prompt_tokens,
             shared_prefix_messages: r.shared_prefix_messages,
+            cache_strategy: r.cache_strategy.clone(),
         })
     }
 
@@ -227,6 +249,7 @@ mod tests {
         maintainer: Option<MaintainerRoute>,
         missing: &'static [&'static str],
         catalog: Option<Vec<Value>>,
+        pins: std::sync::Mutex<Vec<(String, Option<String>)>>,
     }
 
     #[async_trait]
@@ -234,8 +257,8 @@ mod tests {
         fn session(&self) -> SessionRoute {
             self.session.clone()
         }
-        fn maintainer_route(&self) -> Option<MaintainerRoute> {
-            self.maintainer.clone()
+        fn maintainer_routes(&self) -> Vec<MaintainerRoute> {
+            self.maintainer.clone().into_iter().collect()
         }
         async fn provider_ready(&self, provider: &str, _: bool) -> Result<bool, SummaryFailure> {
             Ok(!self.missing.contains(&provider))
@@ -246,7 +269,8 @@ mod tests {
         fn calibration(&self, _: &str, _: &str) -> f64 {
             1.25
         }
-        fn sender(&self, _: &str) -> Arc<dyn SummarySender> {
+        fn sender(&self, provider: &str, account_pin: Option<&str>, _: Option<Value>) -> Arc<dyn SummarySender> {
+            self.pins.lock().unwrap().push((provider.to_owned(), account_pin.map(str::to_owned)));
             Arc::new(Quiet)
         }
         async fn saved_catalog(&self, _: &str) -> Option<Vec<Value>> {
@@ -256,24 +280,47 @@ mod tests {
 
     fn host(provider: &str, model: &str) -> Host {
         Host {
-            session: SessionRoute { provider: provider.into(), model: model.into(), context_window: Some(272_000), summary_model: None },
+            session: SessionRoute { provider: provider.into(), model: model.into(), context_window: Some(272_000), summary_model: None, account: None },
             maintainer: None,
             missing: &[],
             catalog: None,
+            pins: Default::default(),
         }
+    }
+
+    /// A summary sends through the pin of the route it runs on: the Maintainer's own, else the conversation's.
+    #[tokio::test]
+    async fn a_summary_sends_through_the_pin_of_the_route_it_runs_on() {
+        let mut h = host("anthropic-oauth", "claude-sonnet-4");
+        h.session.account = Some("acct-a".into());
+        h.catalog = Some(vec![serde_json::json!({ "id": "claude-haiku-4-5", "family": "haiku" })]);
+        h.maintainer = Some(MaintainerRoute {
+            provider: "openai-oauth".into(),
+            model: "gpt-5".into(),
+            effort: "low".into(),
+            account: Some("acct-m".into()),
+            ..Default::default()
+        });
+        let h = Arc::new(h);
+        let routes = SummaryRoutes::new(h.clone());
+        for step in [RouteStep::Session, RouteStep::Lighter, RouteStep::Maintainer] {
+            routes.resolve(step).await.unwrap().unwrap();
+        }
+        let pinned = |provider: &str, account: &str| (provider.to_owned(), Some(account.to_owned()));
+        assert_eq!(*h.pins.lock().unwrap(), [pinned("anthropic-oauth", "acct-a"), pinned("anthropic-oauth", "acct-a"), pinned("openai-oauth", "acct-m")]);
     }
 
     #[tokio::test]
     async fn the_conversations_own_window_is_reused_only_for_its_own_model() {
         let mut h = host("openai-oauth", "gpt-5");
-        h.maintainer = Some(MaintainerRoute { provider: "openai-oauth".into(), model: "gpt-5".into(), fast: true, effort: "low".into() });
+        h.maintainer = Some(MaintainerRoute { provider: "openai-oauth".into(), model: "gpt-5".into(), fast: true, effort: "low".into(), ..Default::default() });
         let routes = SummaryRoutes::new(Arc::new(h));
         let own = routes.resolve(RouteStep::Session).await.unwrap().unwrap();
         assert_eq!((own.context_window, own.calibration, own.fast), (272_000, 1.25, false));
         let same = routes.resolve(RouteStep::Maintainer).await.unwrap().unwrap();
         assert_eq!((same.step, same.context_window, same.fast), (RouteStep::Maintainer, 272_000, true));
         let mut other = host("openai-oauth", "gpt-5");
-        other.maintainer = Some(MaintainerRoute { provider: "anthropic".into(), model: "claude-haiku-4-5".into(), fast: false, effort: "low".into() });
+        other.maintainer = Some(MaintainerRoute { provider: "anthropic".into(), model: "claude-haiku-4-5".into(), effort: "low".into(), ..Default::default() });
         let routes = SummaryRoutes::new(Arc::new(other));
         assert_eq!(routes.resolve(RouteStep::Maintainer).await.unwrap().unwrap().context_window, 200_000);
     }

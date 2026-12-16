@@ -190,17 +190,22 @@ impl WorkspaceService {
         let params = &req.params;
         let cancel = req.ctx.cancel.clone();
         let value = |v: Value| Ok(Reply::Value(v));
-        let mode = s(params, "mode")?;
+        // 1.5.5 clients send the former names of `definition` and `outline`.
+        let mode = match s(params, "mode")? {
+            "find_symbol" => "definition",
+            "symbols" => "outline",
+            mode => mode,
+        };
         let query = s(params, "query")?.trim();
         // Node's `codeGraphQueryIn`: the same checks, arguments and text.
-        let symbols = mode == "symbols";
-        if !matches!(mode, "find_symbol" | "references" | "symbols") {
+        let outline = mode == "outline";
+        if !matches!(mode, "definition" | "references" | "outline") {
             return Err(WsError::invalid("mode is invalid."));
         }
-        if query.is_empty() || query.encode_utf16().count() > if symbols { 1_024 } else { 256 } {
-            return Err(WsError::invalid(if symbols { "File path is invalid." } else { "Symbol is invalid." }));
+        if query.is_empty() || query.encode_utf16().count() > if outline { 1_024 } else { 256 } {
+            return Err(WsError::invalid(if outline { "File path is invalid." } else { "Symbol is invalid." }));
         }
-        let args = if symbols { json!({ "mode": mode, "files": query, "limit": 200 }) } else { json!({ "mode": mode, "symbols": query, "limit": 20 }) };
+        let args = if outline { json!({ "mode": mode, "files": query, "limit": 200 }) } else { json!({ "mode": mode, "symbols": query, "limit": 20 }) };
         let root = self.root_of(req.ctx.origin, params, "path").await?;
         let graph = self.code_graph.as_ref().ok_or_else(|| WsError::new(Reason::Unsupported, "The code graph is not available."))?;
         value(Value::String(graph.query(&root, args, &cancel).await?))

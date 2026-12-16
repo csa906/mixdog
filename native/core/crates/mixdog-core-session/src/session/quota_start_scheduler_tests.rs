@@ -199,7 +199,7 @@ fn rig_over(on: bool, hosts: Vec<Result<Script, &'static str>>) -> Rig {
 }
 
 /// Waits until `done` holds, moving the clock through each wait for a provider to settle on the way.
-async fn settling<T>(rig: &Rig, mut done: impl FnMut() -> Option<T>) -> T {
+async fn settling<T>(rig: &Rig, mut done: impl FnMut() -> Option<T> + Send) -> T {
     let mut moved = rig.clock.begun();
     loop {
         let seen = crate::eventually_on!(&[&rig.clock.changed], || match done() {

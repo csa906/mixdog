@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mixdog_ai::oauth::CredentialIo;
-use mixdog_ai::registry::providers::ProviderBuilder;
 use mixdog_ai::registry::providers::ProviderRegistry;
 use mixdog_ai::service::oauth_usage::GrokClient;
 use mixdog_ai::service::oauth_usage::OAuthUsage;
@@ -24,7 +23,6 @@ use mixdog_core_api::domain::login::LoginSession;
 use mixdog_core_api::domain::login::LoginState;
 use mixdog_core_api::domain::login::LoginTarget;
 use mixdog_core_api::domain::mock::LiveLoginSession;
-use mixdog_core_api::domain::provider::ProviderAdapter;
 use serde_json::Value;
 use serde_json::json;
 
@@ -125,6 +123,9 @@ impl OAuthProvider for FakeOAuth {
         self.id
     }
     async fn describe(&self, _: &str) -> Value {
+        if self.id == "acp-antigravity" {
+            return json!({ "authenticated": true, "identityId": "acct-a" });
+        }
         json!({ "authenticated": self.signed_in.load(Ordering::SeqCst) })
     }
     async fn forget(&self, _: &str) -> Result<Value, String> {
@@ -150,37 +151,26 @@ async fn rig(has_flow: bool, adc: Result<Option<String>, String>) -> Rig {
 }
 
 async fn rig_over(has_flow: bool, adc: Result<Option<String>, String>, http: Arc<dyn UsageHttp>, source: Arc<dyn UsageSource>) -> Rig {
-    rig_of("openai-oauth", false, has_flow, adc, http, source).await
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let signed_in = Arc::new(AtomicBool::new(false));
+    let (admin, world) = rig_admin(
+        vec![Arc::new(FakeOAuth { id: "openai-oauth", has_flow, started: started.clone(), signed_in: signed_in.clone() })],
+        adc,
+        http,
+        source,
+        Arc::new(super::collaborators::NoBrowser),
+    )
+    .await;
+    Rig { admin, world, started, signed_in }
 }
 
-/// The world's builder with every provider's Developer option off.
-struct GatedOff(Arc<dyn ProviderBuilder>);
-
-#[async_trait]
-impl ProviderBuilder for GatedOff {
-    async fn build(&self, name: &str, config: &Value) -> Result<Arc<dyn ProviderAdapter>, String> {
-        self.0.build(name, config).await
-    }
-    async fn custom_key_ids(&self, name: &str) -> Result<Vec<String>, String> {
-        self.0.custom_key_ids(name).await
-    }
-    fn available(&self, _: &str) -> bool {
-        false
-    }
-    async fn oauth_credentials_usable(&self, name: &str) -> Result<bool, String> {
-        self.0.oauth_credentials_usable(name).await
-    }
-}
-
-/// The rig whose one OAuth provider is `provider`, its Developer option off where `gated`.
-async fn rig_of(
-    provider: &'static str,
-    gated: bool,
-    has_flow: bool,
+async fn rig_admin(
+    providers: Vec<Arc<dyn OAuthProvider>>,
     adc: Result<Option<String>, String>,
     http: Arc<dyn UsageHttp>,
     source: Arc<dyn UsageSource>,
-) -> Rig {
+    browser: Arc<dyn super::collaborators::LoginBrowser>,
+) -> (Arc<ProviderAdmin>, World) {
     let world = world(Default::default()).await;
     let tokens = mixdog_rt::testing::tokens();
     let io = || CredentialIo { read: tokens.interactive_io, write: tokens.durability_io };
@@ -194,12 +184,9 @@ async fn rig_of(
         log: Arc::new(|_: &str| {}),
         data_dir: world._dir.path().to_path_buf(),
     });
-    let started = Arc::new(Mutex::new(Vec::new()));
-    let signed_in = Arc::new(AtomicBool::new(false));
-    let builder: Arc<dyn ProviderBuilder> = if gated { Arc::new(GatedOff(world.builder.clone())) } else { world.builder.clone() };
-    let admin = ProviderAdmin::new(
-        vec![Arc::new(FakeOAuth { id: provider, has_flow, started: started.clone(), signed_in: signed_in.clone() })],
-        builder,
+    let admin = ProviderAdmin::with_browser(
+        providers,
+        world.builder.clone(),
         world.accounts.clone(),
         world.vault.clone(),
         world.config.clone(),
@@ -208,8 +195,9 @@ async fn rig_of(
         Arc::new(ProviderRegistry::new(world.builder.clone())),
         usage,
         io(),
+        browser,
     );
-    Rig { admin, world, started, signed_in }
+    (admin, world)
 }
 
 fn stored(rig: &Rig, provider: &str) -> Value {
@@ -255,9 +243,39 @@ impl UsageSource for SignedIn {
     ) -> Result<Option<mixdog_ai::service::oauth_usage::UsageAuth>, UsageError> {
         Ok(Some(mixdog_ai::service::oauth_usage::UsageAuth::plain(json!({ "access_token": "tok", "account_id": "acct-a" }))))
     }
-    async fn provider_snapshot(&self, _: &str, _: &str, _: &mut Option<mixdog_ai::service::oauth_usage::UsageAuth>) -> Result<Option<Value>, UsageError> {
+    async fn provider_snapshot(
+        &self,
+        provider: &str,
+        account: &str,
+        sent: &mut Option<mixdog_ai::service::oauth_usage::UsageAuth>,
+    ) -> Result<Option<Value>, UsageError> {
+        if provider == "acp-antigravity" {
+            *sent = self.ensure_auth(provider, account, None).await?;
+            return Ok(Some(json!({ "provider": provider, "plan": "Google AI Ultra", "quotaWindows": [{ "label": "7D", "usedPct": 25 }] })));
+        }
         Ok(None)
     }
+}
+
+#[tokio::test]
+async fn antigravity_settings_only_show_a_measured_plan_for_the_same_sign_in() {
+    let mut rig = rig_over(true, Ok(None), Arc::new(Offline), Arc::new(SignedIn)).await;
+    let provider = "acp-antigravity";
+    Arc::get_mut(&mut rig.admin).unwrap().providers.push(Arc::new(FakeOAuth {
+        id: provider,
+        has_flow: false,
+        started: rig.started.clone(),
+        signed_in: rig.signed_in.clone(),
+    }));
+    let file = rig.world.accounts.credential_file(provider, "default").unwrap();
+    file.save(&json!({ "access_token": "tok", "refresh_token": "r", "account_id": "acct-a" })).await.unwrap();
+    let route = RouteInfo { provider: provider.into(), model: String::new(), account_id: "default".into() };
+    assert!(rig.admin.oauth_usage.fetch_snapshot(&route, true).await.is_some());
+    let roster = rig.admin.list_provider_accounts(provider).await.unwrap();
+    assert_eq!(roster["accounts"][0]["plan"], "Google AI Ultra");
+    file.save(&json!({ "access_token": "tok-b", "refresh_token": "r", "account_id": "acct-b" })).await.unwrap();
+    let roster = rig.admin.list_provider_accounts(provider).await.unwrap();
+    assert!(roster["accounts"][0].get("plan").is_none());
 }
 
 #[tokio::test]
@@ -326,38 +344,6 @@ async fn a_reading_without_a_roster_of_another_sign_in_lists_no_windows() {
     rig.world.accounts.credential_file("openai-oauth", "default").unwrap().save(&other).await.unwrap();
     let roster = rig.admin.list_provider_accounts("openai-oauth").await.unwrap();
     assert_eq!(roster["accounts"][0]["usage"]["windows"], json!([]), "answered as a retired reading, not as none");
-}
-
-/// The Antigravity CLI is started from the `antigravity-oauth` pool while that provider's Developer option is off: the
-/// pool's roster is read and its selection and switching changed all the same, and only while an agent starts from it.
-#[tokio::test]
-async fn the_roster_of_a_gated_provider_is_read_and_changed_while_an_agent_starts_from_its_pool() {
-    const POOL: &str = "antigravity-oauth";
-    const SECOND: &str = "11111111-1111-4111-8111-111111111111";
-    let rig = rig_of(POOL, true, true, Ok(None), Arc::new(Offline), Arc::new(Offline)).await;
-    rig.world.accounts.register(POOL, "default", "Account 1", false).await.unwrap();
-    rig.world.accounts.register(POOL, SECOND, "Account 2", false).await.unwrap();
-    let refused = |answer: Result<Value, super::failure::Failure>| answer.unwrap_err().message().to_owned();
-    assert_eq!(refused(rig.admin.list_provider_accounts(POOL).await), "Unknown OAuth provider.", "no agent starts from it");
-    assert_eq!(refused(rig.admin.update_provider_accounts(POOL, &json!({ "policy": "manual" })).await), "Unknown OAuth provider.");
-
-    let started_from = Arc::new(AtomicBool::new(true));
-    rig.admin.bind_agent_pools({
-        let started_from = started_from.clone();
-        Arc::new(move |pool| pool == POOL && started_from.load(Ordering::SeqCst))
-    });
-    let roster = rig.admin.list_provider_accounts(POOL).await.unwrap();
-    let ids: Vec<&str> = roster["accounts"].as_array().unwrap().iter().filter_map(|row| row["id"].as_str()).collect();
-    assert_eq!(ids, ["default", SECOND]);
-    let changed = rig.admin.update_provider_accounts(POOL, &json!({ "policy": "headroom", "selectedId": SECOND })).await.unwrap();
-    assert_eq!((changed["policy"].clone(), changed["selectedId"].clone()), (json!("headroom"), json!(SECOND)));
-    let pool = rig.world.accounts.pool(POOL).await.unwrap();
-    assert_eq!((pool.policy(), pool.selected_id.as_deref()), (mixdog_ai::accounts::Policy::Headroom, Some(SECOND)), "what the agent's next start reads");
-    // The provider itself stays off: it takes no sign-in.
-    assert_eq!(begin(&rig, POOL, json!({})).await.unwrap_err(), format!("unknown OAuth provider \"{POOL}\""));
-
-    started_from.store(false, Ordering::SeqCst);
-    assert_eq!(refused(rig.admin.list_provider_accounts(POOL).await), "Unknown OAuth provider.", "the agents were turned off");
 }
 
 #[tokio::test]
@@ -433,4 +419,91 @@ async fn an_express_vertex_key_and_a_plain_provider_key_are_stored_in_the_vault_
     };
     assert_eq!(refused("nope", "k").await, "unknown API-key provider \"nope\"");
     assert_eq!(refused("openai", "  ").await, "API key is required for openai");
+}
+
+#[tokio::test]
+async fn synchronous_acp_login_opens_delayed_authorize_page_once_for_local_caller_only() {
+    use std::collections::VecDeque;
+
+    use super::collaborators::LoginBrowser;
+
+    struct RecordingBrowser(Mutex<Vec<String>>);
+
+    impl LoginBrowser for RecordingBrowser {
+        fn open(&self, url: &str) {
+            self.0.lock().unwrap().push(url.to_owned());
+        }
+    }
+
+    struct QueuedFlow {
+        target: LoginTarget,
+        sessions: Arc<Mutex<VecDeque<LiveLoginSession>>>,
+    }
+
+    #[async_trait]
+    impl LoginFlow for QueuedFlow {
+        fn target(&self) -> &LoginTarget {
+            &self.target
+        }
+        async fn start(&self) -> Result<Box<dyn LoginSession>, LoginError> {
+            Ok(Box::new(self.sessions.lock().unwrap().pop_front().expect("queued login session")))
+        }
+    }
+
+    struct QueuedOAuth(Arc<Mutex<VecDeque<LiveLoginSession>>>);
+
+    #[async_trait]
+    impl OAuthProvider for QueuedOAuth {
+        fn id(&self) -> &'static str {
+            "acp-antigravity"
+        }
+        async fn describe(&self, _: &str) -> Value {
+            json!({ "authenticated": true, "status": "Connected" })
+        }
+        async fn forget(&self, _: &str) -> Result<Value, String> {
+            Ok(json!({ "removed": false }))
+        }
+        fn login_flow(&self, _: &str) -> Option<Arc<dyn LoginFlow>> {
+            Some(Arc::new(QueuedFlow { target: LoginTarget::Github, sessions: self.0.clone() }))
+        }
+    }
+
+    let scripted = |initial: LoginState, steps: &[LoginState]| {
+        let session = LiveLoginSession::new(initial);
+        for state in steps {
+            session.emit(state.clone());
+        }
+        session
+    };
+
+    let delayed_url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=test&state=delayed";
+    let delayed_auth = LoginState::Authorize { url: delayed_url.into(), manual_url: Some(delayed_url.into()) };
+    let delayed_steps =
+        [LoginState::Starting, delayed_auth.clone(), delayed_auth, LoginState::Waiting, LoginState::Done { account: Some("user@example.test".into()) }];
+    let immediate_url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=test&state=immediate";
+    let immediate_auth = LoginState::Authorize { url: immediate_url.into(), manual_url: None };
+
+    let sessions = Arc::new(Mutex::new(VecDeque::from([
+        scripted(LoginState::Starting, &delayed_steps),
+        scripted(LoginState::Starting, &delayed_steps),
+        scripted(LoginState::Starting, &delayed_steps),
+        scripted(immediate_auth.clone(), &[immediate_auth, LoginState::Done { account: Some("user@example.test".into()) }]),
+    ])));
+    let browser = Arc::new(RecordingBrowser(Default::default()));
+    let (admin, _world) = rig_admin(vec![Arc::new(QueuedOAuth(sessions))], Ok(None), Arc::new(Offline), Arc::new(Offline), browser.clone()).await;
+
+    let res = admin.login_oauth_provider("acp-antigravity", true).await.unwrap();
+    assert_eq!(res["authenticated"], json!(true));
+    assert_eq!(*browser.0.lock().unwrap(), [delayed_url]);
+    browser.0.lock().unwrap().clear();
+
+    admin.login_oauth_provider("acp-antigravity", false).await.unwrap();
+    assert!(browser.0.lock().unwrap().is_empty());
+
+    let (session, _settle) = admin.begin_oauth_provider_login("acp-antigravity", &json!({}), true).await.unwrap();
+    assert_eq!(session.started(), LoginState::Starting);
+    assert!(browser.0.lock().unwrap().is_empty());
+
+    admin.login_oauth_provider("acp-antigravity", true).await.unwrap();
+    assert_eq!(*browser.0.lock().unwrap(), [immediate_url]);
 }

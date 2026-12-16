@@ -59,6 +59,31 @@ function runNode(cwd, args, overrides = {}) {
   return result;
 }
 
+test('a cold weighted slow shard gives its longest file a worker of its own', async (t) => {
+  const probe = `
+    import { writeFileSync } from 'node:fs';
+    import test from 'node:test';
+    test('record worker', () => writeFileSync(import.meta.filename + '.worker', String(process.ppid)));
+  `;
+  const cwd = await fixture(t, {
+    'a.slow.test.mjs': probe,
+    'b.slow.test.mjs': probe,
+    'z.slow.test.mjs': probe,
+    'weights.json': JSON.stringify({ lanes: { slow: { defaultMs: 10, weights: { 'z.slow.test.mjs': 100 } } } }),
+  });
+  const result = runNode(cwd, [
+    runnerPath,
+    '--lane=slow',
+    '--test-shard=1/1',
+    '--shard-weights=weights.json',
+    '--test-concurrency=2',
+  ]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const worker = (name) => readFile(join(cwd, `${name}.slow.test.mjs.worker`), 'utf8');
+  assert.equal(await worker('a'), await worker('b'));
+  assert.notEqual(await worker('a'), await worker('z'));
+});
+
 test('--changed selects the tests whose static imports reach a changed file', async (t) => {
   const cwd = await fixture(t, {
     'src/a.mjs': 'export const a = 1;\n',
@@ -122,18 +147,6 @@ test('--changed takes no edge from a statement that is type-only as a whole', as
     'src/loaded.test.mjs',
     'src/named-type.test.mjs',
   ]);
-});
-
-test('the changed set is what differs from HEAD, untracked files included', async (t) => {
-  const cwd = await fixture(t, { 'src/a.mjs': 'export const a = 1;\n' });
-  const git = (...args) =>
-    spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
-  git('init', '-q');
-  git('add', '.');
-  git('commit', '-qm', 'base');
-  await writeFile(join(cwd, 'src/a.mjs'), 'export const a = 2;\n');
-  await writeFile(join(cwd, 'src/new.mjs'), 'export const n = 1;\n');
-  assert.deepEqual(changedFiles(cwd), ['src/a.mjs', 'src/new.mjs']);
 });
 
 test('lane names are suffix-based, case-sensitive, and default to fast', () => {
@@ -340,11 +353,11 @@ test('re-run classification separates flaky from failed and always states the ex
   assert.match(report, /1 failed, 1 flaky/);
   assert.match(report, /FAILED src\/a\.test\.mjs > always fails/);
   assert.match(report, /FLAKY src\/b\.test\.mjs > load sensitive \(failed, then passed on re-run 1\/2\)/);
-  assert.match(report, /flaky test does not fail the run/);
+  assert.match(report, /only names flaky tests; the first failure still fails the run/);
   assert.equal(formatFailureSummary({}), `${SUMMARY_TAG} 0 failed, 0 flaky (every failed test is named below)\n`);
   assert.match(policyLine(0), /every failure fails the run/);
   assert.match(USAGE, /--rerun-failed <n>/);
-  assert.match(USAGE, /does NOT fail the\s+run/);
+  assert.match(USAGE, /every failure still fails the run/);
   assert.match(USAGE, /--exclude-lane electron/);
 });
 
@@ -956,7 +969,7 @@ test('CLI spawn preserves exact flags, reporters, selected paths, stdio, and chi
                 stdio: options.stdio,
                 inheritsEnvironment: Object.keys(process.env).every(
                   (key) =>
-                    ${JSON.stringify(['MIXDOG_TEST_FAILURE_RECORDS', ...Object.keys(testIsolationEnv('scratch'))])}.includes(key) ||
+                    ${JSON.stringify(['MIXDOG_TEST_FAILURE_RECORDS', 'MIXDOG_TEST_BROWSER_POOL', 'MIXDOG_TEST_DURATIONS', 'MIXDOG_TEST_BUNDLE_CACHE_DIR', ...Object.keys(testIsolationEnv('scratch'))])}.includes(key) ||
                     options.env[key] === process.env[key]
                 ),
                 dataDir: options.env.MIXDOG_DATA_DIR,
@@ -1038,6 +1051,71 @@ test('CLI spawn preserves exact flags, reporters, selected paths, stdio, and chi
     // The run removes its private temp root when it ends.
     assert.equal(existsSync(scratch[0]), false);
   }
+});
+
+test('a file declaring @test-exclusive runs alone, after the others ran side by side', async (t) => {
+  const cwd = await fixture(t, {
+    'src/a.slow.test.mjs': '',
+    'src/b.slow.test.mjs': '',
+    'src/e.slow.test.mjs': '// @test-exclusive: fixture\n',
+    'src/f.slow.test.mjs': '// @test-exclusive: fixture\n',
+  });
+  const probe = `
+    import * as childProcess from 'node:child_process';
+    import { EventEmitter } from 'node:events';
+    import { writeFileSync } from 'node:fs';
+    import { Readable } from 'node:stream';
+    import { mock } from 'node:test';
+    const { runnerPath, runnerUrl } = JSON.parse(process.argv[1]);
+    const { default: _default, ...realExports } = childProcess;
+    let running = 0;
+    mock.module('node:child_process', {
+      namedExports: {
+        ...realExports,
+        spawn(executable, args) {
+          if (executable !== process.execPath) {
+            const helper = Object.assign(new EventEmitter(), { stdout: Readable.from([]) });
+            helper.stdout.on('end', () => helper.emit('close', 0, null));
+            return helper;
+          }
+          // Node's reporter would write the batch log the runner merges.
+          const log = args.findLast((arg) => arg.startsWith('--test-reporter-destination='));
+          writeFileSync(log.slice('--test-reporter-destination='.length), '');
+          process.stdout.write(JSON.stringify({
+            files: args.filter((arg) => arg.endsWith('.test.mjs')),
+            concurrency: args.filter((arg) => arg.startsWith('--test-concurrency')),
+            besideOthers: running,
+          }) + '\\n');
+          running += 1;
+          return {
+            on(event, listener) {
+              if (event === 'exit') setImmediate(() => { running -= 1; listener(0, null); });
+            }
+          };
+        }
+      }
+    });
+    process.argv = [process.execPath, runnerPath, '--lane=slow'];
+    await import(runnerUrl);
+  `;
+  const result = runNode(cwd, [
+    '--experimental-test-module-mocks',
+    '--input-type=module',
+    '--eval',
+    probe,
+    JSON.stringify({ runnerPath, runnerUrl: runnerUrl.href }),
+  ]);
+  assert.equal(result.status, 0, result.stderr);
+  const logPath = /^Full test log: (.+)$/m.exec(result.stderr)?.[1];
+  if (logPath) t.after(() => rm(dirname(logPath), { recursive: true, force: true }));
+  const spawned = result.stdout
+    .split('\n')
+    .filter((line) => line.startsWith('{'))
+    .map((line) => JSON.parse(line));
+  assert.deepEqual(spawned, [
+    { files: ['src/a.slow.test.mjs', 'src/b.slow.test.mjs'], concurrency: [], besideOthers: 0 },
+    { files: ['src/e.slow.test.mjs', 'src/f.slow.test.mjs'], concurrency: ['--test-concurrency=1'], besideOthers: 0 },
+  ]);
 });
 
 test('CLI executes selected tests with forwarded imports and name filters, reporting success', async (t) => {
@@ -1177,6 +1255,24 @@ function viaNodeTest(cwd, file) {
   assert.ifError(result.error);
   return result;
 }
+
+test('force-exit delivers buffered results through the last skip', async (t) => {
+  const cwd = await fixture(t, {
+    'buffered.test.mjs': `
+      import test from 'node:test';
+      test('first case', () => {
+        process.stdout.cork();
+        process.stdout.once('unpipe', () => setImmediate(() => process.stdout.uncork()));
+      });
+      test('last case', { skip: 'Windows only' }, () => {});
+    `,
+  });
+  const run = viaNodeTest(cwd, 'buffered.test.mjs');
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.match(run.stdout, /tests 2\b/);
+  assert.match(run.stdout, /last case.*Windows only/);
+  assert.match(run.stdout, /skipped 1\b/);
+});
 
 test('the force-exit guard leaves CommonJS entries unobserved', async (t) => {
   const cwd = await fixture(t, {
@@ -1330,22 +1426,15 @@ function runLogged(t, cwd, args) {
   return result;
 }
 
-test('without --rerun-failed a flaky test is an ordinary failure', async (t) => {
+test('--rerun-failed names a flaky test in its own category and keeps the first failure as the exit status', async (t) => {
   const cwd = await fixture(t, { 'src/flaky.test.mjs': flakySource });
-  const strict = runLogged(t, cwd, ['src/flaky.test.mjs']);
-  assert.equal(strict.status, 1);
-  assert.ok(strict.stdout.includes(`${SUMMARY_TAG} FAILED src/flaky.test.mjs > load sensitive`), strict.stdout);
-});
-
-test('--rerun-failed reports a flaky test in its own category and states its exit policy', async (t) => {
-  const cwd = await fixture(t, { 'src/flaky.test.mjs': flakySource });
-  const tolerated = runLogged(t, cwd, ['--rerun-failed', '2', 'src/flaky.test.mjs']);
-  assert.equal(tolerated.status, 0, 'a flaky test does not fail a run that asked for re-runs');
-  assert.match(tolerated.stdout, /0 failed, 1 flaky/);
-  assert.match(tolerated.stdout, /FLAKY src\/flaky\.test\.mjs > load sensitive \(failed, then passed on re-run 1\/2\)/);
-  assert.match(tolerated.stdout, /flaky test does not fail the run/);
-  assert.doesNotMatch(tolerated.stdout, /FAILED src\/flaky/);
-  assert.match(tolerated.stderr, /Re-running 1 failed file\(s\): attempt 1\/2/);
+  const diagnosed = runLogged(t, cwd, ['--rerun-failed', '2', 'src/flaky.test.mjs']);
+  assert.equal(diagnosed.status, 1, 'a passing re-run does not erase the first failure');
+  assert.match(diagnosed.stdout, /0 failed, 1 flaky/);
+  assert.match(diagnosed.stdout, /FLAKY src\/flaky\.test\.mjs > load sensitive \(failed, then passed on re-run 1\/2\)/);
+  assert.match(diagnosed.stdout, /the first failure still fails the run/);
+  assert.doesNotMatch(diagnosed.stdout, /FAILED src\/flaky/);
+  assert.match(diagnosed.stderr, /Re-running 1 failed file\(s\): attempt 1\/2/);
 });
 
 test('--rerun-failed keeps failing the run for a test that fails every re-run and names the flaky one separately', async (t) => {

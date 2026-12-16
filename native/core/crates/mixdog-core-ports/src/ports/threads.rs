@@ -45,6 +45,17 @@ pub trait ThreadState: Send + Sync {
         set: Map<String, Value>,
         unset: Vec<String>,
     ) -> Result<Option<Map<String, Value>>, PortError>;
+    /// [`patch_header_if`](Self::patch_header_if) answered once the change is durable in the thread's log, without waiting
+    /// for the index: for a caller that reads the change back from the header alone.
+    async fn patch_header_if_durable(
+        &self,
+        thread: &ThreadId,
+        expect: Map<String, Value>,
+        set: Map<String, Value>,
+        unset: Vec<String>,
+    ) -> Result<Option<Map<String, Value>>, PortError> {
+        self.patch_header_if(thread, expect, set, unset).await
+    }
     /// [`patch_header_if`](Self::patch_header_if) applied only while the thread stands where `at` says: its one
     /// writer, which also starts and ends its turns, decides it and answers [`FencedPatch::Moved`] with nothing
     /// written otherwise. Every implementer states its own answer: none is assumed to stand anywhere
@@ -193,6 +204,7 @@ pub fn port_error(error: CoreError) -> PortError {
         CoreError::ThreadNotFound { thread_id } => {
             PortError::NotFound { target: thread_id.as_str().to_owned(), message: format!("session: {} is unavailable", thread_id.as_str()) }
         }
+        error @ CoreError::Internal { .. } => PortError::Failed { capability: "session".into(), message: error.to_string() },
         other => PortError::Failed { capability: "session".into(), message: format!("{other:?}") },
     }
 }
@@ -210,6 +222,9 @@ pub enum Section {
     ActiveTools(Option<(String, Value)>),
     /// `setupChanged` of the runtime section alone (notification-router.mjs): the last settings change this runtime announced, `{ action, seq, at }`.
     SetupChanged(Value),
+    /// `turnLoop` of the runtime section alone (`None` once the loop closed): the session's open turn loop. The rest of the section
+    /// stays as it was.
+    TurnLoop(Option<Value>),
     /// `progressHint` of the runtime section alone (`None` removes it): the rest of the section stays as it was. Producers of a hint (the running tool, the voice install) publish this, never a whole `Runtime`.
     ProgressHint(Option<Value>),
     /// Fields of the runtime section's `spinner` alone, laid over the spinner it holds (`set({ spinner: { ...spinner, ... } })`);

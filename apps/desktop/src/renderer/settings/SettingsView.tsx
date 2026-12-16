@@ -475,9 +475,6 @@ export const SettingsView = memo(function SettingsView({
           aria-hidden={pageView ? true : undefined}
         >
           <nav>
-            {/* The PC's pages run in sections (Basics, AI behavior,
-              Integrations, Support), each opened by its heading (user
-              decision: the categories must read as clearly divided). */}
             {remoteSettings && (
               <div className="mixdog-settings__rail-group" data-settings-group="device">
                 <div className="mixdog-settings__rail-group-label">
@@ -503,8 +500,6 @@ export const SettingsView = memo(function SettingsView({
               ))}
             </div>
           </nav>
-          {/* No brand/version footer: the nav ends with its
-            last category. */}
         </aside>
         <div className="mixdog-settings__panel">
           <header className="mixdog-settings__header">

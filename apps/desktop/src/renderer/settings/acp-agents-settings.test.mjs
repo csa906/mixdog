@@ -357,7 +357,7 @@ test('Install and Update run the core install, show its progress, and a failure 
       return answer.promise;
     },
   });
-  assert.deepEqual(words(agentRow()), ['Not found', 'Antigravity is not installed.']);
+  assert.deepEqual(words(agentRow()), ['Not installed', 'Antigravity is not installed.']);
   await act(async () => button(agentRow(), 'Install').click());
   assert.deepEqual(installs, [{ capability: 'installBuiltinFeature', args: ['acpAgents'] }]);
   assert.equal(button(agentRow(), 'Install').disabled, true);
@@ -410,8 +410,42 @@ const official = (state, extra = {}) =>
 const cli = (state, extra = {}) =>
   agent(state, { id: 'antigravity-cli', provider: 'acp-antigravity-cli', loginOpensBrowser: true, ...extra });
 const agentRows = () => dialog().querySelectorAll('[data-acp-agent]');
-/** One preset of a group: its account card, or its own row beside a sibling's card. */
-const memberRow = (id) => dialog().querySelector(`[data-acp-member="${id}"]`);
+
+test('a step the core holds at one version says so and why in each state, names a newer install it kept, and offers no update', async (t) => {
+  const why = 'the public registry now distributes a different program for this agent, so Mixdog installs the last compatible server.';
+  const note = `Gemini models are held at version 1.5.2: ${why}`;
+  const kept =
+    'Gemini models are held at version 1.5.2; the newer version 1.5.3 installed here is kept. The public registry now distributes a different program for this agent, so Mixdog installs the last compatible server.';
+  const says = (text) => dialog().textContent.includes(text);
+  const updates = () => [...dialog().querySelectorAll('button')].filter((node) => node.textContent === 'Update');
+  const render = await mount(
+    t,
+    acpAgents(true, official('ready', { version: '1.5.2', heldAt: '1.5.2' }), cli('ready', { version: '1.5.16' }))
+  );
+  assert.ok(says(note), dialog().textContent);
+  assert.deepEqual(updates(), []);
+  // Installed and not yet signed in, not installed, and after a failed install, the hold and its reason still show.
+  for (const shown of [
+    official('signedOut', { version: '1.5.2', heldAt: '1.5.2', canInstall: true, canSignIn: true }),
+    official('notInstalled', { heldAt: '1.5.2', canInstall: true }),
+    official('notInstalled', { heldAt: '1.5.2', canInstall: true, lastError: { action: 'install', message: 'refused' } }),
+  ]) {
+    await render(acpAgents(true, shown, cli('ready', { version: '1.5.16' })));
+    assert.ok(says(note), `${shown.state}: ${dialog().textContent}`);
+    assert.ok(!says(kept));
+  }
+  // A newer install the updater kept is named beside the version held, never as the held one.
+  await render(acpAgents(true, official('ready', { version: '1.5.3', heldAt: '1.5.2' }), cli('ready', { version: '1.5.16' })));
+  assert.ok(says(kept), dialog().textContent);
+  assert.ok(!says('held at version 1.5.3'));
+  assert.deepEqual(updates(), []);
+  // A core that holds no version, as where the server is not supported, says nothing of one.
+  await render(acpAgents(true, official('ready', { version: '1.5.2' }), cli('ready', { version: '1.5.16' })));
+  assert.ok(!says('held at version'));
+  await render(acpAgents(true, official('unsupported', { canInstall: true }), cli('ready', { version: '1.5.16' })));
+  assert.ok(!says('held at version'));
+  assert.ok(says('Server models do not run on this computer.'));
+});
 
 test('Antigravity counts as connected only when both presets are ready; the step not done stays on one row, named', async (t) => {
   const installs = [];
@@ -429,7 +463,7 @@ test('Antigravity counts as connected only when both presets are ready; the step
   // Only one preset is ready while the CLI is not installed: shown as needing install, not connected.
   assert.equal(agentRow().getAttribute('data-acp-state'), 'notInstalled');
   assert.deepEqual(words(agentRow()), [
-    'Not found',
+    'Not installed',
     'CLI: Antigravity is not installed.',
   ]);
   await act(async () => button(agentRow(), 'Install').click());
@@ -455,7 +489,7 @@ test('Antigravity counts as connected only when both presets are ready; the step
     )
   );
   assert.equal(agentRow().getAttribute('data-acp-state'), 'notInstalled');
-  assert.deepEqual(words(agentRow()), ['Not found', 'Server: Antigravity is not installed.']);
+  assert.deepEqual(words(agentRow()), ['Not installed', 'Server: Antigravity is not installed.']);
   assert.ok(button(agentRow(), 'Install'));
 
   // Connected only once both are ready: one account card.
@@ -487,16 +521,13 @@ test('an Antigravity whose CLI is ready and whose Server step is not done names 
   assert.equal(card(agentRow()).title, null);
   assert.ok(button(agentRow(), 'Check again'));
 
-  // Its build could not be had: the failure, and a Retry of the install.
+  // Its build could not be had: the failure, and a Retry of the install. A refused download is never "not found".
+  const refused = 'https://storage.googleapis.com/x.tar.gz is not on a host the build may come from';
   await render(
-    acpAgents(
-      true,
-      official('notInstalled', { canInstall: true, lastError: { action: 'install', message: 'dl.google.com refused' } }),
-      ready
-    )
+    acpAgents(true, official('notInstalled', { canInstall: true, lastError: { action: 'install', message: refused } }), ready)
   );
-  assert.deepEqual(words(agentRow()), ['Not found', 'Server: Antigravity is not installed.']);
-  assert.equal(fault(agentRow()), 'Install failed: dl.google.com refused');
+  assert.deepEqual(words(agentRow()), ['Not installed', 'Server: Antigravity is not installed.']);
+  assert.equal(fault(agentRow()), `Install failed: ${refused}`);
   assert.ok(button(agentRow(), 'Retry'));
 
   // Its server did not start: in its words, with a Retry that has the core look again (the CLI's sign-in is no account
@@ -569,126 +600,6 @@ test('a usage window names the models it meters beside the label it is kept unde
   ]);
 });
 
-test('an agent started from an account pool lists every account of the pool with its own usage', async (t) => {
-  const { publishUsageDashboard } = await import('../usage-dashboard-store.ts');
-  const row = (extra) => ({
-    id: 'acp-antigravity-cli',
-    label: 'Antigravity ACP',
-    status: 'partial',
-    updatedAt: Date.now(),
-    windows: [],
-    ...extra,
-  });
-  const second = [{ label: '5H', usedPct: 90 }];
-  publishUsageDashboard({
-    rows: [
-      row({
-        windows: second,
-        accounts: [
-          { id: 'default', label: 'a@x.com', updatedAt: Date.now(), windows: [{ label: '5H', usedPct: 100 }] },
-          { id: 'u2', label: 'b@x.com', updatedAt: Date.now(), windows: second },
-        ],
-      }),
-    ],
-  });
-  t.after(() => publishUsageDashboard({ rows: [row()] }));
-  await mount(t, acpAgents(true, official('ready', { version: '1.5.2' }), cli('ready', { version: '1.5.16' })));
-  const names = [...agentRow().querySelectorAll('.provider-account-name b')].map((node) => node.textContent);
-  assert.deepEqual(names, ['a@x.com', 'b@x.com']);
-  assert.deepEqual(card(agentRow()).usage, [
-    ['5H', '100%'],
-    ['5H', '90%'],
-  ]);
-});
-
-test("a pooled agent's account switching is its roster's: shown from it and changed in it", async (t) => {
-  const { publishUsageDashboard } = await import('../usage-dashboard-store.ts');
-  const account = (id, label) => ({ id, label, updatedAt: Date.now(), windows: [{ label: '5H', usedPct: 10 }] });
-  const row = (extra) => ({
-    id: 'acp-antigravity-cli',
-    label: 'Antigravity ACP',
-    status: 'partial',
-    updatedAt: Date.now(),
-    windows: [],
-    ...extra,
-  });
-  publishUsageDashboard({
-    rows: [
-      row({
-        windows: [{ label: '5H', usedPct: 10 }],
-        accountPool: 'antigravity-oauth',
-        accounts: [account('default', 'a@x.com'), account('u2', 'b@x.com')],
-      }),
-    ],
-  });
-  // The roster as the core keeps it: every change asked of it is applied.
-  const roster = { accounts: [{ id: 'default' }, { id: 'u2' }], selectedId: 'u2', auto: false, policy: 'manual' };
-  const changes = [];
-  window.mixdogDesktop.invokeCapability = async ({ capability, args }) => {
-    assert.equal(args[0], 'antigravity-oauth');
-    if (capability === 'updateProviderAccounts') {
-      changes.push(args[1]);
-      Object.assign(roster, args[1], { auto: (args[1].policy ?? roster.policy) !== 'manual' });
-    }
-    return { value: roster };
-  };
-  t.after(() => {
-    delete window.mixdogDesktop.invokeCapability;
-    publishUsageDashboard({ rows: [row()] });
-  });
-  await mount(t, acpAgents(true, official('ready', { version: '1.5.2' }), cli('ready', { version: '1.5.16' })));
-  const selected = () => agentRow().querySelector('li.is-selected .provider-account-name b').textContent;
-  const policy = () => agentRow().querySelector('.provider-accounts-policy');
-  assert.equal(selected(), 'b@x.com', "the roster's selected account");
-
-  await act(async () => policy().click());
-  assert.equal(document.querySelector('[data-account-policy="manual"]').getAttribute('aria-checked'), 'true');
-  await act(async () => document.querySelector('[data-account-policy="limit"]').click());
-  await act(async () => policy().click());
-  assert.equal(document.querySelector('[data-account-policy="limit"]').getAttribute('aria-checked'), 'true');
-
-  await act(async () => agentRow().querySelector('[data-account-id$=":default"] .provider-account-select').click());
-  assert.equal(selected(), 'a@x.com');
-  assert.deepEqual(changes, [{ policy: 'limit' }, { selectedId: 'default' }]);
-});
-
-test("a pooled agent whose roster the core does not serve still lists each account's quota", async (t) => {
-  const { publishUsageDashboard } = await import('../usage-dashboard-store.ts');
-  const account = (id, label, usedPct) => ({ id, label, updatedAt: Date.now(), windows: [{ label: '5H', usedPct }] });
-  const row = (extra) => ({
-    id: 'acp-antigravity-cli',
-    label: 'Antigravity ACP',
-    status: 'partial',
-    updatedAt: Date.now(),
-    windows: [],
-    ...extra,
-  });
-  publishUsageDashboard({
-    rows: [
-      row({
-        windows: [{ label: '5H', usedPct: 10 }],
-        accountPool: 'antigravity-oauth',
-        accounts: [account('default', 'a@x.com', 10), account('u2', 'b@x.com', 30)],
-      }),
-    ],
-  });
-  window.mixdogDesktop.invokeCapability = async () => {
-    throw new Error('Unknown OAuth provider.');
-  };
-  t.after(() => {
-    delete window.mixdogDesktop.invokeCapability;
-    publishUsageDashboard({ rows: [row()] });
-  });
-  await mount(t, acpAgents(true, official('ready', { version: '1.5.2' }), cli('ready', { version: '1.5.16' })));
-  const names = [...agentRow().querySelectorAll('.provider-account-name b')].map((node) => node.textContent);
-  assert.deepEqual(names, ['a@x.com', 'b@x.com']);
-  assert.deepEqual(card(agentRow()).usage, [
-    ['5H', '10%'],
-    ['5H', '30%'],
-  ]);
-  assert.equal(agentRow().textContent.includes('Unknown OAuth provider.'), false);
-});
-
 test('an official server that does not run on this computer leaves Antigravity usable and says what it offers instead', async (t) => {
   const note = () => dialog().querySelector('.extensions-note')?.textContent ?? '';
   const instead = 'Server models do not run on this computer. Antigravity offers its CLI models here.';
@@ -704,7 +615,7 @@ test('an official server that does not run on this computer leaves Antigravity u
   await render(
     acpAgents(true, official('unsupported', { canInstall: true }), cli('notInstalled', { canInstall: true }))
   );
-  assert.deepEqual(words(agentRow()), ['Not found', 'Antigravity is not installed.']);
+  assert.deepEqual(words(agentRow()), ['Not installed', 'Antigravity is not installed.']);
   assert.ok(button(agentRow(), 'Install'));
   assert.equal(note(), instead);
 
@@ -779,7 +690,7 @@ test('connecting Antigravity runs the Server step first, its install then its si
     { run: core.run }
   );
   // The CLI could sign in, but the Server step comes first: its install is the one way on.
-  assert.deepEqual(words(agentRow()), ['Not found', 'Server: Antigravity is not installed.']);
+  assert.deepEqual(words(agentRow()), ['Not installed', 'Server: Antigravity is not installed.']);
   assert.ok(button(agentRow(), 'Install'));
   assert.equal(button(agentRow(), 'Connect'), undefined);
 

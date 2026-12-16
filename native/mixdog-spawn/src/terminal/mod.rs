@@ -67,6 +67,7 @@ pub use profiles::ShellProfileInfo;
 pub use replay::REPLAY_BUFFER_LIMIT;
 pub use replay::Replay;
 pub use replay::ReplayBuffer;
+pub use replay::ReplayGrid;
 pub use replay::cursor_epoch;
 pub use tab::PumpPoint;
 
@@ -169,14 +170,20 @@ pub struct LeaseClockSetting {
     pub dir: PathBuf,
     /// Without a secret no client moves the clock.
     pub secret: Option<String>,
+    /// How long a command may take to arrive once its first byte has.
+    pub line_deadline: std::time::Duration,
 }
 
 #[cfg(feature = "lease-clock")]
 impl LeaseClockSetting {
+    pub fn new(dir: PathBuf, secret: Option<String>) -> Self {
+        Self { dir, secret, line_deadline: clock_control::LINE_DEADLINE }
+    }
+
     pub fn from_env() -> Option<Self> {
         let dir = std::env::var_os("MIXDOG_TERMINAL_LEASE_CLOCK")?;
         let secret = std::env::var(clock_control::SECRET_VAR).ok().filter(|s| !s.is_empty());
-        Some(Self { dir: PathBuf::from(dir), secret })
+        Some(Self::new(PathBuf::from(dir), secret))
     }
 }
 
@@ -259,6 +266,10 @@ pub struct Attached {
     pub terminal: TerminalId,
     /// The size a connected view owns, which the opening view must follow.
     pub size_owner: Option<SizeOwner>,
+    /// The grids `replay` was written at ([`ReplayBuffer::window_grids`]), read with it: the last is the PTY's size now.
+    pub replay_grids: Vec<ReplayGrid>,
+    /// This ensure started the shell (each caller's own: a concurrent ensure of the id that waited for the spawn joined it).
+    pub spawned: bool,
 }
 
 /// One tab of a session's terminal, as the agent `terminal` tool sees it.
@@ -381,18 +392,9 @@ struct SpawnGuard {
 }
 
 impl SpawnGuard {
-    fn finish(self, tab: Option<Arc<Tab>>) {
-        let mut tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
-        match tab {
-            Some(tab) => {
-                tabs.insert(self.id.clone(), Slot::Live(tab));
-            }
-            None => {
-                if matches!(tabs.get(&self.id), Some(Slot::Spawning(_))) {
-                    tabs.remove(&self.id);
-                }
-            }
-        }
+    /// Lists the spawned tab; a guard dropped without it frees the slot ([`Drop`]).
+    fn finish(self, tab: Arc<Tab>) {
+        self.tabs.lock().unwrap_or_else(|e| e.into_inner()).insert(self.id.clone(), Slot::Live(tab));
     }
 }
 
@@ -468,7 +470,11 @@ impl TerminalTabs {
             events: Arc::clone(&config.events),
             epoch: AtomicU64::new(0),
             #[cfg(feature = "lease-clock")]
-            manual: config.lease_clock.as_ref().map(|setting| ManualLeaseClock { now: Mutex::new(std::time::Duration::ZERO), secret: setting.secret.clone() }),
+            manual: config.lease_clock.as_ref().map(|setting| ManualLeaseClock {
+                now: Mutex::new(std::time::Duration::ZERO),
+                secret: setting.secret.clone(),
+                line_deadline: setting.line_deadline,
+            }),
             #[cfg(feature = "core-test")]
             gate_waiting: config.gate_waiting.clone(),
         });
@@ -542,9 +548,12 @@ impl TerminalTabs {
         TerminalId { core: Arc::clone(&self.core), incarnation: tab.incarnation }
     }
 
-    fn attached(&self, tab: &Tab) -> Attached {
-        let (replay_lead, replay) = tab.lock().buffer.read_window();
-        Attached { id: tab.id.clone(), replay, replay_lead, terminal: self.terminal_of(tab), size_owner: self.claims.owner_of(&tab.id) }
+    fn attached(&self, tab: &Tab, spawned: bool) -> Attached {
+        let ((replay_lead, replay), replay_grids) = {
+            let state = tab.lock();
+            (state.buffer.read_window(), state.buffer.window_grids())
+        };
+        Attached { id: tab.id.clone(), replay, replay_lead, terminal: self.terminal_of(tab), size_owner: self.claims.owner_of(&tab.id), replay_grids, spawned }
     }
 
     fn claim(&self, id: &str) -> Claim {
@@ -565,7 +574,7 @@ impl TerminalTabs {
     /// way for the id is waited for. Warm-ups use this; only a real open ensures.
     pub async fn attach(&self, id: &str) -> Option<Attached> {
         let tab = self.settled_running(id).await?;
-        Some(self.attached(&tab))
+        Some(self.attached(&tab, false))
     }
 
     /// [`Self::attach`] with the replay read under the lock that appends the tab's output, together with that output's offset at that
@@ -591,11 +600,15 @@ impl TerminalTabs {
         // an event the pump has not taken yet (such an event would end past the hold and keep the pump short of the offset). The output's
         // offset is the pump's.
         let output = tab.output.get().expect("a listed tab's spawn set its output");
-        let (replay_lead, replay, emitted, held) = output.mark_then(|offset| {
-            let (lead, replay) = tab.lock().buffer.read_window();
-            (lead, replay, offset, hold(&feed, offset))
+        let (replay_lead, replay, replay_grids, emitted, held) = output.mark_then(|offset| {
+            let (lead, replay, grids) = {
+                let state = tab.lock();
+                let (lead, replay) = state.buffer.read_window();
+                (lead, replay, state.buffer.window_grids())
+            };
+            (lead, replay, grids, offset, hold(&feed, offset))
         });
-        let attached = Attached { id: tab.id.clone(), replay, replay_lead, terminal, size_owner: self.claims.owner_of(&tab.id) };
+        let attached = Attached { id: tab.id.clone(), replay, replay_lead, terminal, size_owner: self.claims.owner_of(&tab.id), replay_grids, spawned: false };
         Some((attached, emitted, feed, held))
     }
 
@@ -631,23 +644,15 @@ impl TerminalTabs {
         };
         loop {
             match self.claim(&tab_id) {
-                Claim::Reattach(tab) => return Ok(self.attached(&tab)),
+                Claim::Reattach(tab) => return Ok(self.attached(&tab, false)),
                 Claim::Wait(mut rx) => {
                     let _ = rx.changed().await;
                 }
                 Claim::Spawn { guard, prior } => {
-                    let spawned = self.spawn_tab(&tab_id, prior, &request).await;
-                    return match spawned {
-                        Ok(tab) => {
-                            let attached = self.attached(&tab);
-                            guard.finish(Some(tab));
-                            Ok(attached)
-                        }
-                        Err(error) => {
-                            guard.finish(None);
-                            Err(error)
-                        }
-                    };
+                    let tab = self.spawn_tab(&tab_id, prior, &request).await?;
+                    let attached = self.attached(&tab, true);
+                    guard.finish(tab);
+                    return Ok(attached);
                 }
             }
         }
@@ -698,6 +703,8 @@ impl TerminalTabs {
         let rows = clamp_size(request.rows.unwrap_or(0), DEFAULT_ROWS, 200);
 
         let start = self.start_cursor(tab_id, prior.as_deref());
+        let mut buffer = ReplayBuffer::new(self.config.replay_limit, start);
+        buffer.set_grid(cols, rows);
         let seq = prior.as_ref().map_or_else(|| self.created.fetch_add(1, Ordering::AcqRel) + 1, |prior| prior.seq);
         let tab = Arc::new(Tab {
             id: tab_id.to_owned(),
@@ -708,7 +715,7 @@ impl TerminalTabs {
             shell: shell.id.clone().filter(|id| !id.is_empty()).unwrap_or_else(|| shell_label(&shell.path)),
             cwd: request.cwd.clone().filter(|c| !c.is_empty()),
             state: Mutex::new(TabState {
-                buffer: ReplayBuffer::new(self.config.replay_limit, start),
+                buffer,
                 scanner: plan.integration.map(|_| MarkerScanner::default()),
                 decoder: Utf8Decoder::default(),
                 activity: ActivityTracker::new(plan.integration == Some(Integration::Cmd)),
@@ -731,7 +738,8 @@ impl TerminalTabs {
         let mut set = plan.env.clone();
         set.retain(|(k, _)| k != "TERM");
         set.push(("TERM".to_owned(), "xterm-256color".to_owned()));
-        let spawn = SpawnRequest {
+        #[allow(unused_mut)]
+        let mut spawn = SpawnRequest {
             handle: handle.clone(),
             command: CommandSpec::Argv { program: plan.path.clone(), args: plan.args.clone() },
             cwd,
@@ -747,8 +755,6 @@ impl TerminalTabs {
             let tab = Arc::clone(&tab);
             Box::new(move |exit| tab.exited(exit))
         };
-        #[allow(unused_mut)]
-        let mut spawn = spawn;
         #[allow(unused_mut)]
         let mut options = SpawnOptions {
             ring_bytes: Some(self.config.replay_limit),

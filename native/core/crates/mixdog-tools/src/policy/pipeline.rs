@@ -39,9 +39,12 @@ use super::gate::GateCall;
 use super::gate::GateCx;
 use super::gate::GateVerdict;
 use super::gate::HookAction;
+use super::gate::OUTBOUND_APPROVAL_REASON;
 use super::gate::PolicySettings;
 use super::gate::SessionFacts;
 use super::gate::decide;
+use super::gate::judged_kind;
+use super::gate::unanswered_hook_ask;
 use super::grants::GrantStore;
 use super::grants::SESSION_GRANTED_DECISION;
 use super::offer::Caller;
@@ -216,7 +219,9 @@ fn not_approved(name: &str, detail: &str, ask_reason: &str) -> ToolError {
     let detail = if detail.is_empty() { "not approved" } else { detail };
     ToolError::new(
         ToolErrorCode::PermissionDenied,
-        format!("Error: tool \"{name}\" was not approved: {detail}. Do not retry it or reach the same result another way; report it."),
+        format!(
+            "Error: tool \"{name}\" was not approved: {detail}. Do not retry it or reach the same result another way unless the user asks for it again after this refusal; report it."
+        ),
     )
 }
 
@@ -310,19 +315,7 @@ impl ToolPolicy {
         accounts: Option<&dyn AccountResolver>,
     ) -> Result<(Authorized, Option<mixdog_core_api::domain::tool::ConnectorAccountBinding>), ToolError> {
         let name = rq.name;
-        // The session's own tool policy refuses before any hook or approval. What the
-        // agent's connectors and the project switched off depends on the tool, so it is
-        // read here per call (under the name the tool has in the schema).
-        let schema = rq.schema_name.unwrap_or(name);
-        // A switch saved since the last call applies to this one.
-        self.connectors.refresh(&rq.facts.connector_agent_id, Some(schema)).await;
-        let mut surface = rq.surface.clone();
-        surface.connector_disabled = self.connectors.disabled(&rq.facts.connector_agent_id, schema);
-        surface.project_disabled = self.connectors.project_disabled(rq.thread_id, schema);
-        let resolved = rq.tools.resolve(surface.mcp_scope.as_deref(), name);
-        if let Some(refusal) = surface.refusal_for_tool(name, rq.schema_name, &rq.args, resolved.as_ref().map(|tool| tool.spec())) {
-            return Err(refusal);
-        }
+        let resolved = self.session_refusal(&rq).await?;
         if USER_PROMPT_TOOLS.contains(&name) {
             return Ok((Authorized { name: name.to_owned(), args: rq.args, allow_not_saved: false }, None));
         }
@@ -361,15 +354,8 @@ impl ToolPolicy {
         let account = bound.as_ref().map(|bound| bound.label.as_str()).or_else(|| rq.account.filter(|_| call_name == name));
 
         let called = if call_name == name { resolved } else { rq.tools.resolve(rq.surface.mcp_scope.as_deref(), &call_name) };
-        let kind = called.and_then(|tool| tool.outbound_kind(&call_args));
-        let cx = GateCx {
-            facts: rq.facts,
-            settings: rq.settings,
-            store: self.store.as_ref(),
-            session_grants: rq.session_grants,
-            enricher: self.enricher.as_deref(),
-            mcp_scope: rq.surface.mcp_scope.as_deref(),
-        };
+        let kind = called.and_then(|tool| judged_kind(rq.facts, tool.as_ref(), &call_args));
+        let cx = self.gate_cx(&rq, self.enricher.as_deref());
         let identity = self.connectors.tool_identity(&call_name);
         let verdict = decide(
             &cx,
@@ -409,6 +395,69 @@ impl ToolPolicy {
 
         let allow_not_saved = self.connector_approval(&rq, &call_name, &call_args, outbound_approved, account).await?;
         Ok((Authorized { name: call_name, args: call_args, allow_not_saved }, bound.map(|bound| bound.binding)))
+    }
+
+    /// The session's own tool policy, which refuses before any hook or approval; `Ok` is the tool the call resolves to.
+    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
+    async fn session_refusal(&self, rq: &AuthorizeRequest<'_>) -> Result<Option<Arc<dyn Tool>>, ToolError> {
+        let name = rq.name;
+        // What the agent's connectors and the project switched off depends on the tool, so it is
+        // read here per call (under the name the tool has in the schema).
+        let schema = rq.schema_name.unwrap_or(name);
+        // A switch saved since the last call applies to this one.
+        self.connectors.refresh(&rq.facts.connector_agent_id, Some(schema)).await;
+        let mut surface = rq.surface.clone();
+        surface.connector_disabled = self.connectors.disabled(&rq.facts.connector_agent_id, schema);
+        surface.project_disabled = self.connectors.project_disabled(rq.thread_id, schema);
+        let resolved = rq.tools.resolve(surface.mcp_scope.as_deref(), name);
+        match surface.refusal_for_tool(name, rq.schema_name, &rq.args, resolved.as_ref().map(|tool| tool.spec())) {
+            Some(refusal) => Err(refusal),
+            None => Ok(resolved),
+        }
+    }
+
+    /// Whether the call would run as it is without asking anyone: judged by the same layers as [`Self::authorize`],
+    /// with nothing asked, audited or stored. `Err` is its denial, or why it would ask first.
+    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
+    pub async fn runs_unasked(&self, rq: AuthorizeRequest<'_>) -> Result<(), ToolError> {
+        let name = rq.name;
+        let kind = self.session_refusal(&rq).await?.and_then(|tool| judged_kind(rq.facts, tool.as_ref(), &rq.args));
+        let asks = |reason: &str| denied(name, ToolErrorCode::DeniedByPolicy { rule: "asks-first".into() }, &format!(": it asks before it runs ({reason})"));
+        let decision = self.run_hook(&rq).await?.unwrap_or_default();
+        match decision.action {
+            HookAction::Allow => {}
+            HookAction::Deny => return Err(denied_by_hook(name, decision.reason.as_deref())),
+            HookAction::Rewrite => return Err(denied(name, ToolErrorCode::DeniedByHook, " by hook: it changes this call before it runs")),
+            HookAction::Ask => {
+                let cx = self.gate_cx(&rq, None);
+                let identity = self.connectors.tool_identity(name);
+                let call = GateCall { name, identity: &identity, args: &rq.args, kind, hook: decision.action, hook_reason: decision.reason.as_deref() };
+                if let Some(reason) = unanswered_hook_ask(&cx, &call).await.map_err(|error| check_failed(name, &error.0))? {
+                    return Err(asks(&reason));
+                }
+            }
+        }
+        // Where a bot acts, an outbound or connector call may still ask; it is counted as asking.
+        let acting = rq.facts.acting_bot.is_some();
+        if acting && kind.is_some() {
+            return Err(asks(OUTBOUND_APPROVAL_REASON));
+        }
+        if acting && self.connectors.needs_approval(&rq.facts.connector_agent_id, name) {
+            return Err(asks(CONNECTOR_APPROVAL_REASON));
+        }
+        Ok(())
+    }
+
+    /// What the gate judges a call of `rq` with; `enricher` adds to the cards it builds.
+    fn gate_cx<'a>(&'a self, rq: &'a AuthorizeRequest<'_>, enricher: Option<&'a dyn CardEnricher>) -> GateCx<'a> {
+        GateCx {
+            facts: rq.facts,
+            settings: rq.settings,
+            store: self.store.as_ref(),
+            session_grants: rq.session_grants,
+            enricher,
+            mcp_scope: rq.surface.mcp_scope.as_deref(),
+        }
     }
 
     #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
@@ -651,6 +700,7 @@ mod tests {
     struct TestTool {
         spec: ToolSpec,
         kind: Option<ActionKind>,
+        bot_kind: Option<ActionKind>,
     }
 
     #[async_trait]
@@ -663,8 +713,27 @@ mod tests {
             self.kind
         }
 
+        fn bot_outbound_kind(&self, _args: &Value) -> Option<ActionKind> {
+            self.bot_kind
+        }
+
         async fn call(&self, _ctx: &ToolContext, _args: Value) -> ToolOutcome {
             Ok(ToolOutput::default())
+        }
+    }
+
+    fn spec_of(name: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.into(),
+            title: None,
+            trigger: None,
+            public: true,
+            aliases: Vec::new(),
+            description: String::new(),
+            input_schema: json!({}),
+            annotations: ToolAnnotations::default(),
+            parallel_safe: true,
+            exclusive_with: Vec::new(),
         }
     }
 
@@ -673,19 +742,13 @@ mod tests {
 
     impl Tools {
         fn with(mut self, name: &str, kind: Option<ActionKind>) -> Self {
-            let spec = ToolSpec {
-                name: name.into(),
-                title: None,
-                trigger: None,
-                public: true,
-                aliases: Vec::new(),
-                description: String::new(),
-                input_schema: json!({}),
-                annotations: ToolAnnotations::default(),
-                parallel_safe: true,
-                exclusive_with: Vec::new(),
-            };
-            self.0.push((name.into(), Arc::new(TestTool { spec, kind })));
+            self.0.push((name.into(), Arc::new(TestTool { spec: spec_of(name), kind, bot_kind: None })));
+            self
+        }
+
+        /// A tool whose calls are classified only where a bot acts or a run owns the session, as the shell's `gh` writes are.
+        fn with_bot(mut self, name: &str, kind: ActionKind) -> Self {
+            self.0.push((name.into(), Arc::new(TestTool { spec: spec_of(name), kind: None, bot_kind: Some(kind) })));
             self
         }
     }
@@ -962,7 +1025,7 @@ mod tests {
         assert_eq!(err.code, ToolErrorCode::PermissionDenied);
         assert_eq!(
             err.message_for_model,
-            "Error: tool \"github\" was not approved: This sends or posts on your behalf; it needs your approval. Do not retry it or reach the same result another way; report it."
+            "Error: tool \"github\" was not approved: This sends or posts on your behalf; it needs your approval. Do not retry it or reach the same result another way unless the user asks for it again after this refusal; report it."
         );
         assert_eq!(h.store.mode_for("mailer", &GrantKey::Kind(ActionKind::Comment), false).await, Ok(PermissionMode::Ask));
     }
@@ -1192,6 +1255,68 @@ mod tests {
         assert_eq!(decisions, ["run-allowed", "run-forbidden"]);
     }
 
+    /// A GitHub write run through the shell, with the kind `ShellTool::bot_outbound_kind` gives it (a comment, a review, a merge or
+    /// deletion): a schedule or webhook run comments and reviews without a card, inside the bot's permissions, and never merges
+    /// or deletes; a bot acting in a conversation is asked before each; a coding Lead's command runs as any command does.
+    #[tokio::test]
+    async fn a_gh_write_in_the_shell_is_decided_by_who_runs_it() {
+        let args = json!({"command": "gh pr merge 7"});
+        let lead = SessionFacts { agent_id: "lead".into(), life: Some("life".into()), ..SessionFacts::default() };
+        for kind in [ActionKind::Comment, ActionKind::Review, ActionKind::Delete] {
+            let shell = || Harness::new(Tools::default().with_bot("shell", kind));
+            for run in [RunKind::Schedule, RunKind::Webhook] {
+                let h = shell();
+                let unattended = SessionFacts { run: Some(run), ..bot() };
+                let result = h.run(&h.policy(None), &unattended, "shell", args.clone()).await;
+                if kind == ActionKind::Delete {
+                    let err = result.expect_err("a merge or deletion is never done in a run");
+                    assert_eq!(err.code, ToolErrorCode::DeniedByPolicy { rule: "run-forbidden".into() }, "{run:?}");
+                } else {
+                    result.expect("a comment or review runs on the run's grant");
+                }
+                assert!(h.asks().is_empty(), "{kind:?} {run:?}: a run never shows a card");
+            }
+            let h = shell();
+            h.answer(decided(true, None));
+            h.run(&h.policy(None), &bot(), "shell", args.clone()).await.expect("approved on the card");
+            assert_eq!(h.asks().len(), 1, "{kind:?}: an acting bot is asked");
+            let h = shell();
+            h.answer(decided(true, None));
+            let room = SessionFacts { run: Some(RunKind::Room), ..bot() };
+            h.run(&h.policy(None), &room, "shell", args.clone()).await.expect("approved on the card");
+            assert_eq!(h.asks().len(), 1, "{kind:?}: a room run is asked");
+            let h = shell();
+            h.run(&h.policy(None), &lead, "shell", args.clone()).await.expect("a coding Lead is not gated");
+            assert!(h.asks().is_empty(), "{kind:?}: a coding Lead is not asked");
+        }
+    }
+
+    /// An interactive coding Lead's shell call is judged as it was before `gh` writes were classified, whatever the command:
+    /// a hook's ask on it offers this conversation and every agent, and the remembered `tool:shell` answers the next one, a
+    /// merge included. The classification exists only where a bot acts or a run owns the session.
+    #[tokio::test]
+    async fn a_coding_leads_gh_write_is_judged_as_any_shell_command() {
+        let lead = SessionFacts { agent_id: "lead".into(), life: Some("life".into()), ..SessionFacts::default() };
+        let tool = TestTool { spec: spec_of("shell"), kind: None, bot_kind: Some(ActionKind::Delete) };
+        let merge = json!({"command": "gh pr merge 7"});
+        assert_eq!(judged_kind(&lead, &tool, &merge), None, "an interactive Lead's call is unclassified");
+        for facts in [bot(), SessionFacts { run: Some(RunKind::Schedule), ..lead.clone() }, SessionFacts { run: Some(RunKind::Room), ..bot() }] {
+            assert_eq!(judged_kind(&facts, &tool, &merge), Some(ActionKind::Delete), "{facts:?}");
+        }
+        let h = Harness::new(Tools::default().with_bot("shell", ActionKind::Delete));
+        let hook: Arc<dyn PreToolHook> =
+            Arc::new(FixedHook(Ok(Some(HookDecision { action: HookAction::Ask, reason: Some("shell needs a look".into()), ..HookDecision::default() }))));
+        h.answer(decided(true, Some(ApprovalRemember::Always)));
+        let policy = h.policy(Some(hook));
+        h.run(&policy, &lead, "shell", merge.clone()).await.expect("first");
+        h.run(&policy, &lead, "shell", json!({"command": "gh repo delete o/r --yes"})).await.expect("remembered");
+        let asks = h.asks();
+        assert_eq!(asks.len(), 1, "the remembered tool:shell answers the second");
+        assert_eq!(asks[0].payload["grantAction"], "tool:shell");
+        assert_eq!(asks[0].remember, [ApprovalRemember::Session, ApprovalRemember::Always]);
+        assert_eq!(asks[0].action_kind, None, "the card carries no category");
+    }
+
     #[tokio::test]
     async fn a_hook_ask_on_the_lead_is_remembered_per_tool() {
         let tools = Tools::default().with("shell", None);
@@ -1303,7 +1428,7 @@ mod tests {
             parallel_safe: true,
             exclusive_with: Vec::new(),
         };
-        let run: Arc<dyn Tool> = Arc::new(TestTool { spec, kind: None });
+        let run: Arc<dyn Tool> = Arc::new(TestTool { spec, kind: None, bot_kind: None });
         let edit: Arc<dyn Tool> = Arc::new(crate::fs::EditTool::new());
         let patch: Arc<dyn Tool> = Arc::new(crate::fs::ApplyPatchTool::new());
         let write: Arc<dyn Tool> = Arc::new(crate::fs::WriteTool::new());

@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use mixdog_agent::agent_tool::flow::seams::shown_route;
 use mixdog_agent::agent_tool::scope::Scope;
 use mixdog_agent::agent_tool::views::Stamp;
 use mixdog_agent::agent_tool::views::WorkerFacts;
@@ -15,17 +16,20 @@ use serde_json::Value;
 
 use super::AgentRegistry;
 use super::Row;
+use super::rows::truthy;
+use super::status_rows::text;
 use crate::session::Clock;
 use crate::session::SessionDirectory;
 use mixdog_core_ports::ports::threads::ThreadState;
 use mixdog_core_run::run_host::progress::WaitedJobs;
 
 /// The header members [`facts_of`] and [`worker_result_text`] read.
-const FACT_FIELDS: [&str; 17] = [
+const FACT_FIELDS: [&str; 18] = [
     "agent",
     "tag",
     "provider",
     "model",
+    "pendingRoute",
     "presetName",
     "effort",
     "fast",
@@ -74,7 +78,8 @@ impl AgentWorkers {
 
     /// The record as the views read it; a parked agent's stage is `parked`.
     fn facts(&self, id: &str, session: &Row, result_text: String) -> WorkerFacts {
-        let mut facts = facts_of(id, session, self.awaiting_user(id), result_text);
+        let turn = self.directory.handle(&ThreadId::from(id)).and_then(|handle| handle.cell.running_pick());
+        let mut facts = facts_of(id, session, turn.as_ref().map(Option::as_ref), self.awaiting_user(id), result_text);
         if self.parked(id, session) {
             facts.stage = Some("parked".to_owned());
         }
@@ -95,20 +100,6 @@ impl AgentWorkers {
     fn awaiting_user(&self, id: &str) -> bool {
         self.directory.handle(&ThreadId::from(id)).is_some_and(|handle| !handle.cell.approvals.load().is_empty())
     }
-}
-
-fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
-        Some(_) => true,
-    }
-}
-
-/// `session.field || null` of a text field: a stamp may be stored as epoch milliseconds.
-fn text(session: &Row, key: &str) -> Option<String> {
-    session.get(key).filter(|v| truthy(Some(v))).map(mixdog_js::value_to_string)
 }
 
 /// A clock of the record, as stored: epoch milliseconds stay a number, text stays text.
@@ -150,17 +141,19 @@ fn worker_result_text(session: &Row, messages: &[Value]) -> String {
     }
 }
 
-/// What the views read of a session record.
-fn facts_of(id: &str, session: &Row, awaiting_user: bool, result_text: String) -> WorkerFacts {
+/// What the views read of a session record; its route is the one it shows ([`shown_route`]), `turn` its running turn's
+/// admitted pick.
+fn facts_of(id: &str, session: &Row, turn: Option<Option<&Value>>, awaiting_user: bool, result_text: String) -> WorkerFacts {
+    let route = shown_route(session, turn);
     WorkerFacts {
         id: id.to_owned(),
         agent: text(session, "agent"),
         tag: text(session, "tag"),
-        provider: text(session, "provider"),
-        model: text(session, "model"),
+        provider: text(&route, "provider"),
+        model: text(&route, "model"),
         preset: text(session, "presetName"),
-        effort: text(session, "effort"),
-        fast: session.get("fast") == Some(&Value::Bool(true)),
+        effort: text(&route, "effort"),
+        fast: route.get("fast") == Some(&Value::Bool(true)),
         effort_auto: mixdog_ai::effort::EffortAuto::read_explicit(session),
         status: text(session, "status"),
         closed: session.get("closed") == Some(&Value::Bool(true)),
@@ -246,7 +239,7 @@ mod tests {
         assert_eq!(worker_result_text(&session, &messages), "handed");
         assert_eq!(worker_result_text(&row(json!({ "lastHandoff": " " })), &messages), "[{\"type\":\"text\",\"text\":\"parts\"}]");
         assert_eq!(worker_result_text(&row(json!({ "lastHandoff": " " })), &[]), NO_OUTPUT);
-        let facts = facts_of("sess_w", &session, true, "r".into());
+        let facts = facts_of("sess_w", &session, None, true, "r".into());
         assert_eq!(
             (facts.preset.as_deref(), facts.effort.as_deref(), facts.fast, facts.effort_auto),
             (Some("p"), None, true, Some(mixdog_ai::effort::EffortAuto::Manual))

@@ -1071,10 +1071,17 @@ impl std::fmt::Debug for PgCluster {
     }
 }
 
-/// The jobs of the servers this core started (Windows): kill-on-close, held until the process ends, so no PostgreSQL this core started
-/// outlives it. A server that was stopped leaves an empty job behind, which costs a handle.
+/// The jobs of the servers this core started (Windows): kill-on-close, held while anything runs in them, so no PostgreSQL this core
+/// started outlives it. A job is let go of once the server and every child it started have exited ([`release_stopped_servers`]); a
+/// start still live or unresolved keeps its job.
 #[cfg(windows)]
 static OWNED_SERVERS: std::sync::Mutex<Vec<mixdog_exthost::Containment>> = std::sync::Mutex::new(Vec::new());
+
+/// Lets go of the jobs whose processes have all exited: closing an empty job ends nothing.
+fn release_stopped_servers() {
+    #[cfg(windows)]
+    OWNED_SERVERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|job| !job.emptied());
+}
 
 /// `pg_ctl start`'s outcome while it is being waited for: it is not waited for to exit (Node
 /// spawns it and polls readiness), so this only reports an exit that came before readiness.
@@ -1123,7 +1130,10 @@ fn spawn_start(runtime: &PgRuntime, profile: &Path, args: &[String]) -> Result<(
     SPAWNED_START.with(|pid| pid.set(child.id()));
     #[cfg(windows)]
     match mixdog_exthost::Containment::attach(&child) {
-        Ok(job) => OWNED_SERVERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(job),
+        Ok(job) => {
+            release_stopped_servers();
+            OWNED_SERVERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(job);
+        }
         Err(error) => {
             // A child left suspended would never start: it is ended, and the start fails with the reason.
             let _ = child.start_kill();
@@ -1775,7 +1785,7 @@ pub(crate) static PID_READ: std::sync::Mutex<Option<futures::future::BoxFuture<'
 
 /// What `postmaster.pid` says of its writer: [`Writer::None`] only when there is no pid file (or it holds no line yet); any other failure is an
 /// error, never absence.
-async fn read_writer_checked(lane: DurabilityIo, data_dir: &Path) -> std::io::Result<Writer> {
+pub(crate) async fn read_writer_checked(lane: DurabilityIo, data_dir: &Path) -> std::io::Result<Writer> {
     #[cfg(test)]
     {
         let replaced = PID_READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -1859,15 +1869,7 @@ async fn deliver_fast_stop(
     };
     #[cfg(unix)]
     {
-        // SAFETY: a signal to the proven writer of the data directory's pid file.
-        if unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) } == 0 {
-            return StopDispatch::Dispatched { pid };
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            return StopDispatch::AlreadyAbsent;
-        }
-        StopDispatch::Failed(error.to_string())
+        signal_fast_stop(pid)
     }
     #[cfg(windows)]
     {
@@ -1878,6 +1880,20 @@ async fn deliver_fast_stop(
             Err(error) => StopDispatch::Failed(error.message()),
         }
     }
+}
+
+/// PostgreSQL's fast-shutdown request (`SIGINT`) to `pid`.
+#[cfg(unix)]
+fn signal_fast_stop(pid: u32) -> StopDispatch {
+    // SAFETY: a signal to the proven writer of the data directory's pid file.
+    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) } == 0 {
+        return StopDispatch::Dispatched { pid };
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return StopDispatch::AlreadyAbsent;
+    }
+    StopDispatch::Failed(error.to_string())
 }
 
 /// What the stop must reach: nothing, a start handed to the OS whose cluster is not known ready, or a cluster attached to or started (its postmaster
@@ -1942,15 +1958,7 @@ fn initiate_fast_stop(runtime: &PgRuntime, data_dir: &Path, known: Option<Postma
     };
     #[cfg(unix)]
     {
-        // SAFETY: a signal to the proven writer of the data directory's pid file.
-        if unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) } == 0 {
-            return Initiated::Done(StopDispatch::Dispatched { pid });
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            return Initiated::Done(StopDispatch::AlreadyAbsent);
-        }
-        Initiated::Done(StopDispatch::Failed(error.to_string()))
+        Initiated::Done(signal_fast_stop(pid))
     }
     #[cfg(windows)]
     {
@@ -2118,6 +2126,7 @@ pub(crate) async fn await_exit(pid: u32, until: tokio::time::Instant) -> bool {
     const POLL: Duration = Duration::from_millis(50);
     loop {
         if !mixdog_statefile::process_exists(pid) {
+            release_stopped_servers();
             return true;
         }
         if tokio::time::Instant::now() >= until {

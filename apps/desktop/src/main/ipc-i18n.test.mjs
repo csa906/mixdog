@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerDesktopIpc } from './ipc';
 import { DESKTOP_IPC } from '../shared/contract';
-import { translateNativeUi } from '../shared/native-ui';
+import { translateNativeUi } from './native-ui';
 import { SUPPORTED_UI_LANGUAGES } from '../shared/ui-language';
 
 test('file dialogs use the selected UI language without translating filesystem contracts', async (context) => {
@@ -55,4 +55,25 @@ test('file dialogs use the selected UI language without translating filesystem c
       if (language !== 'en') assert.notEqual(options.title, title, language);
     }
   }
+});
+
+test('refreshNativeUiLanguage reports whether the resolved UI language changed', async (t) => {
+  t.mock.module('electron', {
+    namedExports: { app: { getLocale: () => 'en-US' } },
+  });
+  const { nativeUiLanguage, refreshNativeUiLanguage } = await import('./native-i18n.ts');
+  assert.equal(nativeUiLanguage(), 'en');
+  let selected = { preference: null, locales: ['en-US'] };
+  const window = {
+    isDestroyed: () => false,
+    webContents: { executeJavaScript: async () => selected },
+  };
+  assert.equal(await refreshNativeUiLanguage(window), false, 'initial system-matching locale causes no redundant relabel');
+  assert.equal(nativeUiLanguage(), 'en');
+
+  selected = { preference: 'ko', locales: ['en-US'] };
+  assert.equal(await refreshNativeUiLanguage(window), true, 'explicit stored language reports a change');
+  assert.equal(nativeUiLanguage(), 'ko');
+
+  assert.equal(await refreshNativeUiLanguage(window), false, 'reloading with the same language does not report a change');
 });

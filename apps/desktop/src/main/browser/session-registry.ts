@@ -21,6 +21,27 @@ export function browserSessionId(value: unknown): string {
 
 type GuestWaiter = (guest: WebContents) => void;
 
+/** Hold a popup's opener weakly and drop it once the guest is destroyed,
+ *  so a surviving popup never pins a closed opener WebContents in memory. */
+function setWeakOpener(page: BackgroundPage, initial: WebContents): void {
+  let ref: WeakRef<WebContents> | undefined = new WeakRef(initial);
+  Object.defineProperty(page, 'opener', {
+    configurable: true,
+    enumerable: true,
+    get(): WebContents | undefined {
+      const opener = ref?.deref();
+      if (!opener || opener.isDestroyed()) {
+        ref = undefined;
+        return undefined;
+      }
+      return opener;
+    },
+    set(next: WebContents | undefined) {
+      ref = next && !next.isDestroyed() ? new WeakRef(next) : undefined;
+    },
+  });
+}
+
 type SessionTurnState = {
   /** Turn numbers currently running for this session. */
   live: Set<number>;
@@ -68,26 +89,24 @@ export class BrowserSessionRegistry {
     const current = this.turnBySession.get(sessionId);
     if (!current) {
       this.turnBySession.set(sessionId, { live: new Set(), finishedTurn: turn, finishedAt: now });
-      this.onDiagnostic?.('browser-turn-finish', { session: sessionId.slice(-8), turn });
-      for (const listener of this.turnFinishedListeners) listener(sessionId, turn);
+      this.announceTurnFinished(sessionId, turn);
       return;
     }
     if (current.live.has(turn)) {
       for (const live of current.live) if (live <= turn) current.live.delete(live);
       current.finishedTurn = Math.max(current.finishedTurn, turn);
       if (current.live.size === 0) current.finishedAt = now;
-      this.onDiagnostic?.('browser-turn-finish', {
-        session: sessionId.slice(-8),
-        turn,
-        liveTurns: current.live.size,
-      });
-      for (const listener of this.turnFinishedListeners) listener(sessionId, turn);
+      this.announceTurnFinished(sessionId, turn, { liveTurns: current.live.size });
       return;
     }
     if (current.live.size > 0 || turn <= current.finishedTurn) return;
     current.finishedTurn = turn;
     current.finishedAt = now;
-    this.onDiagnostic?.('browser-turn-finish', { session: sessionId.slice(-8), turn });
+    this.announceTurnFinished(sessionId, turn);
+  }
+
+  private announceTurnFinished(sessionId: string, turn: number, detail?: Record<string, unknown>): void {
+    this.onDiagnostic?.('browser-turn-finish', { session: sessionId.slice(-8), turn, ...detail });
     for (const listener of this.turnFinishedListeners) listener(sessionId, turn);
   }
 
@@ -101,13 +120,7 @@ export class BrowserSessionRegistry {
     current.finishedTurn = 0;
     current.finishedAt ??= now;
     if (!endedLive.length) return;
-    const lastTurn = Math.max(...endedLive);
-    this.onDiagnostic?.('browser-turn-finish', {
-      session: sessionId.slice(-8),
-      turn: lastTurn,
-      reason: 'link-closed',
-    });
-    for (const listener of this.turnFinishedListeners) listener(sessionId, lastTurn);
+    this.announceTurnFinished(sessionId, Math.max(...endedLive), { reason: 'link-closed' });
   }
 
   forgetTurn(sessionId: string): void {
@@ -167,6 +180,7 @@ export class BrowserSessionRegistry {
     this.sessionByGuest.delete(guest);
     this.forgetAgentPage(guest);
     if (!sessionId) return;
+    this.forgetOpener(guest, sessionId);
     if (this.activeBySession.get(sessionId) === guest) {
       const fallback =
         this.visibleGuests(sessionId)[0] ??
@@ -182,7 +196,10 @@ export class BrowserSessionRegistry {
     if (!guest) return this.liveGuest(sessionId);
 
     const previousSessionId = this.sessionByGuest.get(guest);
-    if (previousSessionId && previousSessionId !== sessionId) this.forgetAgentPage(guest);
+    if (previousSessionId && previousSessionId !== sessionId) {
+      this.forgetAgentPage(guest);
+      this.forgetOpener(guest, previousSessionId);
+    }
     if (previousSessionId && previousSessionId !== sessionId && this.activeBySession.get(previousSessionId) === guest) {
       const fallback = this.visibleGuests(previousSessionId).find((candidate) => candidate !== guest);
       this.setActiveGuest(previousSessionId, fallback);
@@ -244,6 +261,21 @@ export class BrowserSessionRegistry {
     }
   }
 
+  private forgetOpener(guest: WebContents, sessionId: string): void {
+    const pages = this.backgroundsBySession.get(sessionId);
+    if (!pages) return;
+    for (const page of pages.values()) {
+      if (page.opener === guest) page.opener = undefined;
+    }
+  }
+
+  private ownsGuest(sessionId: string, guest: WebContents): boolean {
+    return (
+      (this.sessionByGuest.get(guest) === sessionId && this.visibleOrder.includes(guest)) ||
+      this.backgroundPageForGuest(sessionId, guest) !== undefined
+    );
+  }
+
   sessionIdForGuest(guest: WebContents): string | undefined {
     return this.sessionByGuest.get(guest);
   }
@@ -275,8 +307,12 @@ export class BrowserSessionRegistry {
    *  closing the selected popup returns to it, as Chrome returns to the
    *  tab that opened a closing one. */
   private liveOpener(sessionId: string, guest: WebContents): WebContents | null {
-    const opener = this.backgroundPageForGuest(sessionId, guest)?.opener;
-    return opener && !opener.isDestroyed() && this.sessionByGuest.get(opener) === sessionId ? opener : null;
+    const page = this.backgroundPageForGuest(sessionId, guest);
+    const opener = page?.opener;
+    if (!page || !opener) return null;
+    if (!opener.isDestroyed() && this.sessionByGuest.get(opener) === sessionId) return opener;
+    page.opener = undefined;
+    return null;
   }
 
   liveGuest(sessionId: string): WebContents | null {
@@ -337,9 +373,29 @@ export class BrowserSessionRegistry {
 
   setBackgroundPage(sessionId: string, name: string, page: BackgroundPage): void {
     const pages = this.backgroundsBySession.get(sessionId) ?? new Map<string, BackgroundPage>();
+    const previous = pages.get(name);
     pages.set(name, page);
     this.backgroundsBySession.set(sessionId, pages);
     this.sessionByGuest.set(page.guest, sessionId);
+    if (previous && previous.guest !== page.guest) {
+      if (previous.opener !== undefined) previous.opener = undefined;
+      if (!this.ownsGuest(sessionId, previous.guest)) {
+        this.forgetAgentPage(previous.guest);
+        if (this.sessionByGuest.get(previous.guest) === sessionId) {
+          this.sessionByGuest.delete(previous.guest);
+        }
+        this.forgetOpener(previous.guest, sessionId);
+        if (this.activeBySession.get(sessionId) === previous.guest) {
+          this.activeBySession.delete(sessionId);
+        }
+      }
+    }
+    const opener = page.opener;
+    if (opener && opener !== page.guest && !opener.isDestroyed() && this.sessionByGuest.get(opener) === sessionId) {
+      setWeakOpener(page, opener);
+    } else if (opener !== undefined) {
+      page.opener = undefined;
+    }
   }
 
   deleteBackgroundPage(sessionId: string, name: string, page?: BackgroundPage): void {
@@ -347,21 +403,27 @@ export class BrowserSessionRegistry {
     if (!pages) return;
     if (page && pages.get(name) !== page) return;
     const removed = pages.get(name);
-    const opener = removed ? this.liveOpener(sessionId, removed.guest) : null;
+    if (!removed) {
+      if (!pages.size) this.backgroundsBySession.delete(sessionId);
+      return;
+    }
+    const opener = this.liveOpener(sessionId, removed.guest);
     pages.delete(name);
-    if (removed) this.forgetAgentPage(removed.guest);
-    if (removed && this.sessionByGuest.get(removed.guest) === sessionId) {
+    if (removed.opener !== undefined) removed.opener = undefined;
+    this.forgetAgentPage(removed.guest);
+    if (this.sessionByGuest.get(removed.guest) === sessionId) {
       this.sessionByGuest.delete(removed.guest);
     }
-    if (removed && this.activeBySession.get(sessionId) === removed.guest) {
+    this.forgetOpener(removed.guest, sessionId);
+    if (this.activeBySession.get(sessionId) === removed.guest) {
       const fallback =
         opener ??
         this.visibleGuests(sessionId)[0] ??
-        [...pages.values()].find((page) => !page.guest.isDestroyed())?.guest;
+        [...pages.values()].find((entry) => !entry.guest.isDestroyed())?.guest;
       this.setActiveGuest(sessionId, fallback);
     }
     if (!pages.size) this.backgroundsBySession.delete(sessionId);
-    if (removed) this.notifyIfLastPageGone(sessionId);
+    this.notifyIfLastPageGone(sessionId);
   }
 
   backgroundCount(): number {
@@ -385,9 +447,13 @@ export class BrowserSessionRegistry {
 
   clearBackgroundPages(): void {
     for (const [sessionId, , page] of this.allBackgroundEntries()) {
+      if (page.opener !== undefined) page.opener = undefined;
       this.forgetAgentPage(page.guest);
       if (this.sessionByGuest.get(page.guest) === sessionId) {
         this.sessionByGuest.delete(page.guest);
+      }
+      if (this.activeBySession.get(sessionId) === page.guest) {
+        this.activeBySession.delete(sessionId);
       }
     }
     this.backgroundsBySession.clear();

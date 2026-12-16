@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use mixdog_core_api::domain::command::spawn_form;
 use mixdog_core_api::domain::common::AbsPath;
 use mixdog_core_api::domain::process::CommandSpec;
 use mixdog_core_api::domain::process::EnvSpec;
@@ -30,6 +31,8 @@ use crate::inspect::status::path_text;
 use crate::locks::path_key;
 use crate::repo::hex;
 use crate::worktree::carry::COMMIT_ENV;
+use crate::worktree::carry::KnownHead;
+use crate::worktree::carry::SnapshotStatus;
 use crate::worktree::dependencies::PlanInput;
 use crate::worktree::dependencies::SetupCommand;
 use crate::worktree::dependencies::plan_dependency_setup;
@@ -77,6 +80,13 @@ pub(crate) struct PreparedEnvironment {
     pub(crate) include_copies: Vec<CopiedFileFingerprint>,
 }
 
+pub(crate) struct WorkerStatus {
+    pub(crate) head_oid: Option<String>,
+    pub(crate) dirty_submodules_or_unmerged: bool,
+    pub(crate) index_changed: bool,
+    pub(crate) worktree_changed: bool,
+}
+
 fn next_id(prefix: &str, seed: &str) -> String {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -100,32 +110,45 @@ impl IsolatedWorkers {
             () = cancel.cancelled() => return Err(IsolationError::new(IsolationReason::Cancelled, "operation was cancelled")),
             guard = self.creation.acquire() => guard.expect("creation semaphore is never closed"),
         };
-        let facts = self.worktrees.inspect_repo(&request.lead_cwd, cancel).await.map_err(map_scm_error)?;
-        let subdir = facts.project_path.strip_prefix(&facts.top_level).map(|rel| rel.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        let (project_path, top_level, common_dir, repo) = self.worktrees.open_checkout_repo(&request.lead_cwd, cancel).await.map_err(map_scm_error)?;
+        let subdir = project_path.strip_prefix(&top_level).map(|rel| rel.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+
+        // HEAD, status and the index hints are read under the repository lock, so no Mixdog
+        // operation changes the checkout between preflight and snapshot.
+        let repo_lock = repo.lock_repository().await.map_err(map_scm_error)?;
+        let Some((head, head_tree)) = self.worktrees.scm().head_commit_and_tree(cancel, &top_level).await.map_err(map_scm_error)? else {
+            return Err(map_scm_error(crate::worktree::errors::unsupported_repo_text(
+                path_text(&project_path),
+                "The repository has no commits yet; commit once first.",
+            )));
+        };
 
         // Preflight Lead's checkout (never mutates Lead's tree or index).
         let checkout = self
             .worktrees
-            .check_carryable_with_limits(&facts.top_level, &subdir, request.limits.max_untracked_files, request.limits.max_untracked_bytes, cancel)
+            .check_carryable_with_limits(&top_level, &subdir, request.limits.max_untracked_files, request.limits.max_untracked_bytes, cancel)
             .await
             .map_err(map_scm_error)?;
 
-        let repo = self.worktrees.scm().open(&facts.top_level, cancel).await.map_err(map_scm_error)?;
-        let repo_lock = repo.lock_repository().await.map_err(map_scm_error)?;
-
         // Read-only snapshot of Lead's HEAD + staged index + working tree (non-ignored).
-        let baseline = self.worktrees.checkout_snapshot(&facts.top_level, checkout.identity.as_deref(), cancel).await.map_err(map_scm_error)?;
+        let index_file = repo.identity.git_dir.join("index");
+        let known_head = KnownHead { head: &head, head_tree: &head_tree, index_file: &index_file };
+        let baseline = self
+            .worktrees
+            .checkout_snapshot_with_hints(&top_level, checkout.identity.as_deref(), &[], Some(known_head), Some(checkout.snapshot_status()), cancel)
+            .await
+            .map_err(map_scm_error)?;
 
         let id = next_id("iso", &request.worker_tag);
         let slug_base = slug_from_hint(&request.worker_tag);
         let slug = format!("w-{slug_base}-{}", &id[4..12]);
-        let checkouts_root = self.store.checkouts_root(&facts.common_dir);
+        let checkouts_root = self.store.checkouts_root(&common_dir);
         let worktree_root = checkouts_root.join(&slug);
         let build_dir = self.store.build_dir(&id);
         let base_ref = format!("refs/mixdog/isolated/{id}/base");
 
         // Pin baseline tree so git gc cannot prune objects referenced by this worker.
-        self.pin_tree_ref(&facts.top_level, &base_ref, &baseline.tree, &[&baseline.head], &format!("mixdog: isolated worker {id} baseline"), cancel).await?;
+        self.pin_tree_ref(&top_level, &base_ref, &baseline.tree, &[&baseline.head], &format!("mixdog: isolated worker {id} baseline"), cancel).await?;
 
         // Set once the checkout's folder is this creation's to make: a failure before that removes no folder.
         let checkout_is_ours = std::sync::atomic::AtomicBool::new(false);
@@ -136,19 +159,14 @@ impl IsolatedWorkers {
             let parent = checkouts_root.clone();
             let build = build_dir.clone();
             let taken = worktree_root.clone();
-            let common_marker = path_text(&facts.common_dir);
+            let common_marker = path_text(&common_dir);
             run_lane(self.store.lane(), cancel, move || {
                 if taken.exists() {
                     return Err(IsolationError::new(IsolationReason::Internal, format!("{} is already there", taken.display())));
                 }
                 std::fs::create_dir_all(&parent).map_err(|e| IsolationError::new(IsolationReason::Internal, format!("mkdir {}: {e}", parent.display())))?;
                 let _ = std::fs::write(parent.join(".repo-common-dir"), common_marker.as_bytes());
-                std::fs::create_dir_all(build.join("cargo-target"))
-                    .map_err(|e| IsolationError::new(IsolationReason::Internal, format!("mkdir {}: {e}", build.display())))?;
-                std::fs::create_dir_all(build.join("go-cache"))
-                    .map_err(|e| IsolationError::new(IsolationReason::Internal, format!("mkdir {}: {e}", build.display())))?;
-                std::fs::create_dir_all(build.join("pip-cache"))
-                    .map_err(|e| IsolationError::new(IsolationReason::Internal, format!("mkdir {}: {e}", build.display())))?;
+                super::store::create_build_dirs(&build)?;
                 Ok(())
             })
             .await?;
@@ -159,17 +177,12 @@ impl IsolatedWorkers {
             let uncancelled = CancellationToken::new();
             let target = path_text(&worktree_root);
             checkout_is_ours.store(true, Ordering::SeqCst);
-            self.worktrees
-                .scm()
-                .git
-                .run(&uncancelled, &facts.top_level, &["worktree", "add", "--detach", &target, &baseline.head])
-                .await
-                .map_err(map_scm_error)?;
+            self.worktrees.scm().git.run(&uncancelled, &top_level, &["worktree", "add", "--detach", &target, &baseline.head]).await.map_err(map_scm_error)?;
             let reason = format!("mixdog isolated worker={id}");
-            self.worktrees.scm().git.run(&uncancelled, &facts.top_level, &["worktree", "lock", "--reason", &reason, &target]).await.map_err(map_scm_error)?;
+            self.worktrees.scm().git.run(&uncancelled, &top_level, &["worktree", "lock", "--reason", &reason, &target]).await.map_err(map_scm_error)?;
 
             // Materialize Lead's exact working tree and staged index into the worker's detached checkout.
-            self.worktrees.write_snapshot(&worktree_root, &baseline, false, &uncancelled).await.map_err(map_scm_error)?;
+            self.worktrees.write_snapshot(&worktree_root, &baseline, Some(&head_tree), false, &uncancelled).await.map_err(map_scm_error)?;
 
             // Release the repository lock before applying includes and running dependency setup
             // (which may run package managers for minutes).
@@ -188,15 +201,15 @@ impl IsolatedWorkers {
 
             // Apply `.worktreeinclude` / local `.env*` files and prepare declared dependencies,
             // matching managed worktrees without touching Lead's checkout.
-            let prepared_env = self.prepare_checkout_environment(&facts.top_level, &worktree_root, &build_dir, cancel).await?;
+            let prepared_env = self.prepare_checkout_environment(&top_level, &worktree_root, &build_dir, cancel).await?;
 
             let record = IsolatedWorkerRecord {
                 id: id.clone(),
                 owner_session_id: request.owner_session_id.clone(),
                 worker_tag: request.worker_tag.clone(),
-                repo_common_dir: path_text(&facts.common_dir),
-                lead_top_level: path_text(&facts.top_level),
-                lead_cwd: path_text(&facts.project_path),
+                repo_common_dir: path_text(&common_dir),
+                lead_top_level: path_text(&top_level),
+                lead_cwd: path_text(&project_path),
                 project_subdir: subdir.clone(),
                 worktree_root: path_text(&worktree_root),
                 effective_cwd: path_text(&effective_cwd),
@@ -220,9 +233,9 @@ impl IsolatedWorkers {
             let cleanup_cancel = CancellationToken::new();
             let _cleanup_lock = repo.lock_repository().await.ok();
             if checkout_is_ours.load(Ordering::SeqCst) {
-                let _ = self.cleanup_detached_checkout_locked(&facts.top_level, &worktree_root, &cleanup_cancel).await;
+                let _ = self.cleanup_detached_checkout_locked(&top_level, &common_dir, &worktree_root, &cleanup_cancel).await;
             }
-            let _ = self.delete_ref(&facts.top_level, &base_ref, &cleanup_cancel).await;
+            let _ = self.delete_ref(&top_level, &base_ref, &cleanup_cancel).await;
             let bd = build_dir.clone();
             let _ = run_lane(self.store.lane(), &cleanup_cancel, move || {
                 let _ = std::fs::remove_dir_all(bd);
@@ -246,13 +259,30 @@ impl IsolatedWorkers {
         if !exists {
             return Ok(true);
         }
-        match self.check_copy_hidden_index_flags(&worktree_root, cancel).await {
-            Ok(()) => {}
+        let linked: Vec<&str> = worker.include_links.iter().map(|link| link.rel.as_str()).collect();
+        let any_link_tracked = match self.check_copy_hidden_index_flags(&worktree_root, &linked, cancel).await {
+            Ok(tracked) => tracked,
             Err(err) if err.reason == IsolationReason::Cancelled => return Err(err),
             Err(_) => return Ok(false),
+        };
+        let status = match self.inspect_worker_status(&worktree_root, cancel).await {
+            Ok(status) => status,
+            Err(err) if err.reason == IsolationReason::Cancelled => return Err(err),
+            Err(_) => return Ok(false),
+        };
+        if status.dirty_submodules_or_unmerged {
+            return Ok(false);
         }
-        let linked: Vec<&str> = worker.include_links.iter().map(|link| link.rel.as_str()).collect();
-        let current = match self.worktrees.checkout_snapshot_without(&worktree_root, None, &linked, cancel).await {
+        if let Some(ref oid) = status.head_oid
+            && oid != &worker.baseline_head
+        {
+            return Ok(false);
+        }
+        let snap_status = SnapshotStatus { index_changed: status.index_changed, worktree_changed: status.worktree_changed || any_link_tracked };
+        if !snap_status.index_changed && !snap_status.worktree_changed && worker.baseline_index != worker.baseline_tree {
+            return Ok(false);
+        }
+        let current = match self.worktrees.checkout_snapshot_with_hints(&worktree_root, None, &linked, None, Some(snap_status), cancel).await {
             Ok(snap) => snap,
             Err(crate::error::ScmFailure::Cancelled) => {
                 return Err(IsolationError::new(IsolationReason::Cancelled, "operation was cancelled"));
@@ -261,12 +291,6 @@ impl IsolatedWorkers {
         };
         if current.head != worker.baseline_head || current.index != worker.baseline_index || current.tree != worker.baseline_tree {
             return Ok(false);
-        }
-        match self.has_dirty_submodules_or_unmerged(&worktree_root, cancel).await {
-            Ok(true) => return Ok(false),
-            Ok(false) => {}
-            Err(err) if err.reason == IsolationReason::Cancelled => return Err(err),
-            Err(_) => return Ok(false),
         }
 
         let wt_for_includes = worktree_root.clone();
@@ -287,15 +311,17 @@ impl IsolatedWorkers {
     }
 
     /// Checks the worker copy's index for `skip-worktree` or `assume-unchanged` flags, which hide
-    /// working-tree edits from `checkout_snapshot`. Returns `Err` with the matching typed
+    /// working-tree edits from `checkout_snapshot`. Returns `Ok(any_link_tracked)` indicating
+    /// whether any entry in `links` is tracked in the index, or `Err` with the matching typed
     /// `IsolationReason` and affected paths so the copy is kept instead of misjudged unchanged.
-    pub(crate) async fn check_copy_hidden_index_flags(&self, worktree_root: &Path, cancel: &CancellationToken) -> Result<(), IsolationError> {
+    pub(crate) async fn check_copy_hidden_index_flags(&self, worktree_root: &Path, links: &[&str], cancel: &CancellationToken) -> Result<bool, IsolationError> {
         let out = self.worktrees.scm().git.outcome(cancel, worktree_root, &["ls-files", "-v", "-z"], &RunOptions::read()).await.map_err(map_scm_error)?;
         if !out.success() {
             return Err(IsolationError::new(IsolationReason::Internal, format!("git ls-files -v -z failed: {}", out.stderr_text().trim())));
         }
         let mut skip_worktree = Vec::new();
         let mut assume_unchanged = Vec::new();
+        let mut any_link_tracked = false;
         for entry in out.stdout_text().split('\0') {
             if entry.is_empty() {
                 continue;
@@ -303,11 +329,15 @@ impl IsolatedWorkers {
             let Some(tag) = entry.chars().next() else {
                 continue;
             };
-            let path = entry.get(2..).unwrap_or("").to_owned();
+            let path = entry.get(2..).unwrap_or("");
+            if !any_link_tracked && !links.is_empty() {
+                any_link_tracked =
+                    links.iter().any(|link| path == *link || (path.len() > link.len() && path.starts_with(link) && path.as_bytes()[link.len()] == b'/'));
+            }
             if tag == 'S' || tag == 's' {
-                skip_worktree.push(path);
+                skip_worktree.push(path.to_owned());
             } else if tag.is_alphabetic() && tag != tag.to_ascii_uppercase() {
-                assume_unchanged.push(path);
+                assume_unchanged.push(path.to_owned());
             }
         }
         if !skip_worktree.is_empty() {
@@ -332,7 +362,7 @@ impl IsolatedWorkers {
                 assume_unchanged,
             ));
         }
-        Ok(())
+        Ok(any_link_tracked)
     }
 
     /// Returns human-readable descriptions of any work in `worker`'s copy that the patch cannot
@@ -391,39 +421,76 @@ impl IsolatedWorkers {
         Ok(items)
     }
 
-    pub(crate) async fn has_dirty_submodules_or_unmerged(&self, worktree_root: &Path, cancel: &CancellationToken) -> Result<bool, IsolationError> {
+    pub(crate) async fn inspect_worker_status(&self, worktree_root: &Path, cancel: &CancellationToken) -> Result<WorkerStatus, IsolationError> {
         let out = self
             .worktrees
             .scm()
             .git
-            .outcome(cancel, worktree_root, &["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none"], &RunOptions::default())
+            .outcome(
+                cancel,
+                worktree_root,
+                &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--ignore-submodules=none"],
+                &RunOptions::default(),
+            )
             .await
             .map_err(map_scm_error)?;
         if !out.success() {
             return Err(IsolationError::new(IsolationReason::Internal, format!("git status --porcelain=v2 failed: {}", out.stderr_text().trim())));
         }
         let text = String::from_utf8_lossy(&out.stdout);
+        let mut head_oid = None;
+        let mut dirty_submodules_or_unmerged = false;
+        let mut index_changed = false;
+        let mut worktree_changed = false;
         let mut parts = text.split('\0');
         while let Some(rec) = parts.next() {
             if rec.is_empty() {
                 continue;
             }
+            if let Some(oid) = rec.strip_prefix("# branch.oid ") {
+                let trimmed = oid.trim();
+                if !trimmed.is_empty() && trimmed != "(initial)" {
+                    head_oid = Some(trimmed.to_owned());
+                }
+                continue;
+            }
+            if rec.starts_with("# ") {
+                continue;
+            }
+            if rec.starts_with("? ") {
+                worktree_changed = true;
+                continue;
+            }
             if rec.starts_with("u ") {
-                return Ok(true);
+                dirty_submodules_or_unmerged = true;
+                index_changed = true;
+                worktree_changed = true;
+                continue;
             }
             if rec.starts_with("1 ") || rec.starts_with("2 ") {
                 if rec.starts_with("2 ") {
                     let _ = parts.next();
                 }
-                if let Some(sub) = rec.split(' ').nth(2)
+                let mut cols = rec.split(' ');
+                let _kind = cols.next();
+                if let Some(xy) = cols.next() {
+                    let mut chars = xy.chars();
+                    if chars.next().is_some_and(|c| c != '.') {
+                        index_changed = true;
+                    }
+                    if chars.next().is_some_and(|c| c != '.') {
+                        worktree_changed = true;
+                    }
+                }
+                if let Some(sub) = cols.next()
                     && sub.starts_with('S')
                     && sub != "S..."
                 {
-                    return Ok(true);
+                    dirty_submodules_or_unmerged = true;
                 }
             }
         }
-        Ok(false)
+        Ok(WorkerStatus { head_oid, dirty_submodules_or_unmerged, index_changed, worktree_changed })
     }
 
     /// Applies `.worktreeinclude` entries + untracked local `.env*` files and runs any planned
@@ -507,39 +574,13 @@ impl IsolatedWorkers {
                 format!("dependency setup \"{}\" has non-absolute working directory: {}", cmd.label, cmd.cwd.display()),
             ));
         };
-        let needs_shell = cmd.file.is_empty()
-            || (cfg!(windows) && {
-                let lower = cmd.file.to_lowercase();
-                lower.ends_with(".cmd") || lower.ends_with(".bat")
-            });
-        let command = if needs_shell {
+        let command = if cmd.file.is_empty() {
             CommandSpec::Shell { script: cmd.command.clone(), shell: None }
         } else {
-            CommandSpec::Argv { program: cmd.file.clone(), args: cmd.args.clone() }
+            let (program, args) = spawn_form(&cmd.file, &cmd.args);
+            CommandSpec::Argv { program, args }
         };
-        // Pin package-manager caches to `build_dir`: on Windows with an isolated profile
-        // `SHGetFolderPathW` fails and platformdirs falls back to `./pip/Cache` inside the copy.
-        let mut set: Vec<(String, String)> = vec![
-            ("CARGO_TARGET_DIR".into(), path_text(&build_dir.join("cargo-target"))),
-            ("MIXDOG_ISOLATION_BUILD_DIR".into(), path_text(build_dir)),
-            ("GOCACHE".into(), path_text(&build_dir.join("go-cache"))),
-            ("PIP_CACHE_DIR".into(), path_text(&build_dir.join("pip-cache"))),
-            ("UV_CACHE_DIR".into(), path_text(&build_dir.join("uv-cache"))),
-            ("POETRY_CACHE_DIR".into(), path_text(&build_dir.join("poetry-cache"))),
-            ("PIPENV_CACHE_DIR".into(), path_text(&build_dir.join("pipenv-cache"))),
-            ("npm_config_cache".into(), path_text(&build_dir.join("npm-cache"))),
-        ];
-        let mut remove = child_env_removed();
-        if let Some(overrides) = &cmd.env {
-            for (name, value) in overrides {
-                set.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
-                remove.retain(|k| !k.eq_ignore_ascii_case(name));
-                match value {
-                    Some(v) => set.push((name.clone(), v.clone())),
-                    None => remove.push(name.clone()),
-                }
-            }
-        }
+        let (set, remove) = setup_env(build_dir, cmd.env.as_deref());
         let handle = ProcessHandle(format!("iso-setup-{}-{}", std::process::id(), SETUP_HANDLE_SEQ.fetch_add(1, Ordering::Relaxed)));
         let request = SpawnRequest {
             handle: handle.clone(),
@@ -629,10 +670,8 @@ impl IsolatedWorkers {
         let repo_cwd = if lead_top.exists() { lead_top.clone() } else { common_dir.clone() };
         if let Ok(repo) = self.worktrees.scm().open(&repo_cwd, cancel).await {
             let _lock = repo.lock_repository().await.map_err(map_scm_error)?;
-            self.cleanup_detached_checkout_locked(&repo_cwd, &worktree_root, cancel).await?;
-            let _ = self.unlock_worktree_admin_for_path(&common_dir, &worktree_root, cancel).await;
+            self.cleanup_detached_checkout_locked(&repo_cwd, &common_dir, &worktree_root, cancel).await?;
             let _ = self.delete_ref_in_git_dir(&common_dir, &worker.base_ref, cancel).await;
-            let _ = self.worktrees.scm().git.outcome(cancel, &repo_cwd, &["worktree", "prune"], &RunOptions::default()).await;
         } else {
             let root = worktree_root.clone();
             run_lane(self.store.lane(), cancel, move || {
@@ -716,53 +755,12 @@ impl IsolatedWorkers {
         // Read repo markers only to discover common_dirs for git worktree prune / ref cleanup;
         // never delete unrecorded checkout directories that could hold work.
         let checkouts_base = self.store.checkouts_base_dir();
-        let marker_repos: Vec<PathBuf> = run_lane(self.store.lane(), cancel, move || {
-            let mut markers = Vec::new();
-            let repo_dirs = match std::fs::read_dir(&checkouts_base) {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(markers),
-                Err(e) => return Err(IsolationError::new(IsolationReason::Internal, e.to_string())),
-            };
-            for repo_entry in repo_dirs.flatten() {
-                let repo_dir = repo_entry.path();
-                if !repo_dir.is_dir() {
-                    continue;
-                }
-                if let Ok(text) = std::fs::read_to_string(repo_dir.join(".repo-common-dir")) {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        markers.push(PathBuf::from(trimmed));
-                    }
-                }
-            }
-            Ok(markers)
-        })
-        .await?;
-        for common in marker_repos {
-            discovered_common_dirs.insert(common);
-        }
+        discovered_common_dirs.extend(run_lane(self.store.lane(), cancel, move || repo_markers(&checkouts_base)).await?);
 
         // Sweep orphan build directories (only build artifacts, never source copies).
         let builds_base = self.store.builds_base_dir();
         let keep_builds = surviving_worker_ids;
-        let builds_removed: usize = run_lane(self.store.lane(), cancel, move || {
-            let mut count = 0usize;
-            let entries = match std::fs::read_dir(&builds_base) {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(count),
-                Err(e) => return Err(IsolationError::new(IsolationReason::Internal, e.to_string())),
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if !keep_builds.contains(&name) {
-                    let _ = std::fs::remove_dir_all(&path);
-                    count += 1;
-                }
-            }
-            Ok(count)
-        })
-        .await?;
+        let builds_removed = run_lane(self.store.lane(), cancel, move || remove_orphan_builds(&builds_base, &keep_builds)).await?;
         cleaned += builds_removed;
 
         // Prune already-missing git worktree admin entries and delete unreferenced base refs.
@@ -855,6 +853,7 @@ impl IsolatedWorkers {
     pub(crate) async fn cleanup_detached_checkout_locked(
         &self,
         repo_cwd: &Path,
+        common_dir: &Path,
         worktree_path: &Path,
         cancel: &CancellationToken,
     ) -> Result<(), IsolationError> {
@@ -868,8 +867,13 @@ impl IsolatedWorkers {
             ));
         }
         let target = path_text(worktree_path);
-        let _ = self.worktrees.scm().git.outcome(cancel, repo_cwd, &["worktree", "unlock", &target], &RunOptions::default()).await;
         let git_rm = self.worktrees.scm().git.outcome(cancel, repo_cwd, &["worktree", "remove", "--force", "--force", &target], &RunOptions::default()).await;
+        let git_removed = matches!(&git_rm, Ok(out) if out.success());
+        if !git_removed {
+            // Unlock before directory removal so a failed remove_dir_all (e.g. open file handle
+            // on Windows) still leaves the worktree admin entry unlocked.
+            let _ = self.unlock_worktree_admin_for_path(common_dir, worktree_path, cancel).await;
+        }
         let path = worktree_path.to_path_buf();
         run_lane(self.store.lane(), cancel, move || {
             if path.exists() {
@@ -888,7 +892,9 @@ impl IsolatedWorkers {
             Ok(())
         })
         .await?;
-        let _ = self.worktrees.scm().git.outcome(cancel, repo_cwd, &["worktree", "prune"], &RunOptions::default()).await;
+        if !git_removed {
+            let _ = self.worktrees.scm().git.outcome(cancel, repo_cwd, &["worktree", "prune"], &RunOptions::default()).await;
+        }
         Ok(())
     }
 
@@ -1003,6 +1009,70 @@ fn parse_diff_tree_summary_z(raw: &[u8]) -> Result<DiffSummary, IsolationError> 
         exec_mode_changes: exec_changes.into_iter().collect(),
         submodule_changes: submodule_changes.into_iter().collect(),
     })
+}
+
+/// The common dirs the `.repo-common-dir` markers under `checkouts_base` name.
+fn repo_markers(checkouts_base: &Path) -> Result<Vec<PathBuf>, IsolationError> {
+    let mut markers = Vec::new();
+    let repo_dirs = match std::fs::read_dir(checkouts_base) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(markers),
+        Err(e) => return Err(IsolationError::new(IsolationReason::Internal, e.to_string())),
+    };
+    for repo_entry in repo_dirs.flatten() {
+        let repo_dir = repo_entry.path();
+        if !repo_dir.is_dir() {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(repo_dir.join(".repo-common-dir")) else { continue };
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            markers.push(PathBuf::from(trimmed));
+        }
+    }
+    Ok(markers)
+}
+
+/// Removes every build directory under `builds_base` no worker in `keep` owns; returns how many.
+fn remove_orphan_builds(builds_base: &Path, keep: &HashSet<String>) -> Result<usize, IsolationError> {
+    let entries = match std::fs::read_dir(builds_base) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(IsolationError::new(IsolationReason::Internal, e.to_string())),
+    };
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        if !keep.contains(&*entry.file_name().to_string_lossy()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// The environment of a dependency setup: package-manager caches pinned to `build_dir` (on Windows with an isolated
+/// profile `SHGetFolderPathW` fails and platformdirs falls back to `./pip/Cache` inside the copy), then `overrides`.
+fn setup_env(build_dir: &Path, overrides: Option<&[(String, Option<String>)]>) -> (Vec<(String, String)>, Vec<String>) {
+    let mut set: Vec<(String, String)> = vec![
+        ("CARGO_TARGET_DIR".into(), path_text(&build_dir.join("cargo-target"))),
+        ("MIXDOG_ISOLATION_BUILD_DIR".into(), path_text(build_dir)),
+        ("GOCACHE".into(), path_text(&build_dir.join("go-cache"))),
+        ("PIP_CACHE_DIR".into(), path_text(&build_dir.join("pip-cache"))),
+        ("UV_CACHE_DIR".into(), path_text(&build_dir.join("uv-cache"))),
+        ("POETRY_CACHE_DIR".into(), path_text(&build_dir.join("poetry-cache"))),
+        ("PIPENV_CACHE_DIR".into(), path_text(&build_dir.join("pipenv-cache"))),
+        ("npm_config_cache".into(), path_text(&build_dir.join("npm-cache"))),
+    ];
+    let mut remove = child_env_removed();
+    for (name, value) in overrides.into_iter().flatten() {
+        set.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+        remove.retain(|k| !k.eq_ignore_ascii_case(name));
+        match value {
+            Some(v) => set.push((name.clone(), v.clone())),
+            None => remove.push(name.clone()),
+        }
+    }
+    (set, remove)
 }
 
 fn worktree_root_from_admin_dir(admin_dir: &Path) -> Option<PathBuf> {

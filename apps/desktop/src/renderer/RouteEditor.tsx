@@ -24,6 +24,7 @@ import {
   routeSheetRows,
   type RouteSheetPane,
 } from './route-editor-logic';
+import { isPersistentEffort } from './persistent-effort';
 import type { RouteAutoEffort, RouteSessionChoice } from './route-editor-panes';
 import { RouteRow, RouteSheetRows, RouteTrigger, routeMorphStyle } from './route-editor-sheet';
 import { RouteSliderHead } from './route-editor-slider';
@@ -105,6 +106,8 @@ interface RouteEditorProps {
   onOpenSheet?: () => void;
   /** A conversation's workflow and delegation mode: rows below a separator. */
   sessionChoices?: RouteSessionChoice[];
+  /** The account the route sends through, for a provider with two or more: a row after the model's settings. */
+  accountChoice?: RouteSessionChoice;
   /** The trigger is the session panel's row of this name (RouteTrigger). */
   triggerRowLabel?: string;
   /** `slider`: a head with the speed bolt, the model button and an effort
@@ -128,6 +131,7 @@ function routeSheetContent({
   modelParameters,
   autoEffort,
   slider,
+  accountRow,
   uiScale,
 }: Pick<
   RouteEditorProps,
@@ -144,6 +148,8 @@ function routeSheetContent({
   modelParameterOptions: NonNullable<RouteEditorProps['modelParameterOptions']>;
   modelParameters: Record<string, string>;
   slider: boolean;
+  /** The account row follows the head too; its own height is the caller's. */
+  accountRow: boolean;
   uiScale: number;
 }) {
   const selectedEffort = effortOptions.find((option) => option.value === effort);
@@ -183,7 +189,7 @@ function routeSheetContent({
   const rowsHeight = slider
     ? Math.ceil(routeSliderHeadHeight(uiScale)) +
       (effortOptions.length ? ROUTE_SLIDER_TRACK_HEIGHT : 0) +
-      (headedRows || daybreakRow ? ROUTE_SEPARATOR_HEIGHT : 0) +
+      (headedRows || daybreakRow || accountRow ? ROUTE_SEPARATOR_HEIGHT : 0) +
       (headedRows + (daybreakRow ? 1 : 0)) * ROUTE_SHEET_ROW_HEIGHT
     : (rows.length + (daybreakRow ? 1 : 0)) * ROUTE_SHEET_ROW_HEIGHT;
   const sheetHeight = rowsHeight + ROUTE_PANEL_PADDING * 2;
@@ -248,6 +254,7 @@ export function RouteEditor({
   align = 'start',
   dropdown = false,
   sessionChoices = [],
+  accountChoice,
   triggerRowLabel,
   pickerStyle = 'list',
 }: RouteEditorProps) {
@@ -284,10 +291,12 @@ export function RouteEditor({
     modelParameters,
     autoEffort,
     slider,
+    accountRow: Boolean(accountChoice),
     uiScale,
   });
   const sheetHeight =
     routeRowsHeight +
+    (accountChoice ? ROUTE_SHEET_ROW_HEIGHT : 0) +
     (sessionChoices.length ? sessionChoices.length * ROUTE_SHEET_ROW_HEIGHT + ROUTE_SEPARATOR_HEIGHT : 0);
   const sheetState = useRouteSheet({
     dropdown,
@@ -297,7 +306,11 @@ export function RouteEditor({
     align,
     sheetHeight,
     minWidth: slider ? ROUTE_SLIDER_PANEL_WIDTH : ROUTE_PANEL_WIDTH,
-    effortCount: effortOptions.length + (autoEffort && !autoEffort.unavailable ? 1 : 0),
+    // The Persistent stop's separator counts as one more row of the pane's height cap.
+    effortCount:
+      effortOptions.length +
+      (autoEffort && !autoEffort.unavailable ? 1 : 0) +
+      (effortOptions.some((option) => isPersistentEffort(option.value)) ? 1 : 0),
     surfaceActive,
     onOpenSheet,
   });
@@ -345,7 +358,7 @@ export function RouteEditor({
     closePane,
     sheet,
     optionFlyout,
-    sessionChoices,
+    sessionChoices: accountChoice ? [accountChoice, ...sessionChoices] : sessionChoices,
     parameterRows,
     modelParameters,
     tuningDisabled,
@@ -465,6 +478,7 @@ export function RouteEditor({
                 triggerModel={triggerModel}
                 effortLabel={effortLabel}
                 effortLevel={autoEffortOn ? turnEffort : effort}
+                persistentEffort={!autoEffortOn && isPersistentEffort(effort)}
                 contextTokens={contextTokens}
                 parameterRows={parameterRows}
                 modelParameters={modelParameters}
@@ -473,6 +487,7 @@ export function RouteEditor({
                 daybreakRow={daybreakRow}
                 daybreakOn={daybreakOn}
                 tuningDisabled={tuningDisabled}
+                accountChoice={accountChoice}
                 sessionChoices={sessionChoices}
                 plainItem={submenu.item()}
                 head={

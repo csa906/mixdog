@@ -29,7 +29,7 @@ async fn grep(ctx: &ToolContext, input: JsonValue) -> String {
 
 /// The offset the renderer's own paging notice names, if the answer continues.
 fn cursor(text: &str) -> Option<usize> {
-    static NOTICE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"offset:([0-9]+) for the rest\]").unwrap());
+    static NOTICE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"offset:([0-9]+) for the rest[\];]").unwrap());
     NOTICE.captures_iter(text).last().map(|c| c[1].parse().unwrap())
 }
 
@@ -63,76 +63,61 @@ fn lines(n: usize, pad: usize) -> Vec<u8> {
 /// first row not shown, so following it to the end shows every row once, in order.
 #[tokio::test]
 async fn bare_content_followed_to_exhaustion_shows_every_row_once() {
-    let (_dir, ctx) = tree(vec![("big.txt".to_owned(), lines(400, 80))]).await;
+    let (_dir, ctx) = tree(vec![("big.txt".to_owned(), lines(1200, 80))]).await;
     for limit in [None, Some(0)] {
         let mut input = serde_json::json!({ "pattern": "needle", "path": "big.txt", "context": 0 });
         if let Some(limit) = limit {
             input["limit"] = JsonValue::from(limit);
         }
         let pages = follow(&ctx, input).await;
-        assert!(pages.len() >= 2, "{limit:?}: 400 rows of ~95 bytes pass one page");
+        assert!(pages.len() >= 2, "{limit:?}: 1200 rows of ~95 bytes pass one page");
         let seen: Vec<usize> =
             pages.iter().flat_map(|p| p.lines().filter_map(|l| l.split_once("needle ").map(|(_, rest)| rest[..4].parse().unwrap()))).collect();
-        assert_eq!(seen, (0..400).collect::<Vec<_>>(), "{limit:?}: nothing skipped, nothing repeated");
+        assert_eq!(seen, (0..1200).collect::<Vec<_>>(), "{limit:?}: nothing skipped, nothing repeated");
     }
 }
 
 /// Files mode and count mode: the units are file rows and count rows.
 #[tokio::test]
 async fn files_and_count_modes_followed_to_exhaustion_show_every_row_once() {
-    let files = (0..200).map(|i| (format!("d/file_with_a_long_name_{i:03}.txt"), b"needle\n".to_vec())).collect();
+    let files = (0..2000).map(|i| (format!("d/file_with_a_long_name_{i:04}.txt"), b"needle\n".to_vec())).collect();
     let (_dir, ctx) = tree(files).await;
     for mode in ["files", "count"] {
         let pages = follow(&ctx, serde_json::json!({ "pattern": "needle", "mode": mode, "path": "d", "limit": 0 })).await;
-        assert!(pages.len() >= 2, "{mode}: 200 long rows pass one page");
+        assert!(pages.len() >= 2, "{mode}: 2000 long rows pass one page");
         let mut rows = BTreeMap::new();
         for line in pages.iter().flat_map(|p| p.lines()) {
             if let Some(at) = line.find("file_with_a_long_name_") {
-                *rows.entry(line[at..at + 25].to_owned()).or_insert(0) += 1;
+                *rows.entry(line[at..at + 26].to_owned()).or_insert(0) += 1;
             }
         }
-        assert_eq!(rows.len(), 200, "{mode}: every file");
+        assert_eq!(rows.len(), 2000, "{mode}: every file");
         assert!(rows.values().all(|n| *n == 1), "{mode}: no row twice");
     }
 }
 
-/// A fan-out whose first section alone passes the cap, and one over paths and patterns with a line two patterns match:
-/// each section is delivered as whole results, the footer gives the exact call that continues, and the resumed call
-/// restores the section header and goes on into the later sections. The union is the known result set.
+/// A fan-out whose sections each pass the cap, and one over paths and patterns with a line two patterns match: each
+/// section is delivered as whole results with the exact call that continues it, and that call restores the section
+/// header. The union is the known result set.
 #[tokio::test]
-async fn a_capped_fan_out_followed_by_its_cursor_shows_every_result_of_every_section_once() {
-    let a: String = (0..80).map(|i| format!("alpha beta a{i:03} {}\n", "p".repeat(70))).collect();
-    let b: String = (0..80).map(|i| format!("alpha b{i:03} {}\n", "p".repeat(70))).collect();
+async fn a_capped_fan_out_followed_by_its_cursors_shows_every_result_of_every_section_once() {
+    let a: String = (0..400).map(|i| format!("alpha beta a{i:03} {}\n", "p".repeat(70))).collect();
+    let b: String = (0..400).map(|i| format!("alpha b{i:03} {}\n", "p".repeat(70))).collect();
     let (_dir, ctx) = tree(vec![("a/x.txt".to_owned(), a.into_bytes()), ("b/x.txt".to_owned(), b.into_bytes())]).await;
     for (patterns, expected_a, expected_b) in [(serde_json::json!("alpha"), 1, 1), (serde_json::json!(["alpha", "beta"]), 2, 1)] {
-        let mut call = serde_json::json!({ "pattern": patterns, "path": ["a", "b"], "context": 0, "limit": 0 });
+        let pages = follow_footers(&ctx, serde_json::json!({ "pattern": patterns, "path": ["a", "b"], "context": 0, "limit": 0 })).await;
+        assert!(pages.len() > 1, "400 rows of ~90 bytes pass a section's share of the cap");
+        assert!(pages[0].contains("# grep a") && pages[0].contains("# grep b"), "a cut section does not hold back the next: {}", pages[0]);
+        assert!(pages.iter().all(|p| p.starts_with("# grep ")), "every page restores its section header");
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        let mut first_headers = Vec::new();
-        let mut ended = false;
-        for round in 0..60 {
-            let text = grep(&ctx, call.clone()).await;
-            assert!(text.len() <= grep_max_bytes() + 400, "round {round}: {} bytes", text.len());
-            assert!(!text.contains("pass offset to page each section") && !text.contains("narrow: run one pattern/path per call"), "{text}");
-            first_headers.push(text.lines().next().unwrap_or_default().to_owned());
-            for word in text
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|w| w.len() == 4 && (w.starts_with('a') || w.starts_with('b')) && w[1..].bytes().all(|d| d.is_ascii_digit()))
-            {
-                *counts.entry(word.to_owned()).or_insert(0) += 1;
-            }
-            let Some((_, rest)) = text.rsplit_once("Continue with same grep call + ") else {
-                ended = true;
-                break;
-            };
-            let patch: JsonValue = serde_json::from_str(rest.trim_end().trim_end_matches(']')).expect("the footer's cursor is JSON");
-            assert!(patch.get("section").is_some() && patch.get("offset").is_some(), "{patch}");
-            for (k, v) in patch.as_object().unwrap() {
-                call.as_object_mut().unwrap().insert(k.clone(), v.clone());
-            }
+        for word in pages
+            .iter()
+            .flat_map(|p| p.split(|c: char| !c.is_alphanumeric()))
+            .filter(|w| w.len() == 4 && (w.starts_with('a') || w.starts_with('b')) && w[1..].bytes().all(|d| d.is_ascii_digit()))
+        {
+            *counts.entry(word.to_owned()).or_insert(0) += 1;
         }
-        assert!(ended, "the cursor never ended");
-        assert!(first_headers.iter().all(|h| h.starts_with("# grep ")), "every page restores its section header: {first_headers:?}");
-        assert_eq!(counts.len(), 160, "every line of both files");
+        assert_eq!(counts.len(), 800, "every line of both files");
         for (id, n) in &counts {
             let want = if id.starts_with('a') { expected_a } else { expected_b };
             assert_eq!(*n, want, "{id} is in {want} section(s)");
@@ -140,29 +125,43 @@ async fn a_capped_fan_out_followed_by_its_cursor_shows_every_result_of_every_sec
     }
 }
 
-/// Follows a fan-out's compound cursor to its end: the pages, each within the cap and none carrying Node's narrowing advice.
-async fn follow_footers(ctx: &ToolContext, mut call: JsonValue) -> Vec<String> {
+/// Follows every section cursor of a fan-out to its end: the pages, each section within the cap and none carrying Node's
+/// narrowing advice.
+async fn follow_footers(ctx: &ToolContext, call: JsonValue) -> Vec<String> {
+    static CURSOR: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"Continue with same grep call \+ (\{[^\n]*\})\]").unwrap());
     let is_context =
         call.get("mode").and_then(JsonValue::as_str).unwrap_or("content") == "content" && call.get("context").and_then(JsonValue::as_u64) != Some(0);
     let cap = if is_context { context_max_bytes() } else { grep_max_bytes() };
+    let count = |key: &str| call.get(key).and_then(JsonValue::as_array).map_or(1, Vec::len);
+    let sections = count("path") * count("pattern");
     let mut pages = Vec::new();
-    for round in 0..60 {
-        let text = grep(ctx, call.clone()).await;
-        assert!(text.len() <= cap + 400, "round {round}: {} bytes (cap {cap})", text.len());
+    let mut calls = std::collections::VecDeque::from([call.clone()]);
+    while let Some(next) = calls.pop_front() {
+        assert!(pages.len() < 200, "the cursors never ended");
+        let text = grep(ctx, next.clone()).await;
+        let room = if next.get("section").is_some() { 1 } else { sections };
+        assert!(text.len() <= (cap + 400) * room, "{} bytes for {room} section(s) (cap {cap})", text.len());
         assert!(!text.contains("pass offset to page each section") && !text.contains("narrow: run one pattern/path per call"), "{text}");
-        let next = text.rsplit_once("Continue with same grep call + ").map(|(_, rest)| rest.trim_end().trim_end_matches(']').to_owned());
-        pages.push(text);
-        match next {
-            Some(rest) => {
-                let patch: JsonValue = serde_json::from_str(&rest).expect("the footer's cursor is JSON");
-                for (k, v) in patch.as_object().unwrap() {
-                    call.as_object_mut().unwrap().insert(k.clone(), v.clone());
-                }
+        for found in CURSOR.captures_iter(&text) {
+            let patch: JsonValue = serde_json::from_str(&found[1]).expect("the footer's cursor is JSON");
+            let mut resumed = call.clone();
+            for (k, v) in patch.as_object().unwrap() {
+                resumed.as_object_mut().unwrap().insert(k.clone(), v.clone());
             }
-            None => return pages,
+            calls.push_back(resumed);
         }
+        // No section cursor: the sections stopped at the result limit together, and one offset continues them all.
+        if !CURSOR.is_match(&text)
+            && let Some(offset) = cursor(&text)
+        {
+            let mut resumed = next.clone();
+            resumed["offset"] = JsonValue::from(offset);
+            calls.push_back(resumed);
+        }
+        pages.push(text);
     }
-    panic!("the cursor never ended");
+    pages
 }
 
 /// How often each `id<file letter><3 digits>` token is shown across the pages.
@@ -204,11 +203,11 @@ async fn a_section_cut_by_the_limit_is_continued_before_the_later_sections() {
 #[tokio::test]
 async fn a_context_section_cut_by_the_budget_is_continued_not_skipped() {
     // Sized from the context cap. The renderer drops anchors until a section fits its share of the cap, but never below
-    // one anchor, and one anchor's block holds its whole match line. Ten paths (the most a call takes) each with a match
-    // line longer than a tenth of the cap leave an answer of at least ten such lines: over the cap whatever is dropped.
+    // one anchor, and one anchor's block holds its whole match line. Ten paths (the most a call takes) each hold eight
+    // match lines of a quarter of a section's share: no section fits its share whole.
     let cap = context_max_bytes();
-    let line = cap / 10 + 200;
-    assert!(10 * line > cap);
+    let line = cap / 40;
+    assert!(8 * line > cap / 10);
     let per_file = 8;
     let letters = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'];
     let file = |f: char| -> Vec<u8> {
@@ -243,8 +242,8 @@ async fn a_context_section_cut_by_the_budget_is_continued_not_skipped() {
 /// match and gives the call that goes on after it, and that call delivers the small match once.
 #[tokio::test]
 async fn an_oversized_first_match_of_one_section_is_named_and_the_small_one_after_it_is_continued() {
-    // A line the printer keeps whole (500 grapheme clusters) yet far over the cap: each cluster is a letter and 30 accents.
-    let huge = format!("needle idz000 {}\n", format!("a{}", "\u{301}".repeat(30)).repeat(200));
+    // A line the printer keeps whole (500 grapheme clusters) yet far over the cap: each cluster is a letter and 150 accents.
+    let huge = format!("needle idz000 {}\n", format!("a{}", "\u{301}".repeat(150)).repeat(200));
     let content = format!("{huge}needle ids001 small\n").into_bytes();
     let (_dir, ctx) = tree(vec![("x.txt".to_owned(), content)]).await;
     let pages = follow_footers(&ctx, serde_json::json!({ "pattern": "needle", "path": "x.txt", "context": 0, "limit": 0 })).await;
@@ -258,7 +257,7 @@ async fn an_oversized_first_match_of_one_section_is_named_and_the_small_one_afte
 /// newest-first order of one path's own list, and every file once across the cursors.
 #[tokio::test]
 async fn a_capped_file_list_over_paths_keeps_the_combined_scans_order() {
-    let names = |d: &str| (0..60).map(|i| format!("{d}/file_with_a_rather_long_name_{i:02}.txt")).collect::<Vec<_>>();
+    let names = |d: &str| (0..200).map(|i| format!("{d}/file_with_a_rather_long_name_{}_{i:03}.txt", "x".repeat(100))).collect::<Vec<_>>();
     let files = ["f1", "f2", "f3"].iter().flat_map(|d| names(d)).map(|n| (n, b"needle\n".to_vec())).collect();
     let (_dir, ctx) = tree(files).await;
     // Later names are newer, so a newest-first list would run backwards.
@@ -268,11 +267,12 @@ async fn a_capped_file_list_over_paths_keeps_the_combined_scans_order() {
         file.set_modified(epoch + std::time::Duration::from_secs(1_000_000 + at as u64)).unwrap();
     }
     let pages = follow_footers(&ctx, serde_json::json!({ "pattern": "needle", "mode": "files", "path": ["f1", "f2", "f3"], "limit": 0 })).await;
-    assert!(pages.len() >= 2, "{} page(s): 180 long rows pass the cap", pages.len());
-    let shown: Vec<String> =
-        pages.iter().flat_map(|p| p.lines()).filter(|l| l.contains("file_with_a_rather_long_name_")).map(|l| l.trim().to_owned()).collect();
-    let expected: Vec<String> = ["f1", "f2", "f3"].iter().flat_map(|d| names(d)).collect();
-    assert_eq!(shown, expected, "the files in the scan's order, each once");
+    assert!(pages.len() >= 2, "{} page(s): 200 long rows pass a section's share of the cap", pages.len());
+    for dir in ["f1", "f2", "f3"] {
+        let shown: Vec<String> =
+            pages.iter().flat_map(|p| p.lines()).filter(|l| l.contains(&format!("{dir}/file_with_a_rather_long_name_"))).map(|l| l.trim().to_owned()).collect();
+        assert_eq!(shown, names(dir), "{dir}: its files in the scan's order, each once");
+    }
 }
 
 /// A result too large for the cap in the middle of a fan-out is named and the call goes on: the cursor continues after it,
@@ -281,7 +281,7 @@ async fn a_capped_file_list_over_paths_keeps_the_combined_scans_order() {
 async fn an_oversized_result_mid_fan_out_is_named_and_the_cursor_goes_on() {
     // A line the printer keeps whole (500 grapheme clusters) yet far over the cap: each cluster is a letter and 30 accents.
     let mut b = rows('b', 3, 100);
-    b.splice(0..0, format!("needle idb999 {}\n", format!("a{}", "\u{301}".repeat(30)).repeat(200)).into_bytes());
+    b.splice(0..0, format!("needle idb999 {}\n", format!("a{}", "\u{301}".repeat(30)).repeat(400)).into_bytes());
     let files = vec![("a/x.txt".to_owned(), rows('a', 2, 100)), ("b/x.txt".to_owned(), b), ("c/x.txt".to_owned(), rows('c', 2, 100))];
     let (_dir, ctx) = tree(files).await;
     let pages = follow_footers(&ctx, serde_json::json!({ "pattern": "needle", "path": ["a", "b", "c"], "context": 0, "limit": 0 })).await;
@@ -313,6 +313,9 @@ async fn a_joined_path_list_is_repaired_for_the_tool_that_printed_it_and_the_rep
     assert!(grep_says.contains(r#"grep takes an array for that: path: ["a","b"]"#), "{grep_says}");
     let both = grep(&ctx, serde_json::json!({ "pattern": "x", "path": ["a", "b"] })).await;
     assert!(both.contains("x.txt") && both.contains("y.txt"), "{both}");
+    // A list written inside one string without quotes is the array it spells.
+    let bracketed = grep(&ctx, serde_json::json!({ "pattern": "x", "path": "[a/x.txt, b/y.txt]" })).await;
+    assert!(bracketed.contains("x.txt") && bracketed.contains("y.txt"), "{bracketed}");
     let list_says = text_of(ListTool::new().call(&ctx, serde_json::json!({ "path": "a, b" })).await).1;
     assert!(list_says.contains("list takes one path per call: list \"a\", \"b\""), "{list_says}");
     let listed = text_of(ListTool::new().call(&ctx, serde_json::json!({ "path": "a" })).await).1;
@@ -359,7 +362,7 @@ async fn a_footer_names_the_limit_that_cut_the_page() {
 /// A single-section answer cut to fit the byte cap names that cap, as a section of a compound one does.
 #[tokio::test]
 async fn a_single_section_cut_by_the_byte_cap_names_the_cap() {
-    let (_dir, ctx) = tree(vec![("a/x.txt".to_owned(), rows('a', 80, 400))]).await;
+    let (_dir, ctx) = tree(vec![("a/x.txt".to_owned(), rows('a', 200, 400))]).await;
     let text = grep(&ctx, serde_json::json!({ "pattern": "needle", "path": "a", "context": 0 })).await;
     assert!(text.contains("response limit"), "{text}");
 }
@@ -381,16 +384,16 @@ mod grep_audit_tests {
 
     use super::super::GrepTool;
     use super::super::common::grep_max_bytes;
-    use super::super::grep_context::context_max_bytes;
+    use super::super::grep_context::{context_max_bytes, thread_alloc_count};
     use super::super::tests::{context_seeded_local, text_of};
-    use super::{cursor, grep, rows, tree};
+    use super::{cursor, follow, follow_footers, grep, rows, tree};
 
     /// Context paging drops a file-order suffix so following the cursor over ranked alternatives never skips or
     /// duplicates any match.
     #[tokio::test]
     async fn context_paging_never_skips_ranked_matches() {
         let mut body = String::new();
-        for i in 0..60 {
+        for i in 0..600 {
             body.push_str(&format!("common c{i:03} {}\n", "p".repeat(360)));
             for _ in 0..20 {
                 body.push_str("filler\n");
@@ -427,7 +430,7 @@ mod grep_audit_tests {
                 *counts.entry(word.to_owned()).or_insert(0) += 1;
             }
         }
-        let expected: Vec<String> = (0..60).map(|i| format!("c{i:03}")).chain((0..3).map(|i| format!("r{i:03}"))).collect();
+        let expected: Vec<String> = (0..600).map(|i| format!("c{i:03}")).chain((0..3).map(|i| format!("r{i:03}"))).collect();
         for id in &expected {
             assert_eq!(counts.get(id).copied().unwrap_or(0), 1, "id {id} must appear exactly once: {counts:?}");
         }
@@ -472,6 +475,60 @@ mod grep_audit_tests {
         assert_eq!(seen, (0..100).collect::<Vec<_>>());
     }
 
+    #[tokio::test]
+    async fn broad_auto_search_shows_one_source_row_per_file_and_every_other_match_number() {
+        let files = (0..9).map(|i| (format!("file{i}.txt"), format!("before\n  common {i}\nother\n  common again {i}\nafter\n").into_bytes())).collect();
+        let (_dir, ctx) = tree(files).await;
+        let pages = follow(&ctx, json!({ "pattern": "common", "limit": 8 })).await;
+        assert_eq!(pages.len(), 3, "{pages:?}");
+        for (i, page) in pages.iter().enumerate() {
+            assert!(!page.contains("before") && !page.contains("again") && !page.contains("after"), "{page}");
+            for file in i * 4..(i * 4 + 4).min(9) {
+                assert!(page.contains(&format!("file{file}.txt\n2\t  common {file}\n[also lines: 4]")), "{page}");
+            }
+        }
+        let narrow = grep(&ctx, json!({ "pattern": "common", "path": "file0.txt" })).await;
+        assert!(narrow.contains("1\tbefore") && narrow.contains("5\tafter"), "{narrow}");
+        let explicit = grep(&ctx, json!({ "pattern": "common", "context": 1 })).await;
+        assert_eq!(explicit.matches("1\tbefore").count(), 9, "{explicit}");
+        let bare = grep(&ctx, json!({ "pattern": "common", "context": 0 })).await;
+        assert_eq!(bare.matches("4\t  common again").count(), 9, "{bare}");
+    }
+
+    #[tokio::test]
+    async fn automatic_context_narrows_multiple_hits_and_respects_each_explicit_side() {
+        let body: String = (1..=60).map(|i| format!("row {i} {}\n", if matches!(i, 12 | 42) { "needle" } else { "plain" })).collect();
+        let (_dir, ctx) = tree(vec![("file.txt".to_owned(), body.into_bytes())]).await;
+        let one = grep(&ctx, json!({ "pattern": "12 needle" })).await;
+        let many = grep(&ctx, json!({ "pattern": "needle" })).await;
+        assert!(one.contains("[lines 4-24]"), "{one}");
+        assert!(many.contains("[lines 10-14]") && many.contains("[lines 40-44]"), "{many}");
+        assert_eq!(many.matches("file.txt").count(), 1, "{many}");
+        let before = grep(&ctx, json!({ "pattern": "needle", "-B": 3 })).await;
+        assert!(before.contains("[lines 9-12]") && before.contains("[lines 39-42]"), "{before}");
+        let after = grep(&ctx, json!({ "pattern": "needle", "context": 1, "-A": 3 })).await;
+        assert!(after.contains("[lines 11-15]") && after.contains("[lines 41-45]"), "{after}");
+        let sections = grep(&ctx, json!({ "pattern": ["12 needle", "needle"], "-A": 1 })).await;
+        assert_eq!(sections.matches("12 needle\n").count(), 1, "{sections}");
+        assert!(sections.contains("file.txt:42 [lines 42-43]"), "{sections}");
+    }
+
+    #[tokio::test]
+    async fn only_matching_keeps_all_occurrences_on_each_paged_line_before_clipping() {
+        let body = format!("{} tag12 and TAG34\nskip\ntag56!\n", "p".repeat(650));
+        let (_dir, ctx) = tree(vec![("a.txt".to_owned(), body.into_bytes())]).await;
+        let pages = follow(&ctx, json!({ "path": "a.txt", "pattern": "tag[0-9]+", "-i": true, "-o": true, "limit": 1 })).await;
+        assert_eq!(pages.len(), 2, "{pages:?}");
+        assert_eq!(pages[0].lines().next(), Some("1\ttag12\tTAG34"));
+        assert_eq!(pages[1], "3\ttag56");
+        let by_pattern = grep(&ctx, json!({ "pattern": ["tag12", "TAG34"], "-o": true })).await;
+        assert!(by_pattern.contains("a.txt:1:tag12") && by_pattern.contains("a.txt:1:TAG34"), "{by_pattern}");
+        let lookahead = grep(&ctx, json!({ "path": "a.txt", "pattern": "tag(?=56)", "-o": true })).await;
+        assert_eq!(lookahead, "3\ttag");
+        let spanning = grep(&ctx, json!({ "path": "a.txt", "pattern": "34\\nsk", "multiline": true, "-o": true })).await;
+        assert_eq!(spanning, "1\t34\n2\tsk");
+    }
+
     /// An explicit `context` window is honored when it fits, even with 3+ separated blocks.
     #[tokio::test]
     async fn explicit_context_honored_for_three_or_more_blocks() {
@@ -488,6 +545,20 @@ mod grep_audit_tests {
         for want in ["[lines 12-28]", "[lines 52-68]", "[lines 92-108]"] {
             assert!(text.contains(want), "missing 17-line block {want}:\n{text}");
         }
+    }
+
+    /// Each line under a block heading and each bare match row carries its own line number in the file.
+    #[tokio::test]
+    async fn grep_rows_carry_their_file_line_numbers() {
+        let body: String = (1..=40).map(|n| format!("line {n:03} {}\n", if matches!(n, 10 | 30) { "needle" } else { "plain" })).collect();
+        let (_dir, ctx) = tree(vec![("f.txt".to_owned(), body.clone().into_bytes()), ("g.txt".to_owned(), body.into_bytes())]).await;
+        let blocks = grep(&ctx, json!({ "pattern": "needle", "path": "f.txt", "context": 2 })).await;
+        let first = ":10 [lines 8-12]\n8\tline 008 plain\n9\tline 009 plain\n10\tline 010 needle\n11\tline 011 plain\n12\tline 012 plain";
+        assert!(blocks.contains(first) && blocks.contains(":30 [lines 28-32]\n28\tline 028 plain\n29\tline 029 plain\n30\tline 030 needle"), "{blocks}");
+        let single = grep(&ctx, json!({ "pattern": "needle", "path": "f.txt", "context": 0 })).await;
+        assert!(single.contains("10\tline 010 needle\n30\tline 030 needle"), "{single}");
+        let grouped = grep(&ctx, json!({ "pattern": "needle", "path": ".", "context": 0 })).await;
+        assert!(grouped.contains(" (2 hits)\n10\tline 010 needle\n30\tline 030 needle"), "{grouped}");
     }
 
     /// Binary files are reported (named on explicit path, counted in directory search) with `text:true` hint.
@@ -569,20 +640,20 @@ mod grep_audit_tests {
         assert!(text.contains("[total 28 matches across 7 files]"), "{text}");
     }
 
-    /// Finding 9: both context mode and bare mode (`context:0`) enforce the 5 KB output cap.
+    /// Finding 9: both context mode and bare mode (`context:0`) enforce the output cap.
     #[tokio::test]
-    async fn finding_09_context_and_bare_modes_stay_within_5kb_cap() {
+    async fn finding_09_context_and_bare_modes_stay_within_the_cap() {
         let mut ctx_body = String::new();
-        for i in 0..16 {
-            ctx_body.push_str(&format!("needle id{i:02} {}\n", "x".repeat(520)));
+        for i in 0..160 {
+            ctx_body.push_str(&format!("needle id{i:03} {}\n", "x".repeat(520)));
             for _ in 0..20 {
                 ctx_body.push_str("filler\n");
             }
         }
-        let bare_body: String = (0..100).map(|i| format!("needle b{i:03} {}\n", "y".repeat(90))).collect();
+        let bare_body: String = (0..1000).map(|i| format!("needle b{i:03} {}\n", "y".repeat(90))).collect();
         let (_dir, ctx) = tree(vec![("ctx.txt".to_owned(), ctx_body.into_bytes()), ("bare.txt".to_owned(), bare_body.into_bytes())]).await;
 
-        assert_eq!(context_max_bytes(), 5 * 1024);
+        assert_eq!(context_max_bytes(), 48 * 1024);
         let out = GrepTool::new().call(&ctx, json!({ "pattern": "needle", "path": "ctx.txt" })).await.unwrap();
         assert_eq!(out.meta.as_ref().unwrap()["complete"], json!(false));
         let (_, text) = text_of(Ok(out));
@@ -597,7 +668,7 @@ mod grep_audit_tests {
     /// The continuation footer stays compact and does not grow with the number of paths or patterns.
     #[tokio::test]
     async fn compact_continue_footer_does_not_grow_with_args() {
-        let files: Vec<(String, Vec<u8>)> = (0..6).map(|i| (format!("p{i}/x.txt"), rows((b'a' + i as u8) as char, 40, 200))).collect();
+        let files: Vec<(String, Vec<u8>)> = (0..6).map(|i| (format!("p{i}/x.txt"), rows((b'a' + i as u8) as char, 120, 200))).collect();
         let (_dir, ctx) = tree(files).await;
 
         let small = grep(&ctx, json!({ "pattern": ["needle", "other1"], "path": ["p0", "p1"], "context": 0, "limit": 0 })).await;
@@ -612,7 +683,7 @@ mod grep_audit_tests {
         )
         .await;
         fn footer(s: &str) -> &str {
-            s.rsplit_once('\n').map(|(_, f)| f).unwrap_or(s)
+            s.lines().rev().find(|line| line.contains("Continue with same grep call + ")).unwrap_or_default()
         }
         let (f_small, f_large) = (footer(&small), footer(&large));
         assert!(f_small.contains("Continue with same grep call + "), "{f_small}");
@@ -800,5 +871,198 @@ mod grep_audit_tests {
             "{multi}"
         );
         assert_eq!(searches.load(Ordering::SeqCst), 1, "expected 1 combined scan");
+    }
+
+    /// Out-of-order walk vs display sort (`a/huge.txt` visited before `a-b/hit.txt` and `a.txt`):
+    /// bare `context:0 limit:0` pagination delivers every row once in exact sorted order.
+    #[tokio::test]
+    async fn broad_bare_limit_zero_out_of_order_dirs_preserves_order_and_has_no_skips_or_duplicates() {
+        let huge: String = (0..1_200).map(|i| format!("needle dir_{i:04} {}\n", "p".repeat(70))).collect();
+        let dash: String = (0..3).map(|i| format!("needle dash_{i:04} {}\n", "q".repeat(70))).collect();
+        let dot: String = (0..3).map(|i| format!("needle dot_{i:04} {}\n", "r".repeat(70))).collect();
+        let (_dir, ctx) =
+            tree(vec![("a/huge.txt".to_owned(), huge.into_bytes()), ("a-b/hit.txt".to_owned(), dash.into_bytes()), ("a.txt".to_owned(), dot.into_bytes())])
+                .await;
+        let pages = follow(&ctx, json!({ "pattern": "needle", "path": ".", "context": 0, "limit": 0 })).await;
+        assert!(pages.len() >= 2, "1206 rows must span multiple byte-capped pages");
+        let seen: Vec<String> = pages
+            .iter()
+            .flat_map(|p| {
+                p.lines().filter_map(|l| {
+                    let (_, rest) = l.split_once("needle ")?;
+                    let token = rest.split_whitespace().next()?;
+                    Some(token.to_owned())
+                })
+            })
+            .collect();
+        let mut expected = Vec::with_capacity(1_206);
+        for i in 0..3 {
+            expected.push(format!("dash_{i:04}"));
+        }
+        for i in 0..3 {
+            expected.push(format!("dot_{i:04}"));
+        }
+        for i in 0..1_200 {
+            expected.push(format!("dir_{i:04}"));
+        }
+        assert_eq!(seen, expected, "exact sorted order with zero skips and zero duplicates");
+    }
+
+    /// Broad compound `context:0 limit:0` calls (multi-path, multi-pattern, and path×pattern)
+    /// reuse per-section fallback scans on overflow and deliver every result once across cursors.
+    #[tokio::test]
+    async fn broad_bare_limit_zero_compound_sections_reuse_scans_and_deliver_every_hit_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::new(dir.path().join("ws")).unwrap();
+        let searches = Arc::new(AtomicUsize::new(0));
+        let service = Arc::new(CountingSearchService { inner: Arc::new(mixdog_workspace::localfs::LocalFileService::new()), searches: searches.clone() });
+        let make =
+            |tag: char, n: usize| -> Vec<u8> { (0..n).map(|i| format!("alpha beta id{tag}{i:04} {}\n", "p".repeat(60))).collect::<String>().into_bytes() };
+        let ctx = context_seeded_local(
+            &root,
+            service,
+            vec![("p0/x.txt".to_owned(), make('a', 1_500)), ("p1/x.txt".to_owned(), make('b', 1_500)), ("p2/x.txt".to_owned(), make('c', 1_500))],
+        );
+        let count_ids = |pages: &[String]| -> BTreeMap<String, usize> {
+            let mut counts = BTreeMap::new();
+            for page in pages {
+                for word in
+                    page.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() == 7 && w.starts_with("id") && w[3..].bytes().all(|d| d.is_ascii_digit()))
+                {
+                    *counts.entry(word.to_owned()).or_insert(0) += 1;
+                }
+            }
+            counts
+        };
+
+        // 1) Multi-path single pattern (4500 hits > 4000 combined cap): overflow reuses per-path fallback scans.
+        searches.store(0, Ordering::SeqCst);
+        let first_paths = grep(&ctx, json!({ "pattern": "alpha", "path": ["p0", "p1", "p2"], "context": 0, "limit": 0 })).await;
+        assert!(first_paths.contains("Continue with same grep call +"), "{first_paths}");
+        assert!(searches.load(Ordering::SeqCst) <= 6, "expected <=6 scans (3 combined decline + 3 reused fallback), got {}", searches.load(Ordering::SeqCst));
+        let pages = follow_footers(&ctx, json!({ "pattern": "alpha", "path": ["p0", "p1", "p2"], "context": 0, "limit": 0 })).await;
+        let counts = count_ids(&pages);
+        assert_eq!(counts.len(), 4_500);
+        assert!(counts.values().all(|&n| n == 1), "no row skipped or doubled in multi-path");
+
+        // 2) Single-path multi-pattern (1500 hits > 600 combined cap): overflow reuses per-pattern fallback scans.
+        searches.store(0, Ordering::SeqCst);
+        let first_pats = grep(&ctx, json!({ "pattern": ["alpha", "beta"], "path": "p0", "context": 0, "limit": 0 })).await;
+        assert!(first_pats.contains("Continue with same grep call +"), "{first_pats}");
+        assert_eq!(searches.load(Ordering::SeqCst), 3, "expected 1 combined decline + 2 reused per-pattern scans");
+        let pages = follow_footers(&ctx, json!({ "pattern": ["alpha", "beta"], "path": "p0", "context": 0, "limit": 0 })).await;
+        let counts = count_ids(&pages);
+        assert_eq!(counts.len(), 1_500);
+        assert!(counts.values().all(|&n| n == 2), "each line delivered once per pattern");
+
+        // 3) Multi-path + multi-pattern (`path` × `pattern`): every line delivered once per pattern per path.
+        let pages = follow_footers(&ctx, json!({ "pattern": ["alpha", "beta"], "path": ["p0", "p1"], "context": 0, "limit": 0 })).await;
+        let counts = count_ids(&pages);
+        assert_eq!(counts.len(), 3_000);
+        assert!(counts.values().all(|&n| n == 2), "each line delivered once per (path, pattern) section");
+    }
+
+    struct PrebuiltSearchSource {
+        iter: std::vec::IntoIter<SearchMatch>,
+    }
+
+    #[async_trait]
+    impl EventSource<Result<SearchMatch, FsError>> for PrebuiltSearchSource {
+        async fn next(&mut self) -> Option<Result<SearchMatch, FsError>> {
+            self.iter.next().map(Ok)
+        }
+        async fn close(&mut self) {}
+    }
+
+    struct PrebuiltSearchService {
+        inner: Arc<dyn FileService>,
+        matches: std::sync::Mutex<Option<Vec<SearchMatch>>>,
+    }
+
+    #[async_trait]
+    impl FileService for PrebuiltSearchService {
+        async fn stat(&self, lane: InteractiveIo, path: AbsPath) -> Result<FileStat, FsError> {
+            self.inner.stat(lane, path).await
+        }
+        async fn stat_for_locator(&self, lane: InteractiveIo, path: AbsPath) -> Result<LocatorStat, FsError> {
+            self.inner.stat_for_locator(lane, path).await
+        }
+        async fn lstat_for_locator(&self, lane: InteractiveIo, path: AbsPath) -> Result<LocatorStat, FsError> {
+            self.inner.lstat_for_locator(lane, path).await
+        }
+        async fn read(&self, lane: InteractiveIo, path: AbsPath, range: ReadRange) -> Result<FileBytes, FsError> {
+            self.inner.read(lane, path, range).await
+        }
+        async fn list_dir(&self, lane: InteractiveIo, path: AbsPath) -> Result<Vec<DirEntry>, FsError> {
+            self.inner.list_dir(lane, path).await
+        }
+        async fn write(&self, lane: DurabilityIo, request: WriteRequest) -> Result<FileStat, FsError> {
+            self.inner.write(lane, request).await
+        }
+        async fn write_batch(&self, lane: DurabilityIo, requests: Vec<WriteRequest>) -> Result<Vec<FileStat>, FsError> {
+            self.inner.write_batch(lane, requests).await
+        }
+        async fn create_dir(&self, lane: DurabilityIo, path: AbsPath, recursive: bool) -> Result<(), FsError> {
+            self.inner.create_dir(lane, path, recursive).await
+        }
+        async fn rename(&self, lane: DurabilityIo, from: AbsPath, to: AbsPath, overwrite: bool) -> Result<(), FsError> {
+            self.inner.rename(lane, from, to, overwrite).await
+        }
+        async fn copy(&self, lane: DurabilityIo, from: AbsPath, to: AbsPath, overwrite: bool) -> Result<(), FsError> {
+            self.inner.copy(lane, from, to, overwrite).await
+        }
+        async fn remove(&self, lane: DurabilityIo, path: AbsPath, recursive: bool) -> Result<(), FsError> {
+            self.inner.remove(lane, path, recursive).await
+        }
+        fn walk(&self, lane: MaintenanceIo, request: WalkRequest) -> Box<dyn EventSource<Result<DirEntry, FsError>>> {
+            self.inner.walk(lane, request)
+        }
+        fn search_text(&self, _lane: MaintenanceIo, _request: SearchRequest) -> Box<dyn EventSource<Result<SearchMatch, FsError>>> {
+            let items = self.matches.lock().unwrap().take().unwrap_or_default();
+            Box::new(PrebuiltSearchSource { iter: items.into_iter() })
+        }
+        fn search_summary(&self, lane: MaintenanceIo, request: SearchRequest) -> Box<dyn EventSource<Result<SearchMatch, FsError>>> {
+            self.inner.search_summary(lane, request)
+        }
+    }
+
+    /// Broad `context:0 limit:0` over 20,000 streamed matches must not allocate per dropped hit or
+    /// materialize oversized strings before fit is known.
+    #[tokio::test]
+    async fn broad_bare_limit_zero_avoids_materializing_unbounded_hits_or_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::new(dir.path().join("ws")).unwrap();
+        let file_path = root.join("big.txt");
+        let build = |n: u64| -> Vec<SearchMatch> {
+            (1..=n)
+                .map(|line| SearchMatch { path: file_path.clone(), line, column: 1, text: format!("needle {line:05} {}", "x".repeat(80)), count: 1 })
+                .collect()
+        };
+        let service = Arc::new(PrebuiltSearchService {
+            inner: Arc::new(mixdog_workspace::localfs::LocalFileService::new()),
+            matches: std::sync::Mutex::new(Some(build(10))),
+        });
+        let ctx = context_seeded_local(&root, service.clone(), vec![("big.txt".to_owned(), b"needle\n".to_vec())]);
+        // Warm lazy statics.
+        let _ = grep(&ctx, json!({ "pattern": "needle", "path": "big.txt", "context": 0, "limit": 0 })).await;
+
+        *service.matches.lock().unwrap() = Some(build(20_000));
+        let before = thread_alloc_count();
+        let text = grep(&ctx, json!({ "pattern": "needle", "path": "big.txt", "context": 0, "limit": 0 })).await;
+        let allocs = thread_alloc_count() - before;
+
+        assert!(text.len() <= grep_max_bytes() + 400, "len={}", text.len());
+        assert!(text.contains("response limit") && text.contains("shown, more exist; offset:"), "{text}");
+        let next = cursor(&text).expect("must emit continuation offset");
+        assert!(next >= 400 && next <= 600, "unexpected page size {next}");
+        let shown: Vec<usize> = text.lines().filter_map(|l| l.split_once("needle ").map(|(_, rest)| rest[..5].parse::<usize>().unwrap())).collect();
+        assert_eq!(shown, (1..=next).collect::<Vec<_>>());
+        // `#[async_trait] EventSource::next` boxes one future per streamed item (20,000);
+        // `grep.rs` itself must not allocate per dropped hit or rebuild oversized strings.
+        let extra_allocs = allocs.saturating_sub(20_000);
+        assert!(
+            extra_allocs < 8_000,
+            "20,000 streamed matches must not allocate per dropped hit or rebuild giant strings (allocs={allocs}, extra={extra_allocs})"
+        );
     }
 }

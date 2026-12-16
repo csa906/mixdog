@@ -5,11 +5,13 @@ import { t } from './i18n';
 import { commitImmediateOverlay, useImmediateOverlayClickGuard } from './immediate-overlay';
 import { usePhoneSurfaceMarked } from './mobile-surface';
 import type { RouteSpeed } from './model-route-utils';
+import { PersistentLabel } from './persistent-effort';
 import { PhoneSheetHead } from './phone-sheet';
-import { DAYBREAK_PARAMETER_ID, effortInkLevel, formatContextWindow, ModelRouteLabel } from './provider-display';
+import { DAYBREAK_PARAMETER_ID, effortInkLevel, ModelRouteLabel } from './provider-display';
 import { RouteDaybreakToggle } from './route-editor-auto-effort';
 import { ROUTE_SHEET_ITEMS, type RoutePanelBox, type RouteSheetPane, routePanelStyle } from './route-editor-logic';
 import {
+  contextWindowSize,
   modelParameterLabel,
   modelParameterValueLabel,
   moveRouteFocus,
@@ -226,6 +228,7 @@ export function RouteSheetRows({
   triggerModel,
   effortLabel,
   effortLevel = '',
+  persistentEffort = false,
   contextTokens,
   parameterRows,
   modelParameters,
@@ -234,6 +237,7 @@ export function RouteSheetRows({
   daybreakRow,
   daybreakOn,
   tuningDisabled,
+  accountChoice,
   sessionChoices,
   plainItem,
   head,
@@ -241,6 +245,8 @@ export function RouteSheetRows({
 }: {
   /** The slider style's head (RouteSliderHead): it takes the Model, Reasoning effort and Speed rows' place. */
   head?: ReactNode;
+  /** The route's account pin, a row among the model's own settings. */
+  accountChoice?: RouteSessionChoice;
   row(id: RouteSheetPane, label: string, value: ReactNode, disabled?: boolean): ReactNode;
   /** A row without a pane among the pane rows (useSubmenu `item`). */
   plainItem: SubmenuItemProps;
@@ -249,6 +255,8 @@ export function RouteSheetRows({
   effortLabel: string;
   /** The level `effortLabel` names (Auto's: the one it resolved), for its ink. */
   effortLevel?: string;
+  /** The effort is Persistent: its label shows in the Persistent tone. */
+  persistentEffort?: boolean;
   contextTokens: number;
   parameterRows: NonNullable<DesktopModelOption['modelParameterOptions']>;
   modelParameters: Record<string, string>;
@@ -261,22 +269,24 @@ export function RouteSheetRows({
   onChangeModelParameter?(id: string, value: string): void;
 }) {
   const inkLevel = effortLabel ? effortInkLevel(effortLevel) : undefined;
-  const effortValue = inkLevel ? (
+  const effortValue = persistentEffort ? (
+    <PersistentLabel label={effortLabel} />
+  ) : inkLevel ? (
     <span className="model-route-label-effort" data-effort-level={inkLevel}>
       {effortLabel}
     </span>
   ) : (
     effortLabel || t('Reasoning effort')
   );
-  const headedRows = Boolean(head) && (rows.includes('context') || parameterRows.length > 0 || daybreakRow);
+  const headedRows =
+    Boolean(head) && (rows.includes('context') || parameterRows.length > 0 || daybreakRow || Boolean(accountChoice));
   return (
     <div className="route-sheet-rows" key="rows">
       {head}
       {headedRows && <hr className="route-sheet-separator" />}
       {!head && row('model', t('Model'), triggerModel)}
       {!head && rows.includes('effort') && row('effort', t('Reasoning effort'), effortValue, tuningDisabled)}
-      {rows.includes('context') &&
-        row('context', t('Context'), formatContextWindow(contextTokens).replace(/ Context$/, ''), tuningDisabled)}
+      {rows.includes('context') && row('context', t('Context'), contextWindowSize(contextTokens), tuningDisabled)}
       {parameterRows.map((parameter) =>
         row(
           `parameter:${parameter.id}`,
@@ -296,6 +306,16 @@ export function RouteSheetRows({
           onChange={(enabled) => onChangeModelParameter?.(DAYBREAK_PARAMETER_ID, enabled ? 'on' : 'off')}
         />
       )}
+      {accountChoice &&
+        row(
+          `session:${accountChoice.id}`,
+          accountChoice.label,
+          <span className="route-sheet-account">
+            {accountChoice.problem && <i className="route-account-dot" role="img" aria-label={accountChoice.problem} />}
+            {accountChoice.valueLabel}
+          </span>,
+          accountChoice.disabled
+        )}
       {sessionChoices.length > 0 && <hr className="route-sheet-separator" />}
       {sessionChoices.map((choice) =>
         row(

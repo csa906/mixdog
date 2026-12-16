@@ -51,10 +51,10 @@
 :root .conversation > .transcript-shell > .pane-surface-cover {
   border-radius: 0;
 }
-/* A conversation entry that is still loading shows its spinner early; only a
-   switch that settles within a few frames stays silent. */
+/* A conversation entry that is still loading shows its spinner once the wait
+   passes 400ms; a switch that settles sooner never shows it. */
 .pane-surface-cover > .desktop-loading-surface--delayed {
-  animation-delay: 150ms;
+  animation-delay: 400ms;
 }
 .session-unavailable {
   align-items: center;
@@ -77,6 +77,18 @@
 .session-unavailable-card > button {
   min-height: 28px;
   padding: 0 12px;
+}
+/* A read of the transcript that failed: a toast over the top of the rows, which stay where they are. */
+.mx-toast.transcript-history-failed {
+  position: absolute;
+  z-index: 9;
+  top: 12px;
+  left: 50%;
+  width: auto;
+  max-width: calc(100% - 32px);
+  align-items: center;
+  /* Not `transform`: the toast's entry animation owns that. */
+  translate: -50% 0;
 }
 /* A deleted bot's chat: this line stands where the composer was. */
 .conversation-deleted-notice {
@@ -257,6 +269,30 @@
    itself sits on the centre instead of under a stacked spinner. */
 .mx-empty-state:has(> .progress-spinner-turn) {
   flex-direction: row;
+}
+/* A preview downloading before it shows (preview-download-status.tsx): its
+   line, bar and stop stack as one column under any spinner, so a narrow pane
+   never squeezes the stop beside the line. The bar is the app-update meter. */
+.mx-empty-state:has(> .preview-download-status) {
+  flex-direction: column;
+}
+.preview-download-status {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  max-width: 20em;
+}
+.preview-download-status > p {
+  margin: 0;
+}
+.preview-download-status > .app-update-meter {
+  align-self: stretch;
+  margin-top: 0;
+}
+.preview-download-status > button {
+  overflow-wrap: normal;
 }
 /* A cover state lies over the content it stands in for (a browser or screen
    stage), filling its nearest positioned box. */

@@ -391,6 +391,10 @@ mod through_the_registry {
 
     /// The registry path with `scripts` (one per attempt) and a clock that reads 1.5 s later at the end of a send.
     async fn inline_adapter(scripts: Vec<Script>) -> (Arc<dyn ProviderAdapter>, Arc<Collect>) {
+        inline_adapter_for("anthropic", scripts).await
+    }
+
+    async fn inline_adapter_for(provider: &str, scripts: Vec<Script>) -> (Arc<dyn ProviderAdapter>, Arc<Collect>) {
         let sink = Arc::new(Collect::default());
         let ledger: Arc<dyn UsageSink> = sink.clone();
         let calls = Arc::new(AtomicI64::new(0));
@@ -399,8 +403,8 @@ mod through_the_registry {
         deps.new_id = Arc::new(|| "<req>".into());
         deps.account = Arc::new(Roster(Mutex::new("default".into())));
         let registry = ProviderRegistry::new(Arc::new(Builder(Mutex::new(scripts)))).with_accounting(deps);
-        registry.init_providers(&crate::service::admin_route::ensure_provider_enabled(&Map::new(), "anthropic")).await.unwrap();
-        (registry.get("anthropic").await.unwrap(), sink)
+        registry.init_providers(&crate::service::admin_route::ensure_provider_enabled(&Map::new(), provider)).await.unwrap();
+        (registry.get(provider).await.unwrap(), sink)
     }
 
     fn inline_request(group: Option<&str>) -> Arc<ModelRequest> {
@@ -480,6 +484,23 @@ mod through_the_registry {
         assert_eq!((row.status.as_str(), row.input, row.output, row.duration_ms), ("completed", 100.0, 20.0, 1500.0));
     }
 
+    #[tokio::test]
+    async fn only_native_antigravity_keeps_prompt_timing_without_retiming_the_ledger_row() {
+        for (provider, expected) in [("acp-antigravity", 5000), ("anthropic", 1500)] {
+            let script = vec![
+                Ok(StreamEvent::Usage(usage_of(&json!({ "inputTokens": 100, "outputTokens": 20 })))),
+                Ok(StreamEvent::Completed { stop: None, pricing_model: None, request_ms: Some(5000) }),
+            ];
+            let (adapter, sink) = inline_adapter_for(provider, vec![script]).await;
+            let mut stream = adapter.attempt(inline_request(None)).await.unwrap();
+            assert!(matches!(stream.next().await, Some(Ok(StreamEvent::Usage(_)))));
+            assert!(matches!(stream.next().await, Some(Ok(StreamEvent::Completed { request_ms: Some(ms), .. })) if ms == expected));
+            let rows = sink.0.lock().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!((rows[0].duration_ms, rows[0].output), (1500.0, 20.0));
+        }
+    }
+
     /// Attempts of one send group land in one set of rows: each retried attempt as its own row, the send's own row with
     /// the attempt count and `retried`. Nothing is written until the group's last attempt ends.
     #[tokio::test]
@@ -530,8 +551,245 @@ mod through_the_registry {
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].input, rows[0].output), (10.0, 1.0));
     }
-}
 
+    struct PricedStub;
+
+    impl UsagePricing for PricedStub {
+        fn price_usage(&self, args: &UsageArgs) -> PricedUsage {
+            let input = if args.input_tokens_inclusive == Some(true) {
+                (args.input_tokens - args.cache_read_tokens - args.cache_write_tokens).max(0.0)
+            } else {
+                args.input_tokens
+            };
+            let mut rates = Map::new();
+            if args.input_tokens_known == Some(false) {
+                rates.insert("inputTokensKnown".into(), Value::Bool(false));
+                return PricedUsage { input: 0.0, cost_usd: None, rates };
+            }
+            let cost = (input + args.output_tokens) * 0.001;
+            PricedUsage { input, cost_usd: Some(cost), rates }
+        }
+    }
+
+    type HookedPlan = Box<dyn FnOnce() -> Script + Send>;
+
+    struct HookedProvider {
+        id: ProviderId,
+        policy: RetryPolicy,
+        keepalive: KeepaliveSchedule,
+        plans: Mutex<VecDeque<HookedPlan>>,
+    }
+
+    #[async_trait]
+    impl ProviderAdapter for HookedProvider {
+        fn release_send(&self, _group: &str) {}
+        fn id(&self) -> &ProviderId {
+            &self.id
+        }
+        fn codec(&self) -> &dyn WireCodec {
+            &NoCodec
+        }
+        fn retry_policy(&self) -> &RetryPolicy {
+            &self.policy
+        }
+        fn keepalive(&self) -> &KeepaliveSchedule {
+            &self.keepalive
+        }
+        fn input_excludes_cache(&self) -> Option<bool> {
+            (self.id.as_str() == crate::providers::antigravity_cli::PROVIDER_ID).then_some(true)
+        }
+        async fn attempt(&self, _: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
+            let plan = self.plans.lock().unwrap().pop_front().expect("planned attempt");
+            let script = plan();
+            Ok(Box::new(Scripted(Mutex::new(script.into()))))
+        }
+    }
+
+    struct HookedBuilder(Mutex<Vec<HookedPlan>>);
+
+    #[async_trait]
+    impl ProviderBuilder for HookedBuilder {
+        async fn build(&self, name: &str, _: &Value) -> Result<Arc<dyn ProviderAdapter>, String> {
+            Ok(Arc::new(HookedProvider {
+                id: ProviderId::from(name),
+                policy: RetryPolicy::codex_default(),
+                keepalive: KeepaliveSchedule::SPEC,
+                plans: Mutex::new(std::mem::take(&mut *self.0.lock().unwrap()).into()),
+            }))
+        }
+        async fn custom_key_ids(&self, _: &str) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        fn available(&self, _: &str) -> bool {
+            true
+        }
+        async fn oauth_credentials_usable(&self, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    async fn hooked_adapter(provider: &str, with_ledger: bool, plans: Vec<HookedPlan>) -> (Arc<dyn ProviderAdapter>, Arc<Collect>) {
+        let sink = Arc::new(Collect::default());
+        let ledger_sink: Option<Arc<dyn UsageSink>> = with_ledger.then(|| sink.clone() as Arc<dyn UsageSink>);
+        let calls = Arc::new(AtomicI64::new(0));
+        let mut deps = AccountingDeps::new(Arc::new(PricedStub), Arc::new(move || ledger_sink.clone()));
+        deps.now = Arc::new(move || STARTED + if calls.fetch_add(1, Ordering::SeqCst) == 0 { 0 } else { 1500 });
+        deps.new_id = Arc::new(|| "<req>".into());
+        deps.account = Arc::new(Roster(Mutex::new("acct-1".into())));
+        let registry = ProviderRegistry::new(Arc::new(HookedBuilder(Mutex::new(plans)))).with_accounting(deps);
+        registry.init_providers(&crate::service::admin_route::ensure_provider_enabled(&Map::new(), provider)).await.unwrap();
+        (registry.get(provider).await.unwrap(), sink)
+    }
+
+    #[tokio::test]
+    async fn parked_only_tool_use_writes_request_only_none_row_preserving_abandoned_and_status() {
+        use crate::registry::accounted::{StepDisposition, step_disposition};
+        use mixdog_core_api::domain::provider::StopReason;
+
+        let plans: Vec<HookedPlan> = vec![
+            Box::new(|| billed_failure(10, 2)),
+            Box::new(|| {
+                let slot = step_disposition().expect("disposition slot");
+                slot.set(StepDisposition::ParkedOnly);
+                vec![Ok(StreamEvent::Completed { stop: Some(StopReason::ToolUse), pricing_model: None, request_ms: None })]
+            }),
+        ];
+        let (adapter, sink) = hooked_adapter("acp-antigravity", true, plans).await;
+        let mut s1 = adapter.attempt(inline_request(Some("g-park"))).await.unwrap();
+        assert!(matches!(s1.next().await, Some(Err(_))));
+        assert!(sink.0.lock().unwrap().is_empty());
+
+        let mut s2 = adapter.attempt(inline_request(Some("g-park"))).await.unwrap();
+        let completed_ms = match s2.next().await {
+            Some(Ok(StreamEvent::Completed { request_ms, .. })) => request_ms,
+            other => panic!("expected Completed, got {other:?}"),
+        };
+        assert_eq!(completed_ms, Some(1500));
+
+        let rows = sink.0.lock().unwrap().clone();
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].id.as_str(), rows[0].input, rows[0].output), ("<req>:abandoned:0", 10.0, 2.0));
+        let parked = &rows[1];
+        assert_eq!(parked.cost_source, NO_USAGE_COST_SOURCE);
+        assert_eq!(parked.cost_usd, None);
+        assert_eq!((parked.input, parked.output, parked.cache_read, parked.cache_write), (0.0, 0.0, 0.0, 0.0));
+        assert_eq!((parked.duration_ms, parked.elapsed_ms), (0.0, 1500.0));
+        assert_eq!((parked.status.as_str(), parked.attempts, parked.account.as_str()), ("retried", 2, "acct-1"));
+        let rates: Value = serde_json::from_str(parked.rates.as_deref().unwrap()).unwrap();
+        assert!(rates.get("inputTokensKnown").is_none() && rates.get("outputTokensKnown").is_none(), "{rates}");
+    }
+
+    #[tokio::test]
+    async fn parked_only_guards_and_settled_wall_preserve_unmeasured_zero_cost_only_and_parked_cancel() {
+        use crate::registry::accounted::{SettledWall, StepDisposition, cancellation_usage, step_disposition};
+        use mixdog_core_api::domain::provider::{StopReason, Usage, UsdTicks};
+
+        // 1. ParkedOnly on EndTurn (not ToolUse) must fall back to ordinary UNMEASURED completion.
+        let (adapter, sink) = hooked_adapter(
+            "acp-antigravity",
+            true,
+            vec![Box::new(|| {
+                step_disposition().unwrap().set(StepDisposition::ParkedOnly);
+                vec![Ok(StreamEvent::Completed { stop: Some(StopReason::EndTurn), pricing_model: None, request_ms: None })]
+            })],
+        )
+        .await;
+        let mut s = adapter.attempt(inline_request(None)).await.unwrap();
+        while s.next().await.is_some() {}
+        let row = &sink.0.lock().unwrap()[0];
+        assert_eq!(row.cost_source, "unpriced");
+        let rates: Value = serde_json::from_str(row.rates.as_deref().unwrap()).unwrap();
+        assert_eq!(rates["inputTokensKnown"], json!(false));
+
+        // 2. Explicit zero usage and cost-only usage must not be turned into request-only none rows.
+        for billed in [Usage::default(), Usage { cost: Some(UsdTicks(250_000_000)), ..Usage::default() }] {
+            let (adapter, sink) = hooked_adapter(
+                "acp-antigravity",
+                true,
+                vec![Box::new(move || {
+                    step_disposition().unwrap().set(StepDisposition::ParkedOnly);
+                    vec![Ok(StreamEvent::Usage(billed)), Ok(StreamEvent::Completed { stop: Some(StopReason::ToolUse), pricing_model: None, request_ms: None })]
+                })],
+            )
+            .await;
+            let mut s = adapter.attempt(inline_request(None)).await.unwrap();
+            while s.next().await.is_some() {}
+            let row = &sink.0.lock().unwrap()[0];
+            assert_ne!(row.cost_source, NO_USAGE_COST_SOURCE, "billed or explicit zero usage must stay ordinary");
+        }
+
+        // 3. Genuine steering settlement without usage stays UNMEASURED with the settled prompt's wall span.
+        let (adapter, sink) = hooked_adapter(
+            "acp-antigravity",
+            true,
+            vec![Box::new(|| {
+                step_disposition()
+                    .unwrap()
+                    .set(StepDisposition::Settled { wall: Some(SettledWall::Epoch { start_ms: STARTED - 28_500, end_ms: STARTED + 1_000 }) });
+                vec![Ok(StreamEvent::Completed { stop: Some(StopReason::ToolUse), pricing_model: None, request_ms: None })]
+            })],
+        )
+        .await;
+        let mut s = adapter.attempt(inline_request(None)).await.unwrap();
+        while s.next().await.is_some() {}
+        let row = &sink.0.lock().unwrap()[0];
+        assert_eq!(row.cost_source, "unpriced");
+        assert_eq!((row.ts, row.duration_ms), (STARTED + 1_000, 29_500.0));
+
+        // 4. Settled A + parked B: A uses wall span for ledger, active request_ms for UI, and B's parked cancel writes once.
+        let parked_cancel_tx = Arc::new(Mutex::new(None));
+        let holder = Arc::clone(&parked_cancel_tx);
+        let (adapter, sink) = hooked_adapter(
+            "acp-antigravity",
+            true,
+            vec![Box::new(move || {
+                *holder.lock().unwrap() = cancellation_usage();
+                step_disposition()
+                    .unwrap()
+                    .set(StepDisposition::Settled { wall: Some(SettledWall::Epoch { start_ms: STARTED - 40_000, end_ms: STARTED + 1_400 }) });
+                vec![
+                    Ok(StreamEvent::Usage(Usage { input_tokens: 500, output_tokens: 120, cache_read_tokens: 4000, ..Usage::default() })),
+                    Ok(StreamEvent::Completed { stop: Some(StopReason::ToolUse), pricing_model: None, request_ms: Some(5000) }),
+                ]
+            })],
+        )
+        .await;
+        let mut s = adapter.attempt(inline_request(None)).await.unwrap();
+        let mut completed_ms = None;
+        while let Some(ev) = s.next().await {
+            if let Ok(StreamEvent::Completed { request_ms, .. }) = ev {
+                completed_ms = request_ms;
+            }
+        }
+        assert_eq!(completed_ms, Some(5000), "UI speed keeps active prompt request_ms");
+        {
+            let rows = sink.0.lock().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!((rows[0].ts, rows[0].duration_ms, rows[0].output, rows[0].cost_source.as_str()), (STARTED + 1_400, 41_400.0, 120.0, "subscription"));
+        }
+        // Cancelling B after step completion writes B's parked usage once as `:parked` cancelled/untimed.
+        let tx = parked_cancel_tx.lock().unwrap().take().expect("parked cancel sender");
+        tx.send(Usage { input_tokens: 70, output_tokens: 15, ..Usage::default() }).unwrap();
+        settle_in_the_background().await;
+        let rows = sink.0.lock().unwrap().clone();
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[1].id.as_str(), rows[1].status.as_str(), rows[1].duration_ms, rows[1].output), ("<req>:parked", "cancelled", 0.0, 15.0));
+
+        // 5. Absent ledger still preserves host request_ms and handles ParkedOnly without panicking.
+        let (adapter, sink) = hooked_adapter(
+            "acp-antigravity",
+            false,
+            vec![Box::new(|| {
+                step_disposition().unwrap().set(StepDisposition::ParkedOnly);
+                vec![Ok(StreamEvent::Completed { stop: Some(StopReason::ToolUse), pricing_model: None, request_ms: Some(4321) })]
+            })],
+        )
+        .await;
+        let mut s = adapter.attempt(inline_request(None)).await.unwrap();
+        assert!(matches!(s.next().await, Some(Ok(StreamEvent::Completed { request_ms: Some(4321), .. }))));
+        assert!(sink.0.lock().unwrap().is_empty());
+    }
+}
 // the rows of one send, with inline usage
 
 struct DefaultRoster;
@@ -654,4 +912,27 @@ async fn a_cancelled_send_is_recorded_only_when_the_stream_had_shown_usage() {
     accounting.finish(Outcome::Cancelled { reported: Some(shown), model: None }).await;
     let row = rows(&sink).remove(0);
     assert_eq!((row.status.as_str(), row.input, row.output), ("cancelled", 7.0, 2.0));
+}
+
+#[tokio::test]
+async fn deferred_outcome_preserves_substitution_status_and_sets_none_cost_source() {
+    let sink = Arc::new(Collect::default());
+    let case = json!({
+        "provider": "acp-antigravity",
+        "model": "gemini-4-neon",
+        "inputExcludesCache": true,
+    });
+    let mut id = identity(&case, STARTED);
+    id.requested_provider = "anthropic".into();
+    id.requested_model = "claude-opus-4-6".into();
+    id.route_hop = true;
+    let accounting = SendAccounting::new(id, Arc::new(Unpriced), Some(sink.clone()))
+        .with_sources(Arc::new(|| STARTED + 1800), Arc::new(|| "<random>".into()))
+        .with_account(Arc::new(DefaultRoster));
+    let recorded = accounting.finish(Outcome::Deferred(Completed { stream_ended_at: STARTED + 1800, ..Completed::default() })).await;
+    assert_eq!(recorded, Recorded { error: None, request_ms: Some(1800) });
+    let row = rows(&sink).remove(0);
+    assert_eq!(row.status, "substituted");
+    assert_eq!((row.requested_provider.as_str(), row.requested_model.as_str()), ("anthropic", "claude-opus-4-6"));
+    assert_eq!((row.cost_source.as_str(), row.cost_usd, row.duration_ms, row.elapsed_ms), (NO_USAGE_COST_SOURCE, None, 0.0, 1800.0));
 }

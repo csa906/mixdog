@@ -311,17 +311,26 @@ fn the_default_window_is_chosen_unless_a_percent_or_a_token_count_says_otherwise
     assert_eq!((same.context_percent, same.selected_context_window, same.context_tokens), (Some(20.0), Some(200_000.0), None));
 }
 
-/// An agent's whole reported window is its default, as a local model's is (a provider's window above the ceiling
-/// defaults below it): a selection goes below it, and choosing nothing selects all of it.
 #[test]
-fn an_agents_default_window_is_all_of_what_it_reported() {
+fn an_acp_route_has_the_provider_default_and_can_select_the_full_window() {
     let meta = json!({"contextWindow": 1_048_576, "maxContextWindow": 1_048_576});
-    let default = state(json!({"provider": "acp-antigravity"}), meta.clone());
-    assert_eq!((default.context_percent, default.selected_context_window), (Some(100.0), Some(1_048_576.0)));
-    let half = state(json!({"provider": "acp-antigravity", "contextPercent": 50}), meta.clone());
-    assert_eq!((half.context_percent, half.selected_context_window), (Some(50.0), Some(524_288.0)));
-    let provider = state(json!({"provider": "openai"}), meta);
-    assert_eq!(provider.selected_context_window, Some(500_000.0), "a provider's window above the ceiling defaults to the ceiling");
+    let provider = state(json!({"provider": "openai"}), meta.clone());
+    assert_eq!(provider.selected_context_window, Some(500_000.0));
+    for name in ["acp-antigravity", "acp-antigravity-cli", "acp-agent"] {
+        let default = state(json!({"provider": name}), meta.clone());
+        assert_eq!(default, provider);
+        assert_eq!(default.context_default_percent, Some(50.0));
+        assert_eq!(state(json!({"provider": name, "contextPercent": 50}), meta.clone()), default);
+        assert_eq!(state(json!({"provider": name, "contextPercent": 100}), meta.clone()).selected_context_window, Some(1_048_576.0));
+        assert_eq!(state(json!({"provider": name, "contextTokens": 700_000}), meta.clone()).context_tokens, Some(700_000.0));
+        assert_eq!(state(json!({"provider": name}), json!({"contextWindow": 256_000})).selected_context_window, Some(256_000.0));
+    }
+    let config = obj(json!({"modelSettings": {"acp-antigravity/gemini-4-neon": {"contextPercent": 50}}}));
+    let mut request = obj(json!({"provider": "acp-antigravity", "model": "gemini-4-neon"}));
+    let pick = |request: &Obj| resolve_route_context_state(&resolve_route(&config, request, &|_, _| true).unwrap(), Some(&meta));
+    assert_eq!(pick(&request).context_tokens, Some(524_288.0));
+    request.insert("contextPercent".into(), json!(50));
+    assert_eq!(pick(&request).selected_context_window, Some(500_000.0));
 }
 
 #[test]
@@ -901,4 +910,28 @@ fn gemini_budget_only_models_get_no_default_effort_while_explicit_user_level_sta
         );
         assert_eq!(explicit["effectiveEffort"], "medium");
     }
+}
+
+/// An account pin is the primary model's: a saved route keeps it there, drops it from every fallback, a cleared pin
+/// (`null`) saves nothing, and a route without one is saved exactly as before.
+#[test]
+fn an_account_pin_is_saved_on_the_primary_only() {
+    let none = json!({});
+    let pinned = json!({ "provider": "openai-oauth", "model": "gpt-5", "account": "acct-b",
+        "fallbacks": [{ "provider": "anthropic-oauth", "model": "claude-opus-4", "account": "acct-x" }] });
+    let saved = normalize_workflow_route(&pinned, &none, false).unwrap().unwrap();
+    assert_eq!(saved["account"], "acct-b");
+    assert!(saved["fallbacks"][0].get("account").is_none(), "a fallback has no pin");
+    let cleared = normalize_workflow_route(&json!({ "provider": "openai-oauth", "model": "gpt-5", "account": null }), &none, false).unwrap().unwrap();
+    assert_eq!(cleared, json!({ "provider": "openai-oauth", "model": "gpt-5" }));
+    assert!(required_model_selection(&json!({ "provider": "p", "model": "m", "account": 7 })).is_err());
+    assert_eq!(required_model_selection(&json!({ "provider": "p", "model": "m", "account": null })).unwrap()["account"], Value::Null);
+    // The Lead preset's pin travels with the route it resolves to; an explicit `null` drops it.
+    let config = obj(
+        json!({ "default": "workflow-lead", "presets": [{ "id": "workflow-lead", "name": "Lead", "provider": "openai-oauth", "model": "gpt-5", "account": "acct-b" }] }),
+    );
+    let lead = resolve_route(&config, &Obj::new(), &known(&["openai-oauth"])).unwrap();
+    assert_eq!(lead["account"], "acct-b");
+    let auto = resolve_route(&config, &obj(json!({ "account": null })), &known(&["openai-oauth"])).unwrap();
+    assert!(auto.get("account").is_none());
 }

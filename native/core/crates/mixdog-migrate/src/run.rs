@@ -558,6 +558,13 @@ impl Shared<'_> {
         Ok(std::borrow::Cow::Owned(ManifestItem { sources: (*sources).clone(), ..item.clone() }))
     }
 
+    /// The manifest's item of the session `id`.
+    fn session_item(&self, id: &str) -> Option<&ManifestItem> {
+        let key = format!("session/{id}");
+        let at = self.manifest.items.binary_search_by(|item| item.key.as_str().cmp(&key)).ok()?;
+        Some(&self.manifest.items[at])
+    }
+
     fn fault(&self, point: &str) -> Result<()> {
         match self.fault {
             Some(hook) => hook(point),
@@ -630,16 +637,9 @@ impl Migrator {
             return self.begin(self.roots.clone(), Pass::First, on_converting);
         };
         let complete: Complete = serde_json::from_slice(&bytes).map_err(|e| Blocked::journal(format!("complete.json: {e}")))?;
-        match self.late_profile(&complete)? {
-            Some(profile) => {
-                self.supplement(Some(profile.clone()), on_converting)?;
-                self.begin(MigrationRoots { profile: Some(profile), ..self.roots.clone() }, Pass::Late(complete.kinds.data), on_converting)
-            }
+        match self.prepare_profile(&complete, on_converting)? {
+            Some(profile) => self.begin(MigrationRoots { profile: Some(profile), ..self.roots.clone() }, Pass::Late(complete.kinds.data), on_converting),
             None => {
-                // Generation 2: the profile files the first pass did not list, for the profile the migration completed with.
-                if self.roots.profile.is_some() {
-                    self.supplement(self.completed_profile()?, on_converting)?;
-                }
                 durable::remove_dir_all(&data.join(STAGE_DIR))?;
                 Ok(Front::Complete(complete))
             }
@@ -651,17 +651,6 @@ impl Migrator {
         let Some(profile) = profile else { return Ok(()) };
         let roots = MigrationRoots { profile: Some(profile), ..self.roots.clone() };
         supplement::run_with_progress(&roots, &|point| self.fault(point), on_converting).map(drop)
-    }
-
-    /// The profile a completed migration moved: the late manifest's when a late pass ran, else the first manifest's.
-    fn completed_profile(&self) -> Result<Option<PathBuf>> {
-        let data = &self.roots.data;
-        let bytes = match durable::read_optional(&data.join(LATE_MANIFEST_PATH))? {
-            Some(bytes) => bytes,
-            None => durable::read(&data.join(MANIFEST_PATH))?,
-        };
-        let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|e| Blocked::journal(format!("manifest: {e}")))?;
-        Ok(manifest.roots.profile.map(PathBuf::from))
     }
 
     fn begin(&self, roots: MigrationRoots, pass: Pass, on_converting: &dyn Fn()) -> Result<Front> {
@@ -709,31 +698,35 @@ impl Migrator {
         Ok(Front::Pending(back))
     }
 
-    fn late_profile(&self, complete: &Complete) -> Result<Option<PathBuf>> {
+    fn prepare_profile(&self, complete: &Complete, on_converting: &dyn Fn()) -> Result<Option<PathBuf>> {
         let data = &self.roots.data;
         let late = durable::read_optional(&data.join(LATE_MANIFEST_PATH))?;
         if late.is_none() && self.roots.profile.is_none() {
             return Ok(None);
         }
-        let completed = |bytes: &[u8]| durable::sha256_hex(bytes) == complete.manifest_sha256;
-        // A published late manifest is the commitment, even before the journal holds its plan.
-        if let Some(bytes) = &late {
-            if completed(bytes) {
-                return Ok(None);
-            }
-            let manifest: Manifest = serde_json::from_slice(bytes).map_err(|e| Blocked::journal(format!("late-manifest.json: {e}")))?;
-            let profile = manifest.roots.profile.as_deref().ok_or_else(|| Blocked::journal("late-manifest.json names no profile"))?;
-            return Ok(Some(PathBuf::from(profile)));
-        }
-        let base = durable::read(&data.join(MANIFEST_PATH))?;
-        if !completed(&base) {
+        let is_late = late.is_some();
+        let bytes = match late {
+            Some(bytes) => bytes,
+            None => durable::read(&data.join(MANIFEST_PATH))?,
+        };
+        let completed = durable::sha256_hex(&bytes) == complete.manifest_sha256;
+        if !is_late && !completed {
             return Err(Blocked::journal("complete.json names no manifest"));
         }
-        let base: Manifest = serde_json::from_slice(&base).map_err(|e| Blocked::journal(format!("manifest.json: {e}")))?;
-        if base.roots.profile.is_some() {
+        if completed && self.roots.profile.is_none() {
             return Ok(None);
         }
-        Ok(self.roots.profile.clone())
+        let name = if is_late { "late-manifest.json" } else { "manifest.json" };
+        let roots = serde_json::from_slice::<Manifest>(&bytes).map_err(|e| Blocked::journal(format!("{name}: {e}")))?.roots;
+        drop(bytes);
+        // A published late manifest commits the run to its profile, even before the journal holds its plan.
+        if !completed && roots.profile.is_none() {
+            return Err(Blocked::journal("late-manifest.json names no profile"));
+        }
+        let start_late = !is_late && roots.profile.is_none();
+        let profile = if start_late { self.roots.profile.clone() } else { roots.profile.map(PathBuf::from) };
+        self.supplement(profile.clone(), on_converting)?;
+        Ok(if start_late || !completed { profile } else { None })
     }
 
     /// The waves a core does not wait for, then verification of the whole, disposal and the completion marker.
@@ -889,10 +882,9 @@ impl Migrator {
     /// The next session asked for first that no converter is on, claimed.
     fn asked<'i>(shared: &'i Shared<'_>, waiting: &Waiting) -> Option<&'i ManifestItem> {
         while let Some(id) = waiting.asked() {
-            let key = format!("session/{id}");
-            match shared.manifest.items.binary_search_by(|item| item.key.as_str().cmp(&key)) {
-                Ok(at) => return Some(&shared.manifest.items[at]),
-                Err(_) => waiting.settled(&id, Settled::Removed),
+            match shared.session_item(&id) {
+                Some(item) => return Some(item),
+                None => waiting.settled(&id, Settled::Removed),
             }
         }
         None
@@ -1002,9 +994,8 @@ impl Migrator {
                 None => verdict(&BTreeSet::new()),
             };
             for id in &expired {
-                let k = format!("session/{id}");
-                let Ok(at) = shared.manifest.items.binary_search_by(|item| item.key.as_str().cmp(&k)) else { continue };
-                shared.record(&format!("expired:{k}"), JournalRecord::Expired(ExpiredEntry { key: key(&shared.manifest.items[at]), judged_at: now }))?;
+                let Some(item) = shared.session_item(id) else { continue };
+                shared.record(&format!("expired:session/{id}"), JournalRecord::Expired(ExpiredEntry { key: key(item), judged_at: now }))?;
             }
             shared.record("judged", JournalRecord::Phase(PhaseEntry { phase: Phase::Judged, at: Some(now) }))?;
             // The judgement is closed: the candidates that waited for it are served now, ahead of the rows' withdrawal.
@@ -1041,10 +1032,9 @@ impl Migrator {
             for _ in 0..self.options.workers.max(1) {
                 scope.spawn(|| {
                     while let Some(id) = waiting.next_asked(&stop) {
-                        let key = format!("session/{id}");
-                        let served = match shared.manifest.items.binary_search_by(|item| item.key.as_str().cmp(&key)) {
-                            Ok(at) => opened(&shared.manifest.items[at]),
-                            Err(_) => {
+                        let served = match shared.session_item(&id) {
+                            Some(item) => opened(item),
+                            None => {
                                 waiting.settled(&id, Settled::Removed);
                                 Ok(())
                             }

@@ -272,12 +272,34 @@ impl ResumedToolsGate {
 }
 
 pub struct SessionHandle {
+    /// Whether the images a restored history holds all have a verdict yet (open for a new session).
+    pub image_gate: Arc<super::image_gate::ImageGate>,
+    // A shared open passes this handle through a watch channel. Prove Send + Sync once, not for every waiting future.
+    state: Box<dyn std::borrow::Borrow<HandleState> + Send + Sync>,
+}
+
+impl SessionHandle {
+    pub(super) fn new(state: HandleState) -> Arc<Self> {
+        Arc::new(Self { image_gate: Default::default(), state: Box::new(state) })
+    }
+}
+
+impl std::ops::Deref for SessionHandle {
+    type Target = HandleState;
+
+    fn deref(&self) -> &HandleState {
+        std::borrow::Borrow::borrow(&*self.state)
+    }
+}
+
+#[doc(hidden)]
+pub struct HandleState {
     pub(crate) id: ThreadId,
     /// The desktop's control session: the kind its `session` record carries (`SessionRecord::control`), set by a control
     /// start's create and read back by every open. A fork's heir is created without it.
     pub(crate) control: bool,
     pub(crate) cell: Arc<ControlCell>,
-    #[allow(dead_code, reason = "Retain the handle-owned feed and its existing crate-internal replay access rather than change ownership or field layout")]
+    #[allow(dead_code, reason = "Retain the handle-owned feed and its crate-internal replay access")]
     pub(crate) feed: Arc<dyn Feed>,
     /// The thread feed as a subscriber attaches to it: what the subscribing replies (`thread/start`, `thread/resume`) hand out.
     pub(crate) subscriptions: Arc<CountedFeed>,
@@ -296,8 +318,6 @@ pub struct SessionHandle {
     /// originals (session-turns.mjs keeps the claim synchronous so a later send cannot
     /// overtake an earlier one).
     pub(crate) submits: mixdog_rt::Gate,
-    /// Whether the images a restored history holds all have a verdict yet (open for a new session).
-    pub image_gate: Arc<super::image_gate::ImageGate>,
     /// Tracks the background resumed-tools refresh launched on cold open.
     pub(crate) resumed_tools: Arc<ResumedToolsGate>,
     /// The order threads were loaded in (the order of Node's `_liveSessions` Map, which lists
@@ -308,6 +328,11 @@ pub struct SessionHandle {
 /// A caller's cancel ended a wait on one of the handle's gates or on the actor.
 fn caller_cancelled(_: mixdog_rt::GateCancelled) -> CoreError {
     CoreError::Cancelled { by: "caller".into() }
+}
+
+/// `work`, dropped once the caller's `cancel` fires ([`caller_cancelled`]).
+async fn cancellable<T>(cancel: &mixdog_rt::CancellationToken, work: impl std::future::Future<Output = T>) -> Result<T, CoreError> {
+    Scope::new().cancel(cancel).run(work).await.done().ok_or(mixdog_rt::GateCancelled).map_err(caller_cancelled)
 }
 
 /// How long [SessionHandle::model_messages] waits for the context's row count before it reads the whole conversation.
@@ -378,21 +403,26 @@ impl SessionHandle {
 
     /// The user's "Retry storage" for a thread in `storage: indeterminate` (SM §8).
     pub fn retry_storage(&self) -> Result<(), CoreError> {
-        self.cell.ctl_tx.try_send(Ctl::RetryStorage).map_err(|_| CoreError::QueueFull { queue: "control".into() })
+        self.control(Ctl::RetryStorage)
     }
 
     /// Resolves once the log holds no write of unknown outcome (its pending rollback landed); an error while it does.
     pub async fn storage_reconciled(&self) -> Result<(), CoreError> {
         let (told, reconciled) = tokio::sync::oneshot::channel();
-        self.cell.ctl_tx.try_send(Ctl::Reconcile(told)).map_err(|_| CoreError::QueueFull { queue: "control".into() })?;
+        self.control(Ctl::Reconcile(told))?;
         reconciled.await.map_err(|_| self.closing())?
     }
 
     /// What the actor holds now for `keys` of the header, as it projects it ([`Ctl::Held`]).
     pub async fn held_fields(&self, keys: &'static [&'static str]) -> Result<serde_json::Map<String, Value>, CoreError> {
         let (told, held) = tokio::sync::oneshot::channel();
-        self.cell.ctl_tx.try_send(Ctl::Held(keys, told)).map_err(|_| CoreError::QueueFull { queue: "control".into() })?;
+        self.control(Ctl::Held(keys, told))?;
         held.await.map_err(|_| self.closing())
+    }
+
+    /// `ctl` on the control lane without waiting: refused while the lane is full.
+    fn control(&self, ctl: Ctl) -> Result<(), CoreError> {
+        self.cell.ctl_tx.try_send(ctl).map_err(|_| CoreError::QueueFull { queue: "control".into() })
     }
 
     /// Today's `explicitSessionCwd()` inside this session's scope: its cwd, else
@@ -460,13 +490,19 @@ impl SessionHandle {
 
     /// A tool-policy input outside the thread changed: the actor re-derives the surface.
     pub fn refresh_surface(&self) -> Result<(), CoreError> {
-        self.cell.ctl_tx.try_send(Ctl::RefreshSurface).map_err(|_| CoreError::QueueFull { queue: "control".into() })
+        self.control(Ctl::RefreshSurface)
     }
 
     /// The session's cwd was applied (`applyResolvedCwd`), the same folder again or a new one
     /// (`changed`): the actor schedules the code-graph warm.
     pub fn cwd_applied(&self, changed: bool) -> Result<(), CoreError> {
-        self.cell.ctl_tx.try_send(Ctl::CwdApplied { changed }).map_err(|_| CoreError::QueueFull { queue: "control".into() })
+        self.control(Ctl::CwdApplied { changed })
+    }
+
+    // State Send here so each request need not prove it through every variant of Inbox.
+    fn send_to_actor(&self, message: Inbox) -> impl Future<Output = Result<(), CoreError>> + Send {
+        use futures::TryFutureExt;
+        self.inbox.send(message).map_err(|_| self.closing())
     }
 
     /// Puts the request in the actor's inbox; the receiver answers once the actor has.
@@ -480,7 +516,7 @@ impl SessionHandle {
                 mpsc::error::TrySendError::Closed(_) => self.closing(),
             })?;
         } else {
-            self.inbox.send(msg).await.map_err(|_| self.closing())?;
+            self.send_to_actor(msg).await?;
         }
         Ok(rx)
     }
@@ -488,21 +524,21 @@ impl SessionHandle {
     /// The user conversation rows the actor has taken so far ([`Inbox::ConversationRows`]).
     pub(crate) async fn conversation_rows(&self) -> Result<u64, CoreError> {
         let (tx, rx) = oneshot::channel();
-        self.inbox.send(Inbox::ConversationRows { tx }).await.map_err(|_| self.closing())?;
+        self.send_to_actor(Inbox::ConversationRows { tx }).await?;
         rx.await.map_err(|_| self.closing())
     }
 
     /// A call on the thread scope's op store, answered by the actor.
     pub(crate) async fn op_call(&self, call: super::thread_ops::OpCall) -> Result<Reply, CoreError> {
         let (tx, rx) = oneshot::channel();
-        self.inbox.send(Inbox::Op { call, tx }).await.map_err(|_| self.closing())?;
+        self.send_to_actor(Inbox::Op { call, tx }).await?;
         rx.await.map_err(|_| self.closing())?
     }
 
     /// A header patch answered by its own record's journal barrier ([`Inbox::StoredPatch`]).
     pub(crate) async fn stored_patch(&self, req: CoreRequest, attempt: mixdog_core_ports::ports::threads::Attempt) -> Result<Reply, CoreError> {
         let (tx, rx) = oneshot::channel();
-        self.inbox.send(Inbox::StoredPatch { req, tx, attempt }).await.map_err(|_| self.closing())?;
+        self.send_to_actor(Inbox::StoredPatch { req, tx, attempt }).await?;
         rx.await.map_err(|_| self.closing())?
     }
 
@@ -518,7 +554,7 @@ impl SessionHandle {
     /// inbox or a silent actor, so the gate is never held past it.
     async fn to_actor_cancellable(&self, req: CoreRequest) -> Result<Reply, CoreError> {
         let cancel = req.ctx.cancel.clone();
-        Scope::new().cancel(&cancel).run(self.to_actor(req)).await.done().ok_or(mixdog_rt::GateCancelled).map_err(caller_cancelled)?
+        cancellable(&cancel, self.to_actor(req)).await?
     }
 
     /// `createCurrentSession` for this thread when it has no session yet.
@@ -559,7 +595,7 @@ impl SessionHandle {
         let _waiting = super::directory::InFlight::enter(&self.cell.deferring);
         let mut hold = self.deps.start_hold.clone();
         let open = async move { hold.wait_for(|read| *read != super::StartHold::Held).await.map(|read| *read) };
-        match Scope::new().cancel(&ctx.cancel).run(open).await.done().ok_or(mixdog_rt::GateCancelled).map_err(caller_cancelled)? {
+        match cancellable(&ctx.cancel, open).await? {
             Ok(super::StartHold::Closed(drain_reason)) => Err(CoreError::ServerShuttingDown { drain_reason }),
             // Open, or a core whose hold is gone: nothing holds the start.
             _ => Ok(()),
@@ -575,7 +611,7 @@ impl SessionHandle {
         wait: impl std::future::Future<Output = T>,
     ) -> Result<T, CoreError> {
         let wait = warned(self.id.as_str(), TurnStage::Starting, Some(step), wait);
-        Scope::new().cancel(cancel).run(wait).await.done().map(|(out, _)| out).ok_or(mixdog_rt::GateCancelled).map_err(caller_cancelled)
+        cancellable(cancel, wait).await.map(|(out, _)| out)
     }
 
     /// The resumed tool surface settled for a use of the thread: a gate that is pending-open, or becomes so again while
@@ -649,14 +685,8 @@ impl SessionHandle {
         // A full inbox must not hold the gate past the caller's cancel.
         // A session whose thread has ended takes nothing (drain-enqueue.mjs:27, admission 	erminal): Node answers a refused submit alse.
         let closed = || mixdog_core_base::support::coded("session", super::actor::SUBMIT_REFUSED, "The session is closed.");
-        let answer = Scope::new()
-            .cancel(&cancel)
-            .run(self.enqueue(req))
-            .await
-            .done()
-            .ok_or(mixdog_rt::GateCancelled)
-            .map_err(caller_cancelled)?
-            .map_err(|error| if matches!(error, CoreError::ThreadClosing { .. }) { closed() } else { error })?;
+        let answer =
+            cancellable(&cancel, self.enqueue(req)).await?.map_err(|error| if matches!(error, CoreError::ThreadClosing { .. }) { closed() } else { error })?;
         drop(in_order);
         // The actor has the request: its answer is waited for whatever the caller does, so a turn it starts is known.
         let reply = warned(id, TurnStage::Starting, Some("actor"), answer).await.0.map_err(|_| {
@@ -678,7 +708,7 @@ impl SessionHandle {
         // read, and not at all when they were not.
         if wants_positioned {
             let (tx, rx) = oneshot::channel();
-            self.inbox.send(Inbox::TailReady { tx }).await.map_err(|_| self.closing())?;
+            self.send_to_actor(Inbox::TailReady { tx }).await?;
             rx.await.map_err(|_| self.closing())??;
         }
         let positioned = |window: Window| match window {
@@ -723,15 +753,9 @@ impl SessionHandle {
     )]
     pub async fn model_messages(&self, wanted: Option<&(dyn Fn(&serde_json::Value) -> bool + Sync)>) -> Result<Vec<serde_json::Value>, CoreError> {
         let (tx, rx) = oneshot::channel();
-        self.inbox.send(Inbox::UnsavedRows { tx }).await.map_err(|_| self.closing())?;
+        self.send_to_actor(Inbox::UnsavedRows { tx }).await?;
         let unsaved = rx.await.map_err(|_| self.closing())?;
-        let context = super::run::ModelContext {
-            store: self.deps.store.clone(),
-            sensitive: self.deps.sensitive.clone(),
-            lanes: self.deps.lanes,
-            thread: self.id.clone(),
-            input: mixdog_core_api::ids::ItemId::from(String::new()),
-        };
+        let context = self.history_context();
         // The count waits for a held store (a save that failed), which the whole read does not: a count that does not come at
         // once reads the whole conversation, the answer the tail would have given.
         let len = match wanted {
@@ -770,6 +794,7 @@ impl SessionHandle {
         };
         // The read's `window` (the desktop asks `lastItems: 32`) selects as a resume's snapshot does; none sends the whole view.
         let window = req.params.get("window").cloned().and_then(|w| serde_json::from_value::<ResumeWindow>(w).ok()).map(|w| window_of(&w));
+        let in_room = self.in_room(&view.summary).await;
         // A read waits for room on a full lane, bounded by the caller's cancel (never `QueueFull`).
         on_lane_wait(self.deps.lanes.cpu, &req.ctx.cancel, move |_lane| {
             let (items, has_older) = match &window {
@@ -780,8 +805,9 @@ impl SessionHandle {
                 }
                 None => (view.items.iter().map(|item| item.as_ref()).collect(), view.has_older),
             };
-            let mut read = serde_json::to_value(SnapshotParams { thread: &view.summary, state: &view.state, items, has_older, window: None })
-                .expect("protocol types serialize");
+            let thread = in_room.as_ref().unwrap_or(&view.summary);
+            let mut read =
+                serde_json::to_value(SnapshotParams { thread, state: &view.state, items, has_older, window: None }).expect("protocol types serialize");
             // A retrying spinner shows the wait left at this read, from the deadline the view holds.
             if let Some(spinner) = read.pointer_mut("/state/runtime/spinner") {
                 super::spinner::project_retry(spinner, super::spinner::core_now_ms());
@@ -791,6 +817,22 @@ impl SessionHandle {
         })
         .await
         .map(Reply::Value)
+    }
+
+    /// A room log's summary with the room it is the log of (`agentRoom`), as the list row of it carries it; `None` for any other
+    /// thread, or when the rooms cannot be read (the read answers without it).
+    async fn in_room(&self, summary: &mixdog_protocol::ThreadSummary) -> Option<mixdog_protocol::ThreadSummary> {
+        mixdog_core_base::rooms::ids::room_id_of_session(self.id.as_str())?;
+        let row = match self.deps.rooms.with_rooms(vec![summary.clone()]).await {
+            Ok(mut rows) => rows.pop()?,
+            Err(error) => {
+                tracing::warn!(thread = %self.id, %error, "thread/read: the room of a room log could not be read");
+                return None;
+            }
+        };
+        let mut summary = summary.clone();
+        summary.agent_room = Some(row.agent_room?);
+        Some(summary)
     }
 
     async fn reactions_set(&self, req: CoreRequest) -> Result<Reply, CoreError> {
@@ -808,13 +850,7 @@ impl SessionHandle {
         };
         let others_keep = params.get("othersKeep").and_then(Value::as_bool).unwrap_or(false);
         let _one_at_a_time = self.reactions.enter(&req.ctx.cancel).await.map_err(caller_cancelled)?;
-        let context = super::run::ModelContext {
-            store: self.deps.store.clone(),
-            sensitive: self.deps.sensitive.clone(),
-            lanes: self.deps.lanes,
-            thread: self.id.clone(),
-            input: mixdog_core_api::ids::ItemId::from(String::new()),
-        };
+        let context = self.history_context();
         let (ids, messages): (Vec<_>, Vec<_>) = context.read().await?.into_iter().unzip();
         let change = super::message_reactions::Change { agent_id, emoji, messages_back, others_keep, at: self.deps.clock.now_ms() };
         let done = super::message_reactions::react_to_message(&messages, &change).map_err(|message| mixdog_core_base::support::failed("session", message))?;
@@ -839,14 +875,7 @@ impl SessionHandle {
         }
         let iid = mixdog_core_api::ids::ItemId::from(iid.to_owned());
         // The message as the conversation holds it (`session.messages`), its stored body read in.
-        let context = super::run::ModelContext {
-            store: self.deps.store.clone(),
-            sensitive: self.deps.sensitive.clone(),
-            lanes: self.deps.lanes,
-            thread: self.id.clone(),
-            input: mixdog_core_api::ids::ItemId::from(String::new()),
-        };
-        let Some((_, mut message)) = context.read().await?.into_iter().find(|(id, _)| *id == iid) else {
+        let Some((_, mut message)) = self.history_context().read().await?.into_iter().find(|(id, _)| *id == iid) else {
             return Err(CoreError::ItemNotFound { thread_id: self.id.clone(), item_id: iid });
         };
         let Some(body) = message.as_object_mut() else { return Ok(Reply::Value(json!({ "changed": false }))) };
@@ -911,13 +940,7 @@ impl SessionHandle {
             .cloned()
             .ok_or_else(|| CoreError::InvalidParams { path: "messages".into(), expected: "the room row messages".into() })?;
         let _one_at_a_time = self.reactions.enter(&req.ctx.cancel).await.map_err(caller_cancelled)?;
-        let context = super::run::ModelContext {
-            store: self.deps.store.clone(),
-            sensitive: self.deps.sensitive.clone(),
-            lanes: self.deps.lanes,
-            thread: self.id.clone(),
-            input: mixdog_core_api::ids::ItemId::from(String::new()),
-        };
+        let context = self.history_context();
         // An inheritance carries the source's messages whole (`target.messages.push(...)`): none is judged held.
         let fresh = if dedupe { super::room_log::fresh_rows(context.read().await?.iter().map(|(_, message)| message), messages) } else { messages };
         if fresh.is_empty() {
@@ -953,7 +976,7 @@ impl SessionHandle {
     /// Durably amends stored `turndone` rows and notifies live subscribers when review state changes.
     pub(crate) async fn update_turn_end_changes(&self, patch: super::actor::TurnChangesPatch) -> Result<(), CoreError> {
         let (tx, rx) = oneshot::channel();
-        self.inbox.send(Inbox::UpdateTurnEndChanges { patch, tx }).await.map_err(|_| self.closing())?;
+        self.send_to_actor(Inbox::UpdateTurnEndChanges { patch, tx }).await?;
         rx.await.map_err(|_| self.closing())?
     }
 
@@ -1008,7 +1031,7 @@ impl SessionHandle {
 
     async fn fork_source(&self, idle: bool) -> Result<ForkSource, CoreError> {
         let (tx, rx) = oneshot::channel();
-        self.inbox.send(Inbox::ForkPlan { idle, tx }).await.map_err(|_| self.closing())?;
+        self.send_to_actor(Inbox::ForkPlan { idle, tx }).await?;
         rx.await.map_err(|_| self.closing())?
     }
 
@@ -1032,7 +1055,7 @@ impl SessionHandle {
 
     async fn commit_history(&self, req: CoreRequest, revision: HistoryRevision) -> Result<Reply, CoreError> {
         let (tx, rx) = oneshot::channel();
-        self.inbox.send(Inbox::CheckedHistory { req, revision, tx }).await.map_err(|_| self.closing())?;
+        self.send_to_actor(Inbox::CheckedHistory { req, revision, tx }).await?;
         rx.await.map_err(|_| self.closing())?
     }
 
@@ -1055,7 +1078,7 @@ impl SessionHandle {
         // The fork copies durable history: what the session holds unwritten (a turn's rows in flight, or what a failed save
         // held after the disk recovered) is written first. A write that fails leaves it unwritten, and the plan refuses.
         let (tx, rx) = oneshot::channel();
-        self.inbox.send(Inbox::WritesLanded { tx }).await.map_err(|_| self.closing())?;
+        self.send_to_actor(Inbox::WritesLanded { tx }).await?;
         rx.await.map_err(|_| self.closing())?.map_err(|_| super::actor::history_conflict())?;
         let source = self.fork_source(false).await?;
         let compact = params.compact == Some(true);
@@ -1199,14 +1222,17 @@ impl SessionHandle {
             let source = self.fork_source(true).await?;
             let copy = self.keep_cleared_copy(&source).await?;
             let result = self.commit_history(req, source.revision).await;
-            if matches!(
-                result,
-                Err(CoreError::PreconditionFailed { .. }
-                    | CoreError::BarrierFailed { .. }
-                    | CoreError::WindowFull { .. }
-                    | CoreError::OpIdConflict { .. }
-                    | CoreError::OpFenced { .. })
-            ) && let (Some(copy), Some(directory)) = (copy, self.directory.upgrade())
+            let undo_blocked = matches!(&result, Err(CoreError::DomainError { code: Some(code), .. }) if code.as_ref() == mixdog_protocol::UndoErrorCode::UndoPending.as_str());
+            if (undo_blocked
+                || matches!(
+                    result,
+                    Err(CoreError::PreconditionFailed { .. }
+                        | CoreError::BarrierFailed { .. }
+                        | CoreError::WindowFull { .. }
+                        | CoreError::OpIdConflict { .. }
+                        | CoreError::OpFenced { .. })
+                ))
+                && let (Some(copy), Some(directory)) = (copy, self.directory.upgrade())
             {
                 super::SessionDirectory::over(directory).discard(&copy).await;
             }
@@ -1331,9 +1357,19 @@ fn fresh_heir_state(header: &mut mixdog_store::schema::record::Header) {
         header.shift_remove(key);
     }
     header.retain(|key, _| !key.starts_with("contextPressureBaseline"));
-    for key in
-        ["providerState", "pendingRoute", "wireRoute", "activeTurnCheckpoint", "lastHeartbeatAt", "clientHostPid", "pendingProjectMove", "projectMoveFailed"]
-    {
+    // The cards of work the source launched are recorded for the heir from the launches it carries
+    // (`SessionDirectory::carry_owner_opens`), each with a row of its own.
+    for key in [
+        "providerState",
+        "pendingRoute",
+        "wireRoute",
+        "activeTurnCheckpoint",
+        "lastHeartbeatAt",
+        "clientHostPid",
+        "pendingProjectMove",
+        "projectMoveFailed",
+        super::owner_opens::VISUAL_OPENS_KEY,
+    ] {
         header.shift_remove(key);
     }
     header.insert("closed".into(), json!(false));
@@ -1357,7 +1393,8 @@ fn fresh_heir_state(header: &mut mixdog_store::schema::record::Header) {
 }
 
 fn root_heir_identity(header: &mut mixdog_store::schema::record::Header) {
-    for key in ["parentSessionId", "ownerSessionId", "visibility", "agentTag", "taskType", "permissionMode", "scopeKey"] {
+    // A root Lead's memory is its own folder's project, not the one an isolated source was copied from.
+    for key in ["parentSessionId", "ownerSessionId", "visibility", "agentTag", "taskType", "permissionMode", "scopeKey", "isolatedSourceCwd"] {
         header.shift_remove(key);
     }
     header.extend([
@@ -1384,8 +1421,10 @@ fn heir_route(
         "effortAuto",
         "modelParameters",
         "contextPercent",
+        "contextDefaultPercent",
         "contextTokens",
         "selectedContextWindow",
+        "account",
         "routeFallbacks",
         "routeFallbackSource",
     ];
@@ -1397,6 +1436,7 @@ fn heir_route(
         "contextWindow",
         "rawContextWindow",
         "displayContextWindow",
+        "acpDisplayTokens",
         "effectiveContextWindowPercent",
         "compactBoundaryTokens",
         "autoCompactTokenLimit",
@@ -1699,11 +1739,18 @@ impl SessionHandle {
         }
         // Idle is asked first, as it always was: a running thread answers that, whatever the id names.
         let (tx, rx) = oneshot::channel();
-        self.inbox.send(Inbox::RewindRevision { tx }).await.map_err(|_| self.closing())?;
+        self.send_to_actor(Inbox::RewindRevision { tx }).await?;
         let revision = rx.await.map_err(|_| self.closing())??;
         let Some((stored, previous)) = self.stored_rewind(params.item_id.as_str(), &req.ctx.cancel).await? else {
             return Err(CoreError::ItemNotFound { thread_id: self.id.clone(), item_id: params.item_id });
         };
+        // An open loop goes with the rewind when it removes the turn that opened it, however old that turn: the turns it
+        // removes are read from the stored history, not only from the rows in view. So do the user's invocations of skills
+        // reserved for them made in those turns, and the cards of work those turns launched.
+        let wanted = [super::turn_loop::HEADER_KEY, super::skill_grants::USER_INVOKED_KEY, super::owner_opens::VISUAL_OPENS_KEY]
+            .iter()
+            .any(|key| self.cell.header.load().contains_key(*key));
+        let turns = if wanted { self.rewound_turns(&stored, &req.ctx.cancel).await? } else { Vec::new() };
         // The actor refuses a target read at another revision than the one the history stands at.
         req.params["target"] = json!({
             "revision": stored.rev,
@@ -1712,6 +1759,7 @@ impl SessionHandle {
             "removed": stored.cut.removed,
             "messages": stored.cut.messages,
             "previous": previous,
+            "turns": turns,
         });
         let preview = RewindPreview { revision, item: mixdog_core_api::ids::ItemId::from(stored.target.iid), text: stored.target.text };
         // Nothing is committed yet: a cancelled request leaves the restore's reads where they wait.
@@ -2385,6 +2433,7 @@ mod recovery_history_tests {
                 json!({
                     "cwd": "/ws", "provider": "source-provider", "model": "source-model", "contextTokens": 64000,
                     "owner": "agent", "agent": "builder", "visibility": "agent-only", "ownerSessionId": "sess_parent",
+                    "isolatedSourceCwd": "/lead-project",
                 })
                 .as_object()
                 .unwrap()
@@ -2413,6 +2462,7 @@ mod recovery_history_tests {
         assert_eq!(mixdog_store::summary::session_visibility(&header), "ordinary");
         assert!(mixdog_store::summary::is_root_lead_session(&header));
         assert_eq!(header["owner"], "cli");
+        assert!(header.get("isolatedSourceCwd").is_none(), "the root Lead loads memory from its own folder: {header:?}");
         assert_eq!(header["effort"], "high");
         assert_eq!(header["fast"], true);
         assert_eq!(header["effortAuto"], false);
@@ -2513,5 +2563,23 @@ mod recovery_history_tests {
             rig.feeds.frames(handle.id.as_str()).iter().any(|(_, method, _)| method == "thread/pendingUndo/updated"),
             "thread/pendingUndo/updated frame emitted"
         );
+    }
+}
+
+#[cfg(test)]
+mod heir_route_tests {
+    use super::*;
+
+    /// A fork onto a chosen route takes that route's account pin, never the source's.
+    #[test]
+    fn a_fork_onto_a_route_takes_its_pin_and_never_the_sources() {
+        let source = || json!({ "provider": "openai-oauth", "model": "gpt-a", "account": "acct-a" }).as_object().cloned().unwrap();
+        let route = |value: Value| value.as_object().cloned().unwrap();
+        let mut pinned = source();
+        heir_route(&mut pinned, route(json!({ "provider": "openai-oauth", "model": "gpt-a", "account": "acct-b" })), &Default::default()).unwrap();
+        assert_eq!(pinned.get("account"), Some(&json!("acct-b")));
+        let mut unpinned = source();
+        heir_route(&mut unpinned, route(json!({ "provider": "anthropic", "model": "claude-b" })), &Default::default()).unwrap();
+        assert_eq!(unpinned.get("account"), None);
     }
 }

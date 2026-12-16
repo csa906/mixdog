@@ -12,7 +12,7 @@ import type {
   SessionSnapshot,
 } from '../shared/contract';
 import type { BrowserApprovalAnswer } from './browser-approval-protocol';
-import type { RelayE2EEChannel, RelayE2EEPairingMaterial } from '../shared/remote-e2ee';
+import type { RelayE2EEChannel, RelayE2EEDeviceKey, RelayE2EEPairingMaterial } from '../shared/remote-e2ee';
 import type { RemoteWebrtcDesktopSignal } from '../shared/remote-webrtc';
 import type { ActivityRailPinsState } from '../shared/activity-rail-pins';
 import type { ProviderModelsChange } from '../shared/provider-models';
@@ -22,6 +22,7 @@ import type { OrchestrationModeChange } from '../shared/orchestration-mode';
 import type { DesktopVisualizeEvent } from '../shared/visualize';
 import type { DesktopTerminalRunRequest } from '../shared/terminal-command';
 import { createKeyedListDeltaDecoder } from '../shared/list-delta';
+import { RELAY_DEVICE_KEYS } from '../shared/remote-device-keys';
 import { createRemoteCatalog } from '../shared/remote-catalog';
 import { createRemoteRosterCache } from '../shared/remote-roster-cache';
 import { createRemoteViewBaselineCache } from '../shared/remote-view-baseline';
@@ -74,6 +75,8 @@ export interface RemoteShimState {
   token: string;
   e2eePairing: RelayE2EEPairingMaterial | null;
   browserId: string;
+  /** Device keys are on (`RELAY_DEVICE_KEYS`): the page claims under its device key's id and presents that key. */
+  deviceKeys: boolean;
   clientRegistered: boolean;
   registrationInFlight: Promise<void> | null;
   socket: WebSocket | null;
@@ -204,6 +207,8 @@ export interface RemoteShimCollaborators {
   sessionInbox: ReturnType<typeof createRemoteSessionInbox>;
   /** Told each time a `setVisibleSessions` of the page has settled (the view followed what the panes name and let go of the rest). */
   viewSettledListeners: Set<() => void>;
+  /** Told the id of each session the core announced deleted (`thread/deleted`). */
+  sessionDeletedListeners: Set<(sessionId: string) => void>;
   termListeners: Set<(event: { id: string; data: string; reset?: true }) => void>;
   termSizeOwnerListeners: Set<(event: TerminalSizeOwnerEvent) => void>;
   termActivityListeners: Set<(event: TerminalActivityEvent) => void>;
@@ -261,6 +266,10 @@ export interface RemoteShimServices {
   restoreDurablePairing: () => Promise<void>;
   verifyApprovedConnection: () => Promise<void>;
   resetApprovalAndAsk: (message: string) => void;
+  /** This pairing's device key from its durable record, made there first; null when the record cannot hold one. */
+  deviceKey: () => Promise<RelayE2EEDeviceKey | null>;
+  /** Whether this pairing's PC has offered device keys, from its durable record; rejects when the record cannot be read. */
+  deviceKeysOffered: () => Promise<boolean>;
   // remote-shim-phone.ts
   /** The phone's connection (apps/mobile/src/phone-boot.ts). */
   phone: PhoneLink;
@@ -393,6 +402,7 @@ export const createRemoteShimContext = (): RemoteShimContext => {
     token,
     e2eePairing,
     browserId,
+    deviceKeys: RELAY_DEVICE_KEYS,
     clientRegistered: canReuseStoredRemoteClientRegistration({
       everPaired,
       token,
@@ -472,6 +482,7 @@ export const createRemoteShimContext = (): RemoteShimContext => {
     agentsCatalog: createRemoteCatalog<DesktopAgentPoolRow>(),
     sessionInbox: createRemoteSessionInbox({ onGap: () => ctx.requestResync() }),
     viewSettledListeners: new Set(),
+    sessionDeletedListeners: new Set(),
     termListeners: new Set(),
     termSizeOwnerListeners: new Set(),
     termActivityListeners: new Set(),

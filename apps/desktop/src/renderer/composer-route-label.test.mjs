@@ -29,7 +29,7 @@ after(restore);
 
 const { createRoot } = await import('react-dom/client');
 const { ComposerRouteLabel, useRouteLabelParts } = await import('./composer-route-label.tsx');
-const { CARD_RETURN_ROOM, syncComposerCardLayouts, useOneLineOverflow, wantsCard } = await import(
+const { CARD_RETURN_ROOM, syncComposerCardLayouts, useOneLineOverflow } = await import(
   './composer-card-layout.ts'
 );
 const { ComposerModelLine } = await import('./ComposerFooter.tsx');
@@ -199,13 +199,6 @@ test('route label: pressing it keeps the model menu open but closes any other me
   assert.equal(closed, 1);
   await act(async () => root.unmount());
   setComposerStyle('basic');
-});
-
-test('card layout: the card takes over past the items, and gives the line back with room to spare', () => {
-  assert.equal(wantsCard(500, 500, false), false, 'exactly fitting stays one line');
-  assert.equal(wantsCard(501, 500, false), true);
-  assert.equal(wantsCard(500, 500, true), true, 'the card stays while the items only just fit');
-  assert.equal(wantsCard(500, 500 + CARD_RETURN_ROOM, true), false);
 });
 
 // jsdom has no layout: widths are what a browser reports for a 200 readout
@@ -378,6 +371,110 @@ test('card layout: simple measures like standard without the readout, and return
   await bar.show({ width: SIMPLE_ITEMS, lineShown: true });
   assert.equal(bar.card(), false, 'the line is back and the items still fit');
   await bar.unmount();
+});
+
+// Like Composer, the model controls stand in the line or, as the card, in its row, made anew in each; `label` is what
+// they render and `inLine`/`inCard` their width in each place.
+async function renderMovingBar(t) {
+  const sized = (box) => (element) => {
+    if (element) element.getBoundingClientRect = () => ({ width: box });
+  };
+  function MovingBar({ width, inLine, inCard, label }) {
+    const form = React.useRef(null);
+    const card = useOneLineOverflow(form, true, 'moving');
+    const controls = (box) =>
+      React.createElement(
+        'span',
+        { className: 'composer-model-line-controls' },
+        React.createElement('div', { className: 'route-controls', ref: sized(box) }, label)
+      );
+    return React.createElement(
+      React.Fragment,
+      null,
+      React.createElement(
+        'form',
+        {
+          ref: (element) => {
+            form.current = element;
+            if (element) Object.defineProperty(element, 'clientWidth', { configurable: true, get: () => width + 16 });
+          },
+          'data-overflow': String(card),
+        },
+        React.createElement('div', { className: 'composer-footer' }, card && controls(inCard))
+      ),
+      React.createElement(
+        'div',
+        {
+          className: 'composer-model-line',
+          style: { padding: '0px' },
+          ref: (element) => {
+            if (element) Object.defineProperty(element, 'clientWidth', { configurable: true, get: () => width });
+          },
+        },
+        React.createElement('button', {
+          type: 'button',
+          className: 'composer-usage-readout',
+          'data-full-width': '200',
+        }),
+        !card && controls(inLine)
+      )
+    );
+  }
+  const errors = [];
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host, { onUncaughtError: (error) => errors.push(error.message) });
+  t.after(async () => {
+    await act(async () => root.unmount());
+    host.remove();
+  });
+  // A re-render stands in for the window's resize, which the observers then report.
+  const show = async (props) => {
+    await act(async () => root.render(React.createElement(MovingBar, { label: 'Model', ...props })));
+    await act(async () => {
+      for (const observer of resizeCallbacks) {
+        if ([...observer.targets].some((target) => host.contains(target))) observer.callback();
+      }
+    });
+  };
+  const card = () => host.querySelector('form')?.dataset.overflow === 'true';
+  return { errors, show, card };
+}
+
+// A picker made anew in the card's row while it loads (its loading stand-in, not its label) reads narrower there
+// than it did in the line.
+test('card layout: controls that read narrower in the card row than in the line settle in the card instead of switching back and forth', async (t) => {
+  const IN_LINE = 150;
+  const IN_CARD = 60;
+  const { errors, show: showBar, card } = await renderMovingBar(t);
+  const show = (width) => showBar({ width, inLine: IN_LINE, inCard: IN_CARD });
+  const inLine = 200 + IN_LINE;
+  await show(inLine);
+  assert.equal(card(), false, 'the items fit the line');
+  // The line is too narrow for them, while the card row's reading alone would give the line back.
+  await show(inLine - 20);
+  assert.deepEqual(errors, [], 'the layout settles');
+  assert.equal(card(), true, 'the card, as the line itself measured');
+  await show(inLine - 10);
+  assert.equal(card(), true, 'still short of what the line needs');
+  await show(inLine + CARD_RETURN_ROOM);
+  assert.equal(card(), false, 'room for the line again gives it back');
+  assert.deepEqual(errors, []);
+});
+
+test('card layout: controls that render shorter while in the card give the line back once it fits', async (t) => {
+  const { errors, show, card } = await renderMovingBar(t);
+  const width = 200 + 150 - 20;
+  await show({ width: 200 + 150, inLine: 150, inCard: 150, label: 'Model · Blue' });
+  assert.equal(card(), false, 'the items fit the line');
+  await show({ width, inLine: 150, inCard: 150, label: 'Model · Blue' });
+  assert.equal(card(), true, 'too narrow for the line');
+  // Turning a model parameter off shortens the label: the line needs 260px now, with the return room 284px.
+  await show({ width, inLine: 60, inCard: 60, label: 'Model' });
+  assert.equal(card(), false, 'the line as it would now render fits');
+  await show({ width, inLine: 60, inCard: 60, label: 'Model' });
+  assert.equal(card(), false, 'and stays');
+  assert.deepEqual(errors, []);
 });
 
 test('card layout: switching Standard to Simple inside the card removes the line, and widening still returns to one line', async () => {

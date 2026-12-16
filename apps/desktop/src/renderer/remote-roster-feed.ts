@@ -37,7 +37,7 @@ export const STORE_REFRESH_DEBOUNCE_MS = 400;
 export const STORE_REFRESH_MIN_GAP_MS = 2_000;
 const realTimers: RosterTimers = { now: () => Date.now(), setTimeout: (run, ms) => setTimeout(run, ms) };
 
-function valueEqual(a: unknown, b: unknown): boolean {
+export function rowsEqual(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') {
     return typeof a === 'number' && typeof b === 'number' && Number.isNaN(a) && Number.isNaN(b);
@@ -48,7 +48,7 @@ function valueEqual(a: unknown, b: unknown): boolean {
   if (Array.isArray(a)) {
     if (!Array.isArray(b) || a.length !== b.length) return false;
     for (let i = 0; i < a.length; i += 1) {
-      if (!valueEqual(a[i], b[i])) return false;
+      if (!rowsEqual(a[i], b[i])) return false;
     }
     return true;
   }
@@ -63,17 +63,13 @@ function valueEqual(a: unknown, b: unknown): boolean {
     const lv = left[key];
     if (lv === undefined) continue;
     leftDefined += 1;
-    if (!Object.hasOwn(right, key) || !valueEqual(lv, right[key])) return false;
+    if (!Object.hasOwn(right, key) || !rowsEqual(lv, right[key])) return false;
   }
   let rightDefined = 0;
   for (let i = 0; i < rightKeys.length; i += 1) {
     if (right[rightKeys[i]] !== undefined) rightDefined += 1;
   }
   return leftDefined === rightDefined;
-}
-
-export function rowsEqual(a: unknown, b: unknown): boolean {
-  return valueEqual(a, b);
 }
 
 export function catalogEqual<S>(a: readonly S[] | null, b: readonly S[]): boolean {
@@ -90,6 +86,9 @@ export function createRosterFeed<S>(options: {
   summaries(rows: ThreadRow[]): S[];
   /** `ctx.sessionsCatalog`: what `subscribeSessions` listeners hear. */
   publish(rows: S[]): void;
+  /** The core's `thread/deleted` for `id`, told as it arrives: the one sign a session is gone (a row a list or push
+   *  leaves out is not). */
+  deleted?(id: string): void;
   timers?: RosterTimers;
 }) {
   const timers = options.timers ?? realTimers;
@@ -100,6 +99,9 @@ export function createRosterFeed<S>(options: {
   let refreshedAt = 0;
   const publishHeld = (): void => {
     if (retired || !known) return;
+    publishRows();
+  };
+  const publishRows = (): void => {
     const rows = project(held.values());
     if (catalogEqual(shown, rows)) return;
     shown = rows;
@@ -139,6 +141,15 @@ export function createRosterFeed<S>(options: {
     else target.delete(id);
   };
 
+  /** The edges heard since the read began, and the archive changes still waiting for their rows, laid over `listed`. */
+  const overlayEdges = (listed: Map<string, ThreadRow>): void => {
+    for (const [id, row] of edges) apply(listed, id, row);
+    for (const [id, flag] of pendingArchive) {
+      const row = listed.get(id);
+      if (row && !edges.has(id)) listed.set(id, { ...row, archived: flag });
+    }
+  };
+
   /** `client` is the caller's own (a phone call's request carries that call's claim). */
   const list = (client: Pick<RosterClient, 'call'>, afresh = false): Promise<S[]> => {
     if (retired) return Promise.reject(remoteConnectionInterruptedError());
@@ -172,11 +183,7 @@ export function createRosterFeed<S>(options: {
         if (!cursor && first.show) {
           // The edges heard so far outrank the page, as they do the whole listing below.
           const early = new Map(listed);
-          for (const [id, row] of edges) apply(early, id, row);
-          for (const [id, flag] of pendingArchive) {
-            const row = early.get(id);
-            if (row && !edges.has(id)) early.set(id, { ...row, archived: flag });
-          }
+          overlayEdges(early);
           first.show(project(early.values()));
           first.shown = true;
         }
@@ -184,11 +191,7 @@ export function createRosterFeed<S>(options: {
       }
       // The read is over from here: a re-attachment announced after this point starts a read of its own, not this one's answer.
       reading = null;
-      for (const [id, row] of edges) apply(listed, id, row);
-      for (const [id, flag] of pendingArchive) {
-        const row = listed.get(id);
-        if (row && !edges.has(id)) listed.set(id, { ...row, archived: flag });
-      }
+      overlayEdges(listed);
       edges.clear();
       pendingArchive.clear();
       held = listed;
@@ -225,22 +228,31 @@ export function createRosterFeed<S>(options: {
     if (method === 'thread/archived') flag = true;
     else if (method === 'thread/unarchived') flag = false;
     const deleted = method === 'thread/deleted';
+    // The session lives on, only no longer listed: the row goes as a deleted one does, and nothing is told of a deletion.
+    const gone = deleted || method === 'thread/unlisted';
     let id = '';
-    if (deleted || flag !== undefined) id = String(params.threadId ?? '');
+    if (gone || flag !== undefined) id = String(params.threadId ?? '');
     else if (thread) id = idOf(thread);
     if (!id) return;
-    const row = deleted ? null : (thread ?? null);
+    const row = gone ? null : (thread ?? null);
     if (reading || !known) {
       if (flag === undefined) edges.set(id, row);
       else if (edges.has(id)) edges.set(id, archiveOf(flag)(edges.get(id)) ?? null);
       else pendingArchive.set(id, flag);
-      return;
+      // The list the page was handed loses the row now, whatever the read in flight comes to.
+      if (gone && shown && held.delete(id)) publishRows();
+    } else {
+      const was = held.get(id);
+      const next = flag === undefined ? row : archiveOf(flag)(was);
+      // CatalogChannel.publish skipped an unchanged roster.
+      if (next !== undefined && !rowsEqual(was, next)) {
+        apply(held, id, next);
+        // A row that leaves the list leaves with its event, not a debounce later.
+        if (gone) publishHeld();
+        else scheduleRefresh();
+      }
     }
-    const was = held.get(id);
-    const next = flag === undefined ? row : archiveOf(flag)(was);
-    if (next === undefined || rowsEqual(was, next)) return; // CatalogChannel.publish skipped an unchanged roster
-    apply(held, id, next);
-    scheduleRefresh();
+    if (deleted) options.deleted?.(id);
   };
 
   return {
@@ -288,6 +300,7 @@ export function createRosterFeed<S>(options: {
           (n.method === 'thread/started' ||
             n.method === 'thread/summary/updated' ||
             n.method === 'thread/deleted' ||
+            n.method === 'thread/unlisted' ||
             n.method === 'thread/archived' ||
             n.method === 'thread/unarchived')
         ) {
@@ -295,7 +308,7 @@ export function createRosterFeed<S>(options: {
         }
       });
       const offStore = client.store.subscribe((change) => {
-        // ppSnapshot names no feed (it is the app feed's own); a subscription change names it.
+        // appSnapshot names no feed (it is the app feed's own); a subscription change names it.
         if (change.type === 'subscription' && change.feedId !== 'app') return;
         if (change.type === 'subscription' && change.state === 'lost') {
           generation += 1;

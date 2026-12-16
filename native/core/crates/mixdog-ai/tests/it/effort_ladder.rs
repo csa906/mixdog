@@ -27,7 +27,9 @@ fn refused(levels: &[&str]) -> RejectionEntry {
 
 #[test]
 fn an_effort_input_is_a_known_level_lowercased_or_auto_or_an_error() {
-    for (input, level) in [(json!(" High "), Some("high")), (json!("xhigh"), Some("xhigh")), (json!("ULTRA"), Some("ultra"))] {
+    for (input, level) in
+        [(json!(" High "), Some("high")), (json!("xhigh"), Some("xhigh")), (json!("ULTRA"), Some("ultra")), (json!("Persistent"), Some("persistent"))]
+    {
         assert_eq!(normalize_effort_input(Some(&input)), Ok(level.map(str::to_owned)), "{input}");
     }
     for blank in [json!(""), json!("  "), json!("auto"), json!("AUTO"), Value::Null] {
@@ -40,35 +42,78 @@ fn an_effort_input_is_a_known_level_lowercased_or_auto_or_an_error() {
     );
 }
 
+/// Subscriptions require a declared level; the public API also recognizes documented models by id.
 #[test]
-fn the_persistent_effort_is_offered_only_where_the_subscription_route_declares_it() {
-    let row = json!({"id": "gpt-6.3-astra", "reasoningLevels": ["low", "high", "max", "ultra", "persistent"]});
-    assert_eq!(effort_options_for("openai-oauth", &row, None), ["low", "high", "max", "ultra", "persistent"]);
-    assert_eq!(effort_options_for("openai", &row, None), ["low", "high", "max", "ultra"], "no other route has a wire value for it");
-    assert_eq!(normalize_effort_input(Some(&json!("Persistent"))), Ok(Some("persistent".to_owned())));
-    assert_eq!(coerce_effort_for("openai-oauth", &row, "persistent", None).as_deref(), Some("persistent"));
-    let without = json!({"id": "gpt-6.2-sol", "reasoningLevels": ["low", "high", "max"]});
-    assert_eq!(coerce_effort_for("openai-oauth", &without, "persistent", None).as_deref(), Some("max"), "a model without it runs at its strongest level");
-    let items = effort_items_for("openai-oauth", &row, Some("persistent"), None);
-    assert_eq!(items.last().map(|i| (i.value.as_str(), i.label.as_str(), i.description.as_str())), Some(("persistent", "Persistent", "current")));
+fn persistent_is_offered_only_where_the_model_takes_it_and_steps_down_elsewhere() {
+    assert_eq!(normalize_saved_effort(Some(&json!("persistent"))).as_deref(), Some("persistent"));
+    let listed =
+        json!({"id": "gpt-6.3-astra", "reasoningOptions": [{"type": "effort", "values": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]}]});
+    let sol = json!({"id": "gpt-6.2-sol", "reasoningOptions": [{"type": "effort", "values": ["low", "medium", "high", "xhigh", "max"]}]});
+    assert!(effort_options_for("openai", &listed, None).contains(&"persistent".to_owned()));
+    let item = effort_items_for("openai", &listed, Some("persistent"), None).pop().unwrap();
+    assert_eq!((item.value.as_str(), item.label.as_str(), item.description.as_str()), ("persistent", "Persistent", "current"));
+    assert_eq!(coerce_effort_for("openai", &listed, "persistent", None).as_deref(), Some("persistent"));
+    assert!(!effort_options_for("openai", &sol, None).contains(&"persistent".to_owned()));
+    assert_eq!(coerce_effort_for("openai", &sol, "persistent", None).as_deref(), Some("max"), "steps down to max");
+    assert_eq!(coerce_effort_for("openai", &json!({"id": "gpt-5.4"}), "persistent", None).as_deref(), Some("xhigh"));
+
+    let mut roster = listed.clone();
+    assert!(!effort_options_for("openai-oauth", &roster, None).contains(&"persistent".to_owned()), "inherited options are not a declaration");
+    roster["reasoningLevels"] = listed["reasoningOptions"][0]["values"].clone();
+    assert_eq!(effort_items_for("openai-oauth", &roster, None, None).last().unwrap().value, "persistent");
+    assert_eq!(coerce_effort_for("openai-oauth", &roster, "persistent", None).as_deref(), Some("persistent"));
+    let unlisted = json!({"id": "gpt-6.3-astra", "reasoningLevels": ["high", "max", "ultra"]});
+    assert_eq!(effort_options_for("openai-oauth", &unlisted, None), ["high", "max", "ultra"]);
+    assert_eq!(coerce_effort_for("openai-oauth", &roster, "persistent", Some(&refused(&["persistent"]))).as_deref(), Some("max"));
+    assert_eq!(default_effort_for("openai-oauth", &roster, None).as_deref(), Some("high"));
+
+    // The public API lists no levels: the documented model gains persistent, its dated snapshot too, and nothing else does.
+    for id in ["gpt-6.3-astra", "gpt-6.3-astra-2026-11-20"] {
+        assert_eq!(effort_options_for("openai", &json!({"id": id}), None).last().map(String::as_str), Some("persistent"), "{id}");
+    }
+    for id in ["gpt-6.2-astra", "gpt-6.3-astra-healthcare"] {
+        assert!(!effort_options_for("openai", &json!({"id": id}), None).contains(&"persistent".to_owned()), "{id}");
+    }
+    assert!(
+        effort_options_for("openai", &json!({"id": "gpt-6.3-astra"}), Some(&refused(&["persistent"]))).iter().all(|l| l != "persistent"),
+        "a refusal removes it"
+    );
+
+    // Never a default: a model with persistent still defaults to high.
+    assert_eq!(default_effort_for("openai", &listed, None).as_deref(), Some("high"));
 }
 
+/// Only the two OpenAI routes have a wire implementation; other providers step down.
 #[test]
-fn a_route_that_does_not_serve_the_persistent_effort_runs_its_strongest_level_instead() {
-    let custom = json!({"id": "m", "customReasoning": true, "reasoningLevels": ["low", "high"]});
-    assert_eq!(coerce_effort_for("custom-x", &custom, "persistent", None).as_deref(), Some("high"));
-    assert_eq!(coerce_effort_for("anthropic", &json!({"id": "m", "family": "opus"}), "persistent", None).as_deref(), Some("max"));
-    let resolve = |provider: &str| {
+fn persistent_declared_by_another_provider_is_not_offered() {
+    let declared = |id: &str| json!({"id": id, "reasoningOptions": [{"type": "effort", "values": ["low", "medium", "high", "persistent"]}]});
+    for provider in ["cursor", "openrouter", "xai"] {
+        let row = declared("gpt-6.3-astra");
+        let options = effort_options_for(provider, &row, None);
+        assert_eq!(options, ["low", "medium", "high"], "{provider}");
+        assert!(effort_items_for(provider, &row, None, None).iter().all(|item| item.value != "persistent"), "{provider}");
+        assert_eq!(coerce_effort_for(provider, &row, "persistent", None).as_deref(), Some("high"), "{provider}");
+    }
+    let custom = json!({"id": "astra-proxy", "customReasoning": true, "reasoningLevels": ["high", "persistent"]});
+    assert!(!effort_options_for("my-gateway", &custom, None).contains(&"persistent".to_owned()), "a custom row's own list neither");
+    assert!(effort_options_for("openai", &declared("gpt-6.3-astra"), None).contains(&"persistent".to_owned()), "the public API keeps it");
+}
+
+/// A model whose catalog row has not loaded keeps a saved `persistent` only where its id alone shows it takes it.
+#[test]
+fn a_cold_row_keeps_persistent_only_where_the_id_shows_the_model_takes_it() {
+    let resolve = |provider: &str, model: &str| {
         mixdog_ai::effort::resolve_route_effort(&mixdog_ai::effort::EffortResolveInput {
             provider,
-            model: "gpt-6.3-astra",
+            model,
             route_effort: Some("persistent"),
             ..mixdog_ai::effort::EffortResolveInput::default()
         })
     };
-    assert_eq!(resolve("openai").as_deref(), Some("ultra"), "a model nothing describes yet still never gets the name on another route");
-    assert_eq!(resolve("openai-oauth").as_deref(), Some("persistent"));
-    assert_eq!(mixdog_ai::effort::served_effort("openai", " Persistent "), "ultra", "a hand-written preset is read as the product writes it");
+    assert_eq!(resolve("openai", "gpt-6.3-astra").as_deref(), Some("persistent"));
+    assert_eq!(resolve("openai", "gpt-5.4").as_deref(), Some("xhigh"), "steps down along the provider's ladder");
+    assert_eq!(resolve("openai-oauth", "gpt-6.3-astra"), None, "no known ladder: the route's default runs");
+    assert_eq!(resolve("anthropic", "claude-opus-5"), None);
 }
 
 #[test]
@@ -109,6 +154,56 @@ fn a_row_that_declares_nothing_takes_its_families_ladder_then_its_providers_then
         ["none", "low", "medium", "high", "xhigh"],
         "an unknown family falls through to the provider"
     );
+}
+
+#[test]
+fn deepseeks_documented_models_offer_off_and_three_levels_and_an_unknown_one_nothing() {
+    for id in ["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"] {
+        assert_eq!(effort_options_for("deepseek", &json!({"id": id}), None), ["none", "low", "high", "max"], "{id}");
+    }
+    assert!(effort_options_for("deepseek", &json!({"id": "deepseek-v9-preview"}), None).is_empty(), "nothing is inferred for an unknown model");
+    let pro = |extra: Value| {
+        let mut row = json!({"id": "deepseek-v4-pro"});
+        row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        row
+    };
+    assert_eq!(effort_options_for("deepseek", &pro(json!({"reasoningLevels": ["high"]})), None), ["high"], "a catalog declaration wins");
+    assert!(effort_options_for("deepseek", &pro(json!({"supportsReasoning": false})), None).is_empty(), "a non-reasoning flag wins");
+    assert_eq!(effort_options_for("deepseek", &pro(json!({})), Some(&refused(&["max"]))), ["none", "low", "high"]);
+}
+
+#[test]
+fn a_stored_deepseek_level_the_ladder_lacks_runs_where_deepseek_ran_it_before() {
+    let pro = json!({"id": "deepseek-v4-pro"});
+    let coerce = |effort: &str| coerce_effort_for("deepseek", &pro, effort, None);
+    for kept in ["none", "low", "high", "max"] {
+        assert_eq!(coerce(kept).as_deref(), Some(kept), "{kept}");
+    }
+    for (stored, runs) in [("medium", "high"), ("xhigh", "high"), ("minimal", "low"), ("ultra", "max")] {
+        assert_eq!(coerce(stored).as_deref(), Some(runs), "{stored}");
+    }
+    assert_eq!(coerce_effort_for("deepseek", &pro, "medium", Some(&refused(&["high"]))).as_deref(), Some("low"), "a refused high is not chosen");
+}
+
+/// A route whose row is still cold (its id alone, or none) reports the level DeepSeek's wire sends, not the stored one.
+#[test]
+fn a_cold_deepseek_row_reports_the_effort_its_wire_sends() {
+    let cold = json!({"id": "deepseek-v4-pro"});
+    let resolve = |model: &str, meta: Option<&Value>, effort: &str| {
+        mixdog_ai::effort::resolve_route_effort(&mixdog_ai::effort::EffortResolveInput {
+            provider: "deepseek",
+            model,
+            route_effort: Some(effort),
+            model_meta: meta,
+            ..mixdog_ai::effort::EffortResolveInput::default()
+        })
+    };
+    for meta in [Some(&cold), None] {
+        assert_eq!(resolve("deepseek-v4-pro", meta, "medium").as_deref(), Some("high"), "{meta:?}");
+        assert_eq!(resolve("deepseek-v4-pro", meta, "none").as_deref(), Some("none"), "{meta:?}");
+    }
+    let unknown = json!({"id": "deepseek-v9-preview"});
+    assert_eq!(resolve("deepseek-v9-preview", Some(&unknown), "medium").as_deref(), Some("medium"), "an undocumented model is not coerced");
 }
 
 #[test]

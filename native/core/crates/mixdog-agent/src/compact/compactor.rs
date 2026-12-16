@@ -44,6 +44,7 @@ use crate::env::CompactRequest;
 use crate::env::Compactor;
 use crate::env::SeatedRoute;
 use crate::env::SummaryRouteUsed;
+use crate::env::SummarySpendLog;
 use crate::message::AgentMessage;
 use crate::offload::ArtifactStore;
 
@@ -76,8 +77,9 @@ pub trait HandoffSource: Send + Sync {
     /// Whether the conversation reaches the summary threshold.
     async fn triggered(&self, messages: &[AgentMessage]) -> bool;
 
-    /// Cancel-safe. Called only when [`triggered`](Self::triggered).
-    async fn handoff(&self, messages: &[AgentMessage], budget_tokens: u64) -> Result<Handoff, CompactError>;
+    /// Cancel-safe. Called only when [`triggered`](Self::triggered). Each billed summary request is entered in `spent`
+    /// as it is answered.
+    async fn handoff(&self, messages: &[AgentMessage], budget_tokens: u64, spent: Option<&SummarySpendLog>) -> Result<Handoff, CompactError>;
 
     /// This source for the route the run moved to: its window-derived budgets from the route's compaction settings, and
     /// whatever it resolves from the session's route following the seated provider; `None` when it follows nothing.
@@ -309,7 +311,7 @@ impl Compactor for FreshCompactor {
         if let Some(summary) = self.summary.as_ref()
             && summary.triggered(request.messages).await
         {
-            let handoff = summary.handoff(request.messages, request.budget_tokens).await?;
+            let handoff = summary.handoff(request.messages, request.budget_tokens, request.spent).await?;
             handoff_text = handoff.text;
             usage = handoff.usage;
             input_excludes_cache = handoff.input_excludes_cache;
@@ -333,31 +335,13 @@ impl Compactor for FreshCompactor {
         // result is never equal-sized or larger than the original.
         let reduces = !request.require_reduction || meter.compact_messages(&result.messages) < meter.compact_messages(request.messages);
         let pipeline_ms = elapsed_ms(started);
-        if !reduces {
-            return Ok(CompactOutput {
-                messages: request.messages.to_vec(),
-                usage,
-                input_excludes_cache,
-                dropped_count: 0,
-                dropped: None,
-                skipped: true,
-                pipeline_ms,
-                summary_ms,
-                summary_route,
-            });
-        }
-        let (dropped_count, dropped) = self.dropped_by(request.messages, &result.messages).await?;
-        Ok(CompactOutput {
-            messages: result.messages,
-            usage,
-            input_excludes_cache,
-            dropped_count,
-            dropped,
-            skipped: false,
-            pipeline_ms,
-            summary_ms,
-            summary_route,
-        })
+        let (messages, dropped_count, dropped, skipped) = if reduces {
+            let (dropped_count, dropped) = self.dropped_by(request.messages, &result.messages).await?;
+            (result.messages, dropped_count, dropped, false)
+        } else {
+            (request.messages.to_vec(), 0, None, true)
+        };
+        Ok(CompactOutput { messages, usage, input_excludes_cache, dropped_count, dropped, skipped, pipeline_ms, summary_ms, summary_route })
     }
 
     async fn adopted(&self, messages: &[AgentMessage]) {
@@ -460,8 +444,8 @@ impl HandoffSource for PlannedHandoff {
         tokens >= self.threshold()
     }
 
-    async fn handoff(&self, messages: &[AgentMessage], budget_tokens: u64) -> Result<Handoff, CompactError> {
-        let (step, generated) = self.summarize(messages, budget_tokens).await?;
+    async fn handoff(&self, messages: &[AgentMessage], budget_tokens: u64, spent: Option<&SummarySpendLog>) -> Result<Handoff, CompactError> {
+        let (step, generated) = self.summarize_logged(messages, budget_tokens, spent).await?;
         let route = SummaryRouteUsed {
             step: step.name(),
             forked: generated.mode == "shared-prefix",
@@ -483,6 +467,16 @@ impl PlannedHandoff {
     /// The summary on the route plan of the session's mode and cache warmth: the step whose route
     /// wrote it, and the run (fork or isolated request, and why a fork fell back).
     pub async fn summarize(&self, messages: &[AgentMessage], budget_tokens: u64) -> Result<(RouteStep, Generated), CompactError> {
+        self.summarize_logged(messages, budget_tokens, None).await
+    }
+
+    /// [`Self::summarize`] entering each billed request in `spent` as it is answered.
+    pub async fn summarize_logged(
+        &self,
+        messages: &[AgentMessage],
+        budget_tokens: u64,
+        spent: Option<&SummarySpendLog>,
+    ) -> Result<(RouteStep, Generated), CompactError> {
         let meter = self.parts.meter();
         let ctx = self.parts.context(&meter, false);
         let input = conversation_summary_input(&ctx, messages).await?;
@@ -500,6 +494,7 @@ impl PlannedHandoff {
             conversation_input: &input.messages,
             active_request: input.active_request.as_deref(),
             timeout_ms: self.config.timeout_ms,
+            spent,
         };
         summarize_on_plan_with_trim_plan(&cx, &plan(mode, warm), input.trim_plan.as_ref()).await
     }

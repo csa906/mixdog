@@ -13,6 +13,7 @@ use mixdog_core_api::domain::process::ProcessManager;
 use mixdog_core_api::domain::repo::RepoEvidence;
 use mixdog_core_api::domain::repo::RepoInspector;
 use mixdog_core_api::domain::repo::RepoRef;
+use mixdog_rt::InteractiveIo;
 use mixdog_rt::MaintenanceIo;
 use tokio_util::sync::CancellationToken;
 
@@ -30,7 +31,6 @@ use crate::locks::RepoLocks;
 use crate::repo;
 use crate::repo::RepoIdentity;
 use crate::repo::on_lane;
-use crate::stage_select::DiffSnapshots;
 
 pub struct Scm {
     pub git: Git,
@@ -38,8 +38,6 @@ pub struct Scm {
     pub locks: Arc<RepoLocks>,
     pub lane: MaintenanceIo,
     pub github: Arc<GhClient>,
-    /// Diffs that handed out change ids for `action:stage`.
-    pub snapshots: Arc<DiffSnapshots>,
     /// Owned by this core: the review inspections' scratch.
     scratch_dir: PathBuf,
     /// Where commit transactions build their scratch index (the OS temp folder, as Node).
@@ -49,6 +47,8 @@ pub struct Scm {
     /// What the last probe of each CLI found (Node's `cachedGh` / `cachedGit`): the version, or none when absent.
     /// Only a refresh looks again.
     pub(crate) cli_probes: std::sync::Mutex<CliProbes>,
+    /// The lane of the requests a caller waits for ([`Self::serving`]); without one they run on `lane`.
+    request_lane: std::sync::OnceLock<InteractiveIo>,
 }
 
 #[derive(Default)]
@@ -82,7 +82,6 @@ impl Scm {
             inspector: Arc::new(GitInspector::new(git.clone(), scratch_dir.join("review"))),
             git,
             github: Arc::new(GhClient::new(runner, locks.clone())),
-            snapshots: DiffSnapshots::new(),
             scratch_dir,
             commit_root: std::env::temp_dir(),
             locks,
@@ -90,7 +89,22 @@ impl Scm {
             processes,
             gh_program,
             cli_probes: Default::default(),
+            request_lane: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The lane [`Self::serving`] runs a request's jobs on (the first one set holds).
+    pub fn serve_requests_on(&self, lane: InteractiveIo) {
+        let _ = self.request_lane.set(lane);
+    }
+
+    /// Runs `future` as a request a caller waits for: its jobs run on the request lane, not behind the background work
+    /// (turn reviews, watches, sweeps) that holds the maintenance lane.
+    pub async fn serving<F: std::future::Future>(&self, future: F) -> F::Output {
+        match self.request_lane.get() {
+            Some(lane) => repo::serving(*lane, future).await,
+            None => future.await,
+        }
     }
 
     pub fn scratch_dir(&self) -> &Path {
@@ -128,15 +142,7 @@ impl Scm {
     /// the caller reads git's own failure, so a call that is a single git command must start that command (its process is observable).
     pub async fn open_or_in_place(self: &Arc<Self>, cwd: &Path, cancel: &CancellationToken) -> Result<Repo, ScmFailure> {
         match self.open(cwd, cancel).await {
-            Err(ScmFailure::NotARepository) => {
-                let place = cwd.to_path_buf();
-                Ok(Repo {
-                    scm: self.clone(),
-                    cwd: place.clone(),
-                    identity: RepoIdentity { work_tree: Some(place.clone()), git_dir: place.clone(), common_dir: place },
-                    cancel: cancel.clone(),
-                })
-            }
+            Err(ScmFailure::NotARepository) => Ok(self.in_place(cwd, cancel)),
             other => other,
         }
     }
@@ -148,16 +154,20 @@ impl Scm {
         if mode.is_some_and(|mode| !matches!(mode, "soft" | "mixed" | "hard")) {
             return ScmFailure::invalid("mode", "`soft`, `mixed` or `hard`");
         }
+        match self.in_place(cwd, cancel).checked_commit(value).await {
+            Err(failure) => failure,
+            Ok(_) => ScmFailure::NotARepository,
+        }
+    }
+
+    /// `cwd` standing in for a repository it is not in: work tree, git dir and common dir all `cwd`.
+    fn in_place(self: &Arc<Self>, cwd: &Path, cancel: &CancellationToken) -> Repo {
         let place = cwd.to_path_buf();
-        let stand_in = Repo {
+        Repo {
             scm: self.clone(),
             cwd: place.clone(),
             identity: RepoIdentity { work_tree: Some(place.clone()), git_dir: place.clone(), common_dir: place },
             cancel: cancel.clone(),
-        };
-        match stand_in.checked_commit(value).await {
-            Err(failure) => failure,
-            Ok(_) => ScmFailure::NotARepository,
         }
     }
 }

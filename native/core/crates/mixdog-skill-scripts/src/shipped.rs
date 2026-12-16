@@ -44,7 +44,7 @@ pub struct Shipped {
 pub const SHIPPED: &[Shipped] = &[
     Shipped {
         path: "skill-creator/scripts/validate-skill.mjs",
-        sha256: "105d2a2b8d35b92d3722270e6be09a4c6f44cd4070651ca5ed530e2df9152309",
+        sha256: "cab9d6cf2ad4ecff24b1fb8b91cddfccb7091ff8587820d14334ea109e448dec",
         native: Some(Native::ValidateSkill),
     },
     Shipped {
@@ -89,15 +89,6 @@ fn below(path: &Path, root: &Path) -> Option<String> {
     let head = path.get(..root.len())?;
     let same = if cfg!(windows) { head.eq_ignore_ascii_case(root) } else { head == root };
     path[root.len()..].strip_prefix('/').filter(|_| same).map(str::to_owned)
-}
-
-impl Native {
-    /// Recognized built-ins always use their native implementation. Engine availability is
-    /// checked only when an operation actually needs Office: plain-text source extraction
-    /// needs none. Falling back here would run deleted product code on the user interpreter.
-    pub fn runs_here(self) -> bool {
-        true
-    }
 }
 
 #[cfg(test)]

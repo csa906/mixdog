@@ -1,5 +1,5 @@
 import { basename, dirname } from 'node:path';
-import type { BrowserWindow, NativeImage, WebContents, WebFrameMain } from 'electron';
+import type { BrowserWindow, NativeImage, WebContents } from 'electron';
 
 import { DESKTOP_IPC } from '../../shared/contract';
 import { isSessionOnScreen } from '../screen-sessions';
@@ -18,6 +18,7 @@ import {
   framesShowPassword,
   inspectPageOffscreen,
   pageReadyScript,
+  pauseAbortable,
   RENDER_TIMEOUT_MS,
   renderPageExportDetailed,
   STABILITY_QUIET_MS,
@@ -45,12 +46,15 @@ import {
 } from './host-frames';
 import { inlinePageUrl, panePreviewUrl, revokeInlinePageUrl } from './host-pane-preview';
 import { watchPageContents, watchPageRequests } from './host-page-observer';
-import { actPane, annotatePanes, inspectPanes, requireShownWindow, shownHtmlFrames } from './host-page-ops';
+import { annotatePanes, inspectPanes, requireShownWindow, shownHtmlFrames } from './host-page-ops';
 import { watchVisualizeZoomInput } from './host-zoom-input';
 import { preparePaneFrame } from './host-pane-frame';
-import { createVisualizeService, type VisualizeService, type VisualizeThumbnailResult } from './service';
-
-export { resizePaneFramesScript, restorePaneFramesScript } from './host-page-ops';
+import {
+  createVisualizeService,
+  type VisualizeService,
+  type VisualizeServiceDeps,
+  type VisualizeThumbnailResult,
+} from './service';
 
 /** annotate on a tab only a paired remote device is showing (internal: the
  *  marks are then drawn by that device from the tab state). */
@@ -60,24 +64,6 @@ export const REMOTE_ONLY_ANNOTATE = 'the tab is shown only on a paired remote de
  *  in the desktop window's panes. */
 const REMOTE_ONLY_INSPECT =
   'inspect reads the page in the Mixdog desktop window, and this tab is shown only on a paired remote device; ask the user to open the visualize panel on the desktop, then retry';
-
-/** act on a tab only a paired remote device is showing: the steps run in the
- *  desktop window's panes. */
-const REMOTE_ONLY_ACT =
-  'act runs the page in the Mixdog desktop window, and this tab is shown only on a paired remote device; ask the user to open the visualize panel on the desktop, then retry';
-
-/** `sleep` that ends early once `signal` aborts. */
-const pause = (ms: number, signal: AbortSignal) =>
-  new Promise<void>((resolve) => {
-    if (signal.aborted) return resolve();
-    const done = () => {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', done);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    signal.addEventListener('abort', done, { once: true });
-  });
 
 /** Races `promise` against `signal`; swallows late rejections after abort. */
 async function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<{ ok: true; value: T } | { ok: false }> {
@@ -134,14 +120,12 @@ async function awaitPagesReady(window: BrowserWindow, tab: VisualizeTabView, sig
 async function showsPassword(window: BrowserWindow, tab: VisualizeTabView): Promise<boolean> {
   try {
     for (const { frames } of htmlPaneFrames(window, tab)) {
-      const seen = new Set<WebFrameMain>();
-      for (const root of frames) {
-        if (root.isDestroyed()) continue;
-        const subtree = Array.isArray(root.framesInSubtree) ? root.framesInSubtree : [root];
-        for (const frame of subtree) {
-          if (!frame.isDestroyed()) seen.add(frame);
-        }
-      }
+      const seen = new Set(
+        frames
+          .filter((root) => !root.isDestroyed())
+          .flatMap((root) => (Array.isArray(root.framesInSubtree) ? root.framesInSubtree : [root]))
+          .filter((frame) => !frame.isDestroyed())
+      );
       if (!seen.size || (await framesShowPassword([...seen]))) return true;
     }
     return false;
@@ -180,7 +164,7 @@ export async function settledBodyCapture(
   sessionId: string,
   tab: VisualizeTabView,
   signal: AbortSignal,
-  wait: (ms: number, signal: AbortSignal) => Promise<void> = pause,
+  wait: (ms: number, signal: AbortSignal) => Promise<void> = pauseAbortable,
   options: { checkPassword?: boolean } = {}
 ): Promise<BodyCaptureResult> {
   const empty: BodyCaptureResult = { image: null, refused: false, settled: false };
@@ -221,7 +205,7 @@ export async function settledBodyImage(
   sessionId: string,
   tab: VisualizeTabView,
   signal: AbortSignal,
-  wait: (ms: number, signal: AbortSignal) => Promise<void> = pause
+  wait: (ms: number, signal: AbortSignal) => Promise<void> = pauseAbortable
 ): Promise<NativeImage | null> {
   return (await settledBodyCapture(window, sessionId, tab, signal, wait)).image;
 }
@@ -264,7 +248,7 @@ export async function captureTabBody(
     if (tab.panes.some(isBufferedPane) && !ready.isReady() && !(await ready.waitReady(controller.signal))) {
       throw ended('the tab changed while it was being captured; capture it again');
     }
-    const { image } = await settledBodyCapture(window, sessionId, tab, controller.signal, pause, {
+    const { image } = await settledBodyCapture(window, sessionId, tab, controller.signal, pauseAbortable, {
       checkPassword: false,
     });
     if (!image) throw ended('the tab left the screen while it was being captured');
@@ -330,6 +314,10 @@ export function createDesktopVisualize(options: {
   /** The listed conversation a session's work shows in (sub-agents, room
    *  members: the approval surface rules). */
   ownerSessionId?(sessionId: string): string;
+  /** Test seam: override off-screen page inspection. */
+  inspectOffscreen?: VisualizeServiceDeps['inspectOffscreen'];
+  /** Test seam: override off-screen page interaction. */
+  actOffscreen?: VisualizeServiceDeps['actOffscreen'];
 }) {
   const { live: liveWindow, require: requireWindow } = windowAccess(options.window);
   // Only when a remote device is the sole viewer does an error say so.
@@ -365,14 +353,15 @@ export function createDesktopVisualize(options: {
     watchPageRequests(contents.session.webRequest, service);
   };
 
+  /** What a capture waits on before the tab's switched-in revision is on screen. */
+  const tabReadiness = (sessionId: string, tab: VisualizeTabView) => ({
+    isReady: () => service.isTabReady(sessionId, tab.id, tab.revision),
+    waitReady: (signal: AbortSignal) => service.waitForTabReady(sessionId, tab.id, tab.revision, signal),
+  });
+
   /** PNG of the displayed tab body, once its switched-in revision is ready. */
-  const captureBody = async (sessionId: string, tab: VisualizeTabView): Promise<Buffer> => {
-    const window = requireWindow();
-    return captureTabBody(window, sessionId, tab, {
-      isReady: () => service.isTabReady(sessionId, tab.id, tab.revision),
-      waitReady: (signal) => service.waitForTabReady(sessionId, tab.id, tab.revision, signal),
-    });
-  };
+  const captureBody = async (sessionId: string, tab: VisualizeTabView): Promise<Buffer> =>
+    captureTabBody(requireWindow(), sessionId, tab, tabReadiness(sessionId, tab));
 
   /** Rasterized pages of a pane's PDF / Office file, by the editor's own rasterizer. */
   const documentPages: ExportRenderers['documentPages'] = async (file, pages) => {
@@ -398,13 +387,8 @@ export function createDesktopVisualize(options: {
 
   const service: VisualizeService = createVisualizeService({
     ...(options.versionsDirectory ? { versions: { directory: options.versionsDirectory } } : {}),
-    thumbnail: (sessionId, tab, targets, signal) => {
-      const window = liveWindow();
-      return cardThumbnail(window, sessionId, tab, targets, signal, {
-        isReady: () => service.isTabReady(sessionId, tab.id, tab.revision),
-        waitReady: (waitSignal) => service.waitForTabReady(sessionId, tab.id, tab.revision, waitSignal),
-      });
-    },
+    thumbnail: (sessionId, tab, targets, signal) =>
+      cardThumbnail(liveWindow(), sessionId, tab, targets, signal, tabReadiness(sessionId, tab)),
     // Audio and video need the panel (the capture fallback): no picture.
     async thumbnailOffscreen(_sessionId, tab, files, signal) {
       let provisional = false;
@@ -474,33 +458,37 @@ export function createDesktopVisualize(options: {
       return { result, problems: read.problems };
     },
     // Screen reading runs in the desktop window's own pane frames.
-    async inspect(sessionId, tab, request) {
+    async inspect(sessionId, tab) {
       const window = await requireShownWindow(sessionId, tab, viewer, REMOTE_ONLY_INSPECT);
-      return inspectPanes(window, tab, request);
+      return inspectPanes(window, tab);
     },
-    // Without the panel (an agent turn leaves it alone): a hidden window.
-    async inspectOffscreen(pane, allowNetwork, { viewport, selector, roots }) {
-      const read = await inspectPageOffscreen(
-        pane.url,
-        allowNetwork,
-        visualizeInspectScript(selector ? { selector } : {}),
-        { ...(viewport ? { viewport } : {}), roots }
-      );
-      return { result: read.data, problems: read.problems };
-    },
-    // `act` runs in the desktop window's own pane frame, the user watching.
-    async act(sessionId, tab, pane, steps) {
-      const window = await requireShownWindow(sessionId, tab, viewer, REMOTE_ONLY_ACT);
-      return actPane(window, tab, pane, steps);
-    },
-    async actOffscreen(pane, allowNetwork, { steps, viewport, roots, capture }) {
-      const read = await actPageOffscreen(pane.url, allowNetwork, (exec) => runActSteps(steps, exec), {
-        viewport,
-        roots,
-        capture: (outcomes) => capture && !actScriptStillRunning(outcomes),
-      });
-      return { outcomes: read.data.result, ...(read.data.png ? { png: read.data.png } : {}), problems: read.problems };
-    },
+    // Screen reading always runs off screen in a hidden window so the user's panel stays untouched.
+    inspectOffscreen:
+      options.inspectOffscreen ??
+      (async (pane, allowNetwork, { viewport, selector, roots }) => {
+        const read = await inspectPageOffscreen(
+          pane.url,
+          allowNetwork,
+          visualizeInspectScript(selector ? { selector } : {}),
+          { ...(viewport ? { viewport } : {}), roots }
+        );
+        return { result: read.data, problems: read.problems };
+      }),
+    // `act` always runs off screen in a hidden window so the user's panel stays untouched.
+    actOffscreen:
+      options.actOffscreen ??
+      (async (pane, allowNetwork, { steps, viewport, roots, capture }) => {
+        const read = await actPageOffscreen(pane.url, allowNetwork, (exec) => runActSteps(steps, exec), {
+          viewport,
+          roots,
+          capture: (outcomes) => capture && !actScriptStillRunning(outcomes),
+        });
+        return {
+          outcomes: read.data.result,
+          ...(read.data.png ? { png: read.data.png } : {}),
+          problems: read.problems,
+        };
+      }),
     async ensureShown(sessionId, tab) {
       const window = requireWindow();
       await shownBody(window, sessionId, tab);

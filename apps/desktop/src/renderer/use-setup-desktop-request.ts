@@ -28,7 +28,8 @@ import {
   setFontSettings,
   UI_SCALE_RANGE,
 } from './appearance/font-settings';
-import { getActiveUserThemeId, listUserThemes, setActiveUserTheme } from './appearance/user-theme';
+import { getActiveUserThemeId, listColorThemes, setActiveUserTheme } from './appearance/user-theme';
+import { BUILTIN_THEME_ID } from './appearance/theme-presets';
 import {
   getSkinMainTransparency,
   getSkinOuterTransparency,
@@ -41,6 +42,14 @@ import {
   storedToolActivityExpansion,
   type ToolActivityExpansion,
 } from './tool-activity-expansion';
+import { getNextMessageSuggestion, setNextMessageSuggestion } from './next-message-suggestion-preference';
+import { getStartupView, setStartupView, type StartupView } from './startup-view-preference';
+import { getSessionTabMode, setSessionTabMode, type SessionTabMode } from './session-tab-mode';
+import {
+  getTerminalScrollback,
+  setTerminalScrollback,
+  TERMINAL_SCROLLBACK_CHOICES,
+} from './terminal-scrollback-preference';
 import { executeSetupDesktopAction, hostMethod, type SetupPreferences } from './setup-desktop-actions';
 import type { SetupLaneSource } from './app-shell-ui-open-request';
 
@@ -48,7 +57,17 @@ const MARKDOWN_DEFAULT_VIEWS = ['preview', 'rich', 'source'];
 const TOOL_ACTIVITY_EXPANSIONS = ['collapsed', 'commands', 'all'];
 const SIDE_PANEL_POSITIONS = ['right', 'bottom', 'auto'];
 const TIME_FORMATS = ['system', '12h', '24h'];
-const BUILTIN_COLOR_THEME = 'builtin';
+const START_SCREENS = ['last', 'new-projectless'];
+const SESSION_TABS = ['multiple', 'single'];
+
+/** When each of these per-device choices reaches what is already open. */
+const APPLIES_TO: Readonly<Record<string, string>> = {
+  nextMessageSuggestion:
+    'next message suggestion: on asks after the next finished reply; off clears a suggestion shown now',
+  startScreen: 'start screen: the next app launch (a window reload keeps what it shows)',
+  sessionTabs: 'session tabs: open panes at once; every open tab is kept',
+  terminalScrollback: 'terminal scrollback: open terminals in every window at once, and new ones',
+};
 
 async function readDesktopAppearance(api: DesktopApi) {
   return {
@@ -72,11 +91,15 @@ async function readDesktopAppearance(api: DesktopApi) {
     codeLigatures: getFontSettings().ligatures,
     skinOuterTransparency: getSkinOuterTransparency(),
     skinMainTransparency: getSkinMainTransparency(),
-    colorTheme: getActiveUserThemeId() ?? BUILTIN_COLOR_THEME,
+    colorTheme: getActiveUserThemeId() ?? BUILTIN_THEME_ID,
     colorThemes: [
-      { value: BUILTIN_COLOR_THEME, label: 'Built-in' },
-      ...listUserThemes().map((entry) => ({ value: entry.id, label: entry.name })),
+      { value: BUILTIN_THEME_ID, label: 'Built-in' },
+      ...listColorThemes().map((entry) => ({ value: entry.id, label: entry.name, preset: entry.preset })),
     ],
+    nextMessageSuggestion: getNextMessageSuggestion(),
+    startScreen: getStartupView(),
+    sessionTabs: getSessionTabMode(),
+    terminalScrollback: getTerminalScrollback(),
   };
 }
 
@@ -141,6 +164,17 @@ function assertAppearanceInput(
     throw new Error(`codeSize must be a whole number from ${CODE_SIZE_RANGE.min} to ${CODE_SIZE_RANGE.max}`);
   if (input.codeLigatures !== undefined && typeof input.codeLigatures !== 'boolean')
     throw new Error('codeLigatures must be true or false');
+  if (input.nextMessageSuggestion !== undefined && typeof input.nextMessageSuggestion !== 'boolean')
+    throw new Error('nextMessageSuggestion must be true or false');
+  if (input.startScreen !== undefined && !START_SCREENS.includes(String(input.startScreen)))
+    throw new Error('startScreen must be last (last working position) or new-projectless (a new session)');
+  if (input.sessionTabs !== undefined && !SESSION_TABS.includes(String(input.sessionTabs)))
+    throw new Error('sessionTabs must be multiple or single');
+  if (
+    input.terminalScrollback !== undefined &&
+    !(TERMINAL_SCROLLBACK_CHOICES as readonly unknown[]).includes(input.terminalScrollback)
+  )
+    throw new Error(`terminalScrollback must be one of ${TERMINAL_SCROLLBACK_CHOICES.join(', ')} lines`);
 }
 
 export function desktopSetupPreferences(
@@ -228,7 +262,7 @@ export function desktopSetupPreferences(
       )
         throw new Error('Skin transparency was not persisted');
       if (input.colorTheme !== undefined) {
-        const id = input.colorTheme === BUILTIN_COLOR_THEME ? null : String(input.colorTheme);
+        const id = input.colorTheme === BUILTIN_THEME_ID ? null : String(input.colorTheme);
         setActiveUserTheme(id);
         if (getActiveUserThemeId() !== id) throw new Error('Color theme was not persisted');
       }
@@ -241,16 +275,52 @@ export function desktopSetupPreferences(
       if (input.sidePanels !== undefined && !setSidePanelMode(input.sidePanels as SidePanelMode)) {
         throw new Error('Side-panel preference was not persisted');
       }
+      if (input.nextMessageSuggestion !== undefined) {
+        if (
+          !setNextMessageSuggestion(input.nextMessageSuggestion as boolean) ||
+          getNextMessageSuggestion() !== input.nextMessageSuggestion
+        )
+          throw new Error('Next message suggestion was not persisted');
+      }
+      if (input.startScreen !== undefined) {
+        if (!setStartupView(input.startScreen as StartupView) || getStartupView() !== input.startScreen)
+          throw new Error('Start screen was not persisted');
+      }
+      if (input.sessionTabs !== undefined) {
+        if (!setSessionTabMode(input.sessionTabs as SessionTabMode) || getSessionTabMode() !== input.sessionTabs)
+          throw new Error('Session tabs were not persisted');
+      }
+      if (input.terminalScrollback !== undefined) {
+        if (
+          !setTerminalScrollback(input.terminalScrollback as number) ||
+          getTerminalScrollback() !== input.terminalScrollback
+        )
+          throw new Error('Terminal scrollback was not persisted');
+      }
       // Times are formatted where they render: a reload is reported, never performed.
       const timeFormatChanged = input.timeFormat !== undefined && input.timeFormat !== before.timeFormat;
+      const named = Object.keys(input).filter((field) => APPLIES_TO[field]);
       return {
         ...(await read()),
+        previous: Object.fromEntries(
+          Object.keys(input).map((field) => [
+            field,
+            field === 'skinTransparency'
+              ? {
+                  skinOuterTransparency: before.skinOuterTransparency,
+                  skinMainTransparency: before.skinMainTransparency,
+                }
+              : ((before as Record<string, unknown>)[field] ?? null),
+          ])
+        ),
         saved: true,
         requiresReload:
           timeFormatChanged ||
           (input.displayLanguage !== undefined && input.displayLanguage !== before.displayLanguage),
-        appliesTo:
+        appliesTo: [
           'Desktop host now; a changed display language applies on the next window reload, and already-shown times update with a changed time format after the window reloads. No reload was performed.',
+          ...named.map((field) => `${APPLIES_TO[field]}.`),
+        ].join(' '),
       };
     },
   };

@@ -27,9 +27,6 @@ const KEY_UP_WINDOW_MS = 1_000;
 // A lifted finger that left the transcript above the end vouches for the
 // momentum scrolls that follow.
 const TOUCH_END_WINDOW_MS = 2_500;
-// A scroll moving down with no reader gesture behind it that ends this close to the end is the reader coming back:
-// follow re-engages on the spot.
-export const JUMP_CONTROL_PX = 200;
 const EDITABLE_TARGET =
   'input,textarea,select,[contenteditable=""],[contenteditable="true"],[contenteditable="plaintext-only"]';
 // A finger that travels no more than this from where it landed is a tap.
@@ -168,9 +165,10 @@ type ScrollVerdict = 'pin' | 'unpin' | 'restore' | 'none';
  * Only the reader leaves the end: a pinned viewport that moved up past the end tolerance is a leave when an upward
  * input of theirs (a wheel notch, a key, a travelled finger or its fling, a dragged thumb, a selection dragged above
  * the view) has carried it more than `FOLLOW_LEAVE_PX` from where follow last held it, or past the end tolerance
- * while their finger or the scrollbar thumb holds the view. A shorter move of theirs, and
- * an upward move nothing of theirs explains (a clamp to a shrunken extent, a zoom's rounding), is put back. A move down onto the end tolerance that the timeline did not
- * write, with no input of theirs in flight, is the reader coming back.
+ * while their finger or the scrollbar thumb holds the view. A shorter move of theirs, however short, and an upward move
+ * nothing of theirs explains past the end tolerance (a clamp to a shrunken extent, a zoom's rounding), is put back. A
+ * move down onto the end tolerance that the timeline did not write, with no input of theirs in flight, is the reader
+ * coming back.
  */
 export function judgeScrollEvent(input: {
   pinned: boolean;
@@ -202,7 +200,9 @@ export function judgeScrollEvent(input: {
   ) {
     return 'pin';
   }
-  if (!input.pinned || !(input.top < input.previousTop) || input.distance <= END_TOLERANCE_PX) return 'none';
+  if (!input.pinned || !(input.top < input.previousTop)) return 'none';
+  // Within the end tolerance only the reader's own move is put back: a clamp there is the end.
+  if (input.distance <= END_TOLERANCE_PX) return input.upward && !input.inFlight ? 'restore' : 'none';
   // A held view has left wherever it stands past the end tolerance: nothing is put back under the hand.
   const left = input.inFlight || (input.leftBy ?? input.distance) > FOLLOW_LEAVE_PX;
   return input.upward && left ? 'unpin' : 'restore';

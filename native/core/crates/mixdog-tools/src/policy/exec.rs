@@ -44,23 +44,26 @@ impl ExecVerdict {
                     return None;
                 }
                 let reason = if finding.reason.is_empty() { "Command requests elevated privileges" } else { finding.reason.as_str() };
-                let rule = match (&finding.rule, &finding.matched) {
-                    (Some(rule), Some(matched)) => format!(" [rule {rule}: \"{matched}\"]"),
-                    (Some(rule), None) => format!(" [rule {rule}]"),
-                    _ => String::new(),
-                };
+                let rule = finding.rule_note();
                 return Some(format!("Error: command requires user approval for elevation — {reason}{rule}; no approval was granted for this call"));
             }
             Self::Deny(finding) => finding,
         };
         let reason = if finding.reason.is_empty() { String::new() } else { format!(" — {}", finding.reason) };
-        let rule = match (&finding.rule, &finding.matched) {
+        let rule = finding.rule_note();
+        let alternative = finding.alternative.as_ref().map(|text| format!("; instead: {text}")).unwrap_or_default();
+        Some(format!("Error: command blocked by exec policy{reason}{rule}{alternative}"))
+    }
+}
+
+impl ExecFinding {
+    /// ` [rule <rule>: "<matched>"]`, ` [rule <rule>]`, or nothing without a rule.
+    fn rule_note(&self) -> String {
+        match (&self.rule, &self.matched) {
             (Some(rule), Some(matched)) => format!(" [rule {rule}: \"{matched}\"]"),
             (Some(rule), None) => format!(" [rule {rule}]"),
             _ => String::new(),
-        };
-        let alternative = finding.alternative.as_ref().map(|text| format!("; instead: {text}")).unwrap_or_default();
-        Some(format!("Error: command blocked by exec policy{reason}{rule}{alternative}"))
+        }
     }
 }
 
@@ -308,7 +311,12 @@ mod classify {
         let chain = wrap_chain(&[]);
         let start = format!("{CMD_START}{chain}");
         Blocked {
-            git_force_push: ci(r"\bgit\s+push\b[^\n]*?\s--force(?![\w-])"),
+            // Within one command: `--force`, a short flag cluster holding `f`, or a `+refspec` not covered by a lease.
+            git_force_push: ci(concat!(
+                r"\bgit\b(?:\s+(?:-c\s+\S+|--[\w-]+(?:=\S+)?))*\s+push\b",
+                r"(?:[^\n;&|]*?\s(?:--force(?![\w-])|-[a-z0-9]*f[a-z0-9]*(?![\w-]))",
+                r"|(?![^\n;&|]*\s--force-with-lease)[^\n;&|]*?\s\+[^\s+-]\S*)",
+            )),
             format: ci(r"\bformat\s+[a-z]:"),
             power: ci(&format!(r"{start}(?:shutdown|reboot|halt)\b")),
             mkfs: ci(&format!(r"{start}mkfs(?:\.|\b)")),
@@ -848,6 +856,12 @@ mod tests {
         for cmd in [
             "git push --force origin main",
             "git push origin main --force",
+            "git push -f",
+            "git push -uf origin main",
+            "git push origin +main",
+            "git push origin +HEAD:main",
+            "git -C repo push --force",
+            "git -c push.default=current push -f origin main",
             "format c:",
             "shutdown /s",
             "mkfs.ext4 /dev/sda1",
@@ -869,6 +883,10 @@ mod tests {
         for cmd in [
             "git push --force-with-lease",
             "git push --force-if-includes",
+            "git push --force-with-lease origin +main",
+            "git push -u origin feature",
+            "git push origin main && rm -f tmp.txt",
+            "git stash push -f",
             "dd if=/dev/zero of=file",
             "dd if=a of=/dev/null",
             "rm -rf build",

@@ -9,6 +9,7 @@ use mixdog_js::js_object_keys;
 use mixdog_js::js_to_lowercase;
 use mixdog_js::js_trim;
 use mixdog_js::json_number;
+use mixdog_js::number_to_string;
 use mixdog_js::utf16_len;
 use mixdog_js::value_to_string;
 use serde_json::Map;
@@ -20,7 +21,6 @@ use crate::tool_primitives::coalesce;
 use crate::tool_primitives::code_graph_summary;
 use crate::tool_primitives::collection_count;
 use crate::tool_primitives::compact_parts;
-use crate::tool_primitives::count_text;
 use crate::tool_primitives::defined;
 use crate::tool_primitives::display_path_of;
 use crate::tool_primitives::display_tool_path;
@@ -101,6 +101,7 @@ fn display_tool_name(name: &str, args: &Value) -> String {
             };
             return label.to_owned();
         }
+        "edit" if js_to_lowercase(&text_of(field(&parse_tool_args(args), "op"))) == "delete" => "Delete",
         "shell" | "bash" | "bash_session" | "shell_command" | "job_wait" => "Run",
         "task" => "Task",
         "grep" | "find" | "glob" | "list" | "ls" => "Search",
@@ -600,13 +601,9 @@ pub fn format_tool_action_header(name: &str, args: &Value, options: &HeaderOptio
         return format!("{} {}", if options.pending { "Loading" } else { "Loaded" }, loading_targets.join(", "));
     }
     let unit = tool_work_unit(name, args, options.category);
-    let n = unit.count.max(1.0);
-    let object = format!("{} {}", count_text(n), pluralize(n, &unit.noun, &unit.plural_noun));
-    // A failed effect never claims its done verb: it only attempted the work.
-    if options.failed && !options.pending && unit.effect {
-        return format!("Failed while {} {object}", js_to_lowercase(&unit.active));
-    }
-    format!("{} {object}", lifecycle_verb(&unit.active, &unit.done, options.pending, options.stable_verb_width))
+    let item =
+        AggregateItem { count: unit.count.max(1.0), active: unit.active, done: unit.done, noun: unit.noun, plural_noun: unit.plural_noun, effect: unit.effect };
+    header_phrase(&item, options.pending, options.failed, options.stable_verb_width)
 }
 
 /// One aggregate entry per work unit. The key folds the whole verb/noun pair so two units only merge when they render
@@ -708,7 +705,7 @@ fn aggregate_count(value: Option<&Value>) -> f64 {
     if number.is_nan() { number } else { number.max(0.0) }
 }
 
-/// A tally as `aggregateDescriptor` reads it.
+/// A counted unit as a header reads it.
 struct AggregateItem {
     active: String,
     done: String,
@@ -748,6 +745,15 @@ fn aggregate_descriptor(key: &str, value: Option<&Value>) -> AggregateItem {
     }
 }
 
+/// `<verb> N noun(s)`: a failed effect never claims its done verb, it only attempted the work.
+fn header_phrase(item: &AggregateItem, pending: bool, failed: bool, stable_verb_width: bool) -> String {
+    let object = format!("{} {}", number_to_string(item.count), pluralize(item.count, &item.noun, &item.plural_noun));
+    if failed && !pending && item.effect {
+        return format!("Failed while {} {object}", js_to_lowercase(&item.active));
+    }
+    format!("{} {object}", lifecycle_verb(&item.active, &item.done, pending, stable_verb_width))
+}
+
 /// The options of an aggregate header.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AggregateHeaderOptions<'a> {
@@ -779,15 +785,7 @@ pub fn format_aggregate_header(categories: &Value, options: &AggregateHeaderOpti
     }
     ordered
         .into_iter()
-        .map(|category| {
-            let item = aggregate_descriptor(category, map.get(category));
-            let object = format!("{} {}", count_text(item.count), pluralize(item.count, &item.noun, &item.plural_noun));
-            // Every call failed: an effect only attempted its work.
-            if options.failed && !options.pending && item.effect {
-                return format!("Failed while {} {object}", js_to_lowercase(&item.active));
-            }
-            format!("{} {object}", lifecycle_verb(&item.active, &item.done, options.pending, options.stable_verb_width))
-        })
+        .map(|category| header_phrase(&aggregate_descriptor(category, map.get(category)), options.pending, options.failed, options.stable_verb_width))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -811,6 +809,11 @@ mod tests {
         assert_eq!(surface("list", json!({ "dir": "d", "limit": 5 })).1, "d · 5 entries");
         assert_eq!(surface("apply_patch", json!({ "patch": "*** Add File: a.txt" })).0, "Create");
         assert_eq!(surface("apply_patch", json!({ "dry_run": true })).0, "Check");
+        assert_eq!(surface("edit", json!({ "file_path": "a.txt", "op": "delete" })).0, surface("apply_patch", json!({ "patch": "*** Delete File: a.txt" })).0);
+        assert_eq!(tool_work_unit("edit", &json!({ "file_path": "a.txt", "op": "delete" }), "").done, "Deleted");
+        let by_lines = json!({ "file_path": "a.txt", "view": "ab12", "edits": [{ "lines": [2, 4], "text": "" }] });
+        let unit = tool_work_unit("edit", &by_lines, "");
+        assert_eq!((unit.done.as_str(), unit.count), ("Edited", 1.0), "emptied lines are an edited file, not a deleted one");
         assert_eq!(surface("bash", json!({ "description": "list files", "command": "ls" })).1, "list files");
     }
 

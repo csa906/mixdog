@@ -12,8 +12,9 @@
 // the receipt: which binaries it has and how many tests each holds, so a target that vanished, or one that never ran, is visible.
 //
 // `--parallel-partitions <N>` runs N concurrent nextest processes over the parallelizable subset (`slice:1/N..N/N`, total test threads
-// capped to the host's CPU count) and then runs any overrides from `--config-file` that declare `test-group` or `threads-required != 1`
-// in a single serial pass, merging every partition's JUnit report into `options.junit` and the one receipt.
+// capped to the host's CPU count) alongside a single-process `groups` pass for `test-group` overrides (so group `max-threads` limits hold
+// without waiting for the partitions to end), then runs any `threads-required != 1` overrides in a final exclusive `serial` pass,
+// merging every pass's JUnit report into `options.junit` and the one receipt.
 //
 // <scope args> (--manifest-path, --archive-file, --workspace-remap, --config-file, --profile, --features, -E ...) and <run-only args>
 // (--partition, --no-tests, --run-ignored, --status-level ...) both go to the run. Retries are not allowed: a JUnit retry element is a
@@ -232,10 +233,23 @@ function stripOption(args, flags) {
   return { args: out, values };
 }
 
+const unionFilters = (items) => {
+  if (items.length === 0) return null;
+  if (items.some((ov) => ov.filter === null)) return 'all()';
+  return items.map((ov) => `(${ov.filter})`).join(' | ');
+};
+
+// Terms narrowing a filter: an absent (null) filter, or `all()` where it is the one a test must match, adds none.
+const within = (filter) => (filter === null || filter === 'all()' ? [] : [`(${filter})`]);
+const outside = (filter) => (filter === null ? [] : [`not (${filter})`]);
+const conjoin = (base, terms) => (terms.length ? [`(${base})`, ...terms].join(' & ') : base);
+
 /**
- * Extracts overrides from nextest.toml that assume single-process coordination (`test-group` or `threads-required != 1`).
- * Those overrides cannot keep their guarantee across independent nextest processes, so parallel mode runs them in a dedicated
- * single-process pass after the parallel partitions finish.
+ * Extracts overrides from nextest.toml that assume single-process coordination:
+ * - `groupFilter`: `test-group` overrides (without `threads-required != 1`), which only require one nextest process so the
+ *   group's `max-threads` cap holds, and can overlap with the parallel partitions.
+ * - `exclusiveFilter`: `threads-required != 1` overrides (e.g. `num-test-threads`), which require exclusive host execution
+ *   in a final serial pass after the parallel wave finishes.
  */
 export function extractProcessScopedOverrides(tomlText, profile = 'default') {
   const cfg = parseToml(tomlText);
@@ -253,9 +267,14 @@ export function extractProcessScopedOverrides(tomlText, profile = 'default') {
       overrides.push({ profile: name, filter, testGroup, threadsRequired });
     }
   }
-  if (overrides.length === 0) return { overrides, filter: null };
-  if (overrides.some((ov) => ov.filter === null)) return { overrides, filter: 'all()' };
-  return { overrides, filter: overrides.map((ov) => `(${ov.filter})`).join(' | ') };
+  const exclusiveOverrides = overrides.filter((ov) => ov.threadsRequired !== null);
+  const groupOverrides = overrides.filter((ov) => ov.testGroup !== null && ov.threadsRequired === null);
+  return {
+    overrides,
+    filter: unionFilters(overrides),
+    groupFilter: unionFilters(groupOverrides),
+    exclusiveFilter: unionFilters(exclusiveOverrides),
+  };
 }
 
 /** Rewrites `[profile.<profile>.junit] path` so concurrent nextest processes write distinct JUnit files. */
@@ -330,6 +349,26 @@ function findTagEnd(xml, start, limit) {
   throw new Error('unterminated XML tag in JUnit XML');
 }
 
+/** The closing tag of an element whose body starts at `from`: where it starts and the index after it, or null. */
+function findCloseTag(xml, closePrefix, from, end) {
+  let j = from;
+  while (j < end) {
+    const nextLt = xml.indexOf('<', j);
+    if (nextLt < 0 || nextLt >= end) return null;
+    const innerSkip = skipIgnoredXml(xml, nextLt);
+    if (innerSkip >= 0) {
+      j = innerSkip;
+      continue;
+    }
+    if (xml.startsWith(closePrefix, nextLt)) {
+      const cEnd = findTagEnd(xml, nextLt + closePrefix.length, end);
+      if (xml.slice(nextLt + closePrefix.length, cEnd).trim() === '') return { start: nextLt, end: cEnd + 1 };
+    }
+    j = nextLt + 1;
+  }
+  return null;
+}
+
 function extractXmlElements(xml, tagName, start, end) {
   const out = [];
   const openPrefix = `<${tagName}`;
@@ -343,51 +382,21 @@ function extractXmlElements(xml, tagName, start, end) {
       i = skipped;
       continue;
     }
-    const afterName = xml[lt + openPrefix.length];
-    if (
-      xml.startsWith(openPrefix, lt) &&
-      (afterName === ' ' ||
-        afterName === '\t' ||
-        afterName === '\r' ||
-        afterName === '\n' ||
-        afterName === '>' ||
-        afterName === '/')
-    ) {
-      const gt = findTagEnd(xml, lt + openPrefix.length, end);
-      const openTag = xml.slice(lt, gt + 1);
-      const selfClosing = xml[gt - 1] === '/';
-      if (selfClosing) {
-        out.push({ raw: openTag, openTag, bodyStart: gt + 1, bodyEnd: gt + 1 });
-        i = gt + 1;
-        continue;
-      }
-      let j = gt + 1;
-      let closeStart = -1;
-      let closeEnd = -1;
-      while (j < end) {
-        const nextLt = xml.indexOf('<', j);
-        if (nextLt < 0 || nextLt >= end) break;
-        const innerSkip = skipIgnoredXml(xml, nextLt);
-        if (innerSkip >= 0) {
-          j = innerSkip;
-          continue;
-        }
-        if (xml.startsWith(closePrefix, nextLt)) {
-          const cEnd = findTagEnd(xml, nextLt + closePrefix.length, end);
-          if (xml.slice(nextLt + closePrefix.length, cEnd).trim() === '') {
-            closeStart = nextLt;
-            closeEnd = cEnd + 1;
-            break;
-          }
-        }
-        j = nextLt + 1;
-      }
-      if (closeEnd < 0) throw new Error(`unterminated <${tagName}> in JUnit XML`);
-      out.push({ raw: xml.slice(lt, closeEnd), openTag, bodyStart: gt + 1, bodyEnd: closeStart });
-      i = closeEnd;
-    } else {
+    if (!xml.startsWith(openPrefix, lt) || !' \t\r\n>/'.includes(xml[lt + openPrefix.length])) {
       i = lt + 1;
+      continue;
     }
+    const gt = findTagEnd(xml, lt + openPrefix.length, end);
+    const openTag = xml.slice(lt, gt + 1);
+    if (xml[gt - 1] === '/') {
+      out.push({ raw: openTag, openTag, bodyStart: gt + 1, bodyEnd: gt + 1 });
+      i = gt + 1;
+      continue;
+    }
+    const close = findCloseTag(xml, closePrefix, gt + 1, end);
+    if (!close) throw new Error(`unterminated <${tagName}> in JUnit XML`);
+    out.push({ raw: xml.slice(lt, close.end), openTag, bodyStart: gt + 1, bodyEnd: close.start });
+    i = close.end;
   }
   return out;
 }
@@ -434,7 +443,6 @@ export function mergeJunitReports(xmlStrings) {
   const renderedSuites = [];
   let totalTests = 0;
   let totalFailures = 0;
-  let totalErrors = 0;
 
   for (const suites of parsedReports) {
     for (const suite of suites) {
@@ -450,20 +458,18 @@ export function mergeJunitReports(xmlStrings) {
       const suiteTests = kept.length;
       const suiteDisabled = kept.filter((tc) => tc.parsed.status === 'ignored').length;
       const suiteFailures = kept.filter((tc) => tc.parsed.status === 'fail' || tc.parsed.status === 'retried').length;
-      const suiteErrors = 0;
       totalTests += suiteTests;
       totalFailures += suiteFailures;
-      totalErrors += suiteErrors;
 
       let openTag = setXmlAttr(suite.openTag, 'tests', suiteTests);
       openTag = setXmlAttr(openTag, 'failures', suiteFailures);
-      if (/\berrors\s*=/.test(openTag)) openTag = setXmlAttr(openTag, 'errors', suiteErrors);
+      if (/\berrors\s*=/.test(openTag)) openTag = setXmlAttr(openTag, 'errors', 0);
       if (/\bdisabled\s*=/.test(openTag) || suiteDisabled > 0) openTag = setXmlAttr(openTag, 'disabled', suiteDisabled);
       renderedSuites.push(`${openTag}\n${kept.map((tc) => tc.raw).join('\n')}\n</testsuite>`);
     }
   }
 
-  const header = `<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name="nextest-run" tests="${totalTests}" failures="${totalFailures}" errors="${totalErrors}" time="${totalTime.toFixed(3)}">`;
+  const header = `<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name="nextest-run" tests="${totalTests}" failures="${totalFailures}" errors="0" time="${totalTime.toFixed(3)}">`;
   return renderedSuites.length ? `${header}\n${renderedSuites.join('\n')}\n</testsuites>\n` : `${header}\n</testsuites>\n`;
 }
 
@@ -480,62 +486,77 @@ export function buildParallelPlan({ scope, extra, junitPath, configText, paralle
   if (cleanFilters.length > 1) throw new Error('--parallel-partitions supports at most one -E/--filterset');
   const baseFilter = cleanFilters[0] ?? 'all()';
 
-  const { overrides, filter: serialFilter } = extractProcessScopedOverrides(configText, profile);
-  const parallelFilter =
-    serialFilter === null ? baseFilter : serialFilter === 'all()' ? null : `(${baseFilter}) & not (${serialFilter})`;
-  const serialRunFilter =
-    serialFilter === null ? null : serialFilter === 'all()' ? baseFilter : `(${baseFilter}) & (${serialFilter})`;
+  const { overrides, filter: scopedFilter, groupFilter, exclusiveFilter } = extractProcessScopedOverrides(
+    configText,
+    profile
+  );
+  const parallelFilter = scopedFilter === 'all()' ? null : conjoin(baseFilter, outside(scopedFilter));
+  const groupRunFilter =
+    groupFilter === null || exclusiveFilter === 'all()'
+      ? null
+      : conjoin(baseFilter, [...within(groupFilter), ...outside(exclusiveFilter)]);
+  const serialRunFilter = exclusiveFilter === null ? null : conjoin(baseFilter, within(exclusiveFilter));
 
   const ext = extname(junitPath) || '.xml';
   const stem = basename(junitPath, ext);
   const junitDir = dirname(junitPath);
-  const partJunit = (suffix) => {
+  const passOf = (suffix, runFilter, fields) => {
     const filename = `${stem}.${suffix}${ext}`;
-    return { configRel: filename, diskPath: join(junitDir, filename) };
+    return {
+      ...fields,
+      junitPath: join(junitDir, filename),
+      configText: rewriteConfigJunitPath(configText, profile, filename),
+      scope: [...scopeNoFilter, '-E', runFilter],
+    };
   };
 
-  const threads = planPartitionThreads(parallelPartitions, totalCores);
+  // The 17 grouped tests finish in under a minute while the slices run for 7–8 minutes. Leave the slices
+  // equal shares on the 10- and 20-core runners rather than reserving a whole slice for the groups.
+  const groupConcurrent = groupRunFilter !== null && parallelFilter !== null && totalCores > 1;
+  const groupThreads = groupConcurrent ? Math.min(2, Math.max(1, totalCores - parallelPartitions)) : totalCores;
+  const shares = planPartitionThreads(parallelPartitions, groupConcurrent ? totalCores - groupThreads : totalCores);
   const parallelPasses =
     parallelFilter === null
       ? []
-      : threads.map((testThreads, index) => {
+      : shares.map((testThreads, index) => {
           const partNum = index + 1;
-          const { configRel, diskPath } = partJunit(`part-${partNum}`);
-          return {
-            label: `part ${partNum}/${threads.length}`,
-            partition: `slice:${partNum}/${threads.length}`,
+          return passOf(`part-${partNum}`, parallelFilter, {
+            label: `part ${partNum}/${shares.length}`,
+            partition: `slice:${partNum}/${shares.length}`,
             testThreads,
-            junitPath: diskPath,
-            configText: rewriteConfigJunitPath(configText, profile, configRel),
-            scope: [...scopeNoFilter, '-E', parallelFilter],
             extra: [
               ...extraNoNoTests,
               '--no-tests=pass',
               '--partition',
-              `slice:${partNum}/${threads.length}`,
+              `slice:${partNum}/${shares.length}`,
               '--test-threads',
               String(testThreads),
             ],
-          };
+          });
+        });
+
+  const groupPass =
+    groupRunFilter === null
+      ? null
+      : passOf('groups', groupRunFilter, {
+          label: 'groups',
+          partition: null,
+          testThreads: groupThreads,
+          concurrent: groupConcurrent,
+          extra: [...extraNoNoTests, '--no-tests=pass', '--test-threads', String(groupThreads)],
         });
 
   const serialPass =
     serialRunFilter === null
       ? null
-      : (() => {
-          const { configRel, diskPath } = partJunit('serial');
-          return {
-            label: 'serial',
-            partition: null,
-            testThreads: totalCores,
-            junitPath: diskPath,
-            configText: rewriteConfigJunitPath(configText, profile, configRel),
-            scope: [...scopeNoFilter, '-E', serialRunFilter],
-            extra: [...extraNoNoTests, '--no-tests=pass'],
-          };
-        })();
+      : passOf('serial', serialRunFilter, {
+          label: 'serial',
+          partition: null,
+          testThreads: totalCores,
+          extra: [...extraNoNoTests, '--no-tests=pass'],
+        });
 
-  return { profile, noTestsMode, overrides, parallelPasses, serialPass };
+  return { profile, noTestsMode, overrides, parallelPasses, groupPass, serialPass };
 }
 
 function pipePrefixed(stream, prefix, writer) {
@@ -583,6 +604,60 @@ function spawnNextestPass(pass, { env, command = 'cargo', spawnImpl = spawn, std
   });
 }
 
+/**
+ * The status the passes' reports give the run (the first failed pass's, or 1 when a case ran in two passes or a pass that
+ * succeeded left no report), the reports, and how many cases they executed; prints each pass's tally and every failed case.
+ */
+function judgePassReports(results, { stdoutWrite, stderrWrite }) {
+  let status = 0;
+  const xmlStrings = [];
+  const executedByCase = new Map();
+  const failedCases = [];
+  let totalExecuted = 0;
+
+  for (const result of results) {
+    if (result.status !== 0 && status === 0) status = result.status;
+    if (existsSync(result.pass.junitPath)) {
+      const xml = readFileSync(result.pass.junitPath, 'utf8');
+      xmlStrings.push(xml);
+      const parsed = parseJunit(xml);
+      let executedCount = 0;
+      let failedCount = 0;
+      for (const tc of parsed) {
+        if (tc.status === 'ignored') continue;
+        executedCount += 1;
+        totalExecuted += 1;
+        const key = `${tc.binaryId}\0${tc.name}`;
+        const prev = executedByCase.get(key);
+        if (prev) {
+          stderrWrite(
+            `duplicate executed testcase ${tc.binaryId} ${tc.name} reported by both ${prev} and ${result.pass.label}\n`
+          );
+          status = 1;
+        } else {
+          executedByCase.set(key, result.pass.label);
+        }
+        if (tc.status === 'fail' || tc.status === 'retried') {
+          failedCount += 1;
+          failedCases.push({ label: result.pass.label, binaryId: tc.binaryId, name: tc.name });
+        }
+      }
+      stdoutWrite(
+        `[nextest] ${result.pass.label}: exit=${result.status} executed=${executedCount} failures=${failedCount}\n`
+      );
+    } else if (result.status === 0) {
+      stderrWrite(`nextest (${result.pass.label}) left no JUnit report at ${result.pass.junitPath}\n`);
+      status = 1;
+    } else {
+      stdoutWrite(`[nextest] ${result.pass.label}: exit=${result.status} (no JUnit report)\n`);
+    }
+  }
+  for (const failed of failedCases) {
+    stderrWrite(`[nextest] FAILED (${failed.label}): ${failed.binaryId} ${failed.name}\n`);
+  }
+  return { status, xmlStrings, totalExecuted };
+}
+
 export async function runParallelPlan({
   scope,
   extra,
@@ -609,76 +684,37 @@ export async function runParallelPlan({
   }
 
   const tempDir = mkdtempSync(join(tmpdir(), 'mixdog-nextest-'));
-  const allPasses = [...plan.parallelPasses, ...(plan.serialPass ? [plan.serialPass] : [])];
-  const prepared = allPasses.map((pass, index) => {
-    const cfgPath = join(tempDir, `nextest-${index}.toml`);
-    writeFileSync(cfgPath, pass.configText, 'utf8');
-    const { args: scopeNoCfg } = stripOption(pass.scope, ['--config-file']);
-    return { ...pass, scope: [...scopeNoCfg, '--config-file', cfgPath] };
-  });
+  // Each wave's passes run at once and share the cores (buildParallelPlan); a wave starts when the one before it ended.
+  const waves = [
+    [...plan.parallelPasses, ...(plan.groupPass?.concurrent ? [plan.groupPass] : [])],
+    plan.groupPass && !plan.groupPass.concurrent ? [plan.groupPass] : [],
+    plan.serialPass ? [plan.serialPass] : [],
+  ].filter((wave) => wave.length);
+  let configIndex = 0;
+  const preparedWaves = waves.map((wave) =>
+    wave.map((pass) => {
+      const cfgPath = join(tempDir, `nextest-${configIndex++}.toml`);
+      writeFileSync(cfgPath, pass.configText, 'utf8');
+      const { args: scopeNoCfg } = stripOption(pass.scope, ['--config-file']);
+      return { ...pass, scope: [...scopeNoCfg, '--config-file', cfgPath] };
+    })
+  );
 
   try {
-    for (const pass of prepared) {
+    for (const pass of preparedWaves.flat()) {
       if (existsSync(pass.junitPath)) rmSync(pass.junitPath);
     }
 
-    const parallelPrepared = prepared.slice(0, plan.parallelPasses.length);
-    const serialPrepared = plan.serialPass ? prepared[prepared.length - 1] : null;
-
-    const parallelResults = await Promise.all(
-      parallelPrepared.map((pass) => spawnNextestPass(pass, { env, command, spawnImpl, stdoutWrite, stderrWrite }))
-    );
-    const serialResults = serialPrepared
-      ? [await spawnNextestPass(serialPrepared, { env, command, spawnImpl, stdoutWrite, stderrWrite })]
-      : [];
-    const results = [...parallelResults, ...serialResults];
-
-    let status = 0;
-    const xmlStrings = [];
-    const executedByCase = new Map();
-    const failedCases = [];
-    let totalExecuted = 0;
-
-    for (const result of results) {
-      if (result.status !== 0 && status === 0) status = result.status;
-      if (existsSync(result.pass.junitPath)) {
-        const xml = readFileSync(result.pass.junitPath, 'utf8');
-        xmlStrings.push(xml);
-        const parsed = parseJunit(xml);
-        let executedCount = 0;
-        let failedCount = 0;
-        for (const tc of parsed) {
-          if (tc.status === 'ignored') continue;
-          executedCount += 1;
-          totalExecuted += 1;
-          const key = `${tc.binaryId}\0${tc.name}`;
-          const prev = executedByCase.get(key);
-          if (prev) {
-            stderrWrite(
-              `duplicate executed testcase ${tc.binaryId} ${tc.name} reported by both ${prev} and ${result.pass.label}\n`
-            );
-            status = 1;
-          } else {
-            executedByCase.set(key, result.pass.label);
-          }
-          if (tc.status === 'fail' || tc.status === 'retried') {
-            failedCount += 1;
-            failedCases.push({ label: result.pass.label, binaryId: tc.binaryId, name: tc.name });
-          }
-        }
-        stdoutWrite(
-          `[nextest] ${result.pass.label}: exit=${result.status} executed=${executedCount} failures=${failedCount}\n`
-        );
-      } else if (result.status === 0) {
-        stderrWrite(`nextest (${result.pass.label}) left no JUnit report at ${result.pass.junitPath}\n`);
-        status = 1;
-      } else {
-        stdoutWrite(`[nextest] ${result.pass.label}: exit=${result.status} (no JUnit report)\n`);
-      }
+    const results = [];
+    for (const wave of preparedWaves) {
+      results.push(
+        ...(await Promise.all(
+          wave.map((pass) => spawnNextestPass(pass, { env, command, spawnImpl, stdoutWrite, stderrWrite }))
+        ))
+      );
     }
-    for (const failed of failedCases) {
-      stderrWrite(`[nextest] FAILED (${failed.label}): ${failed.binaryId} ${failed.name}\n`);
-    }
+
+    let { status, xmlStrings, totalExecuted } = judgePassReports(results, { stdoutWrite, stderrWrite });
 
     let mergedXml = null;
     if (xmlStrings.length > 0) {
@@ -696,7 +732,7 @@ export async function runParallelPlan({
 
     return { status, plan, results, mergedXml };
   } finally {
-    for (const pass of prepared) {
+    for (const pass of preparedWaves.flat()) {
       if (existsSync(pass.junitPath)) rmSync(pass.junitPath, { force: true });
     }
     rmSync(tempDir, { recursive: true, force: true });
@@ -781,10 +817,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (receipt) {
     let records = [];
     if (existsSync(options.junit)) {
-      const read1 = invocationRecords(readFileSync(options.junit, 'utf8'), byName, [...scope, ...extra]);
-      records = read1.records;
-      for (const problem of read1.problems) console.error(problem);
-      if (read1.problems.length) status = 1;
+      const invocation = invocationRecords(readFileSync(options.junit, 'utf8'), byName, [...scope, ...extra]);
+      records = invocation.records;
+      for (const problem of invocation.problems) console.error(problem);
+      if (invocation.problems.length) status = 1;
     } else if (status === 0) {
       console.error(`nextest left no JUnit report at ${options.junit}`);
       status = 1;

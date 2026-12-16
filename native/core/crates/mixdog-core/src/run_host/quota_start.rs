@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::quota_usage::QuotaReadings;
 use super::retry::{RandomJitter, TimerWait};
-use super::summary_host::{AcpUsageScope, MAINTAINER_ROLE, NoApprovals, SummaryDeps};
+use super::summary_host::{MAINTAINER_ROLE, NoApprovals, SummaryDeps};
 
 /// What the request says. Its answer is read by nobody, and a wire that sends no output limit answers it in a word.
 const SYSTEM: &str = "Answer in one word.";
@@ -93,7 +93,7 @@ pub trait StartPing: Send + Sync {
     async fn send(&self, provider: &str, account: &str, model: &str) -> Result<(), String>;
 }
 
-/// [`StartPing`] over the process's providers and the agents that serve a route.
+/// [`StartPing`] over the process's providers.
 pub struct RoutePings {
     deps: Arc<SummaryDeps>,
 }
@@ -114,14 +114,8 @@ impl StartPing for RoutePings {
         let deps = &self.deps;
         let adapter = match deps.facts.sender(Some(&Map::new()), provider).await? {
             Some(RouteSender::Provider(adapter)) => adapter,
-            Some(RouteSender::Agent(agent)) => {
-                let started_at = deps.clock.now_ms();
-                let answer = agent.ask_under(account, model, Some(EFFORT), SYSTEM, PROMPT).await?;
-                let scope =
-                    AcpUsageScope { provider, model, effort: Some(EFFORT), account, session_id: None, owner_session_id: None, source_type: "", started_at };
-                deps.record_acp_completion(scope, &answer).await;
-                return Ok(());
-            }
+            // An agent answers under the sign-in it runs with, not under a named account.
+            Some(RouteSender::Agent(_)) => return Err(format!("the route is served by an agent, which cannot be sent a request on account {account}: {provider}")),
             None => return Err(format!("the provider is unavailable: {provider}")),
         };
         let tool_env = ToolEnv {
@@ -223,7 +217,7 @@ mod tests {
     use mixdog_core_api::domain::common::AbsPath;
     use mixdog_core_api::domain::keepalive::KeepaliveSchedule;
     use mixdog_core_api::domain::mock::{MockAttempt, MockFileService, MockProcessManager, MockProgress, MockProvider};
-    use mixdog_core_api::domain::provider::{ErrorResponse, ModelRequest, ModelStream, ProviderAdapter, ProviderError, Usage as Spent, WireCodec, WireRequest};
+    use mixdog_core_api::domain::provider::{ErrorResponse, ModelRequest, ModelStream, ProviderAdapter, ProviderError, WireCodec, WireRequest};
     use mixdog_core_api::domain::retry::RetryPolicy;
     use mixdog_core_api::domain::tool::ToolIo;
     use mixdog_core_ports::ports::route_facts::{AgentAnswer, AgentAsk, RouteFacts};
@@ -418,29 +412,21 @@ mod tests {
         }
     }
 
-    /// An agent that answers under the account it is named, and no other way.
+    /// An agent that records each question it is asked.
     #[derive(Default)]
-    struct PooledAgent(Mutex<Vec<(String, String, Option<String>)>>);
+    struct Agent(Mutex<Vec<String>>);
     #[async_trait]
-    impl AgentAsk for PooledAgent {
-        async fn ask(&self, _: &str, _: Option<&str>, _: &str, _: &str) -> Result<AgentAnswer, String> {
-            unreachable!("a window is started under a named account")
-        }
-        async fn ask_under(&self, account: &str, model: &str, effort: Option<&str>, _: &str, _: &str) -> Result<AgentAnswer, String> {
-            self.0.lock().unwrap().push((account.to_owned(), model.to_owned(), effort.map(str::to_owned)));
-            Ok(AgentAnswer {
-                text: "OK".into(),
-                stop_reason: Some("end_turn".into()),
-                usage: Some(Spent { input_tokens: 90, output_tokens: 2, ..Spent::default() }),
-                input_excludes_cache: false,
-            })
+    impl AgentAsk for Agent {
+        async fn ask(&self, model: &str, _: Option<&str>, _: &str, _: &str) -> Result<AgentAnswer, String> {
+            self.0.lock().unwrap().push(model.to_owned());
+            Ok(AgentAnswer::default())
         }
     }
 
     /// `provider`: the recording provider; `acp-agent`: the agent; anything else: nobody.
     struct Senders {
         provider: Arc<Recording>,
-        agent: Arc<PooledAgent>,
+        agent: Arc<Agent>,
     }
     #[async_trait]
     impl RouteFacts for Senders {
@@ -478,7 +464,7 @@ mod tests {
     struct Rig {
         pings: Arc<RoutePings>,
         provider: Arc<Recording>,
-        agent: Arc<PooledAgent>,
+        agent: Arc<Agent>,
         ledger: Arc<RecordingLedger>,
         _dir: tempfile::TempDir,
     }
@@ -487,7 +473,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tokens = mixdog_rt::testing::tokens();
         let provider = Arc::new(Recording { inner: MockProvider::new(script), sent: Mutex::default() });
-        let (agent, ledger) = (Arc::new(PooledAgent::default()), Arc::new(RecordingLedger::default()));
+        let (agent, ledger) = (Arc::new(Agent::default()), Arc::new(RecordingLedger::default()));
         let pings = RoutePings::new(Arc::new(SummaryDeps {
             facts: Arc::new(Senders { provider: provider.clone(), agent: agent.clone() }),
             catalog: crate::run_host::compaction_world::tests::cold_catalog(dir.path()).await,
@@ -567,19 +553,16 @@ mod tests {
         assert_eq!(pings.send("nobody", "default", "m").await, Err("the provider is unavailable: nobody".to_owned()));
     }
 
-    /// An agent's account is asked under that account at low effort, and what the answer used is a ledger row of that
-    /// account.
+    /// A route an agent serves cannot be sent a request on a named account: the agent is not asked, and nothing is
+    /// recorded.
     #[tokio::test]
-    async fn an_agents_request_is_asked_under_the_named_account_and_recorded_under_it() {
+    async fn an_agents_route_is_not_asked_for_a_named_account() {
         let rig = rig([]).await;
 
-        rig.pings.send("acp-agent", "acct-3", "agent-model").await.unwrap();
+        let sent = rig.pings.send("acp-agent", "acct-3", "agent-model").await;
 
-        assert_eq!(*rig.agent.0.lock().unwrap(), [("acct-3".to_owned(), "agent-model".to_owned(), Some("low".to_owned()))]);
-        let rows = rig.ledger.0.lock().unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!((rows[0].provider.as_str(), rows[0].model.as_str(), rows[0].session_id.as_str()), ("acp-agent", "agent-model", ""));
-        assert_eq!(rows[0].account, "acct-3");
-        assert_eq!((rows[0].input, rows[0].output), (90.0, 2.0));
+        assert!(sent.is_err(), "{sent:?}");
+        assert!(rig.agent.0.lock().unwrap().is_empty());
+        assert!(rig.ledger.0.lock().unwrap().is_empty());
     }
 }

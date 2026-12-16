@@ -62,6 +62,9 @@ pub struct QueuedFollowup {
     /// Durable provenance task id recorded at queue admission (`queued-send-...`), linked to the
     /// concrete `JobBoard` task id if the follow-up runs as its own turn.
     pub queued_task_id: Option<String>,
+    /// The queued send's lease ([`mixdog_core_api::work_provenance::WorkLease`]): it holds its loops for as long as the
+    /// follow-up is watched, through the turn that runs it, and ends where the follow-up does.
+    pub lease: Option<Arc<mixdog_core_api::work_provenance::WorkLease>>,
 }
 
 /// Disarms a pending [`QueuedFollowup`] watch unless [`Self::commit`] is called after enqueue succeeds.
@@ -203,6 +206,23 @@ fn settled_turn_status(outcome: &TurnOutcome, agent: &str, job: Option<&JobHandl
     }
 }
 
+/// A job reports the route its turn was admitted with, whatever its session ran when the job was made.
+fn take_turn_route(meta: &mut JobMeta, identity: Option<&mut Map<String, Value>>, route: &Map<String, Value>) {
+    if route.is_empty() {
+        return;
+    }
+    let text = |key: &str| route.get(key).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_owned);
+    meta.provider = text("provider");
+    meta.model = text("model");
+    meta.effort = text("effort");
+    meta.fast = Some(route.get("fast") == Some(&Value::Bool(true)));
+    if let Some(identity) = identity {
+        for key in ["provider", "model"] {
+            identity.insert(key.to_owned(), route.get(key).cloned().unwrap_or(Value::Null));
+        }
+    }
+}
+
 fn register_queued_job(followup: &QueuedFollowup, started_at_ms: i64) -> Option<String> {
     let label = followup
         .meta
@@ -221,6 +241,7 @@ fn register_queued_job(followup: &QueuedFollowup, started_at_ms: i64) -> Option<
             meta: followup.meta.clone(),
             notify_on_cancel: true,
             cancel: None,
+            block_task_cancel: false,
             started_at_ms: Some(started_at_ms),
             cwd: None,
             render: None,
@@ -230,26 +251,43 @@ fn register_queued_job(followup: &QueuedFollowup, started_at_ms: i64) -> Option<
     Some(id)
 }
 
+/// The turn that runs a queued follow-up holds its loops and is its provenance's live turn.
+fn bind_queued_provenance(followup: &mut QueuedFollowup, session_id: &str, turn_id: &str, task_id: &str) {
+    let Some(prov) = followup.board.provenance() else { return };
+    // Let go of when an earlier turn seemed to take it: the turn that runs it holds its loops again.
+    if followup.lease.is_none() {
+        followup.lease = followup.queued_task_id.as_deref().and_then(|queued| prov.hold(queued)).map(Arc::new);
+    }
+    prov.bind_live_turn(session_id, turn_id, task_id);
+    let orig_queued_id = followup.queued_task_id.clone();
+    let board_task_id = task_id.to_owned();
+    let worker_session = session_id.to_owned();
+    let worker_turn = turn_id.to_owned();
+    drop(mixdog_rt::spawn("agent-queued-provenance-link", mixdog_rt::TaskClass::Work, async move {
+        if let Some(qid) = orig_queued_id {
+            prov.link_queued_task(&qid, &board_task_id).await;
+        }
+        prov.bind_worker_turn(&board_task_id, &worker_session, &worker_turn).await;
+    }));
+}
+
 fn settle_queued_job(followup: &QueuedFollowup, task_id: &str, outcome: &TurnOutcome, agent: &str, stalled: bool, cancelled: bool) {
-    if cancelled {
-        let partial = outcome.result.as_ref().map(|r| r.report_text()).filter(|text| !text.is_empty()).map(|text| {
+    let partial = || {
+        outcome.result.as_ref().map(|r| r.report_text()).filter(|text| !text.is_empty()).map(|text| {
             let mut value = followup.identity.clone();
             value.insert("content".into(), Value::String(text.to_owned()));
             TaskResult::Json(Value::Object(value))
-        });
-        followup.board.settle_cancelled(task_id, partial);
+        })
+    };
+    if cancelled {
+        followup.board.settle_cancelled(task_id, partial());
         return;
     }
     if stalled {
-        let partial = outcome.result.as_ref().map(|r| r.report_text()).filter(|text| !text.is_empty()).map(|text| {
-            let mut value = followup.identity.clone();
-            value.insert("content".into(), Value::String(text.to_owned()));
-            TaskResult::Json(Value::Object(value))
-        });
         followup.board.complete(
             task_id,
             Completion {
-                result: partial,
+                result: partial(),
                 error: Some(WATCHDOG_STOP_ERROR.to_owned()),
                 terminal_reason: Some("agent-watchdog-partial".to_owned()),
                 ..Completion::new("failed")
@@ -343,26 +381,20 @@ impl WorkerTurns {
                 state.queued.clear();
                 None
             } else {
-                state.queued.pop_front().map(|(_, followup)| followup)
+                state.queued.pop_front().map(|(_, mut followup)| {
+                    take_turn_route(&mut followup.meta, Some(&mut followup.identity), &start.route);
+                    followup
+                })
             };
             state.current = Some(Current { turn_id: start.turn_id.clone(), job: job.clone(), queued: None });
             (job, queued_followup, owner.session_id.clone())
         };
+        if let Some(job) = &job {
+            job.board().update_meta(job.task_id(), |meta| take_turn_route(meta, None, &start.route));
+        }
         let queued_task_id = queued_followup.as_ref().and_then(|f| register_queued_job(f, start.started_at_ms));
-        if let (Some(followup), Some(task_id)) = (queued_followup, queued_task_id.clone()) {
-            if let Some(prov) = followup.board.provenance() {
-                prov.bind_live_turn(&session_id, &start.turn_id, &task_id);
-                let orig_queued_id = followup.queued_task_id.clone();
-                let board_task_id = task_id.clone();
-                let worker_session = session_id.clone();
-                let worker_turn = start.turn_id.clone();
-                drop(mixdog_rt::spawn("agent-queued-provenance-link", mixdog_rt::TaskClass::Work, async move {
-                    if let Some(qid) = orig_queued_id {
-                        prov.link_queued_task(&qid, &board_task_id).await;
-                    }
-                    prov.bind_worker_turn(&board_task_id, &worker_session, &worker_turn).await;
-                }));
-            }
+        if let (Some(mut followup), Some(task_id)) = (queued_followup, queued_task_id.clone()) {
+            bind_queued_provenance(&mut followup, &session_id, &start.turn_id, &task_id);
             let mut state = owner.state();
             if let Some(current) = state.current.as_mut().filter(|c| c.turn_id == start.turn_id) {
                 current.queued = Some((followup, task_id));
@@ -411,10 +443,19 @@ impl WorkerTurns {
     }
 
     fn turn_settled(&self, owner: &Owner, outcome: TurnOutcome) {
-        let ending = owner.state().ending.take_if(|ending| ending.turn_id == outcome.turn_id);
+        let (ending, absorbed) = {
+            let mut state = owner.state();
+            let ending = state.ending.take_if(|ending| ending.turn_id == outcome.turn_id);
+            // A follow-up still waiting when no turn starts after this one unasked was taken into it as steering, or waits for a
+            // decision: its lease ends with this turn, and a turn that runs it later holds again.
+            let absorbed: Vec<_> =
+                if outcome.queued { Vec::new() } else { state.queued.iter_mut().filter_map(|(_, followup)| followup.lease.take()).collect() };
+            (ending, absorbed)
+        };
         if let Some(Ending { queued: (followup, task_id), agent, stalled, cancelled, .. }) = ending {
             settle_queued_job(&followup, &task_id, &outcome, &agent, stalled, cancelled);
         }
+        drop(absorbed);
     }
 
     /// What the row writes of `session_id`'s turns read of the session stays at hand until the guard drops

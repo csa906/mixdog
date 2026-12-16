@@ -46,42 +46,55 @@ export function raiseDesktopWindow(window: RaisableWindow | null, platform = pro
   return true;
 }
 
-export function openDesktopNotificationSession(window: BrowserWindow | null, sessionId: string): boolean {
+/** What asked for the session: a notification click, or a `mixdog://session/<id>` link the OS
+ *  handed over (the renderer tells the user when a link names a session this PC lacks). */
+export type SessionOpenSource = 'notification' | 'link';
+
+const SESSION_OPEN_CHANNEL = {
+  notification: DESKTOP_IPC.notificationOpenSession,
+  link: DESKTOP_IPC.sessionLinkOpen,
+} as const;
+
+export function openDesktopNotificationSession(
+  window: BrowserWindow | null,
+  sessionId: string,
+  source: SessionOpenSource = 'notification'
+): boolean {
   if (!activateDesktopWindow(window) || !window || window.webContents.isDestroyed()) return false;
-  window.webContents.send(DESKTOP_IPC.notificationOpenSession, sessionId);
+  window.webContents.send(SESSION_OPEN_CHANNEL[source], sessionId);
   return true;
 }
 
-/** Brings this PC's window forward, to a session when the click names one. A
- *  click that finds no window (it is being rebuilt, or was closed for real)
- *  is remembered with its session and carried out by `flush` once the window
- *  exists, instead of leaving only a bare activation behind. */
+/** Brings this PC's window forward, to a session when the click or link names
+ *  one. One that finds no window (it is being rebuilt, was closed for real, or
+ *  the app is still starting) is remembered with its session and carried out
+ *  by `flush` once the window it asked for exists. A later plain activation
+ *  (tray, taskbar, a second launch) is the user's newer request: it shows the
+ *  window as it is and the remembered session is dropped, never opened then. */
 export function createPrimaryWindowActivation(
   getWindow: () => BrowserWindow | null,
   /** Builds the window again when a click finds none; its caller then `flush`es. */
   recreate?: () => void
 ) {
-  let pending: string | null = null;
-  const run = (sessionId: string): boolean => {
+  type Target = { sessionId: string; source: SessionOpenSource };
+  let pending: Target | null = null;
+  const run = ({ sessionId, source }: Target): boolean => {
     const window = getWindow();
-    return sessionId ? openDesktopNotificationSession(window, sessionId) : activateDesktopWindow(window);
+    return sessionId ? openDesktopNotificationSession(window, sessionId, source) : activateDesktopWindow(window);
   };
   return {
-    activate(sessionId = ''): void {
-      // A plain activation delivers the session a click left waiting.
-      if (run(sessionId || pending || '')) {
-        pending = null;
-        return;
-      }
-      // A plain activation never downgrades a remembered session.
-      if (sessionId || pending === null) pending = sessionId;
+    activate(sessionId = '', source: SessionOpenSource = 'notification'): void {
+      const target = { sessionId, source };
+      pending = null;
+      if (run(target)) return;
+      if (sessionId) pending = target;
       recreate?.();
     },
     flush(): void {
       if (pending === null) return;
-      const sessionId = pending;
+      const target = pending;
       pending = null;
-      if (!run(sessionId)) pending = sessionId;
+      if (!run(target)) pending = target;
     },
   };
 }

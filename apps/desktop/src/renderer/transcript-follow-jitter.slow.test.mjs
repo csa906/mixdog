@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ISLAND_COLLAPSE_GRACE_MS } from './composer-island-layout.ts';
+import { easedAt } from './test-support/height-motion.mjs';
 import { launchSwitchBrowser, openSwitchPage } from './test-support/session-switch-rig.mjs';
 
 let browser;
@@ -26,6 +27,19 @@ function installProbe() {
     };
   };
   const tenth = (value) => Math.round(value * 10) / 10;
+  const textGap = (view, status) => {
+    const band = status.closest('.transcript-virtual-row');
+    const reply = [...view.querySelectorAll('.message.streaming')].at(-1);
+    const row = reply?.closest('.transcript-virtual-row');
+    if (!band || !row || Number(band.dataset.index) !== Number(row.dataset.index) + 1) return null;
+    // The reply's last block as drawn: a paragraph's last line, or a code block's box around its last line.
+    const block = reply.querySelector('.markdown')?.lastElementChild;
+    if (!block) return null;
+    const bottom = block.getBoundingClientRect().bottom;
+    const visible =
+      getComputedStyle(row).overflowY === 'clip' ? Math.min(bottom, row.getBoundingClientRect().bottom) : bottom;
+    return tenth(band.getBoundingClientRect().top - visible);
+  };
   const sample = () => {
     const { view, dock } = parts();
     let last = null;
@@ -34,8 +48,18 @@ function installProbe() {
         last = row;
     }
     const jump = surface().querySelector('.jump-to-latest');
+    // Every live status row the pane draws: the band's is the only one.
+    const statuses = [...view.closest('.conversation').querySelectorAll('.live-activity-status')].filter(
+      (node) => node.getClientRects().length > 0
+    );
+    const status = statuses.length === 1 ? statuses[0] : null;
     return {
       client: view.clientHeight,
+      statuses: statuses.length,
+      // The status row's painted top above the dock's top edge, as it is drawn.
+      status: status ? tenth(dock.getBoundingClientRect().top - status.getBoundingClientRect().top) : null,
+      // The room from the last line of the streaming reply's text down to the band, when the band follows the reply.
+      textGap: status ? textGap(view, status) : null,
       top: tenth(view.scrollTop),
       // The painted tail's distance above the dock's top edge.
       tail: last ? tenth(dock.getBoundingClientRect().top - last.getBoundingClientRect().bottom) : null,
@@ -159,7 +183,8 @@ function tailDrift(frames, rest) {
   return Math.max(0, ...frames.filter((frame) => frame.tail !== null).map((frame) => Math.abs(frame.tail - rest)));
 }
 
-async function streamingPane(t) {
+/** `reply: false`: the turn runs with no reply streaming yet. */
+async function streamingPane(t, { reply = true } = {}) {
   const p = await openSwitchPage(browser);
   t.after(async () => {
     const { errors } = p;
@@ -171,15 +196,73 @@ async function streamingPane(t) {
     window.rig.ws.open(window.rig.ws.session('A'));
   });
   await p.run(installProbe);
-  await p.act(() => {
+  await p.act((reply) => {
     window.rig.core.prompt('A');
-    window.rig.core.stream('A', 'The reply starts streaming with a first paragraph of words. ');
-  });
+    if (reply) window.rig.core.stream('A', 'The reply starts streaming with a first paragraph of words. ');
+  }, reply);
   await p.run(() => window.__jitter.watch());
   const rest = await p.run(() => window.__jitter.sample());
   assert.equal(rest.following, true, 'the pane follows the running turn');
   return { p, rest };
 }
+
+test('a reader just above the end stays on the same lines when the band behind the dock moves', async (t) => {
+  const { p } = await streamingPane(t, { reply: false });
+  await p.act(() => window.rig.core.stream('A', 'A long paragraph that fills the transcript. '.repeat(110)));
+  await p.run(() => window.rig.wheel('pane-1', -80));
+  const read = () => {
+    const view = document.querySelector('.transcript[data-session-key="A"]');
+    const band = view.querySelector('[data-tag="Thinking"]').getBoundingClientRect();
+    const reply = view.querySelector('.message.streaming').getBoundingClientRect();
+    return {
+      following: view.dataset.following,
+      top: reply.top,
+      bottom: reply.bottom,
+      fills: reply.top < view.getBoundingClientRect().top,
+      covered:
+        band.top >= view.closest('.conversation').querySelector('.composer-region').getBoundingClientRect().top &&
+        band.top < view.getBoundingClientRect().bottom,
+    };
+  };
+  const before = await p.run(read);
+  assert.equal(before.following, 'false');
+  assert.ok(before.fills && before.covered, JSON.stringify(before));
+  await p.act(() => window.rig.core.stream('A', '\n\nAnother line of the answer. '.repeat(25)));
+  const after = await p.run(read);
+  assert.ok(after.bottom - after.top > before.bottom - before.top, 'the reply grew');
+  assert.equal(after.top, before.top, 'a hidden band is not a reading anchor');
+});
+
+test('opening a long changes list keeps its heading in view, and closing it returns to the end', async (t) => {
+  const { p } = await streamingPane(t, { reply: false });
+  await p.act(() => {
+    const { core } = window.rig;
+    const paths = Array.from({ length: 14 }, (_, index) => `src/item${index}.ts`);
+    core.changes('A-u31', paths);
+    core.reply('A', { body: 'Updated the files. '.repeat(200) });
+    core.end('A', { changes: true });
+    core.prompt('A');
+    core.reply('A', { body: 'One more answer.' });
+    core.end('A');
+  });
+  const heading = () => document.querySelector('.turn-changes-card').getBoundingClientRect().top;
+  const before = await p.run(heading);
+  assert.ok(
+    await p.run(() => {
+      const card = document.querySelector('.turn-changes-card');
+      const top = card.closest('.transcript').getBoundingClientRect().top;
+      return (
+        card.closest('.transcript-virtual-row').getBoundingClientRect().top < top &&
+        card.getBoundingClientRect().top > top
+      );
+    }),
+    'the card is visible under a reply starting above the viewport'
+  );
+  await p.act(() => document.querySelector('.turn-changes-more').click());
+  assert.equal(await p.run(heading), before, 'the reader keeps the top of the card');
+  await p.act(() => document.querySelector('.turn-changes-more').click());
+  assert.equal((await p.run(() => window.__jitter.sample())).following, true);
+});
 
 test('a turn that ends hands its live band to its footer without the spacer shrinking first or the tail moving', async (t) => {
   const problems = [];
@@ -210,6 +293,101 @@ test('a turn that ends hands its live band to its footer without the spacer shri
     if (!metrics.following || Math.abs(frames.at(-1).end) > 1) problems.push(`${label}: the end was not kept`);
     assert.equal(rest.following, true);
   }
+  assert.deepEqual(problems, []);
+});
+
+/** Each frame of a followed turn whose live status moved off its place above the dock (`rest`, its top above the dock's
+ *  top), was drawn other than once, or whose band stood off the streaming reply's last line by other than `gap`. */
+function statusProblems(label, frames, rest, gap) {
+  const problems = [];
+  for (const [at, frame] of frames.entries()) {
+    if (frame.statuses !== 1) {
+      problems.push(`${label} frame ${at}: ${frame.statuses} status rows`);
+      continue;
+    }
+    if (Math.abs(frame.status - rest) > 1) {
+      problems.push(`${label} frame ${at}: the status is ${frame.status}px above the dock, not ${rest}px`);
+    }
+    if (frame.textGap !== null && Math.abs(frame.textGap - gap) > 1) {
+      problems.push(`${label} frame ${at}: the band is ${frame.textGap}px under the reply's text, not ${gap}px`);
+    }
+  }
+  return problems;
+}
+
+const STATUS_WORDS = 'more words of the reply that carry its paragraph on across the reading column, line after line ';
+
+test('the live status stays where it sits above the dock in every frame of a followed turn, drawn once, the band a fixed way under the text', async (t) => {
+  const problems = [];
+  let rest = null;
+  /** The frames of each step `steps` paints in `p`, judged against where the status sat at rest. */
+  const judge = async (p, steps) => {
+    await p.run(() => window.__jitter.paint(30));
+    const still = await p.run(() => window.__jitter.sample());
+    assert.equal(still.statuses, 1, 'the running turn draws its status once');
+    rest ??= still;
+    if (still.textGap !== null) assert.equal(still.textGap, rest.textGap, 'the band stands under the text as it did');
+    assert.equal(still.status, rest.status, 'the status sits above the dock as it did');
+    let last = still;
+    for (const [label, step] of steps) {
+      const frames = await step();
+      t.diagnostic(
+        `${label}: ${JSON.stringify(frames.map((frame) => [frame.statuses, frame.status, frame.textGap, frame.top]))}`
+      );
+      problems.push(...statusProblems(label, frames, rest.status, rest.textGap));
+      last = frames.at(-1);
+    }
+    // The paced reveal shows each step over frames of its own: what grew is judged over them all.
+    assert.ok(last.top > still.top + 20, `the transcript grew under the status (${still.top} to ${last.top})`);
+  };
+  const streamStep = (p, delta) => () =>
+    p.run((delta) => window.__jitter.paint(24, (rig) => rig.core.stream('A', delta)), delta);
+
+  // A reply streaming Markdown, its last paragraph then arriving whole and draining out as the reply is stored.
+  const streaming = (await streamingPane(t)).p;
+  await judge(streaming, [
+    ...[1, 2, 3, 4, 5].map((line) => [`line wrap ${line}`, streamStep(streaming, STATUS_WORDS)]),
+    ['a paragraph starts', streamStep(streaming, `\n\nA new paragraph opens under the last one, ${STATUS_WORDS}`)],
+    ['a list starts', streamStep(streaming, '\n\n- A list item that says a few words\n- And a second item after it\n')],
+    ['a code block starts', streamStep(streaming, '\n\n```js\nconst first = 1;\nconst second = 2;\n```\n\n')],
+    ['a paragraph after the code', streamStep(streaming, `After the code, ${STATUS_WORDS}`)],
+    [
+      'the final drain',
+      async () => {
+        const drain = await streaming.run(
+          (words) =>
+            window.__jitter.paintUntil(
+              () => window.rig.rowText('pane-1', 'A:A-r31')?.includes('drained.'),
+              (rig) => {
+                rig.core.stream('A', `\n\nThe last paragraph arrives whole: ${words.repeat(4)}drained.`);
+                rig.core.reply('A');
+              },
+              { max: 900 }
+            ),
+          STATUS_WORDS
+        );
+        assert.ok(drain.reached, 'the reply drained out');
+        return [...drain.frames, ...(await streaming.run(() => window.__jitter.paint(20)))];
+      },
+    ],
+  ]);
+
+  // A tool row arriving under the prompt, completing and easing to its size, and the reply streaming after it.
+  const tooled = (await streamingPane(t, { reply: false })).p;
+  await judge(tooled, [
+    [
+      'a tool row arrives',
+      () =>
+        tooled.run(() =>
+          window.__jitter.paint(40, (rig) => rig.core.tool('A', 'A-status', { done: false, name: 'grep' }))
+        ),
+    ],
+    [
+      'the tool row completes and eases',
+      () => tooled.run(() => window.__jitter.paint(60, (rig) => rig.core.tool('A', 'A-status', { name: 'grep' }))),
+    ],
+    ['the reply streams after it', streamStep(tooled, `The reply after the tool, ${STATUS_WORDS}`)],
+  ]);
   assert.deepEqual(problems, []);
 });
 
@@ -251,6 +429,24 @@ function lineProbe(word) {
     if (rect.height > 0) return { ...state, line: Math.round((rect.top - box.top) * 10) / 10 };
   }
   return { ...state, line: null };
+}
+
+/** Page script: from now on each painted frame is one 60 Hz frame later than the last, however late it really comes,
+ *  and time does not pass within a frame. A motion then paints every step it has on any runner: on a slow one a
+ *  delayed frame would otherwise jump past them. */
+function installFrameClock() {
+  const raf = window.requestAnimationFrame.bind(window);
+  let now = performance.now();
+  let painted = null;
+  Object.defineProperty(performance, 'now', { configurable: true, value: () => now });
+  window.requestAnimationFrame = (callback) =>
+    raf((real) => {
+      if (real !== painted) {
+        painted = real;
+        now += 1000 / 60;
+      }
+      callback(now);
+    });
 }
 
 /** 30 painted frames of the turn's end (`lineProbe` of "Zanzibar" in each): the reply stored and the turn ended in
@@ -349,17 +545,21 @@ test("a tool-heavy turn that settles while followed: its changes card is drawn a
   const rest = await p.run(lineProbe, 'Zanzibar');
   assert.equal(rest.following, true, 'the pane follows the running turn');
   assert.ok(rest.line !== null && rest.line > 0, 'the line is on screen');
+  await p.run(installFrameClock);
   const frames = await settleFrames(p, { answerAt: 6 });
-  // The turn's end adds its footer and the card its records draw, once; nothing takes them back.
-  const steps = frames.filter((frame, at) => frame.line !== (at > 0 ? frames[at - 1].line : rest.line));
-  t.diagnostic(`settle: ${JSON.stringify({ rest: rest.line, steps })}`);
-  assert.ok(steps.length <= 1, `the line moved once at most (${steps.length} times)`);
-  assert.ok(
-    steps.every((step) => step.line < rest.line),
-    'and only up, as the end arrived below it'
-  );
   const arrived = frames.findIndex((frame) => frame.cards > 0);
   assert.ok(arrived >= 0 && arrived < 5, `the card is drawn as the turn ends (frame ${arrived + 1})`);
+  const end = frames.at(-1);
+  assert.ok(end.line !== null && rest.line - end.line >= end.heights.files, 'the card took its room');
+  for (const [at, frame] of frames.entries()) {
+    const elapsed = Math.max(0, frame.frame - frames[arrived].frame) * (1000 / 60);
+    const expected = easedAt(rest.line, end.line, elapsed);
+    assert.ok(
+      frame.line !== null && Math.abs(frame.line - expected) <= 1,
+      `frame ${at}: line ${frame.line}, curve ${expected}`
+    );
+    assert.ok(frame.line <= (frames[at - 1]?.line ?? rest.line), `frame ${at}: the line never drops back`);
+  }
   assert.ok(
     frames.slice(arrived).every((frame) => frame.cards === 1),
     'and stays after the read answers'
@@ -591,8 +791,7 @@ test("a followed turn's end cards: drawn at the end from its records, kept at th
     }
     const last = frames.at(-1).drawn.replace(/:\d+/g, '');
     if (last !== end) problems.push(`${label}: the turn ended with ${last || 'no card'}, not ${end}`);
-    if (frames.at(-1).pill !== pill)
-      problems.push(`${label}: footer pill was ${frames.at(-1).pill}, expected ${pill}`);
+    if (frames.at(-1).pill !== pill) problems.push(`${label}: footer pill was ${frames.at(-1).pill}, expected ${pill}`);
     if (frames.at(-1).update !== update)
       problems.push(`${label}: inline update control was ${frames.at(-1).update}, expected ${update}`);
     if (down.length) problems.push(`${label}: the reply moved down ${JSON.stringify(down.map((step) => step.line))}`);
@@ -608,7 +807,9 @@ test("a followed turn's end cards: drawn at the end from its records, kept at th
       await p.act(() => document.querySelector('.turn-changes-update')?.click());
       const revealed = await p.run(lineProbe, 'Zanzibar');
       if (!revealed.drawn.includes('files 2') || revealed.update !== null) {
-        problems.push(`${label}: clicking inline update control did not reveal extra files (${JSON.stringify(revealed)})`);
+        problems.push(
+          `${label}: clicking inline update control did not reveal extra files (${JSON.stringify(revealed)})`
+        );
       }
     }
   }
@@ -632,11 +833,7 @@ test('a followed turn carrying turnEnd.changes with shell-made files draws compl
     {
       label: 'mixed preview + file edit + shell-made file (shell-made does not block turn Undo)',
       writes: ['src/page.html', 'src/app.ts'],
-      read: [
-        { path: 'build/out.js', status: 'A', outsideTools: true },
-        'src/app.ts',
-        'src/page.html',
-      ],
+      read: [{ path: 'build/out.js', status: 'A', outsideTools: true }, 'src/app.ts', 'src/page.html'],
       reply: 'Zanzibar: updated [the page](src/page.html) and ran codegen. The last words.',
       end: 'previews 1 files 2',
       wantUndoDisabled: false,
@@ -645,11 +842,7 @@ test('a followed turn carrying turnEnd.changes with shell-made files draws compl
     {
       label: 'mixed sealed turn with reader scrolled up before read answers',
       writes: ['src/page.html', 'src/app.ts'],
-      read: [
-        { path: 'build/out.js', status: 'A', outsideTools: true },
-        'src/app.ts',
-        'src/page.html',
-      ],
+      read: [{ path: 'build/out.js', status: 'A', outsideTools: true }, 'src/app.ts', 'src/page.html'],
       reply: 'Zanzibar: updated [the page](src/page.html) and ran codegen. The last words.',
       scrollAt: 4,
       end: 'previews 1 files 2',
@@ -1197,6 +1390,29 @@ test('a record opened in old history is centered in the part of the view the com
     Math.abs(at.row.offset - (at.shown - at.row.size) / 2) <= 1,
     `its row is mid-way down the shown part (${at.row.offset} for ${(at.shown - at.row.size) / 2})`
   );
+});
+
+test('a fast wheel up past the mounted rows shows older messages in the first paint, not a blank strip', async (t) => {
+  const p = await quietPane(t);
+  await p.act(() => {
+    window.rig.core.seed('A', 30, { tools: 1 });
+    window.rig.ws.open(window.rig.ws.session('A'));
+  });
+  const { top, gap } = await p.run(async () => {
+    const view = document.querySelector('.persistent-pane-surface:not([data-retained]) .transcript');
+    const firstTop = () =>
+      view.querySelector('.transcript-virtual-row:not([data-pinned-outside])').getBoundingClientRect().top -
+      view.getBoundingClientRect().top;
+    const deltaY = Math.floor(firstTop() - view.clientHeight / 2);
+    const paint = new Promise((resolve) => {
+      view.addEventListener('scroll', () => requestAnimationFrame(() => resolve(firstTop())), { once: true });
+    });
+    view.dispatchEvent(new WheelEvent('wheel', { deltaY, bubbles: true, cancelable: true }));
+    view.scrollTop += deltaY;
+    return { top: view.scrollTop, gap: await paint };
+  });
+  assert.ok(top > 0, 'there are still older messages above the reader');
+  assert.ok(gap <= 1, `the first paint exposed ${gap}px of blank space above the messages`);
 });
 
 test('Space and Shift+Space on the focused transcript never page past what the dock covers', async (t) => {

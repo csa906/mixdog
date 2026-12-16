@@ -15,12 +15,13 @@ const CARD = (id, cls) =>
 const PAGE = `
   <div class="app-shell"><div class="desktop-body"><main class="main-panel">
     <div class="workspace" style="width: var(--qa-width, 1100px)"><div class="conversation"><div class="thread">
-      ${row('UserMessage', '<article class="message user"><div class="message-body">Do the thing</div></article>')}
+      ${row('UserMessage', '<div class="transcript-day-divider"><time id="gap-time">Friday, December 11, 2026</time></div><article class="message user"><div class="message-body">Do the thing</div></article>')}
       ${row('AssistantPart', '<article class="message assistant settled" id="plate"><div class="message-body"><p id="reply-text">Here is the answer.</p></div></article>')}
       ${row('AssistantPart', CARD('card-changes', 'turn-changes-card'))}
       ${row('ToolActivity', CARD('card-question', 'ask-user-card'))}
       ${row('ToolActivity', CARD('card-approval', 'approval-prompt'))}
       ${row('ToolActivity', CARD('card-visualize', 'visualize-card'))}
+      ${row('ToolActivity', `<section class="question-card" data-agent-mode="true" id="card-bot-question">question</section>`)}
       ${row(
         'ToolActivity',
         `<article class="tool-activity" data-surface="desktop" data-open="false" id="tools-closed"><button type="button" class="tool-header tool-activity-header"><span class="tool-title tool-activity-title"><b id="tools-closed-text">Ran 1 command, called an agent, 1 failed</b></span><span class="tool-chevron" id="tools-closed-icon"><svg width="16" height="16" viewBox="0 0 16 16"><path d="M6 3l5 5-5 5" stroke="currentColor" fill="none"/></svg></span></button></article>`,
@@ -38,7 +39,7 @@ const PAGE = `
       )}
       ${row(
         'Thinking',
-        `<div class="turn-status complete" role="status" id="done"><span class="turn-status-mark"><svg class="turn-status-icon" id="done-icon" width="16" height="16"><path d="M3 8l3 3 7-7" stroke="currentColor" fill="none"/></svg></span><span id="done-text">Finished in 1m 27s</span></div>`
+        `<div class="turn-status complete" role="status" id="done"><svg class="turn-status-icon" id="done-icon" width="16" height="16"><path d="M3 8l3 3 7-7" stroke="currentColor" fill="none"/></svg><span id="done-text">Finished in 1m 27s</span></div>`
       )}
       ${row(
         'Thinking',
@@ -62,10 +63,13 @@ const TEXTS = [
   'compact-text',
   'compact-meta',
   'error-text',
+  'gap-time',
 ];
 const ICONS = ['tools-closed-icon', 'tools-open-icon', 'live-icon', 'done-icon', 'compact-icon', 'error-icon'];
 const PLATED = ['tools-closed', 'tools-open', 'live', 'done', 'compact', 'error'];
 const CARDS = ['card-changes', 'card-question', 'card-approval', 'card-visualize', 'tools-open'];
+// The bot chat's question card keeps the bubble column's width, so only its plate is compared.
+const NARROW_CARDS = ['card-bot-question'];
 
 const edges = (page) =>
   page.evaluate(
@@ -82,7 +86,7 @@ const edges = (page) =>
           ];
         })
       ),
-    ['plate', ...PLATED, ...CARDS]
+    ['plate', ...PLATED, ...CARDS, ...NARROW_CARDS]
   );
 
 test('skin transcript rows: one plate family, shared edges, readable', async (t) => {
@@ -140,6 +144,10 @@ test('skin transcript rows: one plate family, shared edges, readable', async (t)
                   `${label} ${id} ${box[id].left}-${box[id].right} vs plate ${message.left}-${message.right}`
                 );
               }
+            }
+            for (const id of NARROW_CARDS) {
+              if (box[id].background !== message.background || box[id].filter !== message.filter)
+                unplated.push(`${label} ${id} ${box[id].background} ${box[id].filter}`);
             }
             for (const id of PLATED) {
               if (Math.abs(box[id].left - message.left) > 1)

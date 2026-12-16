@@ -120,15 +120,9 @@ impl SendTicket for Sent {
         }
         *self.reply.lock().unwrap_or_else(PoisonError::into_inner) = Some(response.clone());
         // What a summary fork weighs against the window: the saved messages, the reply and the prompt.
-        let media = MediaLowering::new(
-            self.run_thread.clone(),
-            self.side.docs.clone(),
-            self.side.reader.clone(),
-            self.side.facts.clone(),
-            false,
-            ProviderId::from(self.provider_name.as_str()),
-        );
         let owner = ProviderId::from(self.provider_name.as_str());
+        let media =
+            MediaLowering::new(self.run_thread.clone(), self.side.docs.clone(), self.side.reader.clone(), self.side.facts.clone(), false, owner.clone());
         let meter = MessageMeter { media: &media, replay_owner: &owner };
         let tokens = forked_prompt_tokens(&self.fork.request, Some(response), &forked_compaction_prompt(), &meter);
         self.side.store.settle_measured(&self.capture, Some(response.clone()), tokens);
@@ -157,6 +151,52 @@ impl ForkSender for RequestFork {
             return Err(SummaryFailure::Failed("saved compaction request is on a different route".to_owned()));
         }
         self.send_fork().await
+    }
+}
+
+impl RequestFork {
+    /// The compaction's fork of the saved request, sent on its provider.
+    pub(crate) async fn send_fork(&self) -> Result<SummaryResponse, SummaryFailure> {
+        let reply = self
+            .reply
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| SummaryFailure::Failed("saved compaction request has no settled reply".to_owned()))?;
+        let mut fork = forked_request(&self.request, Some(&reply), &forked_compaction_prompt());
+        // The ledger source, and a transport scope of its own: no pooled socket or response chain of the
+        // main session is touched (`forkTransportScope(sessionId, 'compact')`).
+        fork.options.request_kind = Some("compaction".to_owned());
+        // On a task of its own, off the stack of the run whose compaction asks for it; the caller's drop ends it. The scope is
+        // the task's: released only once the send is gone, whether it ended, panicked or was aborted.
+        let (thread, provider) = (self.thread.clone(), self.provider.clone());
+        let sent = on_own_task("compact.fork", async move {
+            let scope = ForkScope::new(&thread, "compact", &provider);
+            scope.apply(&mut fork);
+            let identity = format!("session={} turn=compact request=fork provider={} model={}", thread.as_str(), provider.id().as_str(), fork.model);
+            let sent = mixdog_rt::node_log::provider_work(identity, "preparing", send_forked(&provider, fork, &CancellationToken::new())).await;
+            drop(scope);
+            sent
+        })
+        .await;
+        match sent.unwrap_or(Ok(None)) {
+            Ok(Some(response)) => {
+                let reported = response.usage != Usage::default();
+                Ok(SummaryResponse {
+                    text: response.content,
+                    tool_call: !response.tool_calls.is_empty(),
+                    stop: response.stop.clone(),
+                    usage: reported.then_some(response.usage),
+                    input_excludes_cache: mixdog_ai::registry::accounted::adapter_input_excludes_cache(&*self.provider),
+                    model: (!response.model.is_empty()).then_some(response.model),
+                })
+            }
+            Ok(None) => Err(SummaryFailure::Aborted),
+            Err(error) => {
+                mixdog_ai::service::error_text::trace_compaction_error(self.thread.as_str(), &self.provider_name, &self.request.model, "fork", &error);
+                Err(SummaryFailure::Failed(mixdog_ai::service::error_text::provider_cause_text(&error)))
+            }
+        }
     }
 }
 
@@ -257,6 +297,31 @@ mod tests {
         assert!(!response.tool_call);
     }
 
+    #[tokio::test]
+    async fn a_failed_compaction_fork_traces_the_provider_exchange_on_its_own_session() {
+        use mixdog_ai::providers::openai::scripted::{self, Dialed, ScriptedDial};
+        use mixdog_ai::providers::openai::switch::TransportMode;
+
+        let dial = ScriptedDial::with(vec![Dialed::Rejected { status: 403, body: "Forbidden".into() }]);
+        let fork = RequestFork {
+            thread: ThreadId::from("fork-session"),
+            provider_name: "openai".into(),
+            provider: scripted::adapter(dial, mixdog_rt::testing::tokens().cpu_bulk, TransportMode::WsFull),
+            request: Arc::new(request("private request")),
+            reply: Arc::new(Mutex::new(Some(reply("private answer")))),
+        };
+        let (lines, _guard) = mixdog_rt::node_log::capture_trace();
+        assert!(matches!(fork.send_fork().await, Err(SummaryFailure::Failed(_))));
+        let lines = lines.lock().unwrap();
+        let phases: Vec<_> = lines
+            .iter()
+            .filter(|(_, _, line)| line.contains("[provider] session=fork-session turn=compact request=fork"))
+            .filter_map(|(_, _, line)| line.split_once("phase=")?.1.split_whitespace().next())
+            .collect();
+        assert_eq!(phases, ["attempt-started", "attempt-failed"]);
+        assert!(lines.iter().all(|(_, _, line)| !line.contains("private")));
+    }
+
     /// After a model fallback the run's next send is captured on the destination: its saved request names the destination's
     /// provider, and its fork goes out through the destination's adapter, not the departing one.
     #[tokio::test]
@@ -304,9 +369,7 @@ mod tests {
         assert!(again.settled, "the agent session's send replaced nothing");
     }
 
-    /// Defect caught: `Sent::settle` previously cloned the conversation into a summary fork and
-    /// cloned `response` into `self.reply` even for agent-owned sends (`kept = false`). Unkept
-    /// captures must skip reply/fork work while still delivering `warm.settled` with exact usage,
+    /// Unkept (agent-owned, `kept = false`) captures must skip reply/fork work while still delivering `warm.settled` with exact usage,
     /// account, material, and send time; displaced kept captures must still settle normally.
     #[tokio::test]
     async fn agent_owned_send_skips_summary_fork_while_still_delivering_warm_settled() {
@@ -390,46 +453,5 @@ mod tests {
         let restored = side.store.saved_request(&ThreadId::from("t")).expect("displaced predecessor restored");
         assert!(restored.settled);
         assert!(restored.prompt_tokens > 0);
-    }
-}
-
-impl RequestFork {
-    /// The compaction's fork of the saved request, sent on its provider.
-    pub(crate) async fn send_fork(&self) -> Result<SummaryResponse, SummaryFailure> {
-        let reply = self
-            .reply
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| SummaryFailure::Failed("saved compaction request has no settled reply".to_owned()))?;
-        let mut fork = forked_request(&self.request, Some(&reply), &forked_compaction_prompt());
-        // The ledger source, and a transport scope of its own: no pooled socket or response chain of the
-        // main session is touched (`forkTransportScope(sessionId, 'compact')`).
-        fork.options.request_kind = Some("compaction".to_owned());
-        // On a task of its own, off the stack of the run whose compaction asks for it; the caller's drop ends it. The scope is
-        // the task's: released only once the send is gone, whether it ended, panicked or was aborted.
-        let (thread, provider) = (self.thread.clone(), self.provider.clone());
-        let sent = on_own_task("compact.fork", async move {
-            let scope = ForkScope::new(&thread, "compact", &provider);
-            scope.apply(&mut fork);
-            let sent = send_forked(&provider, fork, &CancellationToken::new()).await;
-            drop(scope);
-            sent
-        })
-        .await;
-        match sent.unwrap_or(Ok(None)) {
-            Ok(Some(response)) => {
-                let reported = response.usage != Usage::default();
-                Ok(SummaryResponse {
-                    text: response.content,
-                    tool_call: !response.tool_calls.is_empty(),
-                    stop: response.stop.clone(),
-                    usage: reported.then_some(response.usage),
-                    input_excludes_cache: mixdog_ai::registry::accounted::adapter_input_excludes_cache(&*self.provider),
-                })
-            }
-            Ok(None) => Err(SummaryFailure::Aborted),
-            Err(error) => Err(SummaryFailure::Failed(error.into_message())),
-        }
     }
 }

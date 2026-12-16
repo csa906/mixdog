@@ -18,7 +18,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use mixdog_agent::effort::EffortWiring;
@@ -45,7 +45,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 
 use super::model_display::display_model_name;
-use super::route_chain::BotRoutes;
+use super::route_chain::{BotRoutes, next_turn_header};
 use super::route_fallback::{HopHost, HopWrite, RouteEligibility, Runner};
 use super::session_context_meta::session_context_meta;
 use mixdog_core_ports::ports::domain_sessions::Obj;
@@ -84,6 +84,8 @@ pub trait HopSession: Send + Sync {
     async fn restore_hop(&self, _token: u64, previous: Header) -> Result<(), PortError> {
         self.restore_header(previous).await
     }
+    /// `writeStatuslineRoute` for the route the header is on now.
+    fn write_statusline(&self) {}
 }
 
 /// The sessions a hop can write: one handle per open thread.
@@ -119,25 +121,51 @@ pub struct HopDeps {
 /// credentials and quota readings; the hop asks it and keeps none of that evidence itself.
 #[async_trait]
 pub trait RouteEligibilitySource: Send + Sync {
-    async fn eligibility(&self, provider: &str, model: &str) -> RouteEligibility;
+    /// `account` is the account the route is pinned to, when it is.
+    async fn eligibility(&self, provider: &str, model: &str, account: Option<&str>) -> RouteEligibility;
 
-    async fn exhaustion_info(&self, _provider: &str, _model: &str) -> Option<mixdog_core_api::domain::provider::QuotaExhaustionInfo> {
+    async fn exhaustion_info(&self, _provider: &str, _model: &str, _account: Option<&str>) -> Option<mixdog_core_api::domain::provider::QuotaExhaustionInfo> {
+        None
+    }
+
+    /// The words the route's exhaustion was told in, where its own agent told it and it still holds.
+    fn exhaustion_notice(&self, _provider: &str, _model: &str) -> Option<String> {
         None
     }
 }
 
 /// Read the same adapter and account selection policy that would send the route. A cold or
-/// superseded registration is not evidence about the configured destination, and a route an agent
-/// serves has no adapter to read.
+/// superseded registration is not evidence about the configured destination. A route an agent
+/// serves has no adapter to read: the quota stop its agent last reported with a known reset is the
+/// evidence there, exhausted until that reset passes and eligible after it.
 pub struct RegisteredEligibility(pub Arc<dyn RouteFacts>);
+
+impl RegisteredEligibility {
+    fn now_ms() -> u64 {
+        mixdog_rt::time::now_ms_u64()
+    }
+
+    /// The quota stop the agent reported on the route with a known reset: `Some(Some(stop))` until the reset, `Some(None)`
+    /// once it has passed, `None` with no such stop.
+    fn agent_stop(&self, provider: &str, model: &str) -> Option<Option<mixdog_core_ports::ports::route_facts::AgentQuotaStop>> {
+        let stop = self.0.agent_quota_stop(provider, model)?;
+        let reset = stop.info.reset_at?;
+        Some((reset > Self::now_ms()).then_some(stop))
+    }
+}
 
 #[async_trait]
 impl RouteEligibilitySource for RegisteredEligibility {
-    async fn eligibility(&self, provider: &str, model: &str) -> RouteEligibility {
+    async fn eligibility(&self, provider: &str, model: &str, account: Option<&str>) -> RouteEligibility {
+        match self.agent_stop(provider, model) {
+            Some(Some(_)) => return RouteEligibility::Exhausted,
+            Some(None) => return RouteEligibility::Eligible,
+            None => {}
+        }
         let Some(adapter) = self.0.registered(provider) else {
             return RouteEligibility::Unknown;
         };
-        let verdict = adapter.quota_eligibility(model).await;
+        let verdict = adapter.quota_eligibility(model, account).await;
         if !self.0.registered(provider).is_some_and(|current| Arc::ptr_eq(&current, &adapter)) {
             return RouteEligibility::Unknown;
         }
@@ -148,13 +176,20 @@ impl RouteEligibilitySource for RegisteredEligibility {
         }
     }
 
-    async fn exhaustion_info(&self, provider: &str, model: &str) -> Option<mixdog_core_api::domain::provider::QuotaExhaustionInfo> {
+    async fn exhaustion_info(&self, provider: &str, model: &str, account: Option<&str>) -> Option<mixdog_core_api::domain::provider::QuotaExhaustionInfo> {
+        if let Some(stop) = self.agent_stop(provider, model) {
+            return stop.map(|stop| stop.info);
+        }
         let adapter = self.0.registered(provider)?;
-        let info = adapter.quota_exhaustion_info(model).await;
+        let info = adapter.quota_exhaustion_info(model, account).await;
         if !self.0.registered(provider).is_some_and(|current| Arc::ptr_eq(&current, &adapter)) {
             return None;
         }
         info
+    }
+
+    fn exhaustion_notice(&self, provider: &str, model: &str) -> Option<String> {
+        self.agent_stop(provider, model).flatten().map(|stop| stop.said)
     }
 }
 
@@ -217,6 +252,27 @@ impl HopFactory {
             accounts: self.accounts.clone(),
             vertex_metadata_probe: self.vertex_metadata_probe.clone(),
             metadata_project: Arc::new(OnceCell::new()),
+            peek: None,
+        }))
+    }
+
+    /// The hop host of `thread` for a reading of its next turn ([`RouteHop::outlook`](super::route_fallback::RouteHop::outlook))
+    /// that changes nothing: the session is read as that turn starts it ([`next_turn_header`]); no provider is started, no
+    /// agent checked, no network asked, no roster or credential file recovered (the roster is read in place, as without a
+    /// store), and no hop written. What it would have had to start or check is noted ([`HopHost::looked_away`]). `None`
+    /// when the thread has no open session.
+    pub fn peek_host(&self, thread: &ThreadId) -> Option<Arc<dyn HopHost>> {
+        let session = self.sessions.open(thread)?;
+        Some(Arc::new(RegistryHopHost {
+            deps: self.deps.clone(),
+            session,
+            eligibility: self.eligibility.clone(),
+            keys: self.keys.clone(),
+            env: self.env.clone(),
+            accounts: None,
+            vertex_metadata_probe: None,
+            metadata_project: Arc::new(OnceCell::new()),
+            peek: Some(Arc::new(AtomicBool::new(false))),
         }))
     }
 }
@@ -230,6 +286,8 @@ pub struct RegistryHopHost {
     accounts: Option<Arc<AccountStore>>,
     vertex_metadata_probe: Option<VertexMetadataProbe>,
     metadata_project: Arc<OnceCell<Option<String>>>,
+    /// A read-only host ([`HopFactory::peek_host`]): set once a read needed what it does not look at.
+    peek: Option<Arc<AtomicBool>>,
 }
 
 fn text(value: Option<&Value>) -> String {
@@ -254,7 +312,7 @@ pub fn port_message(error: &PortError) -> String {
 
 /// `isAgentOwner(session)`.
 fn is_agent_owner(session: &Value) -> bool {
-    session.get("owner").is_some_and(|o| mixdog_js::js_trim(&mixdog_js::value_to_string(o)).to_lowercase() == "agent")
+    session.as_object().is_some_and(mixdog_store::agent_mode::is_agent_owner)
 }
 
 fn str_field(map: &Obj, keys: &[&str]) -> Option<String> {
@@ -265,6 +323,9 @@ fn canonical_oauth_provider(provider: &str) -> Option<&'static str> {
     let lower = provider.trim().to_ascii_lowercase();
     if lower == "opencode-go" {
         return Some("opencode-go-oauth");
+    }
+    if lower == "acp-antigravity-cli" {
+        return Some("acp-antigravity");
     }
     OAUTH_PROVIDER_NAMES.iter().copied().find(|name| *name == lower)
 }
@@ -284,13 +345,17 @@ enum VertexAdcStatus {
     NoLogin,
 }
 
+/// `name`'s trimmed value; `None` when unset or blank.
+fn env_value(env: &(dyn Fn(&str) -> Option<String> + Send + Sync), name: &str) -> Option<String> {
+    env(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
 fn home_dir_from_env(env: &(dyn Fn(&str) -> Option<String> + Send + Sync)) -> Option<PathBuf> {
-    let var = |name: &str| env(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
-    if let Some(home) = var("HOME").or_else(|| var("USERPROFILE")) {
+    if let Some(home) = env_value(env, "HOME").or_else(|| env_value(env, "USERPROFILE")) {
         return Some(PathBuf::from(home));
     }
     if cfg!(windows)
-        && let (Some(drive), Some(path)) = (var("HOMEDRIVE"), var("HOMEPATH"))
+        && let (Some(drive), Some(path)) = (env_value(env, "HOMEDRIVE"), env_value(env, "HOMEPATH"))
     {
         return Some(PathBuf::from(format!("{drive}{path}")));
     }
@@ -298,12 +363,11 @@ fn home_dir_from_env(env: &(dyn Fn(&str) -> Option<String> + Send + Sync)) -> Op
 }
 
 fn gcloud_dir_from_env(env: &(dyn Fn(&str) -> Option<String> + Send + Sync)) -> Option<PathBuf> {
-    let var = |name: &str| env(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
-    if let Some(dir) = var("CLOUDSDK_CONFIG") {
+    if let Some(dir) = env_value(env, "CLOUDSDK_CONFIG") {
         return Some(PathBuf::from(dir));
     }
     if cfg!(windows)
-        && let Some(appdata) = var("APPDATA")
+        && let Some(appdata) = env_value(env, "APPDATA")
     {
         return Some(PathBuf::from(appdata).join("gcloud"));
     }
@@ -370,8 +434,7 @@ fn resolve_vertex_project(
 ///   ADC (never falls back to metadata server on malformed/unreadable files); if missing, returns [`VertexAdcStatus::NoLogin`]
 ///   so metadata-server ADC may be used.
 fn vertex_adc_status(env: &(dyn Fn(&str) -> Option<String> + Send + Sync)) -> VertexAdcStatus {
-    let var = |name: &str| env(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
-    let explicit = var("GOOGLE_APPLICATION_CREDENTIALS");
+    let explicit = env_value(env, "GOOGLE_APPLICATION_CREDENTIALS");
     let path = match &explicit {
         Some(path) => PathBuf::from(path),
         None => {
@@ -492,7 +555,10 @@ async fn custom_additional_keys(
     Ok(found)
 }
 
-fn provider_entry<'a>(config: &'a Obj, provider: &str, lower: &str) -> Option<&'a Obj> {
+/// The providers whose credential is one API key in the key store.
+pub(super) const API_KEY_PROVIDERS: [&str; 9] = ["openai", "anthropic", "gemini", "google", "deepseek", "xai", "openrouter", "stepfun", "cursor-api"];
+
+pub(super) fn provider_entry<'a>(config: &'a Obj, provider: &str, lower: &str) -> Option<&'a Obj> {
     config.get("providers").and_then(Value::as_object).and_then(|providers| providers.get(provider).or_else(|| providers.get(lower))).and_then(Value::as_object)
 }
 
@@ -517,7 +583,7 @@ async fn provider_has_credentials_detailed(
     }
     let key_cfg = key_config_of(entry);
     match lower.as_str() {
-        "openai" | "anthropic" | "gemini" | "google" | "deepseek" | "xai" | "openrouter" | "stepfun" | "cursor-api" => {
+        name if API_KEY_PROVIDERS.contains(&name) => {
             let store_id = if lower == "google" { "gemini" } else { lower.as_str() };
             let resolved = keys.resolve(store_id, &key_cfg).await.map_err(|error| error.message)?;
             Ok(!resolved.trim().is_empty())
@@ -625,7 +691,7 @@ fn canonical_json_bytes(value: &Value) -> Vec<u8> {
     out
 }
 
-const OAUTH_OWN_FILES: [(&str, &str, &str); 10] = [
+const OAUTH_OWN_FILES: [(&str, &str, &str); 11] = [
     ("openai-oauth", "openai-oauth.json", "OPENAI_OAUTH_CREDENTIALS_PATH"),
     ("anthropic-oauth", "anthropic-oauth-credentials.json", "ANTHROPIC_OAUTH_CREDENTIALS_PATH"),
     ("grok-oauth", "grok-oauth.json", "GROK_OAUTH_CREDENTIALS_PATH"),
@@ -636,6 +702,7 @@ const OAUTH_OWN_FILES: [(&str, &str, &str); 10] = [
     ("cursor-oauth", "cursor-oauth.json", "CURSOR_OAUTH_CREDENTIALS_PATH"),
     ("devin-oauth", "devin-oauth.json", "DEVIN_OAUTH_CREDENTIALS_PATH"),
     ("antigravity-oauth", "antigravity-oauth.json", "ANTIGRAVITY_OAUTH_CREDENTIALS_PATH"),
+    ("acp-antigravity", "acp-antigravity.json", "ACP_ANTIGRAVITY_CREDENTIALS_PATH"),
 ];
 
 /// Non-secret SHA-256 fingerprint of the active OAuth credential material/slot, never a coarse presence flag.
@@ -651,7 +718,7 @@ pub(crate) async fn oauth_credential_fingerprint(
         let slot = store.current_slot(canonical).await;
         if canonical == "cursor-oauth"
             && slot == "default"
-            && let Some(token) = env("CURSOR_ACCESS_TOKEN").map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+            && let Some(token) = env_value(env, "CURSOR_ACCESS_TOKEN")
         {
             return Some(sha256_hex(&[b"oauth-override", canonical.as_bytes(), slot.as_bytes(), token.as_bytes()]));
         }
@@ -668,12 +735,12 @@ pub(crate) async fn oauth_credential_fingerprint(
         });
     }
     if canonical == "cursor-oauth"
-        && let Some(token) = env("CURSOR_ACCESS_TOKEN").map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+        && let Some(token) = env_value(env, "CURSOR_ACCESS_TOKEN")
     {
         return Some(sha256_hex(&[b"oauth-override", canonical.as_bytes(), b"default", token.as_bytes()]));
     }
     let path = OAUTH_OWN_FILES.iter().find(|(id, _, _)| *id == canonical).and_then(|(_, file, var_name)| {
-        if let Some(explicit) = env(var_name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) {
+        if let Some(explicit) = env_value(env, var_name) {
             return Some(PathBuf::from(explicit));
         }
         let paths = Paths::resolve(Path::new("."), &|name| env(name).map(OsString::from), home_dir_from_env(env))?;
@@ -705,6 +772,10 @@ fn sha256_hex(parts: &[&[u8]]) -> String {
         hasher.update(part);
         hasher.update([0u8]);
     }
+    prefixed_hex(hasher)
+}
+
+fn prefixed_hex(hasher: Sha256) -> String {
     let digest = hasher.finalize();
     let mut out = String::with_capacity(7 + digest.len() * 2);
     out.push_str("sha256:");
@@ -732,7 +803,7 @@ pub(crate) async fn provider_credential_fingerprint(
     let entry = provider_entry(config, provider, &lower);
     let key_cfg = key_config_of(entry);
     match lower.as_str() {
-        "openai" | "anthropic" | "gemini" | "google" | "deepseek" | "xai" | "openrouter" | "stepfun" | "cursor-api" => {
+        name if API_KEY_PROVIDERS.contains(&name) => {
             let store_id = if lower == "google" { "gemini" } else { lower.as_str() };
             let resolved = keys.resolve(store_id, &key_cfg).await.ok()?;
             let trimmed = resolved.trim();
@@ -781,14 +852,7 @@ pub(crate) async fn provider_credential_fingerprint(
                 hasher.update([0u8]);
                 hasher.update(extra.trim().as_bytes());
             }
-            let digest = hasher.finalize();
-            let mut out = String::with_capacity(7 + digest.len() * 2);
-            out.push_str("sha256:");
-            for byte in digest {
-                use std::fmt::Write;
-                let _ = write!(&mut out, "{byte:02x}");
-            }
-            Some(out)
+            Some(prefixed_hex(hasher))
         }
         _ => None,
     }
@@ -801,7 +865,17 @@ impl RegistryHopHost {
             .unwrap_or_else(|| ApiKeyStore::new(Arc::new(MemoryVault::default()), self.env.clone(), model_proxy_client_mode(&|name| self.env.var(name))))
     }
 
+    /// Notes on a read-only host that a read needed what it does not look at; `false` on a host that looks.
+    fn look_away(&self) -> bool {
+        let Some(peek) = &self.peek else { return false };
+        peek.store(true, Ordering::Relaxed);
+        true
+    }
+
     async fn vertex_metadata_project(&self) -> Option<String> {
+        if self.look_away() {
+            return None;
+        }
         self.metadata_project
             .get_or_init(|| async {
                 if let Some(probe) = &self.vertex_metadata_probe {
@@ -813,6 +887,30 @@ impl RegistryHopHost {
             })
             .await
             .clone()
+    }
+
+    /// Who runs a turn on `provider` as a read-only host can tell without starting it: a provider registered now, an agent's
+    /// route (asked nothing), or none for a provider without credentials; one with credentials that a turn would start
+    /// first is looked away from.
+    async fn peeked_runner(&self, config: &Obj, provider: &str) -> Result<Option<Runner>, String> {
+        let keys = self.key_store();
+        let proxy_client = model_proxy_client_mode(&|name| self.env.var(name));
+        if let Some(adapter) = self.deps.facts.registered(provider) {
+            if !proxy_client && !is_oauth_provider(provider) && !self.has_credentials(config, provider, &keys, true).await? {
+                return Ok(None);
+            }
+            return Ok(Some(Runner::Loop(adapter)));
+        }
+        if provider.starts_with("acp-") {
+            return match self.deps.facts.sender(None, provider).await {
+                Ok(Some(RouteSender::Agent(_))) => Ok(Some(Runner::Agent)),
+                Ok(_) | Err(_) => Ok(None),
+            };
+        }
+        if is_oauth_provider(provider) || self.has_credentials(config, provider, &keys, false).await? {
+            self.look_away();
+        }
+        Ok(None)
     }
 
     async fn has_credentials(&self, config: &Obj, provider: &str, keys: &ApiKeyStore, already_registered: bool) -> Result<bool, String> {
@@ -860,24 +958,38 @@ pub async fn resolve_pin(adapter: &dyn ProviderAdapter, current: Option<&Value>,
     }))
 }
 
+/// The account `route` is pinned to, when it is (a configured primary or a session seated on it).
+fn route_account(route: &Value) -> Option<&str> {
+    route.get("account").and_then(Value::as_str).filter(|account| !account.is_empty())
+}
+
 #[async_trait]
 impl HopHost for RegistryHopHost {
     async fn route_eligibility(&self, route: &Value) -> RouteEligibility {
         match &self.eligibility {
-            Some(source) => source.eligibility(&text(route.get("provider")), &text(route.get("model"))).await,
+            Some(source) => source.eligibility(&text(route.get("provider")), &text(route.get("model")), route_account(route)).await,
             None => RouteEligibility::Unknown,
         }
     }
 
     async fn route_quota_exhaustion_info(&self, route: &Value) -> Option<mixdog_core_api::domain::provider::QuotaExhaustionInfo> {
         match &self.eligibility {
-            Some(source) => source.exhaustion_info(&text(route.get("provider")), &text(route.get("model"))).await,
+            Some(source) => source.exhaustion_info(&text(route.get("provider")), &text(route.get("model")), route_account(route)).await,
             None => None,
         }
     }
 
+    fn route_quota_notice(&self, route: &Value) -> Option<String> {
+        self.eligibility.as_ref()?.exhaustion_notice(&text(route.get("provider")), &text(route.get("model")))
+    }
+
     fn session(&self) -> Option<Value> {
-        self.session.header().map(|h| Value::Object((*h).clone()))
+        let header = Value::Object((*self.session.header()?).clone());
+        Some(if self.peek.is_some() { next_turn_header(&header) } else { header })
+    }
+
+    fn looked_away(&self) -> bool {
+        self.peek.as_ref().is_some_and(|peek| peek.load(Ordering::Relaxed))
     }
 
     fn config(&self) -> Obj {
@@ -910,6 +1022,9 @@ impl HopHost for RegistryHopHost {
     }
 
     async fn credential_fingerprint(&self, provider: &str) -> Option<String> {
+        if self.look_away() {
+            return None;
+        }
         let proxy_client = model_proxy_client_mode(&|name| self.env.var(name));
         if is_oauth_provider(provider) {
             if proxy_client {
@@ -945,6 +1060,9 @@ impl HopHost for RegistryHopHost {
         if provider_switched_off(&config, provider) {
             return Ok(None);
         }
+        if self.peek.is_some() {
+            return self.peeked_runner(&config, provider).await;
+        }
         let keys = self.key_store();
         let proxy_client = model_proxy_client_mode(&|name| self.env.var(name));
         match self.deps.facts.sender(None, provider).await {
@@ -972,11 +1090,14 @@ impl HopHost for RegistryHopHost {
     /// The agent's readiness as a pick of its route reads it: model admission, and once the check of its program that
     /// runs, or that this starts, has ended, whether a turn on it can start, and in the agent's words why not.
     async fn agent_ready(&self, provider: &str, model: &str) -> Result<(), String> {
+        if self.look_away() {
+            return Ok(());
+        }
         self.deps.facts.ensure_route_ready(&self.config(), provider, model).await
     }
 
     async fn unavailable_cause(&self, provider: &str) -> (Option<String>, bool) {
-        (self.deps.facts.init_error(provider), mixdog_ai::service::admin_route::provider_switched_off(&self.config(), provider))
+        (self.deps.facts.init_error(provider), provider_switched_off(&self.config(), provider))
     }
 
     fn raw_context_window(&self, provider: &str, model: &str, route: &Value) -> Option<u64> {
@@ -1002,6 +1123,9 @@ impl HopHost for RegistryHopHost {
     /// rebuild fails or the future is cancelled/dropped mid-flight after the header write, rolls
     /// back the hop-owned header fields so the session never advertises an uncommitted destination.
     async fn apply_hop(&self, route: Obj, write: HopWrite) -> Result<Option<Value>, String> {
+        if self.peek.is_some() {
+            return Err("a read of the next turn's route writes no hop".to_owned());
+        }
         static NEXT_HOP_TOKEN: AtomicU64 = AtomicU64::new(1);
 
         struct HopRollbackGuard {
@@ -1083,6 +1207,10 @@ impl HopHost for RegistryHopHost {
 
     fn wiring(&self, updated: &Value, provider: &Arc<dyn ProviderAdapter>) -> (Option<EffortWiring>, Option<TextOnlyInput>) {
         self.deps.wiring.wiring(updated, provider)
+    }
+
+    fn write_statusline(&self) {
+        self.session.write_statusline();
     }
 }
 

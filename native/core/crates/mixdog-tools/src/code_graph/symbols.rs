@@ -21,6 +21,7 @@ pub(super) struct Sym<'a> {
     pub exported: bool,
     pub sig: &'a str,
     pub parent: &'a str,
+    pub owner: &'a str,
 }
 
 impl<'a> From<&'a SymbolInfo> for Sym<'a> {
@@ -36,6 +37,7 @@ impl<'a> From<&'a SymbolInfo> for Sym<'a> {
             exported: symbol.exported,
             sig: &symbol.sig,
             parent: &symbol.parent,
+            owner: &symbol.owner,
         }
     }
 }
@@ -51,6 +53,7 @@ struct Row {
     name: Span,
     sig: Span,
     parent: Span,
+    owner: Span,
     start_line: u32,
     end_line: u32,
     start_col: u32,
@@ -102,6 +105,7 @@ impl Symbols {
                     name: place(s.name),
                     sig: place(s.sig),
                     parent: place(s.parent),
+                    owner: place(s.owner),
                     start_line: s.start_line,
                     end_line: s.end_line,
                     start_col: s.start_col,
@@ -132,6 +136,7 @@ impl Symbols {
             exported: row.exported,
             sig: self.text_of(row.sig),
             parent: self.text_of(row.parent),
+            owner: self.text_of(row.owner),
         }
     }
 
@@ -161,6 +166,8 @@ impl Symbols {
             write_varint(u64::from(row.sig.len), out);
             write_varint(u64::from(row.parent.at), out);
             write_varint(u64::from(row.parent.len), out);
+            write_varint(u64::from(row.owner.at), out);
+            write_varint(u64::from(row.owner.len), out);
             write_varint(u64::from(row.start_line), out);
             write_varint(u64::from(row.end_line), out);
             write_varint(u64::from(row.start_col), out);
@@ -190,8 +197,8 @@ impl Symbols {
         *cursor += text_len;
         let text: Box<str> = text_str.into();
         let rows_len = usize::try_from(read_varint(bytes, cursor)?).ok()?;
-        // Each row encodes 12 varints (>= 1 byte each) + 1 exported flag byte = at least 13 bytes.
-        if rows_len > bytes.len().saturating_sub(*cursor) / 13 {
+        // Each row encodes 14 varints (>= 1 byte each) + 1 exported flag byte = at least 15 bytes.
+        if rows_len > bytes.len().saturating_sub(*cursor) / 15 {
             return None;
         }
         let mut rows = Vec::with_capacity(rows_len);
@@ -204,6 +211,7 @@ impl Symbols {
             let name = Span { at: u32::try_from(read_varint(bytes, cursor)?).ok()?, len: u32::try_from(read_varint(bytes, cursor)?).ok()? };
             let sig = Span { at: u32::try_from(read_varint(bytes, cursor)?).ok()?, len: u32::try_from(read_varint(bytes, cursor)?).ok()? };
             let parent = Span { at: u32::try_from(read_varint(bytes, cursor)?).ok()?, len: u32::try_from(read_varint(bytes, cursor)?).ok()? };
+            let owner = Span { at: u32::try_from(read_varint(bytes, cursor)?).ok()?, len: u32::try_from(read_varint(bytes, cursor)?).ok()? };
             let start_line = u32::try_from(read_varint(bytes, cursor)?).ok()?;
             let end_line = u32::try_from(read_varint(bytes, cursor)?).ok()?;
             let start_col = u32::try_from(read_varint(bytes, cursor)?).ok()?;
@@ -212,10 +220,10 @@ impl Symbols {
             let kind = u16::try_from(read_varint(bytes, cursor)?).ok()?;
             let exported = *bytes.get(*cursor)? != 0;
             *cursor += 1;
-            if !valid_span(name) || !valid_span(sig) || !valid_span(parent) || usize::from(kind) >= kinds.len() {
+            if !valid_span(name) || !valid_span(sig) || !valid_span(parent) || !valid_span(owner) || usize::from(kind) >= kinds.len() {
                 return None;
             }
-            rows.push(Row { name, sig, parent, start_line, end_line, start_col, end_col, decl_col, kind, exported });
+            rows.push(Row { name, sig, parent, owner, start_line, end_line, start_col, end_col, decl_col, kind, exported });
         }
         Some(Self { rows: rows.into_boxed_slice(), kinds: kinds.into_boxed_slice(), text })
     }
@@ -274,6 +282,13 @@ impl TokenCounts {
         }
     }
 
+    pub fn encode_raw(raw: &[u32], out: &mut Vec<u8>) {
+        write_varint(raw.len() as u64, out);
+        for &count in raw {
+            write_varint(u64::from(count), out);
+        }
+    }
+
     pub fn decode(bytes: &[u8], cursor: &mut usize, expected_len: usize) -> Option<Self> {
         let len = usize::try_from(read_varint(bytes, cursor)?).ok()?;
         if len != expected_len || len > bytes.len().saturating_sub(*cursor) {
@@ -297,12 +312,12 @@ impl TokenCounts {
 pub(super) const ENCLOSING_OVERFLOW: u16 = 0xFFFE;
 pub(super) const ENCLOSING_NONE: u16 = 0xFFFF;
 
-pub(super) const CALL_KIND_CALL: u8 = 0;
+const CALL_KIND_CALL: u8 = 0;
 pub(super) const CALL_KIND_METHOD: u8 = 1;
-pub(super) const CALL_KIND_NEW: u8 = 2;
+const CALL_KIND_NEW: u8 = 2;
 
 #[inline]
-pub(super) fn call_kind_code(kind: &str) -> u8 {
+fn call_kind_code(kind: &str) -> u8 {
     match kind {
         "method" => CALL_KIND_METHOD,
         "new" => CALL_KIND_NEW,
@@ -312,7 +327,7 @@ pub(super) fn call_kind_code(kind: &str) -> u8 {
 
 pub(super) const RECV_SELF: u8 = 1 << 0;
 pub(super) const RECV_RUST_SELF_QUAL: u8 = 1 << 1;
-pub(super) const RECV_NON_EMPTY: u8 = 1 << 2;
+const RECV_NON_EMPTY: u8 = 1 << 2;
 
 const SELF_RECEIVERS: [&str; 7] = ["", "this", "self", "super", "Self", "cls", "me"];
 
@@ -484,8 +499,8 @@ impl CompactCalls {
         (4 * self.callees.len() + 8 * self.packed.len()) as u64
     }
 
-    /// Remaps callee word IDs in-place (used when cold-loading from `.cgidx`).
-    pub fn remap_callees(&mut self, remap: &[u32]) {
+    /// The calls with their callee IDs remapped, sorted as stored.
+    fn remapped(&self, remap: &[u32]) -> Vec<CompactCall> {
         let mut entries: Vec<CompactCall> = self
             .iter()
             .map(|mut c| {
@@ -494,62 +509,35 @@ impl CompactCalls {
             })
             .collect();
         entries.sort_unstable_by_key(|a| (a.callee, a.line, a.col, a.kind, a.enclosing_sym));
-        for (i, e) in entries.into_iter().enumerate() {
+        entries
+    }
+
+    /// Remaps callee word IDs in-place (used when cold-loading from `.cgidx`).
+    pub fn remap_callees(&mut self, remap: &[u32]) {
+        for (i, e) in self.remapped(remap).into_iter().enumerate() {
             self.callees[i] = e.callee;
             self.packed[i] = CompactCall::pack_meta(e.line, e.col, e.enclosing_sym, e.kind, e.recv_flags);
         }
     }
 
-    /// Encodes grouped by dense snapshot callee ID (delta-varint callee IDs and line deltas).
-    pub fn encode_base(&self, remap: &[u32], out: &mut Vec<u8>) {
-        if self.callees.is_empty() {
-            write_varint(0, out);
-            return;
-        }
-        let mut entries: Vec<CompactCall> = self
-            .iter()
-            .map(|mut c| {
-                c.callee = remap[c.callee as usize];
-                c
-            })
-            .collect();
-        entries.sort_unstable_by_key(|a| (a.callee, a.line, a.col, a.kind, a.enclosing_sym));
-        let mut groups = 0usize;
-        let mut i = 0;
-        while i < entries.len() {
-            groups += 1;
-            let cid = entries[i].callee;
-            while i < entries.len() && entries[i].callee == cid {
-                i += 1;
-            }
-        }
-        write_varint(groups as u64, out);
+    /// Encodes grouped by dense snapshot callee ID (delta-varint callee IDs and line deltas),
+    /// reusing `scratch` across records to avoid per-file allocations.
+    pub fn encode_base_with(&self, remap: &[u32], scratch: &mut Vec<CompactCall>, out: &mut Vec<u8>) {
+        scratch.clear();
+        scratch.extend(self.iter().map(|mut c| {
+            c.callee = remap[c.callee as usize];
+            c
+        }));
+        scratch.sort_unstable_by_key(|a| (a.callee, a.line, a.col, a.kind, a.enclosing_sym));
+        let group_count = scratch.chunk_by(|a, b| a.callee == b.callee).count();
+        write_varint(group_count as u64, out);
         let mut prev_callee = 0u32;
-        let mut idx = 0;
-        while idx < entries.len() {
-            let cid = entries[idx].callee;
-            let start = idx;
-            while idx < entries.len() && entries[idx].callee == cid {
-                idx += 1;
-            }
+        for group in scratch.chunk_by(|a, b| a.callee == b.callee) {
+            let cid = group[0].callee;
             let delta = cid.checked_sub(prev_callee).expect("remapped callee ids sorted ascending");
             write_varint(u64::from(delta), out);
             prev_callee = cid;
-            write_varint((idx - start) as u64, out);
-            let mut prev_line = 0u32;
-            for c in &entries[start..idx] {
-                let ldelta = c.line.checked_sub(prev_line).expect("call lines sorted ascending within callee");
-                write_varint(u64::from(ldelta), out);
-                prev_line = c.line;
-                write_varint(u64::from(c.col), out);
-                let enc_code: u64 = match c.enclosing_sym {
-                    ENCLOSING_NONE => 0,
-                    ENCLOSING_OVERFLOW => 1,
-                    sym => u64::from(sym) + 2,
-                };
-                write_varint(enc_code, out);
-                out.push(((c.recv_flags & 0x07) << 2) | (c.kind & 0x03));
-            }
+            encode_calls(group.iter().copied(), out);
         }
     }
 
@@ -570,76 +558,30 @@ impl CompactCalls {
                 return None;
             }
             prev_callee = cid;
-            let count = usize::try_from(read_varint(bytes, cursor)?).ok()?;
-            // Each call takes at least 4 bytes (line delta + col + enc + flags).
-            if count > bytes.len().saturating_sub(*cursor) / 4 {
-                return None;
-            }
+            let count = read_call_count(bytes, cursor)?;
             let mut prev_line = 0u32;
             for _ in 0..count {
-                let ldelta = u32::try_from(read_varint(bytes, cursor)?).ok()?;
-                let line = prev_line.checked_add(ldelta)?;
-                prev_line = line;
-                let col = u32::try_from(read_varint(bytes, cursor)?).ok()?;
-                let enc_code = read_varint(bytes, cursor)?;
-                let enclosing_sym = match enc_code {
-                    0 => ENCLOSING_NONE,
-                    1 => ENCLOSING_OVERFLOW,
-                    n => u16::try_from(n - 2).ok().filter(|&v| v < ENCLOSING_OVERFLOW)?,
-                };
-                let flags = *bytes.get(*cursor)?;
-                *cursor += 1;
-                let kind = flags & 0x03;
-                let recv_flags = (flags >> 2) & 0x07;
+                let c = decode_call(bytes, cursor, &mut prev_line)?;
                 callees.push(cid);
-                packed.push(CompactCall::pack_meta(line, col, enclosing_sym, kind, recv_flags));
+                packed.push(CompactCall::pack_meta(c.line, c.col, c.enclosing_sym, c.kind, c.recv_flags));
             }
         }
         Some(Self { callees: callees.into_boxed_slice(), packed: packed.into_boxed_slice() })
     }
 
-    /// Encodes grouped by callee string for append-only `.cglog` delta frames.
-    pub fn encode_delta(&self, word_of: impl Fn(u32) -> String, out: &mut Vec<u8>) {
-        if self.callees.is_empty() {
-            write_varint(0, out);
-            return;
-        }
-        let mut groups = 0usize;
-        let mut i = 0;
-        while i < self.callees.len() {
-            groups += 1;
-            let cid = self.callees[i];
-            while i < self.callees.len() && self.callees[i] == cid {
-                i += 1;
-            }
-        }
-        write_varint(groups as u64, out);
-        let mut idx = 0;
-        while idx < self.callees.len() {
-            let cid = self.callees[idx];
-            let start = idx;
-            while idx < self.callees.len() && self.callees[idx] == cid {
-                idx += 1;
-            }
+    /// Encodes grouped by callee string for append-only `.cglog` delta frames without allocating
+    /// per-callee strings or group slices.
+    pub fn encode_delta<'a>(&self, word_of: impl Fn(u32) -> &'a str, out: &mut Vec<u8>) {
+        let group_count = self.callees.chunk_by(|a, b| a == b).count();
+        write_varint(group_count as u64, out);
+        let mut start = 0;
+        for group in self.callees.chunk_by(|a, b| a == b) {
+            let cid = group[0];
             let name = word_of(cid);
             write_varint(name.len() as u64, out);
             out.extend_from_slice(name.as_bytes());
-            write_varint((idx - start) as u64, out);
-            let mut prev_line = 0u32;
-            for j in start..idx {
-                let c = CompactCall::unpack(cid, self.packed[j]);
-                let ldelta = c.line.checked_sub(prev_line).expect("call lines sorted ascending within callee");
-                write_varint(u64::from(ldelta), out);
-                prev_line = c.line;
-                write_varint(u64::from(c.col), out);
-                let enc_code: u64 = match c.enclosing_sym {
-                    ENCLOSING_NONE => 0,
-                    ENCLOSING_OVERFLOW => 1,
-                    sym => u64::from(sym) + 2,
-                };
-                write_varint(enc_code, out);
-                out.push(((c.recv_flags & 0x07) << 2) | (c.kind & 0x03));
-            }
+            encode_calls((start..start + group.len()).map(|j| CompactCall::unpack(cid, self.packed[j])), out);
+            start += group.len();
         }
     }
 
@@ -654,31 +596,57 @@ impl CompactCalls {
             let len = usize::try_from(read_varint(bytes, cursor)?).ok()?;
             let name = std::str::from_utf8(bytes.get(*cursor..*cursor + len)?).ok()?.to_owned();
             *cursor += len;
-            let count = usize::try_from(read_varint(bytes, cursor)?).ok()?;
-            if count > bytes.len().saturating_sub(*cursor) / 4 {
-                return None;
-            }
+            let count = read_call_count(bytes, cursor)?;
             let mut calls = Vec::with_capacity(count);
             let mut prev_line = 0u32;
             for _ in 0..count {
-                let ldelta = u32::try_from(read_varint(bytes, cursor)?).ok()?;
-                let line = prev_line.checked_add(ldelta)?;
-                prev_line = line;
-                let col = u32::try_from(read_varint(bytes, cursor)?).ok()?;
-                let enc_code = read_varint(bytes, cursor)?;
-                let enclosing_sym = match enc_code {
-                    0 => ENCLOSING_NONE,
-                    1 => ENCLOSING_OVERFLOW,
-                    n => u16::try_from(n - 2).ok().filter(|&v| v < ENCLOSING_OVERFLOW)?,
-                };
-                let flags = *bytes.get(*cursor)?;
-                *cursor += 1;
-                calls.push(CompactCall { callee: 0, line, col, enclosing_sym, kind: flags & 0x03, recv_flags: (flags >> 2) & 0x07 });
+                calls.push(decode_call(bytes, cursor, &mut prev_line)?);
             }
             out.push((name, calls));
         }
         Some(out)
     }
+}
+
+/// One callee's calls: their count, then per call its line delta, column, enclosing symbol and kind/receiver flags.
+fn encode_calls(calls: impl ExactSizeIterator<Item = CompactCall>, out: &mut Vec<u8>) {
+    write_varint(calls.len() as u64, out);
+    let mut prev_line = 0u32;
+    for c in calls {
+        let ldelta = c.line.checked_sub(prev_line).expect("call lines sorted ascending within callee");
+        write_varint(u64::from(ldelta), out);
+        prev_line = c.line;
+        write_varint(u64::from(c.col), out);
+        let enc_code: u64 = match c.enclosing_sym {
+            ENCLOSING_NONE => 0,
+            ENCLOSING_OVERFLOW => 1,
+            sym => u64::from(sym) + 2,
+        };
+        write_varint(enc_code, out);
+        out.push(((c.recv_flags & 0x07) << 2) | (c.kind & 0x03));
+    }
+}
+
+fn read_call_count(bytes: &[u8], cursor: &mut usize) -> Option<usize> {
+    let count = usize::try_from(read_varint(bytes, cursor)?).ok()?;
+    // Each call takes at least 4 bytes (line delta + col + enc + flags).
+    (count <= bytes.len().saturating_sub(*cursor) / 4).then_some(count)
+}
+
+/// One call as [`encode_calls`] wrote it, its callee left `0`.
+fn decode_call(bytes: &[u8], cursor: &mut usize, prev_line: &mut u32) -> Option<CompactCall> {
+    let ldelta = u32::try_from(read_varint(bytes, cursor)?).ok()?;
+    let line = prev_line.checked_add(ldelta)?;
+    *prev_line = line;
+    let col = u32::try_from(read_varint(bytes, cursor)?).ok()?;
+    let enclosing_sym = match read_varint(bytes, cursor)? {
+        0 => ENCLOSING_NONE,
+        1 => ENCLOSING_OVERFLOW,
+        n => u16::try_from(n - 2).ok().filter(|&v| v < ENCLOSING_OVERFLOW)?,
+    };
+    let flags = *bytes.get(*cursor)?;
+    *cursor += 1;
+    Some(CompactCall { callee: 0, line, col, enclosing_sym, kind: flags & 0x03, recv_flags: (flags >> 2) & 0x07 })
 }
 
 pub(super) fn write_varint(mut value: u64, out: &mut Vec<u8>) {
@@ -768,6 +736,7 @@ mod tests {
             exported: line % 2 == 0,
             sig: sig.into(),
             parent: parent.into(),
+            owner: if parent.is_empty() { String::new() } else { format!("crate::{parent}") },
         };
         let given = vec![
             symbol("Store", "class", "pub struct Store", "", 1),
@@ -780,8 +749,8 @@ mod tests {
         for (at, (back, want)) in packed.iter().zip(&given).enumerate() {
             let want = Sym::from(want);
             assert_eq!(
-                (back.name, back.kind, back.sig, back.parent, back.start_line, back.end_line, back.start_col, back.end_col, back.exported),
-                (want.name, want.kind, want.sig, want.parent, want.start_line, want.end_line, want.start_col, want.end_col, want.exported),
+                (back.name, back.kind, back.sig, back.parent, back.owner, back.start_line, back.end_line, back.start_col, back.end_col, back.exported),
+                (want.name, want.kind, want.sig, want.parent, want.owner, want.start_line, want.end_line, want.start_col, want.end_col, want.exported),
                 "symbol {at}"
             );
         }

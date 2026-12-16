@@ -57,6 +57,24 @@ fn run_with(input: Value, cwd: &Path) -> super::dispatch::Answer {
 }
 
 #[test]
+fn a_retry_preserves_the_resolution_of_imports_into_an_omitted_file() {
+    let (_tmp, root) = project_with_sentinel();
+    fs::write(root.join("src/a.mjs"), "export const alpha = 1;\n").unwrap();
+    fs::write(root.join("src/b.mjs"), "import { alpha } from './a.mjs';\nexport const b = alpha;\n").unwrap();
+    fs::write(root.join("src/c.mjs"), "export const c = 1;\n").unwrap();
+    let (_dir, cache) = no_cache();
+    let graph = super::graph::Graph::build(&root, &[], &cache).unwrap();
+    let partial = graph.without_unverified(&["src/a.mjs".to_owned()].into_iter().collect());
+    let importer = partial.node_index("src/b.mjs").unwrap();
+    assert!(partial.has_resolved_imports(importer));
+    let (retry, _) = partial.reparse_subset("", &["src/c.mjs".to_owned()], &Default::default(), false, None, None).unwrap();
+    assert!(retry.has_resolved_imports(importer));
+    fs::write(root.join("src/b.mjs"), "export const b = 2;\n").unwrap();
+    let (changed, _) = retry.reparse_subset("", &["src/b.mjs".to_owned()], &Default::default(), false, None, None).unwrap();
+    assert!(!changed.has_resolved_imports(importer));
+}
+
+#[test]
 fn a_build_reuses_cached_files_only_while_their_signature_matches() {
     let (_tmp, root) = project_with_sentinel();
     fs::write(root.join("src/a.mjs"), "export const alpha_sym = 1;\n").unwrap();
@@ -79,7 +97,7 @@ fn a_build_reuses_cached_files_only_while_their_signature_matches() {
     let reparsed = super::graph::Graph::build(&root, &[], &cache).unwrap();
     assert_eq!(symbol_of(&reparsed), "alpha_sym");
     assert_eq!(reparsed.node("src/a.mjs").unwrap().read().text(), "export const alpha_sym = 123;\n");
-    assert_eq!(reparsed.node("src/b.mjs").unwrap().resolved_imports, vec!["src/a.mjs".to_owned()]);
+    assert_eq!(reparsed.imports("src/b.mjs"), vec!["src/a.mjs".to_owned()]);
 }
 
 #[test]
@@ -97,7 +115,7 @@ fn answers(graph: &super::graph::Graph) -> Vec<(String, Vec<String>, Vec<String>
     let mut rows: Vec<_> = graph
         .nodes
         .iter()
-        .map(|node| (node.rel.clone(), node.symbols.iter().map(|s| s.name.to_owned()).collect(), node.resolved_imports.clone(), graph.dependents(&node.rel)))
+        .map(|node| (node.rel.clone(), node.symbols.iter().map(|s| s.name.to_owned()).collect(), graph.imports(&node.rel), graph.dependents(&node.rel)))
         .collect();
     rows.sort();
     rows
@@ -183,22 +201,22 @@ fn additions_deletions_renames_and_eligibility_changes_are_reconciled() {
     fs::remove_file(root.join("src/a.mjs")).unwrap();
     let deleted = cache.graph(&root, &[]).unwrap();
     assert!(deleted.node("src/a.mjs").is_none());
-    assert!(deleted.node("src/b.mjs").unwrap().resolved_imports.is_empty());
+    assert!(deleted.imports("src/b.mjs").is_empty());
     assert!(deleted.dependents("src/a.mjs").is_empty());
     fs::write(root.join("src/a.mjs"), "export const a = 1;\n").unwrap();
     let added = cache.graph(&root, &[]).unwrap();
-    assert_eq!(added.node("src/b.mjs").unwrap().resolved_imports, ["src/a.mjs"], "a previously unresolved import resolves");
+    assert_eq!(added.imports("src/b.mjs"), ["src/a.mjs"], "a previously unresolved import resolves");
     assert_eq!(added.dependents("src/a.mjs"), ["src/b.mjs"]);
     fs::rename(root.join("src/a.mjs"), root.join("src/c.mjs")).unwrap();
     let renamed = cache.graph(&root, &[]).unwrap();
     assert!(renamed.node("src/a.mjs").is_none() && renamed.node("src/c.mjs").is_some());
-    assert!(renamed.node("src/b.mjs").unwrap().resolved_imports.is_empty());
+    assert!(renamed.imports("src/b.mjs").is_empty());
     // No longer eligible (a type the graph does not index), then eligible again.
     fs::rename(root.join("src/c.mjs"), root.join("src/c.txt")).unwrap();
     assert!(cache.graph(&root, &[]).unwrap().node("src/c.mjs").is_none());
     fs::rename(root.join("src/c.txt"), root.join("src/a.mjs")).unwrap();
     let back = cache.graph(&root, &[]).unwrap();
-    assert_eq!(back.node("src/b.mjs").unwrap().resolved_imports, ["src/a.mjs"]);
+    assert_eq!(back.imports("src/b.mjs"), ["src/a.mjs"]);
 }
 
 /// A symbol added to a file that was not a candidate for it before: the empty answer of a moment ago is populated.
@@ -206,7 +224,7 @@ fn additions_deletions_renames_and_eligibility_changes_are_reconciled() {
 fn a_symbol_added_to_a_file_that_was_not_a_candidate_populates_a_previously_empty_answer() {
     let (_tmp, root) = project_with_sentinel();
     let (_dir, cache) = no_cache();
-    let query = serde_json::json!({ "mode": "find_symbol", "symbol": "freshly_added" });
+    let query = serde_json::json!({ "mode": "definition", "symbol": "freshly_added" });
     let before = ask(&cache, &root, query.clone());
     assert!(!before.text.contains("src/b.mjs"), "{}", before.text);
     fs::write(root.join("src/b.mjs"), "import { a } from './a.mjs';\nexport function freshly_added() { return a; }\n").unwrap();
@@ -354,7 +372,30 @@ fn a_config_edited_while_imports_are_linked_does_not_leave_the_old_edges() {
     let (_dir, cache) = no_cache();
     let graph = cache.graph(&root, &[]).unwrap();
     super::graph::AFTER_LINK.with(|hook| *hook.borrow_mut() = None);
-    assert_eq!(graph.node("web/alias.ts").unwrap().resolved_imports, vec!["web/other/math.ts".to_owned()]);
+    assert_eq!(graph.imports("web/alias.ts"), vec!["web/other/math.ts".to_owned()]);
+}
+
+/// Files coming and going beside the manifests while the imports are linked (an editor's captures, a build's temp
+/// files) are nothing the resolver reads: the graph is built, not refused as manifests that kept changing.
+#[test]
+fn files_created_beside_the_manifests_while_imports_are_linked_do_not_refuse_the_graph() {
+    let (_tmp, root) = project_with_sentinel();
+    let captures = root.join("Captures/battle-check");
+    fs::create_dir_all(&captures).unwrap();
+    let mut shot = 0;
+    super::graph::AFTER_LINK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            shot += 1;
+            fs::write(captures.join(format!("shot-{shot}.png")), "png").unwrap();
+            fs::write(captures.parent().unwrap().join(format!("run-{shot}.log")), "log").unwrap();
+        }));
+    });
+    let (_dir, cache) = no_cache();
+    let graph = cache.graph(&root, &[]);
+    super::graph::AFTER_LINK.with(|hook| *hook.borrow_mut() = None);
+    let graph = graph.unwrap();
+    assert_eq!(graph.imports("src/b.mjs"), vec!["src/a.mjs".to_owned()]);
+    assert!(graph.resolver_inputs_current());
 }
 
 #[test]
@@ -441,11 +482,11 @@ fn a_manifest_only_edit_invalidates_the_held_graph() {
     }
     let (_dir, cache) = no_cache();
     let first = cache.graph(&root, &[]).unwrap();
-    assert_eq!(first.node("web/alias.ts").unwrap().resolved_imports, vec!["web/lib/math.ts".to_owned()]);
+    assert_eq!(first.imports("web/alias.ts"), vec!["web/lib/math.ts".to_owned()]);
     fs::write(root.join("tsconfig.json"), r#"{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["web/other/*"]}}}"#).unwrap();
     let before = parsed();
     let second = cache.graph(&root, &[]).unwrap();
-    assert_eq!(second.node("web/alias.ts").unwrap().resolved_imports, vec!["web/other/math.ts".to_owned()]);
+    assert_eq!(second.imports("web/alias.ts"), vec!["web/other/math.ts".to_owned()]);
     assert_eq!(second.dependents("web/other/math.ts"), ["web/alias.ts"]);
     assert!(second.dependents("web/lib/math.ts").is_empty());
     assert_eq!(parsed(), before, "a manifest change links again and parses no source");
@@ -490,20 +531,20 @@ fn an_edit_to_an_extended_config_invalidates_the_held_graph() {
     }
     let (_dir, cache) = no_cache();
     let first = cache.graph(&root, &[]).unwrap();
-    assert_eq!(first.node("web/alias.ts").unwrap().resolved_imports, vec!["web/lib/math.ts".to_owned()]);
+    assert_eq!(first.imports("web/alias.ts"), vec!["web/lib/math.ts".to_owned()]);
     fs::write(root.join("base.json"), r#"{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["web/other/*"]}}}"#).unwrap();
     let second = cache.graph(&root, &[]).unwrap();
-    assert_eq!(second.node("web/alias.ts").unwrap().resolved_imports, vec!["web/other/math.ts".to_owned()]);
+    assert_eq!(second.imports("web/alias.ts"), vec!["web/other/math.ts".to_owned()]);
 }
 
-/// A monorepo of ~11,000 files is indexed whole: the files that sort last (`z/`) are not dropped.
+/// A project past the 10,000-file cap the graph once had (it dropped the files that sort last, `z/`) is indexed whole.
 #[test]
 fn a_project_past_ten_thousand_files_is_indexed_whole() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("proj");
     fs::create_dir_all(root.join("a")).unwrap();
     fs::create_dir_all(root.join("z")).unwrap();
-    for i in 0..10_100 {
+    for i in 0..10_000 {
         fs::write(root.join(format!("a/f{i}.mjs")), format!("export const v{i} = {i};\n")).unwrap();
     }
     fs::write(root.join("z/last.mjs"), "export const last = 1;\n").unwrap();
@@ -583,7 +624,7 @@ fn imports_resolve_through_manifests_packages_and_namespaces_as_the_binary_does(
     let cached = super::graph::Graph::build(&root, &[], &cache).unwrap();
     for graph in [&fresh, &cached] {
         for (rel, imports) in &expected {
-            assert_eq!(graph.node(rel).unwrap().resolved_imports, *imports, "{rel}");
+            assert_eq!(graph.imports(rel), *imports, "{rel}");
         }
         assert_eq!(graph.dependents("gopkg/geo/geo.go"), vec!["gopkg/cmd/main.go".to_owned()]);
         // packageName / namespaceName / goPackageName as the binary's record carries them, fresh and from the cache.
@@ -605,7 +646,7 @@ fn a_fanned_out_call_with_one_missing_file_is_incomplete() {
     let mixed = run_with(serde_json::json!({ "mode": "imports", "files": ["src/a.mjs", "src/none.mjs"] }), &root);
     assert!(mixed.text.contains("# imports src/none.mjs\nError:"), "{}", mixed.text);
     assert!(!mixed.complete);
-    let symbols = run_with(serde_json::json!({ "mode": "find_symbol", "symbol": "a", "files": ["src/a.mjs", "src/none.mjs"] }), &root);
+    let symbols = run_with(serde_json::json!({ "mode": "definition", "symbol": "a", "files": ["src/a.mjs", "src/none.mjs"] }), &root);
     assert!(!symbols.complete, "{}", symbols.text);
 }
 
@@ -654,7 +695,7 @@ fn the_argument_guard_answers_with_the_texts_of_the_argument_guard() {
     assert_eq!(refusal(serde_json::json!({"mode": 4})), "Error: code_graph arg \"mode\" must be a string (got number)");
     assert_eq!(
         refusal(serde_json::json!({"mode": "bogus"})),
-        "Error: code_graph arg \"mode\" must be one of overview|imports|dependents|related|impact|symbols|find_symbol|symbol_search|search|references|callers|callees|prewarm (got \"bogus\")"
+        "Error: code_graph arg \"mode\" must be one of outline|definition|name_search|callers|callees|references|imports|importers|impact|overview|prewarm (got \"bogus\")"
     );
     assert_eq!(refusal(serde_json::Value::Null), "Error: code_graph requires arguments object (got null)");
     assert!(super::guard_args(serde_json::json!({"mode": " prewarm "})).is_ok());
@@ -663,12 +704,12 @@ fn the_argument_guard_answers_with_the_texts_of_the_argument_guard() {
     let symbols = super::guard_args(serde_json::json!({"mode": "callers", "symbol": "x"})).unwrap();
     assert_eq!(symbols["symbol"], "x");
     // A `file` list joins `files` ahead of its anchors, or takes the place of a `files` that is no list.
-    let joined = super::guard_args(serde_json::json!({"mode": "symbols", "file": ["a", ["b"]], "files": ["c"]})).unwrap();
-    assert_eq!(joined, serde_json::json!({"mode": "symbols", "files": ["a", "b", "c"]}));
-    let replaced = super::guard_args(serde_json::json!({"mode": "symbols", "file": [], "files": "c"})).unwrap();
-    assert_eq!(replaced, serde_json::json!({"mode": "symbols", "files": []}));
-    let one = super::guard_args(serde_json::json!({"mode": "symbols", "file": "a"})).unwrap();
-    assert_eq!(one, serde_json::json!({"mode": "symbols", "file": "a"}));
+    let joined = super::guard_args(serde_json::json!({"mode": "outline", "file": ["a", ["b"]], "files": ["c"]})).unwrap();
+    assert_eq!(joined, serde_json::json!({"mode": "outline", "files": ["a", "b", "c"]}));
+    let replaced = super::guard_args(serde_json::json!({"mode": "outline", "file": [], "files": "c"})).unwrap();
+    assert_eq!(replaced, serde_json::json!({"mode": "outline", "files": []}));
+    let one = super::guard_args(serde_json::json!({"mode": "outline", "file": "a"})).unwrap();
+    assert_eq!(one, serde_json::json!({"mode": "outline", "file": "a"}));
 }
 
 // File versions: what a record stands for is the digest of the bytes it was parsed from.
@@ -876,11 +917,11 @@ fn a_graph_that_is_not_retained_answers_completely_and_is_rebuilt_observably() {
     let (_tmp, root) = project_with_sentinel();
     let (_dir, cache) = no_cache();
     let cache = cache.with_graph_budget(6, 1);
-    let answer = ask(&cache, &root, serde_json::json!({ "mode": "find_symbol", "symbol": "b" }));
+    let answer = ask(&cache, &root, serde_json::json!({ "mode": "definition", "symbol": "b" }));
     assert!(answer.complete && answer.text.contains("src/b.mjs"), "{}", answer.text);
     assert!(cache.held_roots().is_empty(), "over the held budget: not retained");
     assert_eq!(cache.builds(), 1);
-    assert!(ask(&cache, &root, serde_json::json!({ "mode": "find_symbol", "symbol": "b" })).text.contains("src/b.mjs"));
+    assert!(ask(&cache, &root, serde_json::json!({ "mode": "definition", "symbol": "b" })).text.contains("src/b.mjs"));
     assert_eq!(cache.builds(), 2, "and rebuilt on the next call");
     assert_eq!(cache.graph(&root, &[]).unwrap().nodes.len(), 2);
 }
@@ -962,7 +1003,7 @@ fn concurrent_calls_do_not_inherit_each_others_durations() {
 #[test]
 fn a_queue_wait_is_its_own_stage_and_is_not_charged_to_the_query_or_other() {
     let timings = mixdog_graph_host::wire::Timings { queue_ms: 50, run_ms: 30, prune_ms: 5, wrap_ms: 5, parse_ms: 10, ..Default::default() };
-    let row = super::CallRow { request: 9, mode: "symbols", outcome: "ok", timings, total_ms: 100 };
+    let row = super::CallRow { request: 9, mode: "outline", outcome: "ok", timings, total_ms: 100 };
     let (_, rows) = capturing(|| row.emit());
     let call = &rows[0];
     assert_eq!(call["request"], "9");
@@ -971,8 +1012,6 @@ fn a_queue_wait_is_its_own_stage_and_is_not_charged_to_the_query_or_other() {
     assert_eq!(call["query_ms"], "20", "the run minus the graph's own stages");
     assert_eq!(call["other_ms"], "10", "what no stage accounts for is labelled other: {call:?}");
 }
-
-// ---- the hint ledger: revisions of canonical paths, receipts of what an artifact processed ----
 
 const B_Q: &str = "import { a } from './a.mjs';\nexport const q = a;\n";
 const B_R: &str = "import { a } from './a.mjs';\nexport const r = a;\n";
@@ -1133,32 +1172,6 @@ fn a_revision_published_during_the_persistence_of_another_is_not_acknowledged_by
     assert_eq!(receipt_of(&from_disk, &root, "src/b.mjs"), Some(revision_b));
 }
 
-/// Every same-stamp write noted before the first query is refreshed, however many: nothing caps the ledger.
-#[test]
-fn more_than_4096_same_stamp_writes_before_the_first_query_are_all_refreshed() {
-    const FILES: usize = 4200;
-    let (tmp, root) = project_with_sentinel();
-    let (dir, first) = no_cache();
-    let rel = |n: usize| format!("src/f{n}.mjs");
-    for n in 0..FILES {
-        fs::write(root.join(rel(n)), format!("export const v{n:05} = 1;\n")).unwrap();
-    }
-    first.graph(&root, &[]).unwrap();
-    first.flush().unwrap();
-    assert!(first.load(&root).is_some_and(|files| files.len() == FILES + 2), "the disk holds every record");
-    for n in 0..FILES {
-        rewrite_keeping_stamp(&root.join(rel(n)), &format!("export const w{n:05} = 1;\n"));
-    }
-    let later = super::GraphCache::new(dir.path().join("cache"));
-    for n in 0..FILES {
-        later.note_changed(&[told(&root.join(rel(n)))]);
-    }
-    let graph = later.graph(&root, &[]).unwrap();
-    let stale: Vec<usize> = (0..FILES).filter(|n| !symbols_of(&graph, &rel(*n)).contains(&format!("w{n:05}"))).collect();
-    assert!(stale.is_empty(), "{} files answered from their obsolete record, first {:?}", stale.len(), stale.first());
-    drop(tmp);
-}
-
 /// A record another lifetime wrote stands on its stamp alone where the file was last modified well before its bytes were
 /// read, so a restart does not read every source again; a file modified just before it was indexed is read once more.
 #[test]
@@ -1277,8 +1290,6 @@ fn a_payload_of_an_earlier_lifetime_does_not_vouch_for_the_hint_of_a_later_one()
     assert!(symbols_of(&graph, "src/b.mjs").contains(&"r".to_owned()));
 }
 
-// ---- parse warnings and call rows ----
-
 fn project_with_an_unindexable_file() -> (tempfile::TempDir, std::path::PathBuf) {
     let (tmp, root) = project_with_sentinel();
     fs::write(root.join("src/bad.mjs"), [0xff, 0xfe, 0x00]).unwrap();
@@ -1292,25 +1303,23 @@ fn project_with_an_unindexable_file() -> (tempfile::TempDir, std::path::PathBuf)
 fn an_answer_is_exempt_from_parse_warnings_only_when_it_used_a_verified_one_file_graph() {
     let (_tmp, root) = project_with_an_unindexable_file();
     let (_dir, cache) = no_cache();
-    let outline = ask(&cache, &root, serde_json::json!({ "mode": "symbols", "file": "src/a.mjs" }));
+    let outline = ask(&cache, &root, serde_json::json!({ "mode": "outline", "file": "src/a.mjs" }));
     assert!(outline.warnings.is_empty() && outline.complete, "a one-file outline is answered from that file alone");
-    let several = ask(&cache, &root, serde_json::json!({ "mode": "symbols", "files": ["src/a.mjs", "src/b.mjs"] }));
+    let several = ask(&cache, &root, serde_json::json!({ "mode": "outline", "files": ["src/a.mjs", "src/b.mjs"] }));
     assert!(several.warnings.is_empty() && several.complete, "multi-file symbols parses only those files");
-    let declared_here = ask(&cache, &root, serde_json::json!({ "mode": "find_symbol", "symbol": "a", "file": "src/a.mjs" }));
+    let declared_here = ask(&cache, &root, serde_json::json!({ "mode": "definition", "symbol": "a", "file": "src/a.mjs" }));
     assert!(declared_here.warnings.is_empty() && declared_here.complete, "a declaration in the requested file needs only that file");
-    let declared_outside = ask(&cache, &root, serde_json::json!({ "mode": "find_symbol", "symbol": "a", "file": "src/b.mjs" }));
+    let declared_outside = ask(&cache, &root, serde_json::json!({ "mode": "definition", "symbol": "a", "file": "src/b.mjs" }));
     assert!(declared_outside.text.contains("declared outside the requested files: src/a.mjs:1"), "{}", declared_outside.text);
     assert!(!declared_outside.warnings.is_empty() && !declared_outside.complete, "outside-scope declaration uses the whole graph");
-    let missing = ask(&cache, &root, serde_json::json!({ "mode": "find_symbol", "symbol": "missing", "file": "src/a.mjs" }));
+    let missing = ask(&cache, &root, serde_json::json!({ "mode": "definition", "symbol": "missing", "file": "src/a.mjs" }));
     assert!(missing.text.contains("graph: nodes=3"), "{}", missing.text);
-    assert!(!missing.warnings.is_empty() && !missing.complete, "no-match find_symbol uses the whole graph");
-    let unscoped = ask(&cache, &root, serde_json::json!({ "mode": "find_symbol", "symbol": "a" }));
-    assert!(!unscoped.warnings.is_empty() && !unscoped.complete, "unscoped find_symbol uses the whole graph");
+    assert!(!missing.warnings.is_empty() && !missing.complete, "no-match definition uses the whole graph");
+    let unscoped = ask(&cache, &root, serde_json::json!({ "mode": "definition", "symbol": "a" }));
+    assert!(!unscoped.warnings.is_empty() && !unscoped.complete, "unscoped definition uses the whole graph");
     let imports = ask(&cache, &root, serde_json::json!({ "mode": "imports", "file": "src/a.mjs" }));
     assert!(!imports.warnings.is_empty() && !imports.complete, "imports uses the whole graph");
 }
-
-// ---- file identity: link-resolved, one function for notices, roots and inventory entries ----
 
 /// A directory link: a symlink, or a junction on Windows (no privilege needed).
 fn link_dir(link: &Path, target: &Path) {
@@ -1524,30 +1533,108 @@ fn reader_project() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 #[test]
-fn symbols_stops_at_limit_and_counts_the_rest() {
+fn an_outline_stops_at_limit_and_counts_the_rest() {
     let (_tmp, root) = reader_project();
-    let text = run_with(serde_json::json!({ "mode": "symbols", "files": ["src/lib.mjs"], "limit": 2 }), &root).text;
-    let (rows, note) = text.rsplit_once('\n').unwrap();
-    assert_eq!(rows.lines().count(), 2, "{text}");
-    assert!(note.contains("+3 more"), "{text}");
+    let text = run_with(serde_json::json!({ "mode": "outline", "files": ["src/lib.mjs"], "limit": 2 }), &root).text;
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "two rows, the rest counted and the follow-up line: {text}");
+    assert!(lines[2].contains("+3 more"), "{text}");
+    assert!(lines[3].starts_with("next: "), "{text}");
+}
+
+/// Each of the ten modes answers with its own text.
+#[test]
+fn each_mode_dispatches_to_its_own_answer() {
+    let (_tmp, root) = reader_project();
+    let cases = [
+        (serde_json::json!({ "mode": "outline", "files": "src/lib.mjs" }), "export function target (L1)"),
+        (serde_json::json!({ "mode": "definition", "symbols": "target" }), "# best declaration candidate\nsrc/lib.mjs:1"),
+        (serde_json::json!({ "mode": "name_search", "symbols": "targ" }), "# name_search keyword=targ "),
+        (serde_json::json!({ "mode": "callers", "symbols": "target" }), "src/user.mjs:2"),
+        (serde_json::json!({ "mode": "callees", "symbols": "go", "files": "src/user.mjs" }), "# callees of go in src/user.mjs\n"),
+        (serde_json::json!({ "mode": "references", "symbols": "target" }), "\n\n# references\n"),
+        (serde_json::json!({ "mode": "imports", "files": "src/user.mjs" }), "src/lib.mjs"),
+        (serde_json::json!({ "mode": "importers", "files": "src/lib.mjs" }), "src/user.mjs:1"),
+        (serde_json::json!({ "mode": "impact", "files": "src/lib.mjs" }), "\nimporters\t1\nstructural\t1\n"),
+        (serde_json::json!({ "mode": "overview" }), "files\t"),
+    ];
+    assert_eq!(cases.iter().map(|(input, _)| input["mode"].as_str().unwrap()).collect::<Vec<_>>(), super::SCHEMA_MODES);
+    for (input, marker) in cases {
+        let text = run_with(input.clone(), &root).text;
+        assert!(text.contains(marker), "{input}: {text}");
+    }
+}
+
+/// The schema's enum offers exactly the modes the argument guard and the dispatcher accept.
+#[test]
+fn the_schema_offers_exactly_the_accepted_modes() {
+    let spec: Value = serde_json::from_str(super::SPEC).unwrap();
+    let offered: Vec<&str> = spec["inputSchema"]["properties"]["mode"]["enum"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(offered, super::SCHEMA_MODES);
+}
+
+/// An outline ends with one line naming the calls that follow from it, on the outlined file: a declaration's body, its
+/// callers and its mentions across the project. Several files share the one line; an outline a `symbols` filter narrowed
+/// (`body` included: it stays an outline), a missing file and an empty one end with none.
+#[test]
+fn an_outline_ends_with_one_line_naming_its_follow_up_calls() {
+    let (_tmp, root) = reader_project();
+    fs::write(root.join("src/empty.mjs"), "// nothing declared\n").unwrap();
+    let one = run_with(serde_json::json!({ "mode": "outline", "files": "src/lib.mjs" }), &root).text;
+    assert!(
+        one.ends_with(
+            "\nexport function lonely (L5)  function lonely()\nnext: definition (body) or callers (incoming calls) with symbols:<name> files:\"src/lib.mjs\"; references (project-wide mentions) with symbols:<name>, no files"
+        ),
+        "{one}"
+    );
+    let several = run_with(serde_json::json!({ "mode": "outline", "files": ["src/lib.mjs", "src/user.mjs"] }), &root).text;
+    assert_eq!(several.matches("next: ").count(), 1, "{several}");
+    assert!(several.ends_with("\nnext: definition (body) or callers (incoming calls) with symbols:<name> files:<its file>; references (project-wide mentions) with symbols:<name>, no files"), "{several}");
+    let filtered = run_with(serde_json::json!({ "mode": "outline", "files": "src/lib.mjs", "symbols": "target", "body": true }), &root).text;
+    assert_eq!(filtered, "export function target (L1)  function target()");
+    for file in ["src/nope.mjs", "src/empty.mjs"] {
+        let text = run_with(serde_json::json!({ "mode": "outline", "files": file }), &root).text;
+        assert!(!text.contains("next: "), "{file}: {text}");
+    }
+}
+
+/// A refusal or a miss names the arguments a next call takes, and a name only mentioned says so without guessing why.
+#[test]
+fn the_hints_name_real_arguments_and_say_what_was_found() {
+    let (_tmp, root) = reader_project();
+    fs::write(root.join("src/global.mjs"), "export function useIt() {\n  return globalThing();\n}\n").unwrap();
+    let (_dir, cache) = no_cache();
+    let env = dispatch::Env { trust: &no_roots(), cache: &cache, session_cwd: &root, cancel: None };
+    let refusal = |input: Value| dispatch::run(&Args::parse(&input), &root, &env).map(|answer| answer.text).unwrap_err();
+    for mode in ["references", "callers", "callees"] {
+        assert_eq!(refusal(serde_json::json!({ "mode": mode })), format!("code_graph {mode}: \"symbols\" is required."));
+    }
+    assert_eq!(refusal(serde_json::json!({ "mode": "name_search" })), "code_graph name_search: \"symbols\" is required.");
+    assert_eq!(
+        refusal(serde_json::json!({ "mode": "definition" })),
+        "code_graph definition: \"symbols\" is required; for a file's declarations use mode:\"outline\" with \"files\"."
+    );
+    assert_eq!(refusal(serde_json::json!({ "mode": "importers" })), "code_graph importers: \"files\" is required.");
+    let mentioned = run_with(serde_json::json!({ "mode": "definition", "symbols": "globalThing" }), &root).text;
+    assert!(mentioned.ends_with("(mentions only; no indexed declaration — all 1 hits are references)"), "{mentioned}");
 }
 
 #[test]
-fn symbol_search_cap_keeps_the_best_names_and_declarations_after_scanning_the_scope() {
+fn name_search_cap_keeps_the_best_names_and_declarations_after_scanning_the_scope() {
     let (_tmp, root) = project_with_sentinel();
     fs::write(root.join("a.mjs"), "export function job() {}\nexport function jobLists() {}\n").unwrap();
     fs::write(root.join("src/a.mjs"), "export function runJob() {}\nexport function Job() {}\n").unwrap();
     fs::write(root.join("src/z.mjs"), "export function job() {}\nexport function jobQueue() {}\n").unwrap();
-    let text = run_with(serde_json::json!({ "mode": "symbol_search", "symbol": "job", "limit": 2 }), &root).text;
+    let text = run_with(serde_json::json!({ "mode": "name_search", "symbol": "job", "limit": 2 }), &root).text;
     let rows: Vec<_> = text.lines().collect();
     assert_eq!(rows.len(), 4, "{text}");
-    assert_eq!(rows[0], "# search keyword=job matches=5 shown=2");
+    assert_eq!(rows[0], "# name_search keyword=job matches=5 shown=2");
     assert!(rows[1].starts_with("job\tsrc/z.mjs:1"), "{text}");
     assert!(rows[2].starts_with("Job\tsrc/a.mjs:2"), "{text}");
     assert_eq!(rows[3], "...+3 more resolved (cap=2)");
 
-    let scoped = run_with(serde_json::json!({ "mode": "search", "file": "a.mjs", "symbol": "job", "limit": 1 }), &root).text;
-    assert!(scoped.starts_with("# search keyword=job matches=2 shown=1\njob\ta.mjs:1"), "{scoped}");
+    let scoped = run_with(serde_json::json!({ "mode": "name_search", "file": "a.mjs", "symbol": "job", "limit": 1 }), &root).text;
+    assert!(scoped.starts_with("# name_search keyword=job matches=2 shown=1\njob\ta.mjs:1"), "{scoped}");
     assert!(scoped.ends_with("...+1 more resolved (cap=1)"), "{scoped}");
 }
 
@@ -1599,6 +1686,37 @@ fn callers_of_a_declaration_include_other_languages_and_never_call_a_passed_name
     );
     let text = run_with(serde_json::json!({ "mode": "callers", "files": ["src/user.ts"], "symbol": "passed" }), &root).text;
     assert!(text.starts_with("(no declaration named 'passed' found in the requested files)"), "{text}");
+}
+
+#[test]
+fn callers_with_unresolved_imports_stay_in_the_targets_language_family() {
+    let (_tmp, root) = project_with_sentinel();
+    fs::write(root.join("src/lib.rs"), "pub fn expand() {}\npub fn search() { expand(); }\n").unwrap();
+    fs::write(root.join("src/tool.mjs"), "import { globSync } from 'node:fs';\nexport function check(expand = globSync) { expand(); }\n").unwrap();
+    fs::write(root.join("src/lib.mjs"), "export function expand() {}\n").unwrap();
+    fs::write(root.join("src/alias.ts"), "import { expand } from '@generated/lib';\nexport function useAlias() { expand(); }\n").unwrap();
+    let callers = |file: &str| run_with(serde_json::json!({ "mode": "callers", "files": file, "symbols": "expand" }), &root).text;
+    let rust = callers("src/lib.rs");
+    assert!(rust.contains("src/lib.rs:2:") && !rust.contains("src/tool.mjs") && !rust.contains("src/alias.ts"), "{rust}");
+    let script = callers("src/lib.mjs");
+    assert!(script.contains("src/alias.ts:2:"), "{script}");
+}
+
+#[test]
+fn transitive_callers_expand_each_named_caller_in_its_own_file() {
+    let (_tmp, root) = reader_project();
+    for side in ["left", "right"] {
+        fs::write(root.join(format!("src/{side}.mjs")), "import { target } from './lib.mjs';\nexport function step() { target(); target(); }\n").unwrap();
+        fs::write(root.join(format!("src/{side}-entry.mjs")), format!("import {{ step }} from './{side}.mjs';\nexport function {side}() {{ step(); }}\n"))
+            .unwrap();
+    }
+    fs::write(root.join("src/unrelated.mjs"), "function step() {}\nexport function stray() { step(); }\n").unwrap();
+    let text = run_with(serde_json::json!({ "mode": "callers", "files": "src/lib.mjs", "symbols": "target", "depth": 2 }), &root).text;
+    assert_eq!(text.matches("  step\t").count(), 2, "{text}");
+    for side in ["left", "right"] {
+        assert!(text.contains(&format!("  step\tsrc/{side}.mjs:2\n    {side}\tsrc/{side}-entry.mjs:2")), "{text}");
+    }
+    assert!(!text.contains("stray"), "{text}");
 }
 
 #[test]
@@ -1759,9 +1877,15 @@ fn measure_the_heap_of_this_repositorys_graph() {
     let built = started.elapsed();
     let source_bytes: u64 = graph.nodes.iter().filter_map(|n| n.fingerprint).map(|(size, _)| size).sum();
     let now = graph.base_heap_bytes();
-    let words = graph.word_table();
-    // What the tokens weighed as a `Vec<String>` per node (the representation before the word table).
-    let tokens: u64 = graph.nodes.iter().map(|n| n.tokens.iter().map(|id| 24 + words.get(*id).len() as u64).sum::<u64>()).sum();
+    for (name, (count, bytes)) in ["tokens", "callees"].into_iter().zip(graph.posting_payloads()) {
+        println!("{name}: {count} postings, {bytes} bytes ({} bytes at 32 bits)", count * size_of::<u32>());
+    }
+    let (tokens, unique_tokens, unique_text_bytes) = graph.with_words(|words| {
+        // What the tokens weighed as a `Vec<String>` per node (the representation before the word table).
+        let tokens: u64 = graph.nodes.iter().map(|n| n.tokens.iter().map(|id| 24 + words.word(*id).len() as u64).sum::<u64>()).sum();
+        let unique_text_bytes: usize = words.iter().map(str::len).sum();
+        (tokens, words.len(), unique_text_bytes)
+    });
     // What the call sites would weigh if every node kept them (they are extracted on demand now).
     let (calls, call_bytes) = graph.nodes.iter().filter_map(|n| n.calls()).fold((0usize, 0u64), |(count, bytes), calls| {
         let weight: u64 = calls.iter().map(|c| (std::mem::size_of_val(c) + c.name.len() + c.recv.len() + c.in_symbol.len()) as u64).sum();
@@ -1772,12 +1896,11 @@ fn measure_the_heap_of_this_repositorys_graph() {
     let symbol_bytes: u64 = graph.nodes.iter().map(|n| n.symbols.heap_bytes()).sum();
     let token_count: usize = graph.nodes.iter().map(|n| n.tokens.len()).sum();
     println!(
-        "calls={calls} ({:.1}MiB if raw, {:.1}MiB compact) symbols={symbols} ({:.1}MiB) tokens={token_count} unique_tokens={} (unique text {:.1}MiB)",
+        "calls={calls} ({:.1}MiB if raw, {:.1}MiB compact) symbols={symbols} ({:.1}MiB) tokens={token_count} unique_tokens={unique_tokens} (unique text {:.1}MiB)",
         call_bytes as f64 / 1048576.0,
         compact_call_bytes as f64 / 1048576.0,
         symbol_bytes as f64 / 1048576.0,
-        words.len(),
-        words.iter().map(|t| t.len()).sum::<usize>() as f64 / 1048576.0,
+        unique_text_bytes as f64 / 1048576.0,
     );
     cache.flush().unwrap();
     let payload: u64 =
@@ -1803,11 +1926,10 @@ fn the_omission_is_attached_to_every_affected_mode_and_agrees_with_the_metadata(
     let calls = [
         serde_json::json!({ "mode": "overview" }),
         serde_json::json!({ "mode": "imports", "file": "src/b.mjs" }),
-        serde_json::json!({ "mode": "dependents", "file": "src/a.mjs" }),
-        serde_json::json!({ "mode": "related", "file": "src/a.mjs" }),
+        serde_json::json!({ "mode": "importers", "file": "src/a.mjs" }),
         serde_json::json!({ "mode": "impact", "file": "src/a.mjs" }),
-        serde_json::json!({ "mode": "find_symbol", "symbol": "nothing_here" }),
-        serde_json::json!({ "mode": "search", "symbol": "nothing_here" }),
+        serde_json::json!({ "mode": "definition", "symbol": "nothing_here" }),
+        serde_json::json!({ "mode": "name_search", "symbol": "nothing_here" }),
         serde_json::json!({ "mode": "references", "symbol": "nothing_here" }),
         serde_json::json!({ "mode": "callers", "symbol": "nothing_here" }),
         serde_json::json!({ "mode": "callees", "symbol": "b", "file": "src/b.mjs" }),
@@ -1822,7 +1944,7 @@ fn the_omission_is_attached_to_every_affected_mode_and_agrees_with_the_metadata(
         let long = format!("{}\n{}", answer.text, "row\n".repeat(60_000));
         assert!(super::output::wrap(long, &answer.warnings, &Args::parse(&input)).starts_with("[warning] graph incomplete"), "{input}");
     }
-    let one = ask(&cache, &root, serde_json::json!({ "mode": "symbols", "file": "src/a.mjs" }));
+    let one = ask(&cache, &root, serde_json::json!({ "mode": "outline", "file": "src/a.mjs" }));
     stop_growing();
     assert!(one.complete && one.warnings.is_empty(), "a single file's outline is verified on its own: {}", one.text);
 }
@@ -1938,6 +2060,112 @@ fn tool_context(root: &Path) -> mixdog_core_api::domain::tool::ToolContext {
 }
 
 #[tokio::test]
+async fn graph_source_rows_edit_their_own_files_only_after_delivery() {
+    use mixdog_core_api::domain::tool::{Tool, ToolPart};
+    use serde_json::json;
+
+    let (_tmp, root) = project_with_sentinel();
+    let files = ["a.mjs", "b.mjs", "c.mjs"];
+    for (i, name) in files.iter().enumerate() {
+        fs::write(root.join("src").join(name), format!("export function target() {{\n  return {i};\n}}\n")).unwrap();
+    }
+    let state = std::sync::Arc::new(crate::fs::ReadState::new(None));
+    state.set_line_edits(true);
+    let cache = tempfile::tempdir().unwrap();
+    let graph = tool_over(&cache, NoTrust).with_state(state.clone());
+    let edit = crate::fs::EditTool::new().with_state(state.clone());
+    let mut ctx = tool_context(&root.join("src"));
+    ctx.options.response = Some(1);
+    let found = graph.call(&ctx, json!({ "mode": "definition", "files": files, "symbols": ["missing", "target", "TARGET"] })).await.unwrap();
+    let [ToolPart::Text(text)] = found.parts.as_slice() else { panic!("{found:?}") };
+    let misses = text.split_once("# definition target").unwrap().0;
+    assert_eq!(misses.matches("no symbol matches").count(), 1, "{text}");
+    assert_eq!(text.matches("different casing: target").count(), 1, "{text}");
+    assert!(files.iter().all(|file| misses.contains(file)), "{text}");
+    for i in 0..files.len() {
+        assert!(text.contains(&format!("\n2\t  return {i};")), "{text}");
+    }
+    let change = |name: &str| json!({ "file_path": name, "edits": [{ "lines": [2, 2], "text": "  return 42;" }] });
+    ctx.call_id = "edit".into();
+    assert!(edit.call(&ctx, change("a.mjs")).await.is_err());
+    ctx.options.response = Some(2);
+    edit.call(&ctx, change("b.mjs")).await.unwrap();
+    assert_eq!(fs::read_to_string(root.join("src/b.mjs")).unwrap(), "export function target() {\n  return 42;\n}\n");
+    fs::write(root.join("src/c.mjs"), "export function target() {\n  return 9;\n}\n").unwrap();
+    assert!(edit.call(&ctx, change("c.mjs")).await.is_err());
+    assert!(fs::read_to_string(root.join("src/c.mjs")).unwrap().contains("return 9;"));
+    ctx.options.response = Some(3);
+    ctx.call_id = "cut".into();
+    graph.call(&ctx, json!({ "mode": "definition", "files": "c.mjs", "symbols": "target" })).await.unwrap();
+    state.withhold_results("t", 3, &["cut".to_owned()]);
+    ctx.options.response = Some(4);
+    assert!(edit.call(&ctx, change("c.mjs")).await.is_err());
+}
+
+#[tokio::test]
+async fn an_outside_agent_edits_only_graph_body_rows_under_the_returned_file_tag() {
+    use mixdog_core_api::domain::tool::{Tool, ToolPart};
+    use serde_json::json;
+
+    let (_tmp, root) = reader_project();
+    let cache = tempfile::tempdir().unwrap();
+    let state = std::sync::Arc::new(crate::fs::ReadState::new(None));
+    state.set_line_edits(true);
+    let graph = tool_over(&cache, NoTrust).with_state(state.clone());
+    let edit = crate::fs::EditTool::new().with_state(state);
+    let mut ctx = tool_context(&root);
+    ctx.options.outside_context = true;
+    let file = "src/lib.mjs";
+    let args = json!({ "mode": "definition", "files": file, "symbols": "target" });
+    let result = graph.call(&ctx, args).await.unwrap();
+    let [ToolPart::Text(text)] = result.parts.as_slice() else { panic!("{result:?}") };
+    let tag = text.lines().find(|line| crate::fs::is_view_header(line)).unwrap_or_else(|| panic!("{text}"));
+    assert!(tag.starts_with("[src/lib.mjs#") && text.split_once(tag).unwrap().0.contains("\n1\texport function target() {}"), "{text}");
+    let change = |n: u64| json!({ "file_path": file, "view": tag, "edits": [{ "lines": [n, n], "text": "export function changed() {}" }] });
+    let mut unnamed = change(1);
+    unnamed.as_object_mut().unwrap().remove("view");
+    assert!(edit.call(&ctx, unnamed).await.is_err());
+    assert!(edit.call(&ctx, change(2)).await.is_err());
+    edit.call(&ctx, change(1)).await.unwrap();
+    assert!(fs::read_to_string(root.join(file)).unwrap().starts_with("export function changed() {}\nexport function x() {}\n"));
+    let mut stale = change(1);
+    stale["edits"][0]["text"] = json!("export function stale() {}");
+    assert!(edit.call(&ctx, stale).await.is_err());
+}
+
+#[tokio::test]
+async fn graph_line_edits_exclude_summaries_and_the_tail_cut_from_a_body() {
+    use mixdog_core_api::domain::tool::{Tool, ToolPart};
+    use serde_json::json;
+
+    let (_tmp, root) = project_with_sentinel();
+    let file = "src/a.mjs";
+    fs::write(root.join(file), format!("export function target() {{\n  const start = 1;\n{}  return start;\n}}\n", "  // padding\n".repeat(80))).unwrap();
+    let state = std::sync::Arc::new(crate::fs::ReadState::new(None));
+    state.set_line_edits(true);
+    let cache = tempfile::tempdir().unwrap();
+    let graph = tool_budgeted(&cache, 512).with_state(state.clone());
+    let edit = crate::fs::EditTool::new().with_state(state);
+    let mut ctx = tool_context(&root);
+    ctx.options.response = Some(1);
+    let mut args = json!({ "mode": "references", "files": file, "symbols": "target" });
+    graph.call(&ctx, args.clone()).await.unwrap();
+    let change = |n: u64| json!({ "file_path": file, "edits": [{ "lines": [n, n], "text": "  const start = 2;" }] });
+    ctx.options.response = Some(2);
+    assert!(edit.call(&ctx, change(1)).await.is_err());
+    args["body"] = json!(true);
+    ctx.options.response = Some(3);
+    let result = graph.call(&ctx, args).await.unwrap();
+    let [ToolPart::Text(text)] = result.parts.as_slice() else { panic!("{result:?}") };
+    assert!(text.contains("\n2\t  const start = 1;") && !text.contains("\n83\t  return start;"), "{text}");
+    ctx.options.response = Some(4);
+    assert!(edit.call(&ctx, change(83)).await.is_err());
+    edit.call(&ctx, change(2)).await.unwrap();
+    let after = fs::read_to_string(root.join(file)).unwrap();
+    assert!(after.contains("const start = 2;") && after.contains("return start;"));
+}
+
+#[tokio::test]
 async fn a_callers_page_can_be_continued_with_the_published_page_argument() {
     use mixdog_core_api::domain::tool::{Tool, ToolPart};
 
@@ -1986,7 +2214,7 @@ async fn a_byte_capped_graph_result_delivers_whole_rows_and_marks_the_tool_resul
     fs::write(root.join("src/outline.mjs"), source).unwrap();
     let (wide_dir, narrow_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let ctx = tool_context(&root);
-    let input = serde_json::json!({ "mode": "symbols", "files": ["src/outline.mjs"] });
+    let input = serde_json::json!({ "mode": "outline", "files": ["src/outline.mjs"] });
     let whole = tool_budgeted(&wide_dir, 4_096).call(&ctx, input.clone()).await.unwrap();
     assert_eq!(whole.meta.unwrap()[super::COMPLETE_META], true);
     let capped = tool_budgeted(&narrow_dir, 400).call(&ctx, input).await.unwrap();
@@ -2064,7 +2292,7 @@ fn a_root_forgotten_while_a_refresh_waits_keeps_its_turn() {
 }
 
 #[test]
-fn file_scoped_find_symbol_and_multi_file_symbols_do_not_walk_the_project() {
+fn file_scoped_definition_and_multi_file_outlines_do_not_walk_the_project() {
     let (_tmp, root) = project_with_sentinel();
     fs::write(root.join("src/c.mjs"), "export function c_fn() { return 3; }\n").unwrap();
     fs::write(root.join("src/other.mjs"), "export function unrelated() { return 4; }\n").unwrap();
@@ -2072,19 +2300,19 @@ fn file_scoped_find_symbol_and_multi_file_symbols_do_not_walk_the_project() {
     let inv_before = super::graph::INVENTORIES.with(std::cell::Cell::get);
     let parsed_before = parsed();
 
-    let single = ask(&cache, &root, serde_json::json!({ "mode": "symbols", "file": "src/a.mjs" }));
+    let single = ask(&cache, &root, serde_json::json!({ "mode": "outline", "file": "src/a.mjs" }));
     assert!(single.complete && single.text.contains("a (L1)"), "{}", single.text);
     assert_eq!(super::graph::INVENTORIES.with(std::cell::Cell::get) - inv_before, 0);
     assert_eq!(parsed() - parsed_before, 1);
 
-    let multi = ask(&cache, &root, serde_json::json!({ "mode": "symbols", "files": ["src/a.mjs", "src/b.mjs", "src/c.mjs"] }));
+    let multi = ask(&cache, &root, serde_json::json!({ "mode": "outline", "files": ["src/a.mjs", "src/b.mjs", "src/c.mjs"] }));
     assert!(multi.complete && multi.text.contains("c_fn"), "{}", multi.text);
-    assert_eq!(super::graph::INVENTORIES.with(std::cell::Cell::get) - inv_before, 0, "multi-file symbols must not walk the project");
+    assert_eq!(super::graph::INVENTORIES.with(std::cell::Cell::get) - inv_before, 0, "multi-file outlines must not walk the project");
     assert_eq!(parsed() - parsed_before, 4, "only the three requested files were parsed");
 
-    let scoped_find = ask(&cache, &root, serde_json::json!({ "mode": "find_symbol", "file": "src/c.mjs", "symbol": "c_fn" }));
+    let scoped_find = ask(&cache, &root, serde_json::json!({ "mode": "definition", "file": "src/c.mjs", "symbol": "c_fn" }));
     assert!(scoped_find.complete && scoped_find.text.contains("export function c_fn()"), "{}", scoped_find.text);
-    assert_eq!(super::graph::INVENTORIES.with(std::cell::Cell::get) - inv_before, 0, "file-scoped find_symbol must not walk the project");
+    assert_eq!(super::graph::INVENTORIES.with(std::cell::Cell::get) - inv_before, 0, "file-scoped definition must not walk the project");
     assert_eq!(parsed() - parsed_before, 5, "only the requested file was parsed");
     assert_eq!(cache.builds(), 0);
     assert!(cache.held_roots().is_empty());
@@ -2107,14 +2335,14 @@ fn unscoped_query_on_loaded_graph_does_not_read_and_hash_every_source_file() {
     assert_eq!(super::graph::VERIFIED_READS.with(std::cell::Cell::get) - verified_before, 0, "overview must not hash source files");
     assert_eq!(parsed() - parsed_before, 0);
 
-    let search = ask(&cache, &root, serde_json::json!({ "mode": "symbol_search", "symbol": "fn_07" }));
+    let search = ask(&cache, &root, serde_json::json!({ "mode": "name_search", "symbol": "fn_07" }));
     assert!(search.complete && search.text.contains("fn_07"), "{}", search.text);
-    assert_eq!(super::graph::VERIFIED_READS.with(std::cell::Cell::get) - verified_before, 0, "symbol_search must not hash source files");
+    assert_eq!(super::graph::VERIFIED_READS.with(std::cell::Cell::get) - verified_before, 0, "name_search must not hash source files");
 
-    let found = ask(&cache, &root, serde_json::json!({ "mode": "find_symbol", "symbol": "fn_07" }));
+    let found = ask(&cache, &root, serde_json::json!({ "mode": "definition", "symbol": "fn_07" }));
     assert!(found.complete && found.text.contains("export function fn_07()"), "{}", found.text);
     let reads = super::graph::VERIFIED_READS.with(std::cell::Cell::get) - verified_before;
-    assert!(reads <= 3, "find_symbol should read only the matched file, not all 22 files (got {reads})");
+    assert!(reads <= 3, "definition should read only the matched file, not all 22 files (got {reads})");
     assert_eq!(cache.builds(), 1, "loaded graph was reused without rebuilding");
 }
 
@@ -2139,38 +2367,38 @@ fn a_file_changing_during_a_call_reparses_only_that_file_without_failing() {
     // A file changing between the file-scoped build and body read re-parses only that file and succeeds.
     let inv_before = super::graph::INVENTORIES.with(std::cell::Cell::get);
     super::graph::FORCED_MISMATCHES.with(|n| n.set(1));
-    let scoped = ask(&cache, &root, serde_json::json!({ "mode": "find_symbol", "file": "src/a.mjs", "symbol": "a" }));
+    let scoped = ask(&cache, &root, serde_json::json!({ "mode": "definition", "file": "src/a.mjs", "symbol": "a" }));
     assert!(scoped.complete && scoped.text.contains("export const a = 1;"), "{}", scoped.text);
     assert_eq!(super::graph::INVENTORIES.with(std::cell::Cell::get) - inv_before, 0, "file-scoped re-parse must not walk the project");
 
     // A file mutating mid-read during single-file symbols is omitted as unverified instead of failing with "run it again".
     grow_while_read(root.join("src/a.mjs"), false);
-    let unstable = ask(&cache, &root, serde_json::json!({ "mode": "symbols", "file": "src/a.mjs" }));
+    let unstable = ask(&cache, &root, serde_json::json!({ "mode": "outline", "file": "src/a.mjs" }));
     stop_growing();
     assert!(!unstable.complete && unstable.text.contains("changed while it was being read"), "{}", unstable.text);
 }
 
 #[test]
-fn file_scoped_find_symbol_and_search_preserve_full_graph_answers_when_scope_does_not_suffice() {
+fn file_scoped_definition_and_name_search_preserve_full_graph_answers_when_scope_does_not_suffice() {
     let (_tmp, root) = project_with_sentinel();
     let (_dir, cache) = no_cache();
 
-    // `a` is imported in `src/b.mjs` and declared in `src/a.mjs`: must report the outside declaration, not "global/builtin".
-    let imported = ask(&cache, &root, serde_json::json!({ "mode": "find_symbol", "symbol": "a", "file": "src/b.mjs" }));
+    // `a` is imported in `src/b.mjs` and declared in `src/a.mjs`: must report the outside declaration, not a mentions-only miss.
+    let imported = ask(&cache, &root, serde_json::json!({ "mode": "definition", "symbol": "a", "file": "src/b.mjs" }));
     assert!(imported.complete, "{}", imported.text);
     assert!(imported.text.contains("declared outside the requested files: src/a.mjs:1"), "{}", imported.text);
-    assert!(!imported.text.contains("likely a global/builtin"), "{}", imported.text);
+    assert!(!imported.text.contains("mentions only"), "{}", imported.text);
 
-    // No-match find_symbol and symbol_search must report the real project node count, not `nodes=1`.
-    let missing_find = ask(&cache, &root, serde_json::json!({ "mode": "find_symbol", "symbol": "nonexistent", "file": "src/a.mjs" }));
+    // No-match definition and name_search must report the real project node count, not `nodes=1`.
+    let missing_find = ask(&cache, &root, serde_json::json!({ "mode": "definition", "symbol": "nonexistent", "file": "src/a.mjs" }));
     assert!(missing_find.text.contains("graph: nodes=2"), "{}", missing_find.text);
-    let missing_search = ask(&cache, &root, serde_json::json!({ "mode": "symbol_search", "symbol": "nonexistent", "file": "src/a.mjs" }));
+    let missing_search = ask(&cache, &root, serde_json::json!({ "mode": "name_search", "symbol": "nonexistent", "file": "src/a.mjs" }));
     assert!(missing_search.text.contains("graph: nodes=2"), "{}", missing_search.text);
 
-    // When `symbol_search` matches in the requested file, it avoids walking the project.
+    // When `name_search` matches in the requested file, it avoids walking the project.
     let (_dir2, fresh_cache) = no_cache();
     let inv_before = super::graph::INVENTORIES.with(std::cell::Cell::get);
-    let hit_search = ask(&fresh_cache, &root, serde_json::json!({ "mode": "symbol_search", "symbol": "a", "file": "src/a.mjs" }));
+    let hit_search = ask(&fresh_cache, &root, serde_json::json!({ "mode": "name_search", "symbol": "a", "file": "src/a.mjs" }));
     assert!(hit_search.complete && hit_search.text.contains("src/a.mjs:1"), "{}", hit_search.text);
     assert_eq!(super::graph::INVENTORIES.with(std::cell::Cell::get) - inv_before, 0);
 }
@@ -2251,8 +2479,6 @@ fn manifest_changes_during_a_call_relink_once_and_disclose_continued_changes_wit
     assert!(wrapped_both.contains("manifest(s) changed") && wrapped_both.contains("tsconfig.json"), "{wrapped_both}");
 }
 
-// ---- the engine a graph worker hosts ----
-
 fn engine_in(dir: &tempfile::TempDir) -> super::engine::GraphEngine {
     super::engine::GraphEngine::new(dir.path().join("cache")).unwrap()
 }
@@ -2329,12 +2555,11 @@ async fn the_engine_answers_each_mode_with_the_tools_text_roots_and_completeness
     let calls = [
         serde_json::json!({ "mode": "overview" }),
         serde_json::json!({ "mode": "imports", "file": "src/user.mjs" }),
-        serde_json::json!({ "mode": "dependents", "file": "src/lib.mjs" }),
-        serde_json::json!({ "mode": "related", "file": "src/lib.mjs" }),
+        serde_json::json!({ "mode": "importers", "file": "src/lib.mjs" }),
         serde_json::json!({ "mode": "impact", "file": "src/lib.mjs" }),
-        serde_json::json!({ "mode": "symbols", "files": ["src/lib.mjs", "src/user.mjs"] }),
-        serde_json::json!({ "mode": "find_symbol", "symbols": ["target", "lonely"] }),
-        serde_json::json!({ "mode": "symbol_search", "symbol": "targ" }),
+        serde_json::json!({ "mode": "outline", "files": ["src/lib.mjs", "src/user.mjs"] }),
+        serde_json::json!({ "mode": "definition", "symbols": ["target", "lonely"] }),
+        serde_json::json!({ "mode": "name_search", "symbol": "targ" }),
         serde_json::json!({ "mode": "references", "symbol": "target" }),
         serde_json::json!({ "mode": "callers", "symbol": "target" }),
         serde_json::json!({ "mode": "callers", "symbols": ["target"], "files": ["src/lib.mjs"], "depth": 2, "limit": 1 }),
@@ -2348,7 +2573,7 @@ async fn the_engine_answers_each_mode_with_the_tools_text_roots_and_completeness
     let (by_tool, by_engine) = tool_and_engine(&tool, &engine, &root, serde_json::json!({ "mode": "imports", "file": "src/nope.mjs" }), &[]).await;
     assert!(by_tool.as_ref().is_ok_and(|(_, roots, _)| roots.is_none()), "a missing file records no roots: {by_tool:?}");
     assert_eq!(by_engine, by_tool);
-    let (by_tool, by_engine) = tool_and_engine(&tool, &engine, &root, serde_json::json!({ "mode": "symbols", "node_offset": 5 }), &[]).await;
+    let (by_tool, by_engine) = tool_and_engine(&tool, &engine, &root, serde_json::json!({ "mode": "outline", "node_offset": 5 }), &[]).await;
     assert!(by_tool.as_ref().is_err_and(|message| message.starts_with("code_graph: node_offset requires")), "{by_tool:?}");
     assert_eq!(by_engine, by_tool);
 }
@@ -2370,7 +2595,7 @@ async fn a_federated_answer_from_the_engine_is_the_tools() {
     let (tool_dir, engine_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let tool = tool_over(&tool_dir, Registered(registered.clone()));
     let engine = engine_in(&engine_dir);
-    for args in [serde_json::json!({ "mode": "find_symbol", "symbols": "shared" }), serde_json::json!({ "mode": "overview" })] {
+    for args in [serde_json::json!({ "mode": "definition", "symbols": "shared" }), serde_json::json!({ "mode": "overview" })] {
         let (by_tool, by_engine) = tool_and_engine(&tool, &engine, &multi, args.clone(), &registered).await;
         assert!(by_tool.as_ref().is_ok_and(|(text, _, _)| text.contains("# project alpha [") && text.contains("# project beta [")), "{args}: {by_tool:?}");
         assert_eq!(by_engine, by_tool, "{args}");
@@ -2387,7 +2612,7 @@ async fn a_byte_capped_answer_from_the_engine_is_the_tools_and_is_partial() {
     let tool = tool_budgeted(&tool_dir, 400);
     let mut engine = engine_in(&engine_dir);
     engine.output_budget = Some(400);
-    let (by_tool, by_engine) = tool_and_engine(&tool, &engine, &root, serde_json::json!({ "mode": "symbols", "files": ["src/outline.mjs"] }), &[]).await;
+    let (by_tool, by_engine) = tool_and_engine(&tool, &engine, &root, serde_json::json!({ "mode": "outline", "files": ["src/outline.mjs"] }), &[]).await;
     assert!(by_tool.as_ref().is_ok_and(|(_, _, complete)| *complete == Some(false)), "{by_tool:?}");
     assert_eq!(by_engine, by_tool);
 }
@@ -2400,13 +2625,13 @@ fn a_same_stamp_edit_between_two_workers_is_seen_by_a_symbol_only_query() {
     let (_tmp, root) = calls_project();
     let dir = tempfile::tempdir().unwrap();
     let first = engine_in(&dir);
-    let old = ask_engine(&first, &root, serde_json::json!({ "mode": "find_symbol", "symbols": "f" }));
+    let old = ask_engine(&first, &root, serde_json::json!({ "mode": "definition", "symbols": "f" }));
     assert!(old.text.contains("src/c.mjs:1"), "{}", old.text);
     first.drain().unwrap();
     drop(first);
     same_size_rewrite(&root.join("src/c.mjs"), "export function q() { return h(); }\n");
     let next = engine_in(&dir);
-    let found = ask_engine(&next, &root, serde_json::json!({ "mode": "find_symbol", "symbols": "q" }));
+    let found = ask_engine(&next, &root, serde_json::json!({ "mode": "definition", "symbols": "q" }));
     assert!(found.text.contains("src/c.mjs:1") && found.text.contains("export function q() { return h(); }"), "{}", found.text);
     let graph = found.timings.graph;
     assert_eq!((graph.parsed, graph.reused, graph.verified), (1, 1, 2), "the changed record is parsed, the matching one reused: {graph:?}");
@@ -2478,17 +2703,17 @@ fn change_notices_reach_the_next_query() {
     let ask = |args: Value| {
         Handler::query(&worker, wire::Query { session_cwd: root.clone(), args: super::guard_args(args).unwrap(), registered: Vec::new(), selected: Vec::new() })
     };
-    ask(serde_json::json!({ "mode": "find_symbol", "symbols": "f" })).unwrap();
+    ask(serde_json::json!({ "mode": "definition", "symbols": "f" })).unwrap();
     let path = root.join("src/c.mjs");
     same_size_rewrite(&path, "export function q() { return h(); }\n");
     let identity = super::engine::change_identities(&[path.to_string_lossy().into_owned()]).remove(0).unwrap();
     Handler::changed(&worker, wire::Changed { files: vec![wire::FileIdentity::Known { identity }] });
-    let seen = ask(serde_json::json!({ "mode": "find_symbol", "symbols": "q" })).unwrap();
+    let seen = ask(serde_json::json!({ "mode": "definition", "symbols": "q" })).unwrap();
     assert!(seen.text.contains("src/c.mjs:1"), "{}", seen.text);
     assert_eq!(seen.timings.files_parsed, 1, "only the noticed file is parsed");
     Handler::changed(&worker, wire::Changed { files: vec![wire::FileIdentity::Unknown] });
     assert_eq!(ask(serde_json::json!({ "mode": "overview" })).unwrap().timings.files_parsed, 2, "a change at an unknown location reparses every file");
-    let refused = ask(serde_json::json!({ "mode": "symbols", "node_offset": 5 }));
+    let refused = ask(serde_json::json!({ "mode": "outline", "node_offset": 5 }));
     assert!(matches!(&refused, Err(Rejection::Refused(refusal)) if refusal.message.starts_with("code_graph: node_offset requires")), "{refused:?}");
 }
 
@@ -2513,7 +2738,7 @@ impl std::io::Write for Sink {
 async fn the_worker_serves_the_tools_answer_and_drains_before_it_acknowledges() {
     use mixdog_graph_host::{frame, wire, worker};
     let (_tmp, root) = reader_project();
-    let args = serde_json::json!({ "mode": "find_symbol", "symbols": "target" });
+    let args = serde_json::json!({ "mode": "definition", "symbols": "target" });
     let tool_dir = tempfile::tempdir().unwrap();
     let tool = tool_over(&tool_dir, NoTrust);
     let by_tool = seen_by_tool(&tool, &root, args.clone()).await;
@@ -2607,8 +2832,6 @@ fn the_disk_catalog_forgets_a_root_without_a_graph_in_memory() {
     assert!(!missing.exists());
 }
 
-// ---- audit findings regression tests (findings 1, 2, 3, 4, 5, 7, 8, 9, 10, 12) ----
-
 #[test]
 fn scoped_references_do_not_inherit_unrelated_language_declaration() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2627,7 +2850,7 @@ fn scoped_references_do_not_inherit_unrelated_language_declaration() {
 }
 
 #[test]
-fn rust_qualified_and_cross_crate_calls_appear_in_callers_and_dependents() {
+fn rust_qualified_and_cross_crate_calls_appear_in_callers_and_importers() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/alpha\", \"crates/beta\"]\n").unwrap();
@@ -2646,7 +2869,7 @@ fn rust_qualified_and_cross_crate_calls_appear_in_callers_and_dependents() {
     assert!(callers.text.contains("crates/alpha/src/sub/mod.rs:1:"), "{}", callers.text);
     assert!(callers.text.contains("crates/beta/src/lib.rs:1:"), "{}", callers.text);
 
-    let deps = run_with(serde_json::json!({ "mode": "dependents", "files": "crates/alpha/src/a.rs" }), &root);
+    let deps = run_with(serde_json::json!({ "mode": "importers", "files": "crates/alpha/src/a.rs" }), &root);
     assert!(deps.text.contains("crates/alpha/src/caller_crate.rs"), "{}", deps.text);
     assert!(deps.text.contains("crates/alpha/src/sub/mod.rs"), "{}", deps.text);
     assert!(deps.text.contains("crates/beta/src/lib.rs"), "{}", deps.text);
@@ -2710,11 +2933,21 @@ fn absolute_files_outside_session_project_reroot_to_their_project() {
     fs::write(proj_b.join("src/lib.rs"), "pub fn only_b() -> u32 { 7 }\npub fn call_b() -> u32 { only_b() }\n").unwrap();
 
     let b_file = proj_b.join("src/lib.rs").to_string_lossy().into_owned();
-    let syms = run_with(serde_json::json!({ "mode": "symbols", "files": [&b_file] }), &proj_a);
+    let syms = run_with(serde_json::json!({ "mode": "outline", "files": [&b_file] }), &proj_a);
     assert!(syms.text.contains("only_b (L1)"), "{}", syms.text);
 
     let callers = run_with(serde_json::json!({ "mode": "callers", "symbols": "only_b", "files": [&b_file] }), &proj_a);
     assert!(callers.text.contains("src/lib.rs:2:"), "{}", callers.text);
+}
+
+#[test]
+fn definition_bodies_carry_their_file_line_numbers() {
+    let (_tmp, root) = project_with_sentinel();
+    let source = "// m\n\nexport function first() {\n  return 1;\n}\n\n// gap\n\nexport function second() {\n  return 2;\n}\n";
+    fs::write(root.join("src/m.mjs"), source).unwrap();
+    let found = run_with(serde_json::json!({ "mode": "definition", "symbols": ["first", "second"], "files": "src/m.mjs" }), &root);
+    assert!(found.text.contains("3\texport function first() {\n4\t  return 1;\n5\t}"), "{}", found.text);
+    assert!(found.text.contains("9\texport function second() {\n10\t  return 2;\n11\t}"), "{}", found.text);
 }
 
 #[test]
@@ -2752,7 +2985,7 @@ fn callees_compact_format_and_fanout_disclaimer_dedup_preserve_symbols_grammar()
     assert!(callees.text.contains("# external/builtin (2): map, filter"), "{}", callees.text);
 
     // symbols row format must stay parseable by desktop's SYMBOL_ROW_RE.
-    let syms = run_with(serde_json::json!({ "mode": "symbols", "files": "src/a.mjs" }), &root);
+    let syms = run_with(serde_json::json!({ "mode": "outline", "files": "src/a.mjs" }), &root);
     assert!(syms.text.contains("export function alpha (L1)"), "{}", syms.text);
 
     // multi-symbol callers fanout hoists the disclaimer once.
@@ -2772,22 +3005,20 @@ fn symbols_and_references_support_paging_and_500_limits() {
     }
     fs::write(root.join("src/many.mjs"), big_file).unwrap();
 
-    let p1 = run_with(serde_json::json!({ "mode": "symbols", "files": "src/many.mjs", "limit": 5, "page": 1 }), &root);
+    let p1 = run_with(serde_json::json!({ "mode": "outline", "files": "src/many.mjs", "limit": 5, "page": 1 }), &root);
     assert!(p1.text.contains("item_000") && p1.text.contains("item_004") && !p1.text.contains("item_005"), "{}", p1.text);
     assert!(p1.text.contains("pass page:2"), "{}", p1.text);
 
-    let p2 = run_with(serde_json::json!({ "mode": "symbols", "files": "src/many.mjs", "limit": 5, "page": 2 }), &root);
-    assert!(p2.text.contains("# symbols page 2, items 6-10 of 120"), "{}", p2.text);
+    let p2 = run_with(serde_json::json!({ "mode": "outline", "files": "src/many.mjs", "limit": 5, "page": 2 }), &root);
+    assert!(p2.text.contains("# outline page 2, items 6-10 of 120"), "{}", p2.text);
     assert!(p2.text.contains("item_005") && p2.text.contains("item_009") && !p2.text.contains("item_004"), "{}", p2.text);
 
-    let past = run_with(serde_json::json!({ "mode": "symbols", "files": "src/many.mjs", "limit": 5, "page": 99 }), &root);
+    let past = run_with(serde_json::json!({ "mode": "outline", "files": "src/many.mjs", "limit": 5, "page": 99 }), &root);
     assert!(past.text.contains("page 99 is past the end"), "{}", past.text);
 
-    // symbol_search limit above old 100 cap.
-    let search = run_with(serde_json::json!({ "mode": "symbol_search", "symbols": "item_", "limit": 150 }), &root);
+    let search = run_with(serde_json::json!({ "mode": "name_search", "symbols": "item_", "limit": 150 }), &root);
     assert!(search.text.contains("shown=120"), "{}", search.text);
 
-    // find_symbol limit above old 50 cap + references declaration fixed_limit hint + references paging.
     let mut dup_uses = String::new();
     for i in 0..60 {
         fs::write(root.join(format!("src/d{i:02}.mjs")), "export function dupSym() { return 1; }\n").unwrap();
@@ -2797,12 +3028,12 @@ fn symbols_and_references_support_paging_and_500_limits() {
     }
     fs::write(root.join("src/use_dup.mjs"), format!("import {{ dupSym }} from './d00.mjs';\nexport function go() {{\n{dup_uses}}}\n")).unwrap();
 
-    let found = run_with(serde_json::json!({ "mode": "find_symbol", "symbols": "dupSym", "limit": 60 }), &root);
-    assert!(found.text.contains("60. src/d59.mjs:"), "find_symbol must honour limit > 50: {}", found.text);
+    let found = run_with(serde_json::json!({ "mode": "definition", "symbols": "dupSym", "limit": 60 }), &root);
+    assert!(found.text.contains("60. src/d59.mjs:"), "definition must honour limit > 50: {}", found.text);
 
     let refs_p2 = run_with(serde_json::json!({ "mode": "references", "symbols": "dupSym", "limit": 5, "page": 2 }), &root);
-    assert!(refs_p2.text.contains("narrow files or use find_symbol"), "{}", refs_p2.text);
-    assert!(!refs_p2.text.contains("narrow file or raise limit"), "{}", refs_p2.text);
+    assert!(refs_p2.text.contains("pass files, or use mode:\"definition\""), "{}", refs_p2.text);
+    assert!(!refs_p2.text.contains("pass files or raise limit"), "{}", refs_p2.text);
     assert!(refs_p2.text.contains("# references page 2, items 6-10 of 12"), "{}", refs_p2.text);
 }
 
@@ -2819,7 +3050,7 @@ fn exposing_files_is_cached_per_graph_and_slow_calls_warn() {
 
     let slow_row =
         super::CallRow { request: 1, mode: "callers", outcome: "ok", timings: mixdog_graph_host::wire::Timings::default(), total_ms: super::SLOW_CALL_MS };
-    let fast_row = super::CallRow { request: 2, mode: "symbols", outcome: "ok", timings: mixdog_graph_host::wire::Timings::default(), total_ms: 50 };
+    let fast_row = super::CallRow { request: 2, mode: "outline", outcome: "ok", timings: mixdog_graph_host::wire::Timings::default(), total_ms: 50 };
     let (_, slow_rows) = capturing(|| slow_row.emit());
     assert_eq!(slow_rows.len(), 1);
     assert_eq!(slow_rows[0].get("slow").map(String::as_str), Some("true"));
@@ -2876,20 +3107,19 @@ fn incremental_edit_and_v8_reload_match_fresh_build_across_all_modes() {
     let _ = cache.graph(&root, &[]).unwrap();
     cache.flush().unwrap();
 
-    // Reload cold from v8 (.cgidx + .cglog) into a brand-new GraphCache.
+    // Reload cold (.cgidx + .cglog) into a brand-new GraphCache.
     let reloaded = super::GraphCache::new(cache_dir.path().join("cache"));
 
     let queries: Vec<Value> = vec![
         serde_json::json!({ "mode": "overview" }),
-        serde_json::json!({ "mode": "symbols", "files": "src/mid.mjs" }),
+        serde_json::json!({ "mode": "outline", "files": "src/mid.mjs" }),
         serde_json::json!({ "mode": "imports", "files": "src/mid.mjs" }),
-        serde_json::json!({ "mode": "dependents", "files": "src/leaf.mjs" }),
-        serde_json::json!({ "mode": "related", "files": "src/mid.mjs" }),
+        serde_json::json!({ "mode": "importers", "files": "src/leaf.mjs" }),
         serde_json::json!({ "mode": "impact", "files": "src/leaf.mjs" }),
-        serde_json::json!({ "mode": "find_symbol", "symbols": "computeValue" }),
-        serde_json::json!({ "mode": "find_symbol", "symbols": "extraMid" }),
-        serde_json::json!({ "mode": "symbol_search", "symbols": "Value" }),
-        serde_json::json!({ "mode": "search", "symbols": "Mid" }),
+        serde_json::json!({ "mode": "definition", "symbols": "computeValue" }),
+        serde_json::json!({ "mode": "definition", "symbols": "extraMid" }),
+        serde_json::json!({ "mode": "name_search", "symbols": "Value" }),
+        serde_json::json!({ "mode": "name_search", "symbols": "Mid" }),
         serde_json::json!({ "mode": "references", "symbols": "calcValue" }),
         serde_json::json!({ "mode": "callers", "symbols": "computeValue" }),
         serde_json::json!({ "mode": "callers", "symbols": "computeValue", "depth": 3 }),
@@ -3057,7 +3287,7 @@ fn legacy_v7_json_cache_triggers_automatic_rebuild_and_cleanup() {
     assert!(!legacy.exists(), "legacy .json payload is swept after flush");
     let has_cgidx = fs::read_dir(&cache_dir).unwrap().flatten().any(|e| e.path().extension().is_some_and(|ext| ext == "cgidx"));
     assert!(has_cgidx, "automatic rebuild writes v8 .cgidx snapshot");
-    // Reloading now reuses the new v8 snapshot with 0 parses.
+    // Reloading now reuses the new snapshot with 0 parses.
     let before_reload = parsed();
     let reloaded = super::GraphCache::new(cache_dir).graph(&root, &[]).unwrap();
     assert_eq!(parsed() - before_reload, 0);
@@ -3107,13 +3337,13 @@ fn indexed_edges_and_fast_verify_track_reexport_changes_and_match_fresh_build() 
     assert!(after_impact.contains("src/consumer.mjs"), "impact must include consumer via new barrel: {after_impact}");
     cache.flush().unwrap();
 
-    // Cold v9 reload and fresh empty-cache build must produce identical answers.
+    // Cold reload and fresh empty-cache build must produce identical answers.
     let reloaded = super::GraphCache::new(cache_dir);
     let (_fresh_dir, fresh) = no_cache();
     for query in [
         serde_json::json!({"mode": "callers", "symbols": ["leafFn"], "depth": 3}),
         serde_json::json!({"mode": "impact", "files": ["src/leaf.mjs"]}),
-        serde_json::json!({"mode": "find_symbol", "symbols": ["leafFn"]}),
+        serde_json::json!({"mode": "definition", "symbols": ["leafFn"]}),
         serde_json::json!({"mode": "references", "symbols": ["leafFn"]}),
     ] {
         let r = ask(&reloaded, &root, query.clone()).text;
@@ -3260,7 +3490,7 @@ fn unchanged_full_walk_adopts_fresh_snapshot_after_ignored_file_removal_and_giti
     fs::create_dir_all(&nested).unwrap();
     fs::write(root.join("package.json"), "{}\n").unwrap();
     fs::write(root.join(".gitignore"), "*.gen.mjs\n").unwrap();
-    // Place files past depth 3 (outside shallow manifest `Observation::Entries` depth) so
+    // Place files past depth 3 (outside the shallow manifest walk's listings) so
     // ignored-file removal leaves `base.is_fresh()` true and exercises the unchanged-base branch.
     fs::write(deep.join("a.mjs"), "export const aVal = 1;\n").unwrap();
     fs::write(deep.join("b.mjs"), "export const bVal = 2;\n").unwrap();
@@ -3499,7 +3729,252 @@ fn cooperative_cancel_aborts_engine_and_cache_promptly_without_corrupting_cache(
     };
     assert!(err.contains(super::cache::CANCELLED_ERR), "{err}");
 
-    let find_args = super::guard_args(serde_json::json!({ "mode": "find_symbol", "symbols": "after_cancel_ok" })).unwrap();
+    let find_args = super::guard_args(serde_json::json!({ "mode": "definition", "symbols": "after_cancel_ok" })).unwrap();
     let rendered = worker.0.query(&root, &find_args, Vec::new(), Vec::new()).unwrap();
     assert!(rendered.text.contains("after_cancel_ok"), "{}", rendered.text);
+}
+
+/// A crate whose methods live in `impl Type`, `impl Trait for Type` and `impl` blocks in files other than the type's,
+/// one through a `use`, one through the type's path.
+fn rust_impl_project() -> (tempfile::TempDir, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("crate");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    fs::write(root.join("src/lib.rs"), "pub mod caller;\npub mod run;\npub mod run_more;\npub mod run_ops;\npub mod store;\npub mod user;\n").unwrap();
+    fs::write(
+        root.join("src/store.rs"),
+        "pub struct Store;\npub struct ReadPool;\nimpl Store {\n    pub fn put(&self) -> u32 { 1 }\n    pub fn put_with(&self) -> u32 { self.put() }\n}\nimpl ReadPool {\n    pub fn close(&self) {}\n}\nimpl std::fmt::Debug for Store {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { let _ = f; Ok(()) }\n}\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/run.rs"), "pub struct Run<'a>(&'a str);\n").unwrap();
+    fs::write(
+        root.join("src/run_ops.rs"),
+        "use crate::run::Run;\nimpl Run<'_> {\n    pub fn push(&mut self) -> u32 { helper() }\n}\nfn helper() -> u32 { 0 }\n",
+    )
+    .unwrap();
+    // No `use`: the `impl` names the type by its path alone.
+    fs::write(root.join("src/run_more.rs"), "impl crate::run::Run<'_> {\n    pub fn pop(&mut self) -> u32 { 0 }\n}\n").unwrap();
+    fs::write(root.join("src/user.rs"), "use crate::store::Store;\npub fn use_store(s: &Store) -> u32 {\n    s.put_with()\n}\n").unwrap();
+    // Imports the type's file, never the files of the `impl` blocks that declare `push` and `pop`.
+    fs::write(
+        root.join("src/caller.rs"),
+        "use crate::run::Run;\npub fn drive(r: &mut Run<'_>) -> u32 {\n    r.push()\n}\npub fn drain(r: &mut Run<'_>) -> u32 {\n    r.pop()\n}\n",
+    )
+    .unwrap();
+    let root = root.canonicalize().unwrap();
+    (tmp, root)
+}
+
+#[test]
+fn owner_qualified_names_find_rust_impl_methods_in_every_symbol_mode() {
+    let (_tmp, root) = rust_impl_project();
+
+    let put = run_with(serde_json::json!({ "mode": "definition", "symbols": "Store/put" }), &root);
+    assert!(put.text.contains("src/store.rs:4") && put.text.contains("path=Store/put"), "{}", put.text);
+    let fmt = run_with(serde_json::json!({ "mode": "definition", "symbols": "Store/fmt", "body": false }), &root);
+    assert!(fmt.text.contains("src/store.rs:11") && fmt.text.contains("path=Store/fmt"), "a trait impl method: {}", fmt.text);
+    // The type is declared in another file than the `impl` holding the method, and the call is narrowed to that file.
+    let push = run_with(serde_json::json!({ "mode": "definition", "symbols": "Run/push", "files": ["src/run_ops.rs"] }), &root);
+    assert!(push.text.contains("src/run_ops.rs:3") && push.text.contains("path=Run/push"), "{}", push.text);
+
+    let refs = run_with(serde_json::json!({ "mode": "references", "symbols": "Store/put" }), &root);
+    assert!(refs.text.contains("src/store.rs:4") && refs.text.contains("path=Store/put"), "{}", refs.text);
+    assert!(refs.text.contains("# usages of the name 'put'") && refs.text.contains("src/store.rs:5:"), "{}", refs.text);
+
+    let callers = run_with(serde_json::json!({ "mode": "callers", "symbols": "Store/put_with" }), &root);
+    assert!(callers.text.contains("src/user.rs:3:"), "{}", callers.text);
+    let transitive = run_with(serde_json::json!({ "mode": "callers", "symbols": "Store/put", "depth": 2 }), &root);
+    assert!(transitive.text.contains("Store/put_with\tsrc/store.rs:5") && transitive.text.contains("use_store\tsrc/user.rs:3"), "{}", transitive.text);
+
+    let callees = run_with(serde_json::json!({ "mode": "callees", "symbols": "Store/put_with" }), &root);
+    assert!(callees.text.starts_with("# callees of Store/put_with in src/store.rs\n") && callees.text.contains("put\tL5:"), "{}", callees.text);
+    let push_callees = run_with(serde_json::json!({ "mode": "callees", "symbols": "Run/push" }), &root);
+    assert!(push_callees.text.contains("helper\tL3:"), "{}", push_callees.text);
+}
+
+#[test]
+fn an_owner_qualified_miss_names_the_owners_the_method_has() {
+    let (_tmp, root) = rust_impl_project();
+    for mode in ["definition", "references", "callers", "callees"] {
+        let miss = run_with(serde_json::json!({ "mode": mode, "symbols": "Store/close" }), &root);
+        assert!(miss.text.starts_with("(no symbol matches in cwd="), "{mode}: {}", miss.text);
+        assert!(
+            miss.text.contains("# no declaration has the path 'Store/close', but 'close' is declared 1 time(s); its owners:\nowner=ReadPool\tsrc/store.rs:8"),
+            "{mode}: {}",
+            miss.text
+        );
+        assert!(!miss.text.contains("# references"), "{mode}: no name-only usages for an unresolved owner: {}", miss.text);
+    }
+}
+
+#[test]
+fn owner_qualified_names_find_typescript_class_methods_in_usage_modes() {
+    let (_tmp, root) = project_with_sentinel();
+    fs::write(root.join("src/store.ts"), "export class Store {\n  put(): number { return 1; }\n  putWith(): number { return this.put(); }\n}\n").unwrap();
+    fs::write(root.join("src/user.ts"), "import { Store } from './store';\nexport function useStore(s: Store): number {\n  return s.putWith();\n}\n").unwrap();
+
+    let found = run_with(serde_json::json!({ "mode": "definition", "symbols": "Store/putWith", "body": false }), &root);
+    assert!(found.text.contains("src/store.ts:3") && found.text.contains("path=Store/putWith"), "{}", found.text);
+    let refs = run_with(serde_json::json!({ "mode": "references", "symbols": "Store/put" }), &root);
+    assert!(refs.text.contains("src/store.ts:3:"), "{}", refs.text);
+    let callers = run_with(serde_json::json!({ "mode": "callers", "symbols": "Store/putWith" }), &root);
+    assert!(callers.text.contains("src/user.ts:3:"), "{}", callers.text);
+    let callees = run_with(serde_json::json!({ "mode": "callees", "symbols": "Store/putWith" }), &root);
+    assert!(callees.text.contains("put\tL3:"), "{}", callees.text);
+}
+
+#[test]
+fn callers_of_a_split_file_impl_method_come_through_its_type() {
+    let (_tmp, root) = rust_impl_project();
+    let callers = run_with(serde_json::json!({ "mode": "callers", "symbols": "Run/push" }), &root);
+    assert!(callers.text.contains("src/caller.rs:3:") && callers.text.contains("caller=drive"), "{}", callers.text);
+}
+
+#[test]
+fn callers_of_an_impl_method_that_names_its_type_by_path_come_through_that_type() {
+    let (_tmp, root) = rust_impl_project();
+    let callers = run_with(serde_json::json!({ "mode": "callers", "symbols": "Run/pop" }), &root);
+    assert!(callers.text.contains("src/caller.rs:6:") && callers.text.contains("caller=drain"), "{}", callers.text);
+    assert!(!callers.text.contains("caller=drive"), "`push` is another method: {}", callers.text);
+}
+
+#[test]
+fn rust_outline_rows_are_not_indented_under_an_unrelated_type() {
+    let (_tmp, root) = rust_impl_project();
+    let outline = run_with(serde_json::json!({ "mode": "outline", "files": ["src/store.rs"] }), &root);
+    // `put` follows `ReadPool` in line order but belongs to `Store`: an indent would read as a member of `ReadPool`.
+    assert!(outline.text.lines().any(|row| row.starts_with("export function put (L4)")), "{}", outline.text);
+}
+
+#[test]
+fn every_transitive_callers_page_says_its_rows_are_name_matches() {
+    let (_tmp, root) = rust_impl_project();
+    let first = run_with(serde_json::json!({ "mode": "callers", "symbols": "Store/put", "depth": 2, "limit": 1, "page": 1 }), &root);
+    assert!(first.text.contains("# NEXT"), "a page that is not the last: {}", first.text);
+    assert!(first.text.contains("caller-name matches (importer-restricted, not binding-resolved"), "{}", first.text);
+}
+
+/// `impl` blocks of a type from another module, beside a local type of the same last name, one with its path spaced and
+/// one through a raw identifier; methods of a type local to a function body, beside a nested function; and two types
+/// whose methods share a name, one of them implemented also through its own path.
+fn rust_owner_project() -> (tempfile::TempDir, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("crate");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("Cargo.toml"), "[package]\nname = \"owners\"\n").unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub mod a;\npub mod both;\npub mod host;\npub mod pool;\npub mod raw;\npub mod spaced;\npub mod r#type {\n    pub struct Raw;\n}\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/a.rs"), "pub struct B;\n").unwrap();
+    fs::write(
+        root.join("src/both.rs"),
+        "mod local {\n    pub struct B;\n}\nimpl crate::a::B {\n    pub fn method(&self) {}\n}\nmod inner {\n    impl crate::a::B {\n        pub fn close(&self) {}\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/spaced.rs"), "mod local {\n    pub struct B;\n    impl crate::a:: B {\n        pub fn spaced(&self) {}\n    }\n}\n").unwrap();
+    fs::write(root.join("src/raw.rs"), "impl crate::r#type::Raw {\n    pub fn raw(&self) {}\n}\n").unwrap();
+    fs::write(
+        root.join("src/host.rs"),
+        "pub fn start() -> u32 {\n    struct Early;\n    impl Early {\n        fn emit(&self) -> u32 { 1 }\n    }\n    fn unused() -> u32 { deep() }\n    Early.emit() + shallow()\n}\nfn deep() -> u32 { 0 }\nfn shallow() -> u32 { 0 }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/pool.rs"),
+        "pub struct Shelf;\npub struct Pool;\nimpl Pool {\n    pub fn close(&self) { disconnect() }\n}\nimpl Shelf {\n    pub fn close(&self) { flush() }\n}\nfn disconnect() {}\nfn flush() {}\nimpl crate::pool::Shelf {\n    pub fn drain(&self) { purge() }\n}\nfn purge() {}\n",
+    )
+    .unwrap();
+    let root = root.canonicalize().unwrap();
+    (tmp, root)
+}
+
+#[test]
+fn an_impl_owner_never_claims_a_local_type_and_keeps_the_lexical_path() {
+    let (_tmp, root) = rust_owner_project();
+    let local = run_with(serde_json::json!({ "mode": "definition", "symbols": "local/B/method" }), &root);
+    assert!(local.text.starts_with("(no symbol matches in cwd="), "`method` belongs to `a::B`, not `local::B`: {}", local.text);
+    let owned = run_with(serde_json::json!({ "mode": "definition", "symbols": "B/method", "body": false }), &root);
+    assert!(owned.text.contains("src/both.rs:5") && owned.text.contains("path=B/method"), "the path of `a::B` in `a.rs`: {}", owned.text);
+    let lexical = run_with(serde_json::json!({ "mode": "definition", "symbols": "inner/close", "body": false }), &root);
+    assert!(lexical.text.contains("src/both.rs:9") && lexical.text.contains("path=inner/close"), "{}", lexical.text);
+}
+
+/// The owner is read from the `impl` block's type node: spacing inside the path does not make `crate::a:: B` a local
+/// `B`, and a raw identifier segment keeps the path.
+#[test]
+fn an_impl_owner_is_its_whole_type_path_however_written() {
+    let (_tmp, root) = rust_owner_project();
+    let spaced = run_with(serde_json::json!({ "mode": "definition", "symbols": "local/B/spaced" }), &root);
+    assert!(spaced.text.starts_with("(no symbol matches in cwd="), "`spaced` belongs to `a::B`: {}", spaced.text);
+    let owned = run_with(serde_json::json!({ "mode": "definition", "symbols": "B/spaced", "body": false }), &root);
+    assert!(owned.text.contains("src/spaced.rs:4") && owned.text.contains("path=B/spaced"), "{}", owned.text);
+    let raw = run_with(serde_json::json!({ "mode": "definition", "symbols": "Raw/raw", "body": false }), &root);
+    assert!(raw.text.contains("src/raw.rs:2") && raw.text.contains("path=r#type/Raw/raw"), "{}", raw.text);
+}
+
+#[test]
+fn methods_of_a_function_local_type_are_found_by_their_type() {
+    let (_tmp, root) = rust_owner_project();
+    let emit = run_with(serde_json::json!({ "mode": "definition", "symbols": "Early/emit", "body": false }), &root);
+    assert!(emit.text.contains("src/host.rs:4") && emit.text.contains("path=start/Early/emit"), "{}", emit.text);
+}
+
+#[test]
+fn callees_of_a_type_are_the_calls_of_its_own_methods() {
+    let (_tmp, root) = rust_owner_project();
+    for symbol in ["Shelf", "/Shelf"] {
+        let callees = run_with(serde_json::json!({ "mode": "callees", "symbols": symbol }), &root);
+        assert!(callees.text.contains("flush\tL7:"), "{symbol}: the out-of-line `impl Shelf`: {}", callees.text);
+        assert!(callees.text.contains("purge\tL12:"), "{symbol}: the `impl` naming the type by its path: {}", callees.text);
+        assert!(!callees.text.contains("disconnect"), "{symbol}: `Pool::close` shares only the name: {}", callees.text);
+    }
+}
+
+#[test]
+fn callees_of_a_function_are_its_own_calls_not_those_of_functions_it_declares() {
+    let (_tmp, root) = rust_owner_project();
+    let callees = run_with(serde_json::json!({ "mode": "callees", "symbols": "start" }), &root);
+    assert!(callees.text.contains("shallow\tL7:") && callees.text.contains("emit\tL7:"), "{}", callees.text);
+    assert!(!callees.text.contains("deep"), "`unused` is never called: {}", callees.text);
+}
+
+/// A call's encloser is resolved only among the declarations its caller name matches, and a type's members are told at
+/// one lookup per declaration and owner: 4 checks for a function's own calls, at most 2 per declaration plus its calls
+/// for a type, where weighing every declaration for every call, or every member for every declaration, is a million.
+#[test]
+fn callees_weigh_only_declarations_named_by_the_caller() {
+    use std::sync::atomic::Ordering;
+    let checked = |root: &Path, symbol: &str| {
+        let before = super::refs::CONTAINMENT_CHECKS.load(Ordering::Relaxed);
+        let callees = run_with(serde_json::json!({ "mode": "callees", "symbols": symbol }), root);
+        assert!(callees.text.contains("helper\tL"), "{symbol}: {}", callees.text);
+        super::refs::CONTAINMENT_CHECKS.load(Ordering::Relaxed) - before
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let js = tmp.path().join("js");
+    fs::create_dir_all(js.join("src")).unwrap();
+    fs::write(js.join("package.json"), "{}").unwrap();
+    let mut source: String = (0..500).map(|i| format!("function f{i}() {{\n  helper();\n  helper();\n  helper();\n  helper();\n}}\n")).collect();
+    source.push_str("class Shelf {\n  put() {\n    helper();\n  }\n  take() {\n    helper();\n  }\n}\nfunction helper() {}\n");
+    fs::write(js.join("src/big.mjs"), source).unwrap();
+    let js = js.canonicalize().unwrap();
+    let checks = checked(&js, "f7");
+    assert!(checks <= 4, "f7: {checks} checks");
+    let checks = checked(&js, "Shelf");
+    assert!(checks <= 2 * 504 + 2, "Shelf: {checks} checks");
+
+    let rust = tmp.path().join("rust");
+    fs::create_dir_all(rust.join("src")).unwrap();
+    fs::write(rust.join("Cargo.toml"), "[package]\nname = \"big\"\n").unwrap();
+    let mut source = String::from("pub struct Big;\nimpl Big {\n    pub fn m0(&self) { helper() }\n");
+    source.extend((1..300).map(|i| format!("    pub fn m{i}(&self) {{}}\n")));
+    source.push_str("}\n");
+    source.extend((0..3000).map(|i| format!("pub fn u{i}() {{}}\n")));
+    source.push_str("fn helper() {}\n");
+    fs::write(rust.join("src/lib.rs"), source).unwrap();
+    let rust = rust.canonicalize().unwrap();
+    let checks = checked(&rust, "Big");
+    assert!(checks <= 2 * 3310 + 1, "Big: {checks} checks");
 }

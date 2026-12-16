@@ -30,9 +30,19 @@ import {
   MAX_INLINE_IMAGE_BASE64_TOTAL,
   MAX_INLINE_TEXT_TOTAL,
   pastedTextFields,
+  attachmentDataLength,
+  attachmentUnread,
   type ComposerAttachment,
 } from './composer-support';
-import { insertComposerToken, takeRejectedComposerSubmissionRecoveries, withContentDigest } from './composer-draft';
+import {
+  discardParkedPayloads,
+  insertComposerToken,
+  readParkedPayload,
+  subscribeComposerRefusals,
+  takeRejectedComposerSubmissionRecoveries,
+  withContentDigest,
+} from './composer-draft';
+import { leavePromptHistory, type PromptHistoryNavigation } from './use-composer-history';
 import {
   absolutePathTokens,
   foldAttachmentTokens,
@@ -46,33 +56,39 @@ import { serverUploadScope } from './server-file-transfer';
 import { uploadFilesToServer } from './server-transfers';
 
 /** Insert a token at the caret, keep the draft mirror current, restore focus
- *  behind the caret and leave any history walk. */
+ *  behind the caret and leave any history walk. `landing`: a load writes it as it ends (the path of a file it could not
+ *  attach), and the text it leaves is recorded in `landedDraft`. */
 function useCaretTokenInsert({
   draftRef,
   setDraft,
   textarea,
   historyNavigation,
+  attachmentsRef,
+  landedDraft,
 }: {
   draftRef: RefObject<string>;
   setDraft: Dispatch<SetStateAction<string>>;
   textarea: RefObject<HTMLTextAreaElement | null>;
-  historyNavigation: RefObject<{ index: number; seed: string }>;
+  historyNavigation: RefObject<PromptHistoryNavigation>;
+  attachmentsRef: RefObject<ComposerAttachment[]>;
+  landedDraft: RefObject<string | null>;
 }) {
   return useCallback(
-    (token: string) => {
+    (token: string, landing = false) => {
       const element = textarea.current;
       setDraft((current) => {
         const { next, caret } = insertComposerToken(current, element?.selectionStart, element?.selectionEnd, token);
         draftRef.current = next;
+        if (landing) landedDraft.current = next;
         window.setTimeout(() => {
           textarea.current?.focus();
           textarea.current?.setSelectionRange(caret, caret);
         }, 0);
         return next;
       });
-      historyNavigation.current = { index: -1, seed: '' };
+      leavePromptHistory(historyNavigation, attachmentsRef.current);
     },
-    [draftRef, historyNavigation, setDraft, textarea]
+    [attachmentsRef, draftRef, historyNavigation, landedDraft, setDraft, textarea]
   );
 }
 
@@ -89,6 +105,38 @@ interface IngestContext {
   insertAbsolutePaths(paths: string[]): void;
   reportDroppedFiles(files: File[]): void;
 }
+
+/** Each chip a load settled (a parked payload read back, an original uploaded, a page count worked out), to the chip it
+ *  replaced. */
+const settledFrom = new WeakMap<ComposerAttachment, ComposerAttachment>();
+
+/** Whether `live` is `chip`, or what loads have made of it since: no edit of the chip. */
+export function settledFromChip(live: ComposerAttachment, chip: ComposerAttachment): boolean {
+  for (let at: ComposerAttachment | undefined = live; at; at = settledFrom.get(at)) if (at === chip) return true;
+  return false;
+}
+
+function settleChipAt(live: ComposerAttachment[], index: number, updated: ComposerAttachment): ComposerAttachment[] {
+  settledFrom.set(updated, live[index]);
+  return [...live.slice(0, index), updated, ...live.slice(index + 1)];
+}
+
+export function withOriginalUpload(
+  chip: ComposerAttachment,
+  result: Awaited<NonNullable<ComposerAttachment['pendingOriginal']>>
+): ComposerAttachment {
+  const { pendingOriginal: _done, ...rest } = chip;
+  return result.originalRef
+    ? { ...rest, originalRef: result.originalRef, originalMimeType: result.originalMimeType ?? chip.mimeType }
+    : rest;
+}
+
+export function withPageCount(chip: ComposerAttachment, pages: number): ComposerAttachment {
+  const { pendingPageCount: _done, ...rest } = chip;
+  return { ...rest, pageCount: pages };
+}
+
+const withLine = (current: string, line: string) => [current, line].filter(Boolean).join('\n');
 
 /** The combined inline size limit each kind counts toward. */
 const INLINE_BUDGET_OF = { image: 'image', pdf: 'file', office: 'file', text: 'text' } as const satisfies Record<
@@ -125,8 +173,7 @@ async function ingestComposerFiles(
   const fallbackPathsByIndex: (string | undefined)[] = new Array(files.length);
   const droppedByIndex: (File | undefined)[] = new Array(files.length);
   const serverWindow = isSshConnectionWindow();
-  const appendError = (message: string) =>
-    setAttachmentError((current) => [current, message].filter(Boolean).join('\n'));
+  const appendError = (message: string) => setAttachmentError((current) => withLine(current, message));
   const appendRefusal = ctx.refuseAttachment;
   const ids = files.map(() => attachmentSequence.current++);
   const slotState: Array<'pending' | 'attached' | 'failed'> = new Array(files.length).fill('pending');
@@ -161,7 +208,7 @@ async function ingestComposerFiles(
     }
     if (earlierInBucket === 0) return false;
     const used = current.reduce(
-      (sum, item) => sum + (INLINE_BUDGET_OF[item.kind] === bucket ? item.data.length : 0),
+      (sum, item) => sum + (INLINE_BUDGET_OF[item.kind] === bucket ? attachmentDataLength(item) : 0),
       0
     );
     const limit = INLINE_BUDGET_LIMIT[bucket];
@@ -271,12 +318,10 @@ async function ingestComposerFiles(
       } else if (oversized) {
         // Not a failure: the read tool opens these types from disk, whatever their size.
         ctx.setAttachmentInfo((current) =>
-          [
+          withLine(
             current,
-            t('{{name}}: too large to attach, so its path was added. The AI reads the file from that path.', { name }),
-          ]
-            .filter(Boolean)
-            .join('\n')
+            t('{{name}}: too large to attach, so its path was added. The AI reads the file from that path.', { name })
+          )
         );
       }
     } else if (unsupported) {
@@ -329,12 +374,9 @@ async function ingestComposerFiles(
         }
       );
       for (const item of toUpload) {
-        if (!uploadedIndices.has(item.index)) {
-          settleSlot(item.index, 'failed');
-          if (abandoned() && !reportedUploadErrors.has(item.index)) {
-            droppedByIndex[item.index] = item.file;
-          }
-        }
+        if (uploadedIndices.has(item.index)) continue;
+        settleSlot(item.index, 'failed');
+        if (abandoned() && !reportedUploadErrors.has(item.index)) droppedByIndex[item.index] = item.file;
       }
     }
   } else {
@@ -368,7 +410,7 @@ export function useComposerAttachments({
   draftRef: RefObject<string>;
   setDraft: Dispatch<SetStateAction<string>>;
   textarea: RefObject<HTMLTextAreaElement | null>;
-  historyNavigation: RefObject<{ index: number; seed: string }>;
+  historyNavigation: RefObject<PromptHistoryNavigation>;
   transitioningRef: RefObject<boolean>;
   projectScope: string;
   recoveryScope: string;
@@ -389,13 +431,25 @@ export function useComposerAttachments({
   }, []);
   const refuseAttachment = useCallback((reason: string) => {
     attachmentErrorCount.current += 1;
-    setAttachmentErrorState((current) => [current, reason].filter(Boolean).join('\n'));
+    setAttachmentErrorState((current) => withLine(current, reason));
   }, []);
   const [attachmentInfo, setAttachmentInfo] = useState('');
   const attachmentsRef = useRef<ComposerAttachment[]>([]);
   const attachmentSequence = useRef(1);
   const fileInput = useRef<HTMLInputElement>(null);
-  const insertTokenAtCaret = useCaretTokenInsert({ draftRef, setDraft, textarea, historyNavigation });
+  // The draft as the last load to write into it (a path it added) left it.
+  const landedDraft = useRef<string | null>(null);
+  const insertTokenAtCaret = useCaretTokenInsert({
+    draftRef,
+    setDraft,
+    textarea,
+    historyNavigation,
+    attachmentsRef,
+    landedDraft,
+  });
+  // Edits of the chips (by the user, history, a restore, an attach started), never a load landing: a send that waits on
+  // loads goes only while none was made since it was pressed.
+  const chipEdits = useRef(0);
   // Loads (file read, downscale, IPC read, server upload) still in flight for
   // the current composer. `loads` is aborted and replaced whenever the
   // composer is reset for another conversation, and aborted when it unmounts
@@ -405,6 +459,9 @@ export function useComposerAttachments({
   const loads = useRef(new AbortController());
   useEffect(() => () => loads.current.abort(), []);
   const watchedPending = useRef(new WeakSet<Promise<unknown>>());
+  // Parked payloads being read back into this composer's chips, and those whose read failed (until the composer is reset).
+  const hydrating = useRef(new Set<string>());
+  const unreadable = useRef(new Set<string>());
   const pendingLoads = useRef(0);
   const [pendingLoadCount, setPendingLoadCount] = useState(0);
 
@@ -431,7 +488,7 @@ export function useComposerAttachments({
       const message = t('{{names}}: not attached — the conversation changed while it was loading.', {
         names: names.join(', '),
       });
-      setAttachmentError((current) => [current, message].filter(Boolean).join('\n'));
+      setAttachmentError((current) => withLine(current, message));
     },
     [setAttachmentError]
   );
@@ -444,11 +501,13 @@ export function useComposerAttachments({
     [reportDroppedNames]
   );
 
-  const replaceAttachments = useCallback(
+  const showAttachments = useCallback(
     (incoming: ComposerAttachment[]) => {
       // Every chip entering the composer starts its content digest once (the
       // send's retry identity); a chip that already has one is kept as is.
-      const next = incoming.map(withContentDigest);
+      const next = incoming.map((attachment) =>
+        attachmentUnread(attachment) ? attachment : withContentDigest(attachment)
+      );
       for (const attachment of next) {
         attachmentSequence.current = Math.max(attachmentSequence.current, attachment.id + 1);
       }
@@ -456,6 +515,44 @@ export function useComposerAttachments({
       setAttachments(next);
       const { signal } = loads.current;
       for (const attachment of next) {
+        const id = attachment.parked?.id;
+        // Every descriptor that enters (a return to its scope, a history seed, a refused command) is read back.
+        if (id && attachmentUnread(attachment) && !hydrating.current.has(id) && !unreadable.current.has(id)) {
+          const reads = hydrating.current;
+          reads.add(id);
+          // A load like a file read: a send waits for it.
+          void trackPending(1, async (_abandoned, loadSignal) => {
+            let data: string;
+            try {
+              data = await readParkedPayload(id);
+            } catch {
+              if (!loadSignal.aborted) {
+                unreadable.current.add(id);
+                setAttachmentError((existing) =>
+                  withLine(
+                    existing,
+                    t('{{name}} could not be read back. Remove it and attach it again.', { name: attachment.name })
+                  )
+                );
+              }
+              return;
+            } finally {
+              reads.delete(id);
+            }
+            // The composer moved on: the chip went back into the stash it left with.
+            if (loadSignal.aborted) return;
+            const live = attachmentsRef.current;
+            if (!live.some((entry) => entry.parked?.id === id && attachmentUnread(entry))) return;
+            const settled = live.map((entry) => {
+              if (entry.parked?.id !== id || !attachmentUnread(entry)) return entry;
+              const read = withContentDigest({ ...entry, data });
+              settledFrom.set(read, entry);
+              return read;
+            });
+            attachmentsRef.current = settled;
+            setAttachments(settled);
+          });
+        }
         const original = attachment.pendingOriginal;
         if (original && !watchedPending.current.has(original)) {
           watchedPending.current.add(original);
@@ -464,20 +561,12 @@ export function useComposerAttachments({
             const live = attachmentsRef.current;
             const index = live.findIndex((entry) => entry.pendingOriginal === original);
             if (index === -1) return;
-            const current = live[index];
-            const { pendingOriginal: _done, ...rest } = current;
-            const updated: ComposerAttachment = result.originalRef
-              ? {
-                  ...rest,
-                  originalRef: result.originalRef,
-                  originalMimeType: result.originalMimeType ?? current.mimeType,
-                }
-              : rest;
-            const settled = [...live.slice(0, index), updated, ...live.slice(index + 1)];
+            const settled = settleChipAt(live, index, withOriginalUpload(live[index], result));
             attachmentsRef.current = settled;
             setAttachments(settled);
-            if (result.error && claimOriginalUploadError(original)) {
-              setAttachmentError((existing) => [existing, result.error].filter(Boolean).join('\n'));
+            const { error } = result;
+            if (error && claimOriginalUploadError(original)) {
+              setAttachmentError((existing) => withLine(existing, error));
             }
           });
         }
@@ -489,20 +578,26 @@ export function useComposerAttachments({
             const live = attachmentsRef.current;
             const index = live.findIndex((entry) => entry.pendingPageCount === pageCount);
             if (index === -1) return;
-            const { pendingPageCount: _done, ...rest } = live[index];
-            const updated: ComposerAttachment = { ...rest, pageCount: pages };
-            const settled = [...live.slice(0, index), updated, ...live.slice(index + 1)];
+            const settled = settleChipAt(live, index, withPageCount(live[index], pages));
             attachmentsRef.current = settled;
             setAttachments(settled);
           });
         }
       }
     },
-    [setAttachmentError]
+    [setAttachmentError, trackPending]
+  );
+  const replaceAttachments = useCallback(
+    (incoming: ComposerAttachment[]) => {
+      chipEdits.current += 1;
+      showAttachments(incoming);
+    },
+    [showAttachments]
   );
 
+  /** `landing`: the chip is a load's own result (a file read the user started earlier), no edit. */
   const insertAttachment = useCallback(
-    (attachment: ComposerAttachment, beforeIds?: ReadonlySet<number>) => {
+    (attachment: ComposerAttachment, beforeIds?: ReadonlySet<number>, landing = false) => {
       const currentAttachments = attachmentsRef.current;
       const policyError = attachmentPolicyError(currentAttachments, attachment);
       if (policyError) {
@@ -514,18 +609,19 @@ export function useComposerAttachments({
         insertAt === -1
           ? [...currentAttachments, attachment]
           : [...currentAttachments.slice(0, insertAt), attachment, ...currentAttachments.slice(insertAt)];
-      replaceAttachments(next);
+      if (landing) showAttachments(next);
+      else replaceAttachments(next);
       if (!attachment.token || attachment.chipOnly === true) {
         window.setTimeout(() => {
           textarea.current?.focus();
         }, 0);
-        historyNavigation.current = { index: -1, seed: '' };
+        leavePromptHistory(historyNavigation, attachmentsRef.current);
         return true;
       }
       insertTokenAtCaret(attachment.token);
       return true;
     },
-    [historyNavigation, insertTokenAtCaret, replaceAttachments, textarea, setAttachmentError]
+    [historyNavigation, insertTokenAtCaret, replaceAttachments, showAttachments, textarea, setAttachmentError]
   );
 
   const clearAttachments = useCallback(() => {
@@ -540,8 +636,11 @@ export function useComposerAttachments({
         cancelPendingPageCount(attachment.pendingPageCount);
       }
     }
+    // The user cleared the draft: its chips are discarded.
+    discardParkedPayloads(attachmentsRef.current);
     replaceAttachments([]);
-  }, [replaceAttachments]);
+    leavePromptHistory(historyNavigation, attachmentsRef.current);
+  }, [historyNavigation, replaceAttachments]);
 
   const removeAttachments = useCallback(
     (ids: Set<number>) => {
@@ -563,10 +662,12 @@ export function useComposerAttachments({
     [replaceAttachments]
   );
 
+  /** The user removes a chip: an edit of the draft (a recalled prompt included, whose walk it ends). */
   const removeAttachment = useCallback(
     (attachment: ComposerAttachment) => {
       if (attachment.pendingPageCount) cancelPendingPageCount(attachment.pendingPageCount);
       removeAttachments(new Set([attachment.id]));
+      discardParkedPayloads([attachment]);
       if (attachment.token) {
         setDraft((current) => {
           const next = current.replace(attachment.token, '');
@@ -574,19 +675,24 @@ export function useComposerAttachments({
           return next;
         });
       }
+      leavePromptHistory(historyNavigation, attachmentsRef.current);
     },
-    [draftRef, removeAttachments, setDraft]
+    [draftRef, historyNavigation, removeAttachments, setDraft]
   );
 
-  /** Swap a paste chip's text in place (empty text drops the chip). Returns
-   *  the budget refusal, or '' once applied. */
+  /** Swap a paste chip's text in place (empty text drops the chip): an edit of the draft, as a text edit is (a recalled
+   *  prompt included, whose walk it ends). Returns the budget refusal, or '' once applied. */
   const updatePastedText = useCallback(
     (attachment: ComposerAttachment, text: string) => {
       if (!text.trim()) {
         removeAttachment(attachment);
         return '';
       }
-      const updated = { ...attachment, ...pastedTextFields(attachment.id, text) };
+      // Saving the text as it was changes nothing: the chip keeps its stored copy and a history walk goes on.
+      if (!attachment.parked && text === attachment.data) return '';
+      // New text is a new payload: the chip no longer has a stored copy.
+      const { parked: _copy, ...held } = attachment;
+      const updated = { ...held, ...pastedTextFields(attachment.id, text) };
       const current = attachmentsRef.current;
       const policyError = attachmentPolicyError(
         current.filter((entry) => entry.id !== attachment.id),
@@ -594,6 +700,7 @@ export function useComposerAttachments({
       );
       if (policyError) return policyError;
       replaceAttachments(current.map((entry) => (entry.id === attachment.id ? updated : entry)));
+      discardParkedPayloads([attachment]);
       // A recalled prompt carries the token in its text even for chip-only
       // pastes, so every occurrence follows the new line count.
       if (updated.token !== attachment.token && draftRef.current.includes(attachment.token)) {
@@ -603,9 +710,10 @@ export function useComposerAttachments({
           return next;
         });
       }
+      leavePromptHistory(historyNavigation, attachmentsRef.current);
       return '';
     },
-    [draftRef, removeAttachment, replaceAttachments, setDraft]
+    [draftRef, historyNavigation, removeAttachment, replaceAttachments, setDraft]
   );
 
   const insertProjectMentions = useCallback(
@@ -616,10 +724,11 @@ export function useComposerAttachments({
     [insertTokenAtCaret]
   );
 
+  /** `landing`: a load adds the paths as it ends, no edit. */
   const insertAbsolutePaths = useCallback(
-    (paths: string[]) => {
+    (paths: string[], landing = false) => {
       const tokens = absolutePathTokens(paths);
-      if (tokens.length) insertTokenAtCaret(tokens.join(' '));
+      if (tokens.length) insertTokenAtCaret(tokens.join(' '), landing);
     },
     [insertTokenAtCaret]
   );
@@ -639,8 +748,8 @@ export function useComposerAttachments({
           setAttachmentError,
           refuseAttachment,
           setAttachmentInfo,
-          insertAttachment,
-          insertAbsolutePaths,
+          insertAttachment: (attachment, beforeIds) => insertAttachment(attachment, beforeIds, true),
+          insertAbsolutePaths: (paths) => insertAbsolutePaths(paths, true),
           reportDroppedFiles,
         },
         files,
@@ -651,12 +760,19 @@ export function useComposerAttachments({
     [insertAbsolutePaths, insertAttachment, recoveryScope, refuseAttachment, reportDroppedFiles, setAttachmentError]
   );
 
-  const attachFiles = useCallback(
+  const ingestTracked = useCallback(
     (files: FileList | File[], sourcePaths?: ReadonlyMap<File, string>) => {
       const list = Array.from(files);
       return trackPending(list.length, (abandoned, signal) => ingestFiles(list, sourcePaths, abandoned, signal));
     },
     [ingestFiles, trackPending]
+  );
+  const attachFiles = useCallback(
+    (files: FileList | File[], sourcePaths?: ReadonlyMap<File, string>) => {
+      chipEdits.current += 1;
+      return ingestTracked(files, sourcePaths);
+    },
+    [ingestTracked]
   );
 
   /** Folders dropped from this PC: their path in a local window; a server
@@ -669,17 +785,16 @@ export function useComposerAttachments({
         return;
       }
       setAttachmentError((current) =>
-        [current, t("Folders from this PC can't be uploaded to the server. Attach the files inside instead.")]
-          .filter(Boolean)
-          .join('\n')
+        withLine(current, t("Folders from this PC can't be uploaded to the server. Attach the files inside instead."))
       );
     },
     [insertAbsolutePaths, setAttachmentError]
   );
 
   const attachLocalPaths = useCallback(
-    (paths: string[]) =>
-      trackPending(1, async (abandoned) => {
+    (paths: string[]) => {
+      chipEdits.current += 1;
+      return trackPending(1, async (abandoned) => {
         if (abandoned()) {
           reportDroppedPaths(paths);
           return;
@@ -690,14 +805,18 @@ export function useComposerAttachments({
           reportDroppedPaths(paths);
           return;
         }
-        if (loaded.files.length) await attachFiles(loaded.files, loaded.sourcePaths);
+        if (loaded.files.length) await ingestTracked(loaded.files, loaded.sourcePaths);
         if (abandoned()) return;
-        insertAbsolutePaths([...loaded.directories.map((entry) => entry.absolutePath), ...loaded.unattachedPaths]);
+        insertAbsolutePaths(
+          [...loaded.directories.map((entry) => entry.absolutePath), ...loaded.unattachedPaths],
+          true
+        );
         if (loaded.errors.length) {
           setAttachmentError((current) => [...loaded.errors, current].filter(Boolean).join('\n'));
         }
-      }),
-    [attachFiles, insertAbsolutePaths, reportDroppedPaths, trackPending, setAttachmentError]
+      });
+    },
+    [ingestTracked, insertAbsolutePaths, reportDroppedPaths, trackPending, setAttachmentError]
   );
 
   const attachProjectPaths = useCallback(
@@ -755,6 +874,7 @@ export function useComposerAttachments({
         if (policyError) {
           firstError ||= policyError;
           nextText = nextText.replace(attachment.token, '').replace(/ {2,}/g, ' ').trim();
+          discardParkedPayloads([attachment]);
           continue;
         }
         next.push(attachment);
@@ -769,15 +889,21 @@ export function useComposerAttachments({
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: submissionRecoveryVersion is the trigger that re-drains rejected-submission recoveries
   useLayoutEffect(() => {
-    const recoveries = takeRejectedComposerSubmissionRecoveries(recoveryScope);
-    if (!recoveries.length) return;
-    const restoredTexts = recoveries.map((recovery) => mergeRestoredAttachments(recovery.attachments, recovery.text));
-    setDraft((current) => {
-      const next = [...restoredTexts, current].filter(Boolean).join('\n');
-      draftRef.current = next;
-      return next;
+    const drain = () => {
+      const recoveries = takeRejectedComposerSubmissionRecoveries(recoveryScope);
+      if (!recoveries.length) return;
+      const restoredTexts = recoveries.map((recovery) => mergeRestoredAttachments(recovery.attachments, recovery.text));
+      setDraft((current) => {
+        const next = [...restoredTexts, current].filter(Boolean).join('\n');
+        draftRef.current = next;
+        return next;
+      });
+      leavePromptHistory(historyNavigation, attachmentsRef.current);
+    };
+    drain();
+    return subscribeComposerRefusals((scope) => {
+      if (scope === recoveryScope) drain();
     });
-    historyNavigation.current = { index: -1, seed: '' };
   }, [draftRef, historyNavigation, mergeRestoredAttachments, recoveryScope, setDraft, submissionRecoveryVersion]);
 
   const resetAttachments = useCallback(() => {
@@ -792,6 +918,8 @@ export function useComposerAttachments({
     loads.current.abort();
     loads.current = new AbortController();
     watchedPending.current = new WeakSet();
+    hydrating.current = new Set();
+    unreadable.current = new Set();
     pendingLoads.current = 0;
     setPendingLoadCount(0);
     replaceAttachments([]);
@@ -806,6 +934,8 @@ export function useComposerAttachments({
     pendingLoads,
     pendingLoadCount,
     attachmentErrorCount,
+    chipEdits,
+    landedDraft,
     attachmentError,
     setAttachmentError,
     attachmentErrorClassified,

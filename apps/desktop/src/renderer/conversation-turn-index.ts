@@ -2,7 +2,7 @@ import type { TranscriptItem } from './desktop-types';
 import { carriedFrom } from './list-carry';
 import type { TranscriptRowModel } from './transcript-rows';
 import type { TurnChangesRef } from './turn-changes-model';
-import { visualizedTargets, visualizeTurnEndAt } from './visualize-card-model';
+import { visualizeTurnEndAt } from './visualize-card-model';
 
 /** What the rows say about one turn. */
 export type TurnIndexEntry = {
@@ -12,8 +12,6 @@ export type TurnIndexEntry = {
   endedAt: number;
   /** The turn's changed-files card (on its reply or error row). */
   changes: TurnChangesRef | undefined;
-  /** The files the turn's tool rounds showed as visualize cards. */
-  visualized(): readonly string[];
   /** The items of the turn's tool rounds, oldest first: the same list while the rounds are the same. */
   toolItems(): readonly TranscriptItem[];
   /** The turn's last row, its live band aside. */
@@ -92,9 +90,6 @@ class TurnRows implements TurnIndexEntry {
   readonly groups: (readonly TranscriptItem[])[] = [];
   trailing = false;
   private flat: readonly TranscriptItem[] | undefined;
-  private shown: readonly string[] | undefined;
-
-  constructor(private readonly targetsOf: (items: readonly TranscriptItem[]) => string[]) {}
 
   get replyText(): string {
     return this.replies.at(-1) ?? '';
@@ -121,10 +116,6 @@ class TurnRows implements TurnIndexEntry {
     if (!this.flat) this.flat = this.groups.flat();
     return this.flat;
   }
-  visualized(): readonly string[] {
-    if (!this.shown) this.shown = this.targetsOf(this.toolItems());
-    return this.shown;
-  }
   time(row: number, at: number): void {
     this.timedRows.push(row);
     this.times.push(Math.max(this.endedAt, at));
@@ -133,7 +124,6 @@ class TurnRows implements TurnIndexEntry {
     this.groupRows.push(row);
     this.groups.push(items);
     this.flat = undefined;
-    this.shown = undefined;
   }
   /** Forgets what the rows from `from` on gave; false when the turn has no row left. */
   keepBefore(from: number): boolean {
@@ -150,10 +140,7 @@ class TurnRows implements TurnIndexEntry {
     drop(this.timedRows, this.times);
     drop(this.replyRows, this.replies);
     drop(this.changeRows, this.changeRefs);
-    if ((this.groupRows.at(-1) ?? -1) >= from) {
-      this.flat = undefined;
-      this.shown = undefined;
-    }
+    if ((this.groupRows.at(-1) ?? -1) >= from) this.flat = undefined;
     drop(this.groupRows, this.groups);
     return this.rows.length + this.liveRows.length + this.pendingSteerRows.length > 0;
   }
@@ -172,6 +159,14 @@ interface CarriedIndex {
   trailingTurn: TurnRows | undefined;
 }
 
+function isTurnPrompt(row: TranscriptRowModel): row is Extract<TranscriptRowModel, { _tag: 'UserMessage' }> {
+  return row._tag === 'UserMessage' && !row.item.steered && !row.item.steer;
+}
+
+function opensTurn(row: TranscriptRowModel): row is Extract<TranscriptRowModel, { _tag: 'UserMessage' }> {
+  return isTurnPrompt(row) && row.item.id != null;
+}
+
 function explicitRowCheckpointId(row: TranscriptRowModel): string {
   if (row._tag === 'AssistantPart') {
     if (row.turnChanges?.checkpointId) return row.turnChanges.checkpointId;
@@ -187,7 +182,7 @@ function explicitRowCheckpointId(row: TranscriptRowModel): string {
     if (row.turnChanges?.checkpointId) return row.turnChanges.checkpointId;
     return typeof row.item?.checkpointId === 'string' ? row.item.checkpointId : '';
   }
-  if (row._tag === 'UserMessage' && !row.item.steered && !row.item.steer) {
+  if (isTurnPrompt(row)) {
     return typeof row.item.checkpointId === 'string' ? row.item.checkpointId : '';
   }
   return '';
@@ -199,82 +194,57 @@ function turnCheckpointId(rows: readonly TranscriptRowModel[], start: number, tu
     const row = rows[scan] as TranscriptRowModel;
     const explicit = explicitRowCheckpointId(row);
     if (explicit) return explicit;
-    if (!promptFallback && row._tag === 'UserMessage' && !row.item.steered && !row.item.steer && row.item.id != null) {
-      promptFallback = String(row.item.id);
-    }
+    if (!promptFallback && opensTurn(row)) promptFallback = String(row.item.id);
   }
   return promptFallback;
 }
 
+/** Where a carried index re-reads from: the first row of the turn the change starts inside, when the rows from `from` on
+ *  (new or held) open or re-key that turn; otherwise `from`. */
+function carryStart(index: CarriedIndex, rows: readonly TranscriptRowModel[], from: number): number {
+  if (from <= 0) return from;
+  const held = index.rows;
+  const boundaryRow = rows[from - 1] as TranscriptRowModel;
+  const boundaryKey = boundaryRow.turnKey;
+  const firstRow = index.keyFirstRow.get(boundaryKey);
+  if (firstRow === undefined || firstRow >= from) return from;
+  if (boundaryRow._tag === 'TurnGap' && rows[from]?.turnKey === boundaryKey) return firstRow;
+  const boundaryTurn = index.turns.get(boundaryKey);
+  for (let scan = from; scan < rows.length && (rows[scan] as TranscriptRowModel).turnKey === boundaryKey; scan += 1) {
+    const row = rows[scan] as TranscriptRowModel;
+    const cp = explicitRowCheckpointId(row);
+    if ((cp && index.turnsByCheckpoint.get(cp) !== boundaryTurn) || opensTurn(row)) return firstRow;
+  }
+  for (let scan = from; scan < held.length && (held[scan] as TranscriptRowModel).turnKey === boundaryKey; scan += 1) {
+    const row = held[scan] as TranscriptRowModel;
+    if (explicitRowCheckpointId(row) || opensTurn(row)) return firstRow;
+  }
+  return from;
+}
+
 /** The per-turn index of a `rows` array. A list carried on from the one indexed before (list-carry.ts `noteCarried`) is
  *  indexed from the first row that changed: what the rows before it gave stands, and each turn's entry is the same object.
- *  `targetsOf` reads the visualize targets of a tool group; it runs once per group. */
-export function createTurnIndexer(targetsOf: (items: readonly TranscriptItem[]) => string[]) {
-  const groups = new WeakMap<readonly TranscriptItem[], { targets: readonly string[]; endAt: number }>();
-  const groupOf = (items: readonly TranscriptItem[]) => {
-    let group = groups.get(items);
-    if (!group) {
-      group = { targets: targetsOf(items), endAt: visualizeTurnEndAt(items) };
-      groups.set(items, group);
+ *  A tool group's end time is read once per group. */
+export function createTurnIndexer() {
+  const groupEnds = new WeakMap<readonly TranscriptItem[], number>();
+  const groupEndOf = (items: readonly TranscriptItem[]) => {
+    let endAt = groupEnds.get(items);
+    if (endAt === undefined) {
+      endAt = visualizeTurnEndAt(items);
+      groupEnds.set(items, endAt);
     }
-    return group;
+    return endAt;
   };
   const indexes = new WeakMap<readonly TranscriptRowModel[], CarriedIndex>();
 
-  /** Takes back what the rows from `from` on gave, then reads `rows` from there. */
-  function carry(index: CarriedIndex, rows: readonly TranscriptRowModel[], from: number): void {
+  /** Takes back what the rows from where `changedFrom` lands (carryStart) on gave, then reads `rows` from there. */
+  function carry(index: CarriedIndex, rows: readonly TranscriptRowModel[], changedFrom: number): void {
     const held = index.rows;
-    if (from > 0) {
-      const boundaryRow = rows[from - 1] as TranscriptRowModel;
-      const boundaryKey = boundaryRow.turnKey;
-      const firstRow = index.keyFirstRow.get(boundaryKey);
-      if (firstRow !== undefined && firstRow < from) {
-        const boundaryTurn = index.turns.get(boundaryKey);
-        let needsRewind = boundaryRow._tag === 'TurnGap' && rows[from]?.turnKey === boundaryKey;
-        if (!needsRewind && rows[from]?.turnKey === boundaryKey) {
-          for (
-            let scan = from;
-            scan < rows.length && (rows[scan] as TranscriptRowModel).turnKey === boundaryKey;
-            scan += 1
-          ) {
-            const row = rows[scan] as TranscriptRowModel;
-            const cp = explicitRowCheckpointId(row);
-            if (cp && index.turnsByCheckpoint.get(cp) !== boundaryTurn) {
-              needsRewind = true;
-              break;
-            }
-            if (row._tag === 'UserMessage' && !row.item.steered && !row.item.steer && row.item.id != null) {
-              needsRewind = true;
-              break;
-            }
-          }
-        }
-        if (!needsRewind && held[from]?.turnKey === boundaryKey) {
-          for (
-            let scan = from;
-            scan < held.length && (held[scan] as TranscriptRowModel).turnKey === boundaryKey;
-            scan += 1
-          ) {
-            const row = held[scan] as TranscriptRowModel;
-            if (
-              explicitRowCheckpointId(row) ||
-              (row._tag === 'UserMessage' && !row.item.steered && !row.item.steer && row.item.id != null)
-            ) {
-              needsRewind = true;
-              break;
-            }
-          }
-        }
-        if (needsRewind) from = firstRow;
-      }
-    }
+    const from = carryStart(index, rows, changedFrom);
     for (let at = from; at < held.length; at += 1) {
       const turnKey = (held[at] as TranscriptRowModel).turnKey;
       const turn = index.turns.get(turnKey);
-      if (turn && !turn.keepBefore(from)) {
-        index.turns.delete(turnKey);
-        index.keyFirstRow.delete(turnKey);
-      } else if ((index.keyFirstRow.get(turnKey) ?? -1) >= from) {
+      if ((turn && !turn.keepBefore(from)) || (index.keyFirstRow.get(turnKey) ?? -1) >= from) {
         index.turns.delete(turnKey);
         index.keyFirstRow.delete(turnKey);
       }
@@ -304,7 +274,7 @@ export function createTurnIndexer(targetsOf: (items: readonly TranscriptItem[]) 
         } else if (checkpointTurn) {
           turn = checkpointTurn;
         } else {
-          turn = new TurnRows(targetsOf);
+          turn = new TurnRows();
           registerCheckpoint(at, checkpointId, turn);
         }
         index.turns.set(row.turnKey, turn);
@@ -323,8 +293,7 @@ export function createTurnIndexer(targetsOf: (items: readonly TranscriptItem[]) 
         turn.closedRows.push(at);
       }
       if (row._tag === 'ToolActivity') {
-        const group = groupOf(row.items);
-        turn.time(at, group.endAt);
+        turn.time(at, groupEndOf(row.items));
         turn.group(at, row.items);
         continue;
       }
@@ -391,4 +360,4 @@ export function createTurnIndexer(targetsOf: (items: readonly TranscriptItem[]) 
   };
 }
 
-export const { turnOf } = createTurnIndexer(visualizedTargets);
+export const { turnOf } = createTurnIndexer();

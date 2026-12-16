@@ -2,6 +2,7 @@
 //! started through the process manager. No test needs an agent's own CLI or the network.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -20,6 +21,7 @@ use mixdog_acp::agents::Refusals;
 use mixdog_acp::files::TextFiles;
 use mixdog_acp::mcp::SessionTools;
 use mixdog_acp::preset::AgentPreset;
+use mixdog_acp::preset::BuildSource;
 use mixdog_acp::preset::Command;
 use mixdog_acp::preset::Distribution;
 use mixdog_acp::preset::Location;
@@ -74,6 +76,7 @@ use mixdog_core_api::domain::tool::ToolPart;
 use mixdog_core_api::domain::tool::ToolSpec;
 use mixdog_core_domains::domains::ai_admin::chain::RouteFacts;
 use mixdog_core_ports::ports::route::Route;
+use mixdog_core_ports::ports::route_facts::{AgentAnswer, AgentAskError, RouteSender};
 use mixdog_core_ports::ports::route_write::RouteWriter;
 use mixdog_core_session::session::ItemCommit;
 use mixdog_core_session::session::run::RunError;
@@ -671,6 +674,10 @@ fn service_files() -> mixdog_acp::files::ServiceFiles {
 struct Registry {
     /// The index it serves; `None` is a registry that cannot be reached.
     index: Mutex<Option<Value>>,
+    /// How many times its index was read.
+    index_reads: AtomicUsize,
+    /// The SHA-256 of the archive it serves; `None` serves one with the digest the build names.
+    serves: Mutex<Option<String>>,
     /// The archives it was asked for, in order.
     downloads: Mutex<Vec<String>>,
     /// A download that never ends.
@@ -705,6 +712,7 @@ impl Registry {
 #[async_trait]
 impl mixdog_acp::registry::RegistryFetcher for Registry {
     async fn index(&self, _url: &str) -> Result<Value, String> {
+        self.index_reads.fetch_add(1, Ordering::SeqCst);
         self.index.lock().unwrap().clone().ok_or_else(|| "the registry cannot be reached".to_owned())
     }
 
@@ -717,6 +725,10 @@ impl mixdog_acp::registry::RegistryFetcher for Registry {
         held: mixdog_acp::registry::Unpacking,
     ) -> Result<(), String> {
         self.downloads.lock().unwrap().push(build.archive.clone());
+        let served = self.serves.lock().unwrap().clone();
+        if let Some(digest) = served {
+            mixdog_acp::registry::check_digest(build, &digest)?;
+        }
         if self.hangs.load(Ordering::SeqCst) {
             std::fs::create_dir_all(into).map_err(|error| error.to_string())?;
             if self.lingers.load(Ordering::SeqCst) {
@@ -983,14 +995,17 @@ impl World {
         #[allow(clippy::disallowed_methods, reason = "a test writes the fake agent's settings")]
         std::fs::write(dir.path().join("fake-agent.env"), lines.join("\n")).expect("the fake's settings");
         let fake = mixdog_testkit::bin_exe!("mixdog-acp-fake-agent");
-        let shipped = mixdog_acp::preset::builtin();
+        let shipped = mixdog_acp::preset::test_presets();
         let mut presets: Vec<AgentPreset> = ids
             .iter()
             .map(|id| {
                 let mut preset = shipped.iter().find(|preset| preset.id == *id).expect("a shipped preset").clone();
                 // A session handed tools starts the fake in a folder of its own, which has no settings file.
                 preset.env.extend(lines.iter().filter_map(|line| line.split_once('=')).map(|(name, value)| (name.to_owned(), value.to_owned())));
-                if let Distribution::Registry { helpers, .. } = &preset.distribution {
+                if let Distribution::Registry { helpers, source, .. } = &mut preset.distribution {
+                    // The suite's registry agent follows the fake registry's index; the shipped preset's held version
+                    // has tests of its own.
+                    *source = BuildSource::Index { index_url: "https://registry.example/registry.json".into(), agent_id: "antigravity-acp".into() };
                     let helpers = helpers.clone();
                     preset.env.push(("FAKE_AGENT_OFFICIAL".into(), "1".into()));
                     let version = settings.iter().find(|(name, _)| *name == "FAKE_AGENT_VERSION").map_or("1.5.2", |(_, version)| *version);
@@ -1119,13 +1134,14 @@ impl World {
             steer_port: None,
             send_now: None,
             record: None,
-            selected_window: None,
+            selected_window: mixdog_acp::runs::AcpWindow::Automatic,
             attachments: None,
             pictures: None,
             transcript: None,
             output_produced: None,
             mid_turn_compaction: None,
             compaction_guard: mixdog_agent::limits::CompactionGuard::default(),
+            call_ids: mixdog_acp::turn::TurnCallIds::default(),
             defer_final: None,
             defer_cut_short_notice: false,
             tail_reminder: None,
@@ -1169,7 +1185,7 @@ impl World {
             model: model.to_owned(),
             progress: turns.progress.clone(),
             calls: turns.calls.clone(),
-            selected_window: turns.selected_window,
+            selected_window: turns.selected_window.map(mixdog_acp::runs::AcpWindow::Tokens).unwrap_or_default(),
             pictures: Some(pictures),
             ..self.context(cancel)
         };
@@ -2029,6 +2045,470 @@ async fn an_authentication_notice_the_reply_ends_on_fails_the_turn_and_signs_the
     assert!(refusal.signed_out());
     let error = world.agents.failure(&world.preset, refusal.message(&world.preset), Some(-32000), json!({}), None).await;
     assert_eq!(error.provider_error.map(|detail| (detail.provider, detail.kind)), Some((world.preset.provider.clone(), "auth".to_owned())));
+}
+
+/// Drives one turn on `world.preset` through `runs::drive` (the full `serve_with_refusal` -> `Agents::failure` chain)
+/// and returns its outcome together with the observed surface and outer-failover guards.
+async fn drive_quota_turn(
+    world: &World,
+    prompt: &str,
+    model: &str,
+    now_ms: i64,
+) -> (mixdog_core_session::session::RunOutcome, Surface, Arc<AtomicBool>, Arc<Mutex<Option<ItemCommit>>>) {
+    let surface = Surface::default();
+    let output_produced = Arc::new(AtomicBool::new(false));
+    let defer_final = Arc::new(Mutex::new(None));
+    let turns = Arc::new(Turns::default());
+    let header = json!({ "cwd": world.dir.path().to_string_lossy(), "model": model }).as_object().expect("header map").clone();
+    let turn = mixdog_acp::runs::AgentTurn {
+        thread: thread(),
+        turn: TurnId::from("turn-1"),
+        header,
+        input: json!({ "role": "user", "content": prompt }),
+        rules: Some("RULES".into()),
+        surface: Arc::new(surface.clone()),
+        cancel: CancellationToken::new(),
+        progress: None,
+        transcript: None,
+        calls: None,
+        conversation: turns.clone(),
+        attachments: turns,
+        on_tool_result: None,
+        prompt_permit: None,
+        steer_port: None,
+        send_now: None,
+        output_produced: Some(output_produced.clone()),
+        defer_final: Some(defer_final.clone()),
+        compaction_guard: mixdog_agent::limits::CompactionGuard::default(),
+    };
+    let outcome = within("driven quota turn", mixdog_acp::runs::drive(&world.agents, &world.preset, Arc::new(move || now_ms), turn)).await;
+    (outcome, surface, output_produced, defer_final)
+}
+
+/// Official `agy_acp_server` sends a CCPA quota stop as a plain text chunk plus `end_turn` with no usage. Driven through
+/// `runs::drive` (the real `serve_with_refusal` -> `Agents::failure` chain), holding the chunk until turn end keeps
+/// visible output, `defer_final` and `output_produced` clean so outer failover can take over:
+/// - the server's own answer to `/usage` showing the model exhausted supplies its authoritative reset time;
+/// - an answer that is silent about the model still classifies via the verbatim notice and parsed reset time;
+/// - an answer that positively shows room for the model overrides the notice;
+/// - the CLI's report is of the CLI's own sign-in, never the server's: its room overrides nothing, and it is not run;
+/// - when the server cannot be asked, the verbatim notice classifies with its parsed reset time;
+/// - trailing whitespace-only message or thought chunks after the notice do not flush it back into reply text.
+#[tokio::test]
+async fn an_official_quota_notice_fails_without_visible_output_so_fallback_can_take_over() {
+    use mixdog_core_session::session::RunOutcome;
+
+    let expected = "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 8 hours.";
+    let now_ms = 1_700_000_000_000_i64;
+    let parsed_reset_at = (now_ms + (3 * 86_400 + 8 * 3_600) * 1_000) as u64;
+    let assert_clean_for_failover = |surface: &Surface, output_produced: &AtomicBool, defer_final: &Mutex<Option<ItemCommit>>| {
+        assert!(
+            !surface
+                .events()
+                .iter()
+                .any(|event| matches!(event, Event::Started(_) | Event::Delta(_) | Event::ReasoningDelta(_) | Event::ReasoningDone(_) | Event::Commit(_))),
+            "quota notice must emit no visible output before failover: {:?}",
+            surface.events()
+        );
+        assert!(!output_produced.load(Ordering::SeqCst), "output_produced must stay false so outer failover runs");
+        assert!(defer_final.lock().unwrap().is_none(), "defer_final must stay empty");
+    };
+
+    // The official server's own answer to `/usage`, as shipped: asked of a server of the read's own, under its sign-in.
+    let server_said = |limit: &str| {
+        let world = World::of(&["antigravity", "antigravity-cli"], &[("FAKE_AGENT_USAGE_TEXT", &format!("### Quota Limits\n{limit}"))], |_, _| {});
+        async move {
+            assert_eq!(world.checked().await["state"], "ready");
+            let (outcome, surface, output_produced, defer_final) = drive_quota_turn(&world, "quotanotice", "gemini-4-neon", now_ms).await;
+            assert_clean_for_failover(&surface, &output_produced, &defer_final);
+            assert_eq!((world.logged("usage prompt"), world.logged("usage")), (1, 0), "the server was asked, the CLI not run: {:?}", world.log());
+            outcome
+        }
+    };
+
+    // 1. Authoritative exhausted answer.
+    let gemini_spent = "- **Gemini Models**\n  - **Five Hour Limit Remaining:** 0% remaining (resets Jan 01, 2030, 05:00 UTC)";
+    let RunOutcome::Failed(spent) = server_said(gemini_spent).await else { panic!("expected a Failed outcome") };
+    assert_eq!(spent.message, expected);
+    assert_eq!(spent.provider_error.as_ref().map(|detail| detail.kind.as_str()), Some("quota_exhausted"));
+    assert_eq!(spent.data["providerFacts"]["quotaExhausted"]["resetAt"], json!(1_893_474_000_000_u64));
+
+    // 2. An answer silent about the model that ran (only the other models' group): the verbatim notice wins.
+    let others_only = "- **Claude and GPT models**\n  - **Five Hour Limit Remaining:** 50% remaining (resets Jan 01, 2030, 06:00 UTC)";
+    let RunOutcome::Failed(from_notice) = server_said(others_only).await else { panic!("expected a Failed outcome") };
+    assert_eq!(from_notice.provider_error.as_ref().map(|detail| detail.kind.as_str()), Some("quota_exhausted"));
+    assert_eq!(from_notice.data["providerFacts"]["quotaExhausted"]["resetAt"], json!(parsed_reset_at));
+
+    // 3. An answer positively showing remaining room for the model overrides the notice.
+    let gemini_left = "- **Gemini Models**\n  - **Five Hour Limit Remaining:** 40% remaining (resets Jan 01, 2030, 05:00 UTC)";
+    let RunOutcome::Failed(not_spent) = server_said(gemini_left).await else { panic!("expected a Failed outcome") };
+    assert!(not_spent.provider_error.is_none(), "the server's answer with room left must win: {not_spent:?}");
+
+    // 4. The CLI ready with a report showing room: it is the CLI's sign-in, which may be another account, so the notice
+    // still classifies the server's turn (whose own answer is silent about the model) and the CLI's report is not run.
+    let left = r#"{"groups":[{"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.4,"reset_time":"2030-01-01T05:00:00Z"}]}]}"#;
+    let world_left = World::of(&["antigravity", "antigravity-cli"], &[("FAKE_AGENT_USAGE", left)], |_, _| {});
+    assert_eq!(world_left.checked().await["state"], "ready");
+    let cli_left = world_left.agents.presets().iter().find(|p| p.id == "antigravity-cli").expect("cli preset").clone();
+    assert!(matches!(within("cli look left", world_left.agents.look(&cli_left)).await, Some(Readiness::Ready { .. })));
+    let (outcome, surface, output_produced, defer_final) = drive_quota_turn(&world_left, "quotanotice", "gemini-4-neon", now_ms).await;
+    assert_clean_for_failover(&surface, &output_produced, &defer_final);
+    let RunOutcome::Failed(other_sign_in) = outcome else { panic!("expected Failed outcome, got {outcome:?}") };
+    assert_eq!(other_sign_in.provider_error.as_ref().map(|detail| detail.kind.as_str()), Some("quota_exhausted"), "{other_sign_in:?}");
+    assert_eq!(other_sign_in.data["providerFacts"]["quotaExhausted"]["resetAt"], json!(parsed_reset_at));
+    assert_eq!(world_left.logged("usage"), 0, "the CLI's report is not the server's account: {:?}", world_left.log());
+    assert_eq!(world_left.logged("usage prompt"), 1, "the server's own answer was asked: {:?}", world_left.log());
+
+    // 5. With a server that lists no `/usage` and no CLI, the verbatim notice classifies with its parsed reset.
+    let official_only = World::official(&[("FAKE_AGENT_NO_USAGE_COMMAND", "1")]);
+    assert_eq!(official_only.checked().await["state"], "ready");
+    let (outcome, surface, output_produced, defer_final) = drive_quota_turn(&official_only, "quotanotice", "gemini-4-neon", now_ms).await;
+    assert_clean_for_failover(&surface, &output_produced, &defer_final);
+    let RunOutcome::Failed(parsed) = outcome else { panic!("expected Failed outcome, got {outcome:?}") };
+    assert_eq!(parsed.provider_error.as_ref().map(|detail| detail.kind.as_str()), Some("quota_exhausted"));
+    assert_eq!(parsed.data["providerFacts"]["quotaExhausted"]["resetAt"], json!(parsed_reset_at));
+
+    // 6. Trailing whitespace-only message and thought chunks after the notice must not flush it into reply text.
+    let (outcome, surface, output_produced, defer_final) = drive_quota_turn(&official_only, "quotanoticews", "gemini-4-neon", now_ms).await;
+    assert_clean_for_failover(&surface, &output_produced, &defer_final);
+    let RunOutcome::Failed(ws_spent) = outcome else { panic!("expected Failed outcome, got {outcome:?}") };
+    assert_eq!(ws_spent.message, expected);
+    assert_eq!(ws_spent.provider_error.as_ref().map(|detail| detail.kind.as_str()), Some("quota_exhausted"));
+    assert_eq!(ws_spent.data["providerFacts"]["quotaExhausted"]["resetAt"], json!(parsed_reset_at));
+}
+
+/// When the official server hits a quota stop mid-turn after earlier work already recorded usage, the trailing quota
+/// notice still fails the turn as `quota_exhausted` through `runs::drive` (enabling `continue_in_model`), keeps the
+/// earlier output and usage, and does not commit the quota notice text as an assistant message.
+#[tokio::test]
+async fn an_official_mid_turn_quota_notice_fails_with_usage_preserved_and_notice_hidden() {
+    use mixdog_core_session::session::RunOutcome;
+
+    let world = World::official(&[]);
+    assert_eq!(world.checked().await["state"], "ready");
+    let now_ms = 1_700_000_000_000_i64;
+    let expected = "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 8 hours.";
+    let (outcome, surface, _, _) = drive_quota_turn(&world, "quotanoticemid", "gemini-4-neon", now_ms).await;
+    let RunOutcome::Failed(err) = outcome else { panic!("expected Failed outcome, got {outcome:?}") };
+    assert_eq!(err.message, expected);
+    assert_eq!(err.provider_error.as_ref().map(|detail| detail.kind.as_str()), Some("quota_exhausted"));
+    assert_eq!(err.data["providerFacts"]["quotaExhausted"]["resetAt"], json!((now_ms + (3 * 86_400 + 8 * 3_600) * 1_000) as u64));
+    assert!(shown(&surface, "Working on it."), "earlier work stays committed: {:?}", surface.rows());
+    assert!(!shown(&surface, "Usage Limit Reached"), "quota notice must not be committed: {:?}", surface.rows());
+    let usage = surface.usage();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (50, 12));
+}
+
+/// The official server's quota notice streamed in pieces after a call of its own, followed by that call's late update
+/// and a blank chunk, in a prompt closed as a `refusal`: the turn is a spent quota with the notice's reset, never a
+/// refusal; the work before it stays, the notice is no reply, and the stop stays the route's for every session.
+#[tokio::test]
+async fn a_streamed_quota_notice_closed_as_a_refusal_after_tool_work_fails_as_a_spent_quota() {
+    use mixdog_core_session::session::RunOutcome;
+
+    let world = World::official(&[]);
+    assert_eq!(world.checked().await["state"], "ready");
+    let now_ms = 1_700_000_000_000_i64;
+    let reset_at = (now_ms + (2 * 86_400 + 19 * 3_600) * 1_000) as u64;
+    let (outcome, surface, _, _) = drive_quota_turn(&world, "quotanoticesplit", "gemini-4-neon", now_ms).await;
+    let RunOutcome::Failed(err) = outcome else { panic!("expected Failed outcome, got {outcome:?}") };
+    assert_eq!(err.message, "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 2 days, 19 hours.");
+    assert_eq!(err.provider_error.as_ref().map(|detail| detail.kind.as_str()), Some("quota_exhausted"));
+    assert_eq!(err.data["providerFacts"]["quotaExhausted"]["resetAt"], json!(reset_at));
+    assert!(shown(&surface, "Working on it."), "earlier work stays committed: {:?}", surface.rows());
+    assert!(!shown(&surface, "Usage Limit"), "quota notice must not be committed: {:?}", surface.rows());
+    let facts = AgentRouteFacts { inner: Arc::new(AnyCatalog), agents: world.agents.clone() };
+    assert_eq!(facts.agent_quota_stop(&world.preset.provider, "gemini-4-neon").and_then(|stop| stop.info.reset_at), Some(reset_at));
+}
+
+/// The official server's quota notice streamed in pieces during an agent web search, after the search and followed by
+/// its late update and a blank chunk, in a prompt closed as a `refusal`: the search fails on the spent quota, as chat
+/// does, never with the notice as its answer.
+#[tokio::test]
+async fn a_quota_notice_streamed_in_pieces_during_an_agent_web_search_fails_it_on_the_spent_quota() {
+    use mixdog_tools::web::AcpSearchBackend;
+    use mixdog_tools::web::AcpSearchErrorKind;
+
+    let world = World::official(&[]);
+    assert_eq!(world.checked().await["state"], "ready");
+    let search = mixdog_acp::search::AgentWebSearch::new(world.agents.clone());
+    let request = mixdog_tools::web::AcpSearchRequest {
+        provider: "acp-antigravity".into(),
+        model: "default".into(),
+        effort: None,
+        query: "quotanoticesplit".into(),
+        site: None,
+        locale: None,
+        max_results: 5,
+        context_size: "low".into(),
+    };
+    let err = within("the search", search.search(request, &CancellationToken::new())).await.expect_err("the search fails on the spent quota");
+    assert_eq!(err.kind, AcpSearchErrorKind::Capacity, "{err:?}");
+    assert!(err.message.starts_with("Usage Limit Reached") && err.message.ends_with("Your limit will reset in 2 days, 19 hours."), "{err:?}");
+    assert!(world.agents.quota_stop(&world.preset.provider, "default").is_some(), "the stop is recorded");
+}
+
+/// The official server's quota notice streamed in pieces during an agent image generation, followed by a blank thought,
+/// in a prompt closed with no usage: the generation fails on the spent quota, as chat does, never as a missing image.
+#[tokio::test]
+async fn a_quota_notice_streamed_in_pieces_during_an_agent_image_generation_fails_it_on_the_spent_quota() {
+    let world = World::official(&[]);
+    assert_eq!(world.checked().await["state"], "ready");
+    let image_gen = mixdog_acp::image::AgentImageGen::new(world.agents.clone());
+    let request = mixdog_acp::image::AcpImageRequest {
+        provider: "acp-antigravity".into(),
+        prompt: "FAKE_IMG_QUOTA_SPLIT".into(),
+        aspect_ratio: None,
+        references: Vec::new(),
+    };
+    let err = within("the image", image_gen.generate(request, &CancellationToken::new())).await.expect_err("the image fails on the spent quota");
+    assert_eq!(err.kind, mixdog_acp::image::AcpImageErrorKind::Capacity, "{err:?}");
+    assert!(err.message.ends_with("Your limit will reset in 2 days, 19 hours."), "{err:?}");
+    assert!(world.agents.quota_stop(&world.preset.provider, "default").is_some(), "the stop is recorded");
+}
+
+fn notice_search(query: &str) -> mixdog_tools::web::AcpSearchRequest {
+    mixdog_tools::web::AcpSearchRequest {
+        provider: "acp-antigravity".into(),
+        model: "default".into(),
+        effort: None,
+        query: query.into(),
+        site: None,
+        locale: None,
+        max_results: 5,
+        context_size: "low".into(),
+    }
+}
+
+/// An agent web search whose answer ends on the quoted quota notice, its usage streamed as an update and none in the
+/// prompt's answer: the search reported its usage, so it returns its answer and citations, not a quota failure.
+#[tokio::test]
+async fn a_search_answer_quoting_the_quota_notice_with_its_usage_streamed_returns_its_answer_and_citations() {
+    use mixdog_tools::web::AcpSearchBackend;
+
+    let world = World::official(&[]);
+    assert_eq!(world.checked().await["state"], "ready");
+    let search = mixdog_acp::search::AgentWebSearch::new(world.agents.clone());
+    let reply = within("the search", search.search(notice_search("quotanoticequoted"), &CancellationToken::new())).await.expect("the search's answer");
+    assert!(
+        reply.answer.starts_with("[Result](https://example.com/result)") && reply.answer.ends_with("Your limit will reset in 2 days, 19 hours."),
+        "{reply:?}"
+    );
+    assert!(reply.citations.iter().any(|source| source.url == "https://example.com/result"), "{reply:?}");
+    assert!(world.agents.quota_stop(&world.preset.provider, "default").is_none(), "no stop is recorded");
+}
+
+/// A search prompt the server cancels on its own, with no usage, while the quota notice is held: a cancellation.
+#[tokio::test]
+async fn a_search_cancelled_by_the_server_while_the_quota_notice_is_held_is_a_cancellation() {
+    use mixdog_tools::web::AcpSearchBackend;
+    use mixdog_tools::web::AcpSearchErrorKind;
+
+    let world = World::official(&[]);
+    assert_eq!(world.checked().await["state"], "ready");
+    let search = mixdog_acp::search::AgentWebSearch::new(world.agents.clone());
+    let err = within("the search", search.search(notice_search("quotanoticecancelled"), &CancellationToken::new())).await.expect_err("the search is cancelled");
+    assert_eq!(err.kind, AcpSearchErrorKind::Cancelled, "{err:?}");
+    assert!(world.agents.quota_stop(&world.preset.provider, "default").is_none(), "no stop is recorded");
+}
+
+/// An image prompt the server cancels on its own, with no usage, while the quota notice is held: a cancellation.
+#[tokio::test]
+async fn an_image_cancelled_by_the_server_while_the_quota_notice_is_held_is_a_cancellation() {
+    let world = World::official(&[]);
+    assert_eq!(world.checked().await["state"], "ready");
+    let image_gen = mixdog_acp::image::AgentImageGen::new(world.agents.clone());
+    let request = mixdog_acp::image::AcpImageRequest {
+        provider: "acp-antigravity".into(),
+        prompt: "FAKE_IMG_QUOTA_CANCELLED".into(),
+        aspect_ratio: None,
+        references: Vec::new(),
+    };
+    let err = within("the image", image_gen.generate(request, &CancellationToken::new())).await.expect_err("the image is cancelled");
+    assert_eq!(err.kind, mixdog_acp::image::AcpImageErrorKind::Cancelled, "{err:?}");
+    assert!(world.agents.quota_stop(&world.preset.provider, "default").is_none(), "no stop is recorded");
+}
+
+/// An image prompt answered with a reply that quotes the quota notice at its end, its usage streamed as an update and
+/// none in the prompt's answer: the reply is no quota stop, as chat and web search decide it.
+#[tokio::test]
+async fn an_image_reply_quoting_the_quota_notice_with_its_usage_streamed_is_no_quota_stop() {
+    let world = World::official(&[]);
+    assert_eq!(world.checked().await["state"], "ready");
+    let image_gen = mixdog_acp::image::AgentImageGen::new(world.agents.clone());
+    let request = mixdog_acp::image::AcpImageRequest {
+        provider: "acp-antigravity".into(),
+        prompt: "FAKE_IMG_QUOTA_QUOTED".into(),
+        aspect_ratio: None,
+        references: Vec::new(),
+    };
+    let err = within("the image", image_gen.generate(request, &CancellationToken::new())).await.expect_err("no image was made");
+    assert_ne!(err.kind, mixdog_acp::image::AcpImageErrorKind::Capacity, "{err:?}");
+    assert!(world.agents.quota_stop(&world.preset.provider, "default").is_none(), "no stop is recorded");
+}
+
+/// A refusal with no notice is retried once; a quota notice answering that retry is the turn's spent quota, not a
+/// second refusal.
+#[tokio::test]
+async fn a_quota_notice_answering_the_refusal_recovery_prompt_fails_as_a_spent_quota() {
+    use mixdog_core_session::session::RunOutcome;
+
+    let world = World::official(&[]);
+    assert_eq!(world.checked().await["state"], "ready");
+    let (outcome, _, _, _) = drive_quota_turn(&world, "refusalthenquota", "gemini-4-neon", 1_700_000_000_000).await;
+    let RunOutcome::Failed(err) = outcome else { panic!("expected Failed outcome, got {outcome:?}") };
+    assert_eq!(err.provider_error.as_ref().map(|detail| detail.kind.as_str()), Some("quota_exhausted"));
+    assert!(err.message.starts_with("Usage Limit Reached"), "{}", err.message);
+}
+
+/// On the preset whose quota notice is known, a refusal that carries no notice stays a refusal, and records no quota stop.
+#[tokio::test]
+async fn a_refusal_without_the_quota_notice_stays_a_refusal() {
+    use mixdog_core_session::session::RunOutcome;
+
+    let world = World::official(&[]);
+    assert_eq!(world.checked().await["state"], "ready");
+    let (outcome, _, _, _) = drive_quota_turn(&world, "stopreason_n 2 refusal", "gemini-4-neon", 1_700_000_000_000).await;
+    let RunOutcome::Completed(result) = outcome else { panic!("expected Completed outcome, got {outcome:?}") };
+    assert_eq!(result.termination, Some(mixdog_agent::response::Termination::Refusal));
+    assert!(world.agents.quota_stop(&world.preset.provider, "gemini-4-neon").is_none());
+}
+
+/// A normal answer (`end_turn` with usage, in its answer or streamed as an update before it) that ends on the words of
+/// the quota notice, streamed in pieces or as one chunk, is the reply: the turn completes with them in it, and no quota
+/// stop is recorded, as web search and image generation decide it.
+#[tokio::test]
+async fn a_quota_notice_quoted_at_the_end_of_a_normal_answer_stays_the_reply_and_records_no_stop() {
+    use mixdog_core_session::session::RunOutcome;
+
+    for prompt in ["quotanoticequoted", "quotanoticequotedwhole", "quotanoticequotedstreamed"] {
+        let world = World::official(&[]);
+        assert_eq!(world.checked().await["state"], "ready");
+        let (outcome, surface, _, defer_final) = drive_quota_turn(&world, prompt, "gemini-4-neon", 1_700_000_000_000).await;
+        assert!(matches!(outcome, RunOutcome::Completed(_)), "{prompt}: {outcome:?}");
+        // The run defers the reply's final row to its caller, which commits it.
+        let reply = defer_final.lock().unwrap().as_ref().map(|row| row.body.to_string()).unwrap_or_default();
+        assert!(
+            reply.contains("Your limit will reset in 2 days, 19 hours.") || shown(&surface, "Your limit will reset in 2 days, 19 hours."),
+            "{prompt}: the quoted words are the reply's: {reply} {:?}",
+            surface.events()
+        );
+        assert!(world.agents.quota_stop(&world.preset.provider, "gemini-4-neon").is_none(), "{prompt}: no stop is recorded");
+    }
+}
+
+/// A call of the agent's own still running when its quota stops the turn gets a result that says it was interrupted
+/// and that its outcome is unknown, so a model that goes on from the turn checks it instead of taking it as done.
+#[tokio::test]
+async fn a_call_open_when_the_quota_stops_the_turn_is_left_as_interrupted() {
+    use mixdog_core_session::session::RunOutcome;
+
+    let world = World::official(&[]);
+    assert_eq!(world.checked().await["state"], "ready");
+    let (outcome, surface, _, _) = drive_quota_turn(&world, "quotanoticeopen", "gemini-4-neon", 1_700_000_000_000).await;
+    let RunOutcome::Failed(err) = outcome else { panic!("expected Failed outcome, got {outcome:?}") };
+    assert_eq!(err.provider_error.as_ref().map(|detail| detail.kind.as_str()), Some("quota_exhausted"));
+    let results: Vec<String> = surface.rows().iter().filter(|row| row["role"] == "tool").map(|row| row.to_string()).collect();
+    assert!(
+        results.len() == 1 && results[0].contains("Interrupted:") && results[0].contains("whether it took effect is unknown"),
+        "the open call is closed as interrupted: {results:?}"
+    );
+}
+
+/// A chunk held as the possible start of the quota notice is the reply's when the agent cancels the prompt itself.
+#[tokio::test]
+async fn a_held_chunk_is_kept_when_the_agent_cancels_its_prompt() {
+    let world = World::official(&[]);
+    assert_eq!(world.checked().await["state"], "ready");
+    let surface = Surface::default();
+    let end = world.ask(&surface, "heldagentcancel", Turns::default()).await;
+    assert_eq!(end, TurnEnd::Interrupted);
+    assert!(shown(&surface, "Usage Limit"), "the held chunk is kept: {:?}", surface.rows());
+}
+
+/// After a restart the agent keeps no stop, and a session's quota stop from before it stands for the account it was met
+/// by: the route's eligibility is unknown, so the session waits for the reset it recorded, or with none recorded for
+/// other evidence. Leaving that account makes the route eligible, which the hop takes over any recorded reset.
+#[tokio::test]
+async fn after_a_restart_leaving_the_account_makes_its_stopped_routes_eligible() {
+    use mixdog_core_run::run_host::hop_host::RegisteredEligibility;
+    use mixdog_core_run::run_host::hop_host::RouteEligibilitySource;
+    use mixdog_core_run::run_host::route_fallback::RouteEligibility;
+
+    let world = World::new(&[]);
+    assert_eq!(world.checked().await["state"], "ready");
+    let eligibility = RegisteredEligibility(Arc::new(AgentRouteFacts { inner: Arc::new(AnyCatalog), agents: world.agents.clone() }));
+    let provider = world.preset.provider.clone();
+    for model in ["claude-opus-5-5", "default"] {
+        assert_eq!(eligibility.eligibility(&provider, model, None).await, RouteEligibility::Unknown, "{model}: the stop stands for its account");
+    }
+    assert_eq!(within("the sign-out", world.agents.sign_out(&world.preset)).await, Ok(()));
+    for model in ["claude-opus-5-5", "default"] {
+        assert_eq!(eligibility.eligibility(&provider, model, None).await, RouteEligibility::Eligible, "{model}: the account it was met by is left");
+    }
+}
+
+/// A quota stop the agent reported is of the account it was signed in with: signing out forgets it.
+#[tokio::test]
+async fn signing_the_agent_out_forgets_its_quota_stop() {
+    use mixdog_core_session::session::RunOutcome;
+
+    let prefix = "Usage Limit Reached\n\nYou have reached your current quota for this period.";
+    let world = World::build(&[("FAKE_AGENT_USAGE_FAILS", "no quota read")], |preset, _| preset.quirks.quota_notice_prefix = Some(prefix.into()));
+    assert_eq!(world.checked().await["state"], "ready");
+    let (outcome, _, _, _) = drive_quota_turn(&world, "quotanoticesplit", "default", 1_700_000_000_000).await;
+    assert!(matches!(&outcome, RunOutcome::Failed(err) if err.provider_error.as_ref().is_some_and(|d| d.kind == "quota_exhausted")), "{outcome:?}");
+    assert!(world.agents.quota_stop(&world.preset.provider, "default").is_some(), "the stop is kept for the account");
+
+    assert_eq!(within("the sign-out", world.agents.sign_out(&world.preset)).await, Ok(()));
+    assert_eq!(
+        world.agents.quota_stop(&world.preset.provider, "default").and_then(|stop| stop.info.reset_at),
+        Some(0),
+        "the stop is over for the next account: its routes read as eligible again"
+    );
+}
+
+/// A quota reading that shows the model exhausted without a reset time keeps the reset the agent's notice states.
+#[tokio::test]
+async fn a_quota_reading_without_a_reset_keeps_the_reset_the_notice_states() {
+    use mixdog_core_session::session::RunOutcome;
+
+    let now_ms = 1_700_000_000_000_i64;
+    let exhausted = "### Quota Limits\n- **Gemini Models**\n  - **Five Hour Limit Remaining:** 0% remaining";
+    let world = World::of(&["antigravity", "antigravity-cli"], &[("FAKE_AGENT_USAGE_TEXT", exhausted)], |_, _| {});
+    assert_eq!(world.checked().await["state"], "ready");
+    let (outcome, _, _, _) = drive_quota_turn(&world, "quotanotice", "gemini-4-neon", now_ms).await;
+    let RunOutcome::Failed(spent) = outcome else { panic!("expected Failed outcome, got {outcome:?}") };
+    assert_eq!(world.logged("usage prompt"), 1, "the server's own reading was taken");
+    let reset_at = (now_ms + (3 * 86_400 + 8 * 3_600) * 1_000) as u64;
+    assert_eq!(spent.data["providerFacts"]["quotaExhausted"]["resetAt"], json!(reset_at));
+    assert_eq!(world.agents.quota_stop(&world.preset.provider, "gemini-4-neon").and_then(|stop| stop.info.reset_at), Some(reset_at));
+}
+
+/// A chunk matching the official quota notice that is followed by more reply text is flushed and stays ordinary reply
+/// text.
+#[tokio::test]
+async fn a_quota_notice_followed_by_more_text_stays_in_the_reply() {
+    let world = World::official(&[]);
+    assert_eq!(world.checked().await["state"], "ready");
+    let surface = Surface::default();
+    let end = world.ask(&surface, "quotanoticefirst", Turns::default()).await;
+    let said = completed_text(&end);
+    assert!(said.contains("Usage Limit Reached") && said.ends_with("Actually continuing."), "{said:?}");
+    assert!(shown(&surface, "Usage Limit Reached"), "{:?}", surface.rows());
+    assert_eq!(world.logged("usage"), 0);
+}
+
+/// A reply ending on a "⚠" warning whose prompt answer carries `"usage": null` stays a reply, matching the CLI
+/// warning-sign rule that only a missing `usage` field turns a trailing warning line into a failure.
+#[tokio::test]
+async fn a_reply_ending_on_a_warning_sign_with_null_usage_stays_a_reply() {
+    let world = World::new(&[]);
+    let surface = Surface::default();
+    let end = world.ask(&surface, "warnlastnull", Turns::default()).await;
+    let said = completed_text(&end);
+    assert!(said.starts_with("Done.") && said.contains("⚠ Warning: the tests were skipped."), "{said:?}");
+    assert!(shown(&surface, "⚠ Warning: the tests were skipped."), "{:?}", surface.rows());
 }
 
 /// A failure is a spent quota only when the agent reported it for the prompt and the account's quota, read now, shows the
@@ -3989,7 +4469,7 @@ async fn backgrounded_ask_user_marks_pending_and_settles_provisional_row_on_comp
     let end = tools.prompt(&world, &surface, r#"tool ask_user {"question":"Push now?"}"#).await;
     let told = completed_text(&end).strip_prefix("result:").expect("an answer that is no error").to_owned();
     let task = told.lines().find_map(|line| line.strip_prefix("task_id: ")).expect("the task").to_owned();
-    assert_eq!(told, mixdog_acp::mcp::kept("ask_user", &task));
+    assert_eq!(told, mixdog_acp::mcp::kept_user_input("ask_user", &task));
 
     let commits: Vec<ItemCommit> = surface
         .events()
@@ -4027,6 +4507,44 @@ async fn backgrounded_ask_user_marks_pending_and_settles_provisional_row_on_comp
     assert_eq!(body["content"], json!(r#"ask_user ended with {"question":"Push now?"}"#));
     assert!(body.get("meta").and_then(|meta| meta.get("backgroundPending")).is_none(), "settled body clears backgroundPending: {body}");
     assert!(surface.0.released.lock().unwrap().contains(call_id), "call released after settlement");
+}
+
+/// Regression for #535: once `ask_user` moves to a background task at `mcp_call_deadline`, the model cannot proceed
+/// with follow-up tools in that same turn, cannot cancel the pending question via `task cancel` in either the same turn
+/// or a later turn, and repeating the same `ask_user` call gets the user-input wait notice rather than running again;
+/// the card stays open until the user answers.
+#[tokio::test]
+async fn backgrounded_ask_user_blocks_same_turn_followup_tools_and_cross_turn_task_cancel() {
+    let (world, tools) = handing_in(World::build(&[], |preset, _| preset.quirks.mcp_call_deadline = Some(Duration::from_secs(2))));
+    let surface = Surface::default();
+    let turn = r#"calls ask_user {"question":"Push now?"} ;; read {"path":"a.txt"} ;; task {"action":"cancel","task_id":"$TASK"}"#;
+    let end = tools.prompt(&world, &surface, turn).await;
+    let said = completed_text(&end);
+    let listed = AgentTasks::list(&tools.board, &thread());
+    let [task] = listed.as_slice() else { panic!("one ask_user task: {listed:?}") };
+    assert_eq!((task.operation.as_str(), task.status.as_str()), ("ask_user", "running"));
+    assert!(said.contains(&mixdog_acp::mcp::kept_user_input("ask_user", &task.task_id)), "{said}");
+    let expected_refusal = mixdog_acp::mcp::pending_user_input_refusal(&task.task_id);
+    assert!(said.contains(&format!("error:{expected_refusal}")), "same-turn follow-up calls must be refused: {said}");
+    assert!(!tools.ran.lock().unwrap().iter().any(|(_, name, _)| name == "read"), "follow-up tool must not execute while ask_user is waiting");
+    assert!(surface.0.released.lock().unwrap().is_empty(), "ask_user call must remain open");
+
+    // In a subsequent turn while the user still has not answered, `task cancel` is blocked by the board and repeating
+    // the same `ask_user` returns the dedicated user-input wait notice.
+    let cancel_turn = tools.prompt(&world, &Surface::default(), &format!(r#"tool task {{"action":"cancel","task_id":"{}"}}"#, task.task_id)).await;
+    let cancel_said = completed_text(&cancel_turn);
+    assert!(cancel_said.starts_with("error:") && cancel_said.contains("waiting for user input"), "cross-turn task cancel must be refused: {cancel_said}");
+    assert_eq!(AgentTasks::view(&tools.board, &thread(), &task.task_id).expect("still tracked").status, "running");
+    assert!(surface.0.released.lock().unwrap().is_empty(), "cross-turn task cancel must not release ask_user");
+
+    let again = tools.prompt(&world, &Surface::default(), r#"tool ask_user {"question":"Push now?"}"#).await;
+    assert_eq!(completed_text(&again), format!("result:{}", mixdog_acp::mcp::kept_again_user_input("ask_user", &task.task_id)));
+    assert_eq!(tools.ran.lock().unwrap().iter().filter(|(_, name, _)| name == "ask_user").count(), 1);
+
+    // Once the user answers, the background call completes and settles normally.
+    tools.release.add_permits(1);
+    within("ask_user background end", AgentTasks::settled(&tools.board, &task.task_id)).await;
+    assert_eq!(AgentTasks::view(&tools.board, &thread(), &task.task_id).expect("settled").status, "completed");
 }
 
 /// A call gone on as a background task holds nothing the turn's later calls need: the calls the agent makes after it in
@@ -4114,7 +4632,7 @@ async fn a_task_wait_under_the_agents_deadline_answers_the_task_still_running_be
     let got = completed_text(&end);
     assert!(got.starts_with(&format!("result:background task\ntask_id: {task}\nsurface: tool\ntool: probe\nstatus: running\n")), "{got}");
     assert!(
-        got.ends_with("\n\nWait ceiling reached; task still running and its result is delivered automatically. If periodic reports were requested, write the user-facing report now; otherwise continue independent work or end the turn."),
+        got.ends_with("\n\nWait ceiling reached; task still running. Give any requested progress update. Continue independent work or wait again if the result is required."),
         "{got}"
     );
     assert_eq!(AgentTasks::list(&tools.board, &thread()).len(), 1, "the wait went on as a task of its own");
@@ -4791,6 +5309,50 @@ async fn a_selected_window_below_the_agents_is_kept_when_the_agent_reports_its_o
     assert!(!rows.is_empty() && rows.iter().all(|row| row["id"] != "default" && row.get("maxContextWindow").is_none()), "{rows:?}");
 }
 
+#[tokio::test]
+async fn a_large_agent_window_keeps_its_maximum_but_compacts_at_the_selected_window() {
+    for (selected_window, effective) in [(None, 500_000), (Some(700_000), 700_000), (Some(1_048_576), 1_048_576)] {
+        let world = World::new(&[]);
+        let surface = Surface::default();
+        let end = world.ask(&surface, "cliff 510000 1048576", Turns { selected_window, ..Turns::default() }).await;
+        assert!(matches!(end, TurnEnd::Completed { .. }), "{end:?}");
+        let header = surface
+            .events()
+            .into_iter()
+            .find_map(|event| match event {
+                Event::Header(change) if change.set.contains_key("rawContextWindow") => Some(change.set),
+                _ => None,
+            })
+            .expect("a report");
+        assert_eq!(header["contextWindow"], effective);
+        assert_eq!(header["compactBoundaryTokens"], effective);
+        assert_eq!(header["rawContextWindow"], 1_048_576);
+        assert_eq!(header["acpContextWindow"], 1_048_576);
+        let row = world.agents.model_row(&world.preset, "default");
+        assert_eq!((&row["contextWindow"], &row["maxContextWindow"]), (&json!(500_000), &json!(1_048_576)));
+        let turns = Turns {
+            summary: Some(Ok("WINDOW_SUMMARY")),
+            auto_compact: true,
+            last_context_tokens: Some(510_000),
+            context_window: Some(1_048_576),
+            selected_window,
+            ..Turns::default()
+        };
+        let end = world
+            .serve_with(
+                &Surface::default(),
+                json!({ "role": "user", "content": "whoami" }),
+                Some(held("sess-1")),
+                Some("RULES"),
+                "default",
+                CancellationToken::new(),
+                turns,
+            )
+            .await;
+        assert_eq!(completed_text(&end).contains("WINDOW_SUMMARY"), selected_window.is_none());
+    }
+}
+
 /// What an agent last reported of its window is kept with the agents' other state: an app that starts over it sizes the
 /// agent's routes by that window before the agent reports again, and an agent that never reported has none.
 #[tokio::test]
@@ -5309,6 +5871,12 @@ async fn a_permission_the_agent_asks_for_during_a_question_is_refused_and_the_qu
     assert_eq!(answered.map(|answered| answered.text), Ok("option:no".to_owned()));
 }
 
+async fn routed_question(world: &World, prompt: &str) -> Result<AgentAnswer, AgentAskError> {
+    let facts = AgentRouteFacts { inner: Arc::new(AnyCatalog), agents: world.agents.clone() };
+    let Some(RouteSender::Agent(agent)) = facts.sender(None, &world.preset.provider).await.unwrap() else { panic!("expected agent") };
+    within("the answer", agent.ask_routed("default", None, "SUMMARIZE", prompt)).await
+}
+
 /// What a question outside every conversation learns of the account is the agent's state, as a turn's is: a refusal
 /// of the account and a sign-in that no longer holds show on the agent's row.
 #[tokio::test]
@@ -5316,77 +5884,19 @@ async fn a_questions_word_on_the_account_is_the_agents_state() {
     for (word, state) in [("suspended", "failed"), ("notice UNAUTHENTICATED (code 401)", "signedOut")] {
         let world = World::new(&[]);
         assert_eq!(world.checked().await["state"], "ready");
-        let now: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(|| 0_i64);
-        let answered = within("the answer", mixdog_acp::runs::ask_once(&world.agents, &world.preset, "default", "SUMMARIZE", word, now)).await;
-        assert!(answered.is_err(), "{word}: {answered:?}");
+        let answered = routed_question(&world, word).await;
+        assert!(matches!(answered, Err(AgentAskError::Unavailable(_))), "{word}: {answered:?}");
         assert_eq!(world.agents.status()["agents"][0]["state"], state, "{word}");
     }
 }
 
-/// A pool of two signed-in accounts, the roster on the first alone.
-struct TwoAccounts;
-
-#[async_trait]
-impl mixdog_acp::pool::AccountPool for TwoAccounts {
-    async fn accounts(&self, _: &str) -> Vec<mixdog_acp::pool::PoolAccount> {
-        [("default", "a@x.com"), ("u2", "b@x.com")].map(|(id, email)| mixdog_acp::pool::PoolAccount { id: id.into(), email: email.into() }).to_vec()
-    }
-    async fn rule(&self, _: &str) -> mixdog_acp::pool::PoolRule {
-        mixdog_acp::pool::PoolRule { switching: mixdog_acp::pool::Switching::Manual, selected: Some("default".into()) }
-    }
-    async fn token(&self, _: &str, id: &str) -> Result<mixdog_acp::pool::PoolToken, String> {
-        let email = if id == "default" { "a@x.com" } else { "b@x.com" };
-        Ok(mixdog_acp::pool::PoolToken { access_token: format!("access-{id}"), refresh_token: format!("refresh-{id}"), expires_at_ms: 0, email: email.into() })
-    }
-}
-
-/// A named account the CLI opens no session under, its sign-in holding no longer, fails that question alone: the agent
-/// stays as its last check found it. The question that names no account finds the agent itself signed out.
 #[tokio::test]
-async fn a_named_account_a_question_cannot_be_opened_under_leaves_the_agent_as_it_was() {
-    let world = World::new(&[]);
-    world.agents.bind_account_pool(Arc::new(TwoAccounts));
-    assert_eq!(world.checked().await["state"], "ready");
-    let now: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(|| 0_i64);
-    #[allow(clippy::disallowed_methods, reason = "a test signs the fake agent out as the user would outside the app")]
-    std::fs::write(world.dir.path().join("signed-out"), "signed out").expect("the fake's sign-out");
-
-    let named = within("the refusal", mixdog_acp::runs::ask_once_under(&world.agents, &world.preset, "u2", "default", "RULES", "home", now.clone())).await;
-    assert!(named.as_ref().is_err_and(|why| why.contains("is signed out")), "{named:?}");
-    assert_eq!(world.agents.status()["agents"][0]["state"], "ready");
-    assert!(world.agents.reports_usage(&world.preset));
-
-    let chosen = within("the refusal", mixdog_acp::runs::ask_once(&world.agents, &world.preset, "default", "RULES", "home", now)).await;
-    assert!(chosen.is_err(), "{chosen:?}");
-    assert_eq!(world.agents.status()["agents"][0]["state"], "signedOut");
-}
-
-/// A question under a named account of the pool the CLI is started from is answered by a CLI started under that account,
-/// though the pool's roster starts every session under another; the question that names none stays on the roster's
-/// choice, and an account the pool does not hold is asked nothing.
-#[tokio::test]
-async fn a_question_under_a_named_pool_account_is_answered_under_that_account() {
-    /// The address of the sign-in kept in the home the CLI says it was started under.
-    #[allow(clippy::disallowed_methods, reason = "a test reads the sign-in the pool wrote")]
-    fn signed_in(answered: &mixdog_acp::runs::Answered) -> String {
-        let home = answered.text.strip_prefix("home=").unwrap_or_else(|| panic!("not the CLI's home: {answered:?}"));
-        let token = std::path::Path::new(home).join(".gemini").join("antigravity-cli").join("antigravity-oauth-token");
-        let kept: Value = serde_json::from_str(&std::fs::read_to_string(&token).expect("the account's sign-in in its home")).expect("JSON");
-        kept["id_token_email"].as_str().expect("its address").to_owned()
-    }
-
-    let world = World::new(&[]);
-    world.agents.bind_account_pool(Arc::new(TwoAccounts));
-    let now: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(|| 0_i64);
-    let named = within("the answer", mixdog_acp::runs::ask_once_under(&world.agents, &world.preset, "u2", "default", "RULES", "home", now.clone()))
-        .await
-        .expect("an answer");
-    assert_eq!(signed_in(&named), "b@x.com");
-    let chosen =
-        within("the answer", mixdog_acp::runs::ask_once(&world.agents, &world.preset, "default", "RULES", "home", now.clone())).await.expect("an answer");
-    assert_eq!(signed_in(&chosen), "a@x.com", "a question that names no account is the roster's");
-    let gone = within("the refusal", mixdog_acp::runs::ask_once_under(&world.agents, &world.preset, "gone", "default", "RULES", "home", now)).await;
-    assert!(gone.as_ref().is_err_and(|why| why.contains("holds no account gone")), "{gone:?}");
+async fn a_routed_question_can_replace_an_absent_or_exhausted_agent_but_not_a_refusal() {
+    assert!(matches!(routed_question(&uninstalled(&[]), "whoami").await, Err(AgentAskError::Unavailable(_))));
+    let world = World::official(&[]);
+    let quota = routed_question(&world, "quotanotice").await;
+    assert!(matches!(quota, Err(AgentAskError::Unavailable(message)) if message.starts_with("Usage Limit Reached")));
+    assert!(matches!(routed_question(&world, "stopreason_n 2 refusal").await, Err(AgentAskError::Failed(_))));
 }
 
 /// The official server's own tools, which every session of it has off.
@@ -6347,6 +6857,159 @@ async fn the_official_server_is_installed_from_the_registry_and_kept_current_onl
     assert_eq!(world.registry.downloads().len(), 2);
 }
 
+/// The official server's preset as it ships: held at one version, the registry not followed.
+fn hold(preset: &mut AgentPreset, _: &std::path::Path) {
+    let shipped = mixdog_acp::preset::test_presets().into_iter().find(|preset| preset.id == "antigravity").expect("the official preset");
+    let (Distribution::Registry { source: held, .. }, Distribution::Registry { source, .. }) = (shipped.distribution, &mut preset.distribution) else {
+        panic!("the official server is a registry agent")
+    };
+    *source = held;
+}
+
+/// The build of the held official server for this system, as the shipped preset names it; `None` on a system it has no
+/// build for (an Intel Mac, where the preset is unsupported).
+fn held_build() -> Option<mixdog_acp::preset::PinnedBuild> {
+    let shipped = mixdog_acp::preset::test_presets().into_iter().find(|preset| preset.id == "antigravity").expect("the official preset");
+    let Distribution::Registry { source: BuildSource::Pinned { builds, .. }, .. } = shipped.distribution else { panic!("the official server is held") };
+    let target = mixdog_acp::registry::this_target()?;
+    builds.into_iter().find(|build| build.target == target)
+}
+
+/// On a system the held server has no build for, the shipped preset is unsupported: an install and a check fetch
+/// nothing, and Settings says so, naming no held version.
+async fn the_held_server_is_unsupported_here() {
+    let world = World::of(&["antigravity"], &[], hold);
+    world.registry.offer("1.5.29", ARCHIVE);
+    let _ = within("the install", world.agents.install()).await;
+    let agent = world.checked().await;
+    assert_eq!((&agent["state"], &agent["heldAt"]), (&json!("unsupported"), &Value::Null), "{agent}");
+    assert!(world.registry.downloads().is_empty(), "{:?}", world.registry.downloads());
+}
+
+/// A fresh install of the official server fetches the held 1.5.2 from Google's own address for this system, checked
+/// against the digest held for it, with the registry not read; Settings shows it held at that version.
+#[tokio::test]
+async fn a_fresh_install_of_the_official_server_fetches_its_held_build() {
+    let Some(pinned) = held_build() else { return the_held_server_is_unsupported_here().await };
+    let world = World::of(&["antigravity"], &[], hold);
+    let builds = builds_of(&world);
+    #[allow(clippy::disallowed_methods, reason = "a test removes the build it installed")]
+    std::fs::remove_file(builds.join("installed.json")).expect("the install");
+    *world.registry.serves.lock().unwrap() = Some(pinned.sha256.clone());
+    within("the install", world.agents.install()).await.expect("the install");
+    assert_eq!(world.registry.downloads(), [pinned.archive.clone()]);
+    assert!(pinned.archive.starts_with("https://dl.google.com/agy-extensions/releases/") && pinned.archive.contains("/agy-acp-server-1.5.2-"), "{pinned:?}");
+    let installed = read_json(&builds.join("installed.json"));
+    assert_eq!((&installed["version"], &installed["sha256"]), (&json!("1.5.2"), &json!(pinned.sha256)), "{installed}");
+    let agent = world.agents.status()["agents"][0].clone();
+    assert_eq!((&agent["state"], &agent["version"], &agent["lastError"]), (&json!("ready"), &json!("1.5.2"), &Value::Null), "{agent}");
+    assert_eq!(agent["heldAt"], "1.5.2", "Settings shows the version it is held at");
+    assert_eq!(world.registry.index_reads.load(Ordering::SeqCst), 0, "the registry is not read");
+}
+
+/// The registry's `antigravity-acp` now names another program at a newer version: an install of the official server
+/// still fetches the held build, never what the registry offers.
+#[tokio::test]
+async fn an_install_of_the_official_server_ignores_the_registrys_offer() {
+    let Some(pinned) = held_build() else { return the_held_server_is_unsupported_here().await };
+    let world = World::of(&["antigravity"], &[], hold);
+    let builds = builds_of(&world);
+    #[allow(clippy::disallowed_methods, reason = "a test removes the build it installed")]
+    std::fs::remove_file(builds.join("installed.json")).expect("the install");
+    world.registry.offer("1.5.29", ARCHIVE);
+    within("the install", world.agents.install()).await.expect("the install");
+    assert_eq!(world.registry.downloads(), [pinned.archive]);
+    assert_eq!(read_json(&builds.join("installed.json"))["version"], "1.5.2");
+    assert_eq!(world.registry.index_reads.load(Ordering::SeqCst), 0, "the registry is not read");
+}
+
+/// A working install of the held version is left exactly as it is by an install and by a check, whatever newer build
+/// the registry offers: nothing is downloaded and no update is tried.
+#[tokio::test]
+async fn an_existing_install_of_the_official_server_is_kept_as_it_is() {
+    if held_build().is_none() {
+        return the_held_server_is_unsupported_here().await;
+    }
+    let world = World::of(&["antigravity"], &[], hold);
+    let record = builds_of(&world).join("installed.json");
+    #[allow(clippy::disallowed_methods, reason = "a test reads the install record as it was")]
+    let before = std::fs::read_to_string(&record).expect("the install record");
+    world.registry.offer("1.5.29", ARCHIVE);
+    within("the install", world.agents.install()).await.expect("the install");
+    let agent = world.checked().await;
+    assert_eq!((&agent["state"], &agent["version"], &agent["lastError"]), (&json!("ready"), &json!("1.5.2"), &Value::Null), "{agent}");
+    assert_eq!(agent["heldAt"], "1.5.2", "Settings shows the version it is held at");
+    assert!(world.registry.downloads().is_empty(), "{:?}", world.registry.downloads());
+    #[allow(clippy::disallowed_methods, reason = "a test reads the install record after")]
+    let after = std::fs::read_to_string(&record).expect("the install record");
+    assert_eq!(after, before);
+}
+
+/// An install of the official server older than the held version is replaced by the held build at a check while it
+/// does not run; one newer than it is kept as it is, Settings naming the held version beside it.
+#[tokio::test]
+async fn an_older_install_of_the_official_server_is_replaced_by_the_held_build_and_a_newer_one_kept() {
+    let Some(pinned) = held_build() else { return the_held_server_is_unsupported_here().await };
+    let older = World::of(&["antigravity"], &[("FAKE_AGENT_VERSION", "1.5.1")], hold);
+    older.registry.offer("1.5.29", ARCHIVE);
+    #[allow(clippy::disallowed_methods, reason = "the fake names the version of the build it was unpacked as")]
+    std::fs::write(older.dir.path().join("version"), "1.5.2").expect("the fake's version");
+    let agent = older.checked().await;
+    assert_eq!(
+        (&agent["state"], &agent["version"], &agent["lastError"], &agent["heldAt"]),
+        (&json!("ready"), &json!("1.5.2"), &Value::Null, &json!("1.5.2")),
+        "{agent}"
+    );
+    assert_eq!(older.registry.downloads(), [pinned.archive]);
+    let builds = builds_of(&older);
+    assert_eq!(read_json(&builds.join("installed.json"))["version"], "1.5.2");
+    assert!(exists(&builds.join("1.5.2")) && !exists(&builds.join("1.5.1")), "the build replaced is removed");
+
+    let newer = World::of(&["antigravity"], &[("FAKE_AGENT_VERSION", "1.5.3")], hold);
+    newer.registry.offer("1.5.29", ARCHIVE);
+    let agent = newer.checked().await;
+    assert_eq!(
+        (&agent["state"], &agent["version"], &agent["lastError"], &agent["heldAt"]),
+        (&json!("ready"), &json!("1.5.3"), &Value::Null, &json!("1.5.2")),
+        "{agent}"
+    );
+    assert!(newer.registry.downloads().is_empty(), "{:?}", newer.registry.downloads());
+    assert_eq!(read_json(&builds_of(&newer).join("installed.json"))["version"], "1.5.3");
+}
+
+/// Where the official server is not supported, nothing is held for it: no build is offered and Settings names no held
+/// version.
+#[tokio::test]
+async fn an_unsupported_official_server_names_no_held_version() {
+    let world = World::of(&["antigravity"], &[], |preset, dir| {
+        hold(preset, dir);
+        let Distribution::Registry { supported, .. } = &mut preset.distribution else { panic!("the official server is a registry agent") };
+        *supported = false;
+    });
+    let agent = world.checked().await;
+    assert_eq!((&agent["state"], &agent["heldAt"]), (&json!("unsupported"), &Value::Null), "{agent}");
+    assert!(world.registry.downloads().is_empty(), "{:?}", world.registry.downloads());
+}
+
+/// An archive whose SHA-256 is not the one held for it is refused before anything of it is installed, and the install
+/// says why.
+#[tokio::test]
+async fn an_official_server_archive_with_another_digest_is_refused() {
+    let Some(pinned) = held_build() else { return the_held_server_is_unsupported_here().await };
+    let world = World::of(&["antigravity"], &[], hold);
+    let builds = builds_of(&world);
+    #[allow(clippy::disallowed_methods, reason = "a test removes the build it installed")]
+    std::fs::remove_file(builds.join("installed.json")).expect("the install");
+    let other = "0".repeat(64);
+    *world.registry.serves.lock().unwrap() = Some(other.clone());
+    let failed = within("the install", world.agents.install()).await.expect_err("a refused archive");
+    let why = format!("the archive {} was refused: its SHA-256 is {other}, not the expected {}", pinned.archive, pinned.sha256);
+    assert_eq!(failed, format!("Antigravity could not be installed: {why}"));
+    let agent = world.agents.status()["agents"][0].clone();
+    assert_eq!((&agent["state"], &agent["lastError"]), (&json!("notInstalled"), &json!({ "action": "install", "message": why })), "{agent}");
+    assert!(!exists(&builds.join("installed.json")));
+}
+
 /// Turning the feature off ends a download of the official server at once, and the next install clears what it left.
 #[tokio::test]
 async fn turning_the_feature_off_ends_a_download_of_the_official_server() {
@@ -6471,54 +7134,54 @@ async fn the_next_install_waits_for_an_ended_unpack_before_it_clears_what_that_l
     assert!(!left.iter().any(|name| name.starts_with(".staging-")), "{left:?}");
 }
 
-/// The official server's quota comes from the Antigravity CLI preset's `/usage` report when the CLI is ready, and
-/// returns `None` when the CLI is missing or signed out (never reading `acp_token.json`).
+/// The official server signs in on its own, in a home Mixdog keeps: as shipped, each of its sessions runs a server of its
+/// own, and its quota is the answer to `/usage` of a server started for the read under that sign-in, which ends with
+/// the answer. It is never the Antigravity CLI's report, which is of the CLI's sign-in; the CLI's own quota is.
 #[tokio::test]
-async fn the_official_servers_quota_comes_from_the_antigravity_cli_report() {
+async fn the_official_servers_quota_is_never_the_antigravity_cli_report() {
     let world = World::of(&["antigravity", "antigravity-cli"], &[], |_, _| {});
+    assert_eq!(world.preset.scope, mixdog_acp::preset::ProcessScope::PerSessionServer, "the shipped configuration");
     let cli = world.agents.presets().iter().find(|p| p.id == "antigravity-cli").expect("cli preset").clone();
     assert!(matches!(within("official look", world.agents.look(&world.preset)).await, Some(Readiness::Ready { .. })));
-    assert!(!world.agents.reports_usage(&world.preset), "CLI has not been checked yet");
-    assert_eq!(within("report before cli ready", world.agents.usage(&world.preset)).await, None);
-
+    assert!(world.agents.reports_usage(&world.preset), "its own sign-in is ready");
     assert!(matches!(within("cli look", world.agents.look(&cli)).await, Some(Readiness::Ready { .. })));
-    assert!(world.agents.reports_usage(&world.preset));
-    let report = within("the report", world.agents.usage(&world.preset)).await.expect("a ready CLI is asked").expect("the report");
-    assert!(report["groups"].as_array().is_some_and(|groups| !groups.is_empty()), "{report}");
+    let starts = world.logged("start acp");
+    let report = within("the official report", world.agents.usage(&world.preset)).await.expect("the server is asked").expect("the report");
+    let weekly = &report["groups"].as_array().and_then(|groups| groups.last()).expect("a group")["buckets"][0];
+    assert_eq!((&weekly["id"], &weekly["remaining_fraction"]), (&json!("3p-weekly"), &json!(0.65)), "the server's own answer: {report}");
+    assert_eq!((world.logged("usage"), world.logged("usage prompt"), world.logged("start acp")), (0, 1, starts + 1), "{:?}", world.log());
 
-    // When the CLI is signed out, the official server reports no usage.
-    let signed_out = World::of(&["antigravity", "antigravity-cli"], &[("FAKE_AGENT_SIGNED_OUT", "1")], |_, _| {});
-    let cli_out = signed_out.agents.presets().iter().find(|p| p.id == "antigravity-cli").expect("cli preset").clone();
-    assert!(matches!(within("official look", signed_out.agents.look(&signed_out.preset)).await, Some(Readiness::Ready { .. })));
-    assert!(matches!(within("cli signed out", signed_out.agents.look(&cli_out)).await, Some(Readiness::SignedOut { .. })));
-    assert!(!signed_out.agents.reports_usage(&signed_out.preset));
-    assert_eq!(within("no report when cli signed out", signed_out.agents.usage(&signed_out.preset)).await, None);
+    let report = within("the CLI's report", world.agents.usage(&cli)).await.expect("a ready CLI is asked").expect("the report");
+    assert!(report["groups"].as_array().is_some_and(|groups| !groups.is_empty()), "{report}");
+    assert_eq!((world.logged("usage"), world.logged("usage prompt")), (1, 1));
 }
 
-/// While the official server serves a session, the quota is that server's own answer to its `/usage` command, on one
-/// session kept for it: the CLI's report, a new process of the CLI each time, is not run. With no session on the
-/// server the CLI's report is what is read, and no server is started for the quota.
+/// While the official server serves a session, its quota is that server's own answer to its `/usage` command, on one
+/// session kept for it. The CLI's quota is always the CLI's report, never that answer: the two sign in on their own. No
+/// server is started for the quota.
 #[tokio::test]
-async fn a_running_official_server_is_asked_the_quota_in_place_of_a_run_of_the_cli() {
+async fn a_running_official_server_answers_its_own_quota_and_never_the_clis() {
     let world = World::of(&["antigravity", "antigravity-cli"], &[], |preset, _| preset.scope = mixdog_acp::preset::ProcessScope::Shared);
     let cli = world.agents.presets().iter().find(|p| p.id == "antigravity-cli").expect("cli preset").clone();
     assert!(matches!(within("official look", world.agents.look(&world.preset)).await, Some(Readiness::Ready { .. })));
     assert!(matches!(within("cli look", world.agents.look(&cli)).await, Some(Readiness::Ready { .. })));
-    let weekly_of_the_others = |report: &Value| report["groups"].as_array().and_then(|groups| groups.last()).map(|group| group["buckets"][0].clone());
+    let first_bucket_of_the_last_group = |report: &Value| report["groups"].as_array().and_then(|groups| groups.last()).map(|group| group["buckets"][0].clone());
 
-    assert!(!world.agents.usage_in_use(&cli), "no session of the agent runs");
+    assert!(!world.agents.usage_in_use(&cli) && !world.agents.usage_in_use(&world.preset), "no session of either runs");
+    assert_eq!(within("no server", world.agents.usage(&world.preset)).await, None, "no server serves a session: none is started");
     within("the CLI's report", world.agents.usage(&cli)).await.expect("a ready CLI is asked").expect("the report");
-    assert_eq!((world.logged("usage"), world.logged("usage prompt")), (1, 0), "no server serves a session: the CLI reports");
+    assert_eq!((world.logged("usage"), world.logged("usage prompt")), (1, 0), "{:?}", world.log());
 
     let _session = within("the session", world.agents.session(&thread(), &world.preset, world.cwd(), None, None)).await.expect("the server's session");
-    assert!(world.agents.usage_in_use(&cli) && world.agents.usage_in_use(&world.preset));
-    for preset in [&cli, &world.preset, &cli] {
-        let report = within("the server's answer", world.agents.usage(preset)).await.expect("the server is asked").expect("the report");
-        let weekly = weekly_of_the_others(&report).expect("the other models' weekly limit");
+    assert!(world.agents.usage_in_use(&world.preset) && !world.agents.usage_in_use(&cli), "the server's session moves its own quota alone");
+    for _ in 0..2 {
+        let report = within("the server's answer", world.agents.usage(&world.preset)).await.expect("the server is asked").expect("the report");
+        let weekly = first_bucket_of_the_last_group(&report).expect("the other models' weekly limit");
         assert_eq!((&weekly["id"], &weekly["remaining_fraction"], &weekly["reset_time"]), (&json!("3p-weekly"), &json!(0.65), &json!("2026-12-03T09:34:00Z")));
     }
-    assert_eq!(world.logged("usage"), 1, "the CLI's report was not run again: {:?}", world.log());
-    assert_eq!(world.logged("usage prompt"), 3);
+    let report = within("the CLI's report", world.agents.usage(&cli)).await.expect("a ready CLI is asked").expect("the report");
+    assert_eq!(first_bucket_of_the_last_group(&report).map(|bucket| bucket["id"].clone()), Some(json!("gemini-weekly")), "the CLI's own report: {report}");
+    assert_eq!((world.logged("usage"), world.logged("usage prompt")), (2, 2), "{:?}", world.log());
     assert_eq!(world.logged("session/new"), 3, "the CLI's check, the thread's session and one for the quota: {:?}", world.log());
 }
 
@@ -6535,42 +7198,49 @@ async fn the_quota_session_is_asked_after_a_session_left_and_ends_with_the_serve
     world.answer_in(&a, &world.cwd(), "whoami").await;
     world.answer_in(&b, &world.cwd(), "whoami").await;
     let server = world.agents.running(&a).expect("a's agent").connection.clone();
-    within("the server's answer", world.agents.usage(&cli)).await.expect("the server is asked").expect("the report");
+    within("the server's answer", world.agents.usage(&world.preset)).await.expect("the server is asked").expect("the report");
 
     world.agents.release(&b);
-    within("the server's answer", world.agents.usage(&cli)).await.expect("the server is asked").expect("the report");
+    within("the server's answer", world.agents.usage(&world.preset)).await.expect("the server is asked").expect("the report");
     assert_eq!((world.logged("usage"), world.logged("usage prompt")), (0, 2), "the CLI's report was not run: {:?}", world.log());
 
     // A session after the leave opens on a new server and leaves again: A's server is asked on, on the same session.
     let c = ThreadId::from("sess_c");
     world.answer_in(&c, &world.cwd(), "whoami").await;
     let opened = world.logged("session/new");
-    within("the server's answer", world.agents.usage(&cli)).await.expect("the server is asked").expect("the report");
+    within("the server's answer", world.agents.usage(&world.preset)).await.expect("the server is asked").expect("the report");
     let server2 = world.agents.running(&c).expect("c's agent").connection.clone();
     world.agents.release(&c);
     within("the second server's exit", server2.exited().cancelled()).await;
-    within("the server's answer", world.agents.usage(&cli)).await.expect("the server is asked").expect("the report");
+    within("the server's answer", world.agents.usage(&world.preset)).await.expect("the server is asked").expect("the report");
     assert_eq!((world.logged("usage"), world.logged("usage prompt"), world.logged("session/new")), (0, 4, opened), "{:?}", world.log());
 
     world.agents.release(&a);
     within("the server's exit", server.exited().cancelled()).await;
 }
 
-/// A server that does not list the command is never sent its text, which its model would be handed: the CLI reports.
+/// A server that does not list the command is never sent its text, which its model would be handed: the official
+/// server's quota cannot be read, and the CLI's report, another sign-in's, does not stand in for it. As shipped, each read
+/// tries a server of its own; shared, the server is tried once.
 #[tokio::test]
 async fn a_server_that_lists_no_usage_command_is_not_asked_the_quota() {
-    let world = World::of(&["antigravity", "antigravity-cli"], &[("FAKE_AGENT_NO_USAGE_COMMAND", "1")], |preset, _| {
-        preset.scope = mixdog_acp::preset::ProcessScope::Shared;
-    });
-    let cli = world.agents.presets().iter().find(|p| p.id == "antigravity-cli").expect("cli preset").clone();
-    assert!(matches!(within("official look", world.agents.look(&world.preset)).await, Some(Readiness::Ready { .. })));
-    assert!(matches!(within("cli look", world.agents.look(&cli)).await, Some(Readiness::Ready { .. })));
-    let _session = within("the session", world.agents.session(&thread(), &world.preset, world.cwd(), None, None)).await.expect("the server's session");
-    for _ in 0..2 {
-        within("the report", world.agents.usage(&cli)).await.expect("a ready CLI is asked").expect("the CLI's report");
+    for shared in [false, true] {
+        let world = World::of(&["antigravity", "antigravity-cli"], &[("FAKE_AGENT_NO_USAGE_COMMAND", "1")], |preset, _| {
+            if shared {
+                preset.scope = mixdog_acp::preset::ProcessScope::Shared;
+            }
+        });
+        let cli = world.agents.presets().iter().find(|p| p.id == "antigravity-cli").expect("cli preset").clone();
+        assert!(matches!(within("official look", world.agents.look(&world.preset)).await, Some(Readiness::Ready { .. })));
+        assert!(matches!(within("cli look", world.agents.look(&cli)).await, Some(Readiness::Ready { .. })));
+        let _session = within("the session", world.agents.session(&thread(), &world.preset, world.cwd(), None, None)).await.expect("the server's session");
+        let opened = world.logged("session/new");
+        for _ in 0..2 {
+            assert_eq!(within("the report", world.agents.usage(&world.preset)).await, None);
+        }
+        assert_eq!((world.logged("usage"), world.logged("usage prompt"), world.logged("session/prompt")), (0, 0, 0), "{:?}", world.log());
+        assert_eq!(world.logged("session/new"), opened + if shared { 1 } else { 2 }, "{:?}", world.log());
     }
-    assert_eq!((world.logged("usage"), world.logged("usage prompt"), world.logged("session/prompt")), (2, 0, 0), "{:?}", world.log());
-    assert_eq!(world.logged("session/new"), 3, "the CLI's check, the thread's session and one try of the server: {:?}", world.log());
 }
 
 /// A sign-in page that sends the browser back to the official server's loopback listener can be finished from a browser
@@ -6788,6 +7458,8 @@ async fn an_official_sign_in_runs_in_a_staging_home_and_its_success_replaces_the
         ("FAKE_AGENT_LINGERS", "1"),
         ("FAKE_AGENT_MODELS", &models),
     ]);
+    // Short, but longer than the asserts below that look while the lingering servers still end.
+    world.agents.set_server_grace(Duration::from_secs(1));
     world.answer_in(&thread(), &world.cwd(), "whoami").await;
     let server = world.agents.running(&thread()).expect("the session's agent").connection.clone();
 
@@ -7064,15 +7736,13 @@ async fn a_route_switch_during_a_turn_ends_the_session_after_it_and_a_detached_p
 /// the call gets its row, and nothing waits for the agent's deadline.
 #[tokio::test]
 async fn a_turn_whose_mixdog_call_waits_on_its_card_ends_when_its_session_leaves_the_shared_server() {
-    let (world, tools) = handing_in(World::official(&[]));
+    let (world, tools) = handing_in(World::official_shared(&[]));
     let surface = Surface::default();
     surface.0.holds_asks.store(true, Ordering::SeqCst);
     let thread = thread();
     let calling = world.prompt_with(&thread, &surface, r#"tool shell {"command":"ls"}"#, None, CancellationToken::new(), Some(tools.calls(&surface)));
     let release = async {
-        while surface.0.asks.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        surface.until_asked().await;
         world.agents.release(&thread);
     };
     let (end, ()) = within("the turn's end", async { tokio::join!(calling, release) }).await;
@@ -7154,6 +7824,8 @@ async fn an_answer_behind_a_line_still_going_into_the_shared_input_waits_its_tur
 #[tokio::test]
 async fn a_build_is_not_replaced_while_a_process_of_it_still_runs_and_the_start_sweeps_what_updates_left() {
     let world = World::official(&[("FAKE_AGENT_LINGERS", "1"), ("FAKE_AGENT_AUTH_HANGS", "1")]);
+    // Short, but longer than the check below that runs while the lingering server still ends.
+    world.agents.set_server_grace(Duration::from_secs(1));
     #[allow(clippy::disallowed_methods, reason = "the fake names the version of the build it was unpacked as")]
     std::fs::write(world.dir.path().join("version"), "1.5.3").expect("the fake's version");
     world.registry.offer("1.5.3", ARCHIVE);
@@ -7269,15 +7941,13 @@ async fn an_open_waiting_for_a_server_retired_by_a_sign_in_opens_on_a_new_server
 /// A turn waiting on an approval card ends when its session leaves the shared server, instead of waiting on the card.
 #[tokio::test]
 async fn a_turn_waiting_on_an_approval_card_ends_when_its_session_leaves_the_shared_server() {
-    let world = World::official(&[]);
+    let world = World::official_shared(&[]);
     let surface = Surface::default();
     surface.0.holds_asks.store(true, Ordering::SeqCst);
     let thread = thread();
     let asking = world.prompt(&thread, &surface, "permission", None, CancellationToken::new());
     let release = async {
-        while surface.0.asks.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        surface.until_asked().await;
         world.agents.release(&thread);
     };
     let (end, ()) = within("the turn's end", async { tokio::join!(asking, release) }).await;
@@ -7808,10 +8478,7 @@ async fn a_cancelled_prompt_the_agent_never_closes_does_not_hold_the_next_turn()
 
     let (cancel_next, next_surface) = (CancellationToken::new(), Surface::default());
     let waiting = world.serve(&next_surface, json!({ "role": "user", "content": "whoami" }), Some("sess-1"), "default", cancel_next.clone());
-    let stop_next = async {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        cancel_next.cancel();
-    };
+    let stop_next = async { cancel_next.cancel() };
     let (end, ()) = within("cancelling the waiting turn", async { tokio::join!(waiting, stop_next) }).await;
     assert_eq!(end, TurnEnd::Interrupted);
     within("the end of the agent that held the prompt", held.connection.exited().cancelled()).await;
@@ -7845,10 +8512,7 @@ async fn a_wedged_prompt_on_a_shared_server_is_never_resumed_while_its_cancel_or
 
     let (cancel2, surface2) = (CancellationToken::new(), Surface::default());
     let waiting = solo.serve(&surface2, json!({ "role": "user", "content": "whoami" }), Some("sess-1"), "default", cancel2.clone());
-    let stop2 = async {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        cancel2.cancel();
-    };
+    let stop2 = async { cancel2.cancel() };
     let (end, ()) = within("second stop", async { tokio::join!(waiting, stop2) }).await;
     assert_eq!(end, TurnEnd::Interrupted);
     within("retiring the wedged shared server", server1.exited().cancelled()).await;
@@ -7884,10 +8548,7 @@ async fn a_wedged_prompt_on_a_shared_server_is_never_resumed_while_its_cancel_or
 
     let (cancel2, surface2) = (CancellationToken::new(), Surface::default());
     let waiting = shared.serve(&surface2, json!({ "role": "user", "content": "whoami" }), Some("sess-2"), "default", cancel2.clone());
-    let stop2 = async {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        cancel2.cancel();
-    };
+    let stop2 = async { cancel2.cancel() };
     let (end, ()) = within("shared second stop", async { tokio::join!(waiting, stop2) }).await;
     assert_eq!(end, TurnEnd::Interrupted);
     assert!(!server.exited().is_cancelled(), "the shared server stays up for the keeper");
@@ -8604,7 +9265,7 @@ async fn cold_reopen_adding_rules_without_prior_digest_opens_fresh_session() {
 #[tokio::test]
 async fn antigravity_context_window_cap_enforced() {
     // Verify built-in Antigravity preset caps directly.
-    let presets = mixdog_acp::preset::builtin();
+    let presets = mixdog_acp::preset::test_presets();
     let neon = presets.iter().find(|p| p.id == "antigravity").expect("official antigravity preset");
     assert!(!neon.quirks.fs_read_text_file, "official Neon preset must disable fs.readTextFile");
     for model in ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"] {
@@ -8639,9 +9300,10 @@ async fn antigravity_cli_refreshes_the_window_without_overriding_a_smaller_selec
     let models = r#"[{"modelId":"claude-sonnet-5-5-low"},{"modelId":"claude-sonnet-5-5-high"},{"modelId":"claude-opus-5-5-low"},{"modelId":"claude-opus-5-5-high"},{"modelId":"gemini-4-neon-low"},{"modelId":"gemini-4-neon-high"}]"#;
     let world = World::new(&[("FAKE_AGENT_MODELS", models)]);
     world.checked().await;
+    // With no selection the window stops at the automatic default's 500k ceiling under the model's cap.
     for (model, reported, selected, maximum, boundary) in [
         ("claude-sonnet-5-5", 256_000, None, 256_000, 256_000),
-        ("claude-sonnet-5-5", 1_000_000, None, 840_000, 840_000),
+        ("claude-sonnet-5-5", 1_000_000, None, 840_000, 500_000),
         ("claude-opus-5-5", 1_000_000, Some(400_000), 840_000, 400_000),
         ("gemini-4-neon", 1_048_576, None, 512_000, 512_000),
         ("gemini-4-neon-high", 1_048_576, Some(200_000), 512_000, 200_000),
@@ -8672,6 +9334,7 @@ async fn switching_from_cli_gemini_to_claude_does_not_compact_at_the_previous_mo
         auto_compact: true,
         last_context_tokens: Some(511_999),
         context_window: Some(840_000),
+        selected_window: Some(840_000),
         ..Turns::default()
     };
     let input = json!({ "role": "user", "content": "whoami with enough text to cross the previous limit" });
@@ -8818,20 +9481,6 @@ async fn mid_turn_compaction_rolls_over_to_fresh_session_before_next_tool_round(
         })
         .collect();
     assert_eq!(recorded_sessions.len(), 2, "SESSION_KEY updated for fresh rollover session: {recorded_sessions:?}");
-}
-
-/// The official server retires once the session a mid-turn rollover leaves behind is off it, so the fresh session opens
-/// on a server started for it, and the turn goes on in the fresh session.
-#[tokio::test]
-async fn mid_turn_rollover_opens_on_a_newly_started_shared_server_however_long_its_start_takes() {
-    let (world, tools) = handing_in(World::official(&[("FAKE_AGENT_CONTINUE_TOOL", "read")]));
-    let surface = Surface::default();
-    let turns = Turns { summary: Some(Ok("ROLLOVER_SUMMARY")), calls: Some(tools.calls(&surface)), auto_compact: true, ..Turns::default() };
-
-    let end = world.ask(&surface, "midcompact 260687 1048576 read shell", turns).await;
-    let text = completed_text(&end);
-    assert!(text.contains("resumed=false") && text.contains("ROLLOVER_SUMMARY"), "the turn goes on in a fresh session on the summary: {text}");
-    assert_eq!(world.logged("start acp"), 2, "the fresh session runs on a newly started server: {:?}", world.log());
 }
 
 /// The agent's session the conversation's header names once `surface`'s turn ended.
@@ -11355,6 +12004,173 @@ async fn per_session_server_idle_resume_keeps_id_grants_and_carried_state_and_fa
     }
 }
 
+/// `release_idle_loaded` skips a session with a live pending approval, reaps the full process tree once idle for both
+/// built-in ACP presets (`PerSessionServer` and `PerSession`), and resumes transparently keeping grants and carried state.
+#[tokio::test]
+async fn release_idle_loaded_preserves_pending_approval_reaps_both_builtin_presets_and_resumes_transparently() {
+    // 1. `antigravity` (`PerSessionServer`): pending approval blocks loaded idle reap; once settled, reap kills the
+    // whole server+helper tree and the next prompt resumes `sess-1` with grants and carried state intact.
+    let pid_dir = tempfile::tempdir().expect("pid dir");
+    let pid_dir_str = pid_dir.path().to_string_lossy().into_owned();
+    let official = World::official(&[("FAKE_AGENT_CHILD_PID_DIR", &pid_dir_str)]);
+    let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
+    let surface1 = Surface::default();
+    *surface1.0.approve_gate.lock().unwrap() = Some(answer_rx);
+    let turn1 = official.serve(&surface1, json!({ "role": "user", "content": "permission" }), None, "default", CancellationToken::new());
+    tokio::pin!(turn1);
+    within("approval arrives", async {
+        loop {
+            let notified = surface1.0.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !surface1.0.asks.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                end = &mut turn1 => panic!("turn ended before approval arrived: {end:?}"),
+            }
+        }
+    })
+    .await;
+
+    // While waiting on the user's approval, loaded idle reap does not interrupt the live session: it is let go of, and
+    // the end of the turn ends it, with nothing asking again.
+    assert!(official.agents.release_idle_loaded(&thread()), "the release of the busy session is left to the end of its turn");
+    let live = official.agents.running(&thread()).expect("session stays running during approval");
+    assert!(!live.gone().is_cancelled());
+    live.keep_call("shell".into(), json!({ "command": "check" }), "task-9".into());
+    let conn1 = live.connection.clone();
+    let tree1 = recorded_server_trees(pid_dir.path())[0].clone();
+    assert!(process_alive(&tree1.0) && process_alive(&tree1.1));
+
+    answer_tx.send(decided(json!({ "approved": true, "remember": "session" }))).expect("answer approval");
+    let end1 = within("turn1 finishes after approval", turn1).await;
+    assert!(matches!(end1, TurnEnd::Completed { .. }), "{end1:?}");
+    within("tree1 exits once the turn is over", conn1.exited().cancelled()).await;
+    assert!(official.agents.running(&thread()).is_none());
+    wait_tree_reaped("tree1 reaped on loaded idle release", tree1).await;
+
+    // Next prompt transparently spawns a fresh tree and resumes `sess-1` with remembered grants and carried state.
+    let surface2 = Surface::default();
+    let end2 = within(
+        "resumed official turn",
+        official.serve(&surface2, json!({ "role": "user", "content": "permission" }), Some("sess-1"), "default", CancellationToken::new()),
+    )
+    .await;
+    assert!(matches!(end2, TurnEnd::Completed { .. }), "{end2:?}");
+    assert_eq!(surface2.0.asks.lock().unwrap().len(), 0, "session grant survived loaded idle reap");
+    let resumed = official.agents.running(&thread()).expect("resumed official session");
+    assert_ne!(resumed.connection.handle(), conn1.handle());
+    assert_eq!(resumed.session_id, "sess-1");
+    assert_eq!(official.logged("session/resume sess-1"), 1, "{:?}", official.log());
+    assert_eq!(resumed.kept_call("shell", &json!({ "command": "check" }), |_| true).as_deref(), Some("task-9"));
+    within("official shutdown", official.agents.shutdown()).await;
+    for tree in recorded_server_trees(pid_dir.path()) {
+        wait_tree_reaped("official tree reaped", tree).await;
+    }
+
+    // 2. `antigravity-cli` (`PerSession`): loaded idle reap kills the agent and its child process, and the next prompt
+    // resumes `sess-1` keeping session grants and carried state.
+    let cli_pid_dir = tempfile::tempdir().expect("cli pid dir");
+    let cli_pid_file = cli_pid_dir.path().join("child.pid");
+    let cli = World::new(&[("FAKE_AGENT_CHILD_PID_FILE", &cli_pid_file.to_string_lossy())]);
+    let cli_s1 = Surface::default();
+    cli_s1.0.answers.lock().unwrap().push_back(decided(json!({ "approved": true, "remember": "session" })));
+    let cli_end1 =
+        within("cli permission turn", cli.serve(&cli_s1, json!({ "role": "user", "content": "permission" }), None, "default", CancellationToken::new())).await;
+    assert!(matches!(cli_end1, TurnEnd::Completed { .. }), "{cli_end1:?}");
+    let cli_live = cli.agents.running(&thread()).expect("cli session");
+    cli_live.keep_call("shell".into(), json!({ "command": "lint" }), "task-11".into());
+    let cli_conn1 = cli_live.connection.clone();
+    #[allow(clippy::disallowed_methods, reason = "test reads fake agent child PID file")]
+    let cli_child_pid: u32 = std::fs::read_to_string(&cli_pid_file).expect("cli child pid").trim().parse().expect("pid");
+    let cli_child = TrackedProc { pid: cli_child_pid, lock: std::path::PathBuf::from(format!("{}.lock", cli_pid_file.display())) };
+    assert!(process_alive(&cli_child));
+
+    assert!(cli.agents.release_idle_loaded(&thread()), "idle PerSession session is released");
+    assert!(cli.agents.running(&thread()).is_none());
+    within("cli conn1 exits", cli_conn1.exited().cancelled()).await;
+    within("cli child reaped", async {
+        while process_alive(&cli_child) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+
+    let cli_s2 = Surface::default();
+    let cli_end2 =
+        within("resumed cli turn", cli.serve(&cli_s2, json!({ "role": "user", "content": "permission" }), Some("sess-1"), "default", CancellationToken::new()))
+            .await;
+    assert!(matches!(cli_end2, TurnEnd::Completed { .. }), "{cli_end2:?}");
+    assert_eq!(cli_s2.0.asks.lock().unwrap().len(), 0, "cli session grant survived loaded idle reap");
+    let cli_resumed = cli.agents.running(&thread()).expect("resumed cli session");
+    assert_ne!(cli_resumed.connection.handle(), cli_conn1.handle());
+    assert_eq!(cli_resumed.session_id, "sess-1");
+    assert_eq!(cli.logged("session/resume"), 1, "{:?}", cli.log());
+    assert_eq!(cli_resumed.kept_call("shell", &json!({ "command": "lint" }), |_| true).as_deref(), Some("task-11"));
+    within("cli shutdown", cli.agents.shutdown()).await;
+}
+
+/// An agent let go of while busy (its thread unloaded or parked during a turn that waits on the user's approval) keeps
+/// running through that turn, is ended with its whole process tree once the turn is over, and the thread's next turn
+/// resumes the agent's own session with what the user approved for it.
+#[tokio::test]
+async fn an_agent_let_go_of_while_busy_is_ended_once_idle_and_its_next_turn_resumes_it() {
+    let pid_dir = tempfile::tempdir().expect("pid dir");
+    let pid_dir_str = pid_dir.path().to_string_lossy().into_owned();
+    let world = World::official(&[("FAKE_AGENT_CHILD_PID_DIR", &pid_dir_str)]);
+    let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
+    let surface1 = Surface::default();
+    *surface1.0.approve_gate.lock().unwrap() = Some(answer_rx);
+    let turn1 = world.serve(&surface1, json!({ "role": "user", "content": "permission" }), None, "default", CancellationToken::new());
+    tokio::pin!(turn1);
+    within("approval arrives", async {
+        loop {
+            let notified = surface1.0.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !surface1.0.asks.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                end = &mut turn1 => panic!("turn ended before approval arrived: {end:?}"),
+            }
+        }
+    })
+    .await;
+
+    world.agents.release_idle(&thread());
+    let live = world.agents.running(&thread()).expect("a session waiting on an approval stays");
+    assert!(!live.gone().is_cancelled(), "nothing is ended while the turn waits on the user");
+    let conn1 = live.connection.clone();
+    let tree1 = recorded_server_trees(pid_dir.path())[0].clone();
+    assert!(process_alive(&tree1.0) && process_alive(&tree1.1));
+
+    answer_tx.send(decided(json!({ "approved": true, "remember": "session" }))).expect("answer approval");
+    let end1 = within("turn1 finishes after approval", turn1).await;
+    assert!(matches!(end1, TurnEnd::Completed { .. }), "{end1:?}");
+    within("the tree let go of while busy exits once idle", conn1.exited().cancelled()).await;
+    wait_tree_reaped("tree1 reaped once idle", tree1).await;
+    assert!(world.agents.running(&thread()).is_none());
+
+    let surface2 = Surface::default();
+    let end2 =
+        within("resumed turn", world.serve(&surface2, json!({ "role": "user", "content": "permission" }), Some("sess-1"), "default", CancellationToken::new()))
+            .await;
+    assert!(matches!(end2, TurnEnd::Completed { .. }), "{end2:?}");
+    assert_eq!(surface2.0.asks.lock().unwrap().len(), 0, "the session's approval survived the release");
+    let resumed = world.agents.running(&thread()).expect("resumed session");
+    assert_ne!(resumed.connection.handle(), conn1.handle(), "resumed on a new server tree");
+    assert_eq!(resumed.session_id, "sess-1", "resumed its own session");
+    assert_eq!(world.logged("session/resume sess-1"), 1, "{:?}", world.log());
+    within("shutdown", world.agents.shutdown()).await;
+    for tree in recorded_server_trees(pid_dir.path()) {
+        wait_tree_reaped("tree reaped at shutdown", tree).await;
+    }
+}
+
 /// An abandoned prompt (unanswered cancel) is never reattached while its old host can still run it: the replacement
 /// waits for the old server tree (and its helper) to finish exiting before spawning a new tree and fresh session.
 #[tokio::test]
@@ -11558,8 +12374,9 @@ async fn per_session_server_app_stop_rejects_starts_and_awaits_opening_running_a
     assert!(world.processes.list().iter().all(|process| process.exit == Some(CLOSED)), "{:?}", world.log());
 }
 
-/// Prewarm (`start_ahead`) spawns zero processes for `PerSessionServer`, quota reads fall back to the CLI without
-/// spawning extra sessions on a live dedicated server, and failed or cancelled opens reap their trees cleanly.
+/// Prewarm (`start_ahead`) spawns zero processes for `PerSessionServer`, a quota read is the answer of a server of its
+/// own that ends with it, never a session added to a live dedicated server nor the CLI's report, and failed or cancelled
+/// opens reap their trees cleanly.
 #[tokio::test]
 async fn per_session_server_prewarm_quota_and_failed_or_cancelled_opens_leave_no_leaked_trees() {
     let pid_dir = tempfile::tempdir().expect("pid dir");
@@ -11579,13 +12396,19 @@ async fn per_session_server_prewarm_quota_and_failed_or_cancelled_opens_leave_no
     assert_eq!(world.logged("start acp"), starts_before, "prewarm must not start a PerSessionServer: {:?}", world.log());
     assert_eq!(recorded_server_trees(pid_dir.path()).len(), trees_before, "prewarm must not spawn any tree");
 
-    // 2. Quota read while a dedicated server session is live uses the CLI and never adds a session to the live tree.
+    // 2. A quota read while a dedicated server session is live is the answer of a server started for it, whose tree ends
+    // with the read; the live tree is given no second session, and the CLI's report, of the CLI's own sign-in, does not
+    // stand in for the server's.
     assert!(world.answer_in(&a, &world.cwd(), "whoami").await.starts_with("session=sess-1 "));
     let conn_a = world.agents.running(&a).expect("a's session").connection.clone();
-    let report = within("quota read", world.agents.usage(&world.preset)).await.expect("quota result").expect("quota report");
-    assert!(report.get("groups").is_some(), "CLI quota report returned: {report:?}");
-    assert_eq!(world.logged("session/new"), opens_before + 1, "no second session opened on dedicated server for quota: {:?}", world.log());
-    assert_eq!(world.logged("start acp"), starts_before + 1, "no extra server spawned for quota: {:?}", world.log());
+    let trees_live = recorded_server_trees(pid_dir.path());
+    within("quota read", world.agents.usage(&world.preset)).await.expect("the server is asked").expect("the report");
+    assert_eq!((world.logged("usage"), world.logged("usage prompt")), (0, 1), "no CLI report was run for the server: {:?}", world.log());
+    assert_eq!(world.logged("session/new"), opens_before + 2, "the thread's session and the quota server's: {:?}", world.log());
+    assert_eq!(world.logged("start acp"), starts_before + 2, "one server started for the quota: {:?}", world.log());
+    for tree in recorded_server_trees(pid_dir.path()).into_iter().filter(|tree| !trees_live.contains(tree)) {
+        wait_tree_reaped("the quota server's tree", tree).await;
+    }
     assert!(!conn_a.exited().is_cancelled(), "live session tree unaffected by quota read");
     within("quota world shutdown", world.agents.shutdown()).await;
     for tree in recorded_server_trees(pid_dir.path()) {
@@ -11940,6 +12763,7 @@ async fn per_session_server_graceful_close_awaits_and_reaps_helper_outliving_roo
         let pid_dir = tempfile::tempdir().expect("hang pid dir");
         let pid_dir_str = pid_dir.path().to_string_lossy().into_owned();
         let world = World::official(&[("FAKE_AGENT_CHILD_PID_DIR", &pid_dir_str), ("FAKE_AGENT_ORPHAN_HELPER", "hang")]);
+        world.agents.set_server_grace(Duration::from_secs(1));
         let b = ThreadId::from("sess_orphan_hang");
         assert!(world.answer_in(&b, &world.folder("hang"), "whoami").await.starts_with("session=sess-1 "));
         let conn = world.agents.running(&b).expect("session").connection.clone();
@@ -11958,7 +12782,7 @@ async fn per_session_server_graceful_close_awaits_and_reaps_helper_outliving_roo
         assert!(process_alive(helper_pid), "hung helper outlived root");
         assert!(!conn.exited().is_cancelled(), "stop must not report finished while hung helper still lives in job");
 
-        // After grace(1) = 5 s, kill_tree ends the surviving helper and removes the unpack temp folder.
+        // After the 1 s grace, kill_tree ends the surviving helper and removes the unpack temp folder.
         within("graceful stop reaps hung helper after grace", conn.exited().cancelled()).await;
         assert!(!process_alive(helper_pid), "hung helper must be reaped after grace");
         assert!(!world.processes.tree_alive(conn.handle()), "job/containment must be empty after kill_tree");
@@ -13087,7 +13911,7 @@ impl World {
             model: "default".into(),
             progress: turns.progress.clone(),
             calls: turns.calls.clone(),
-            selected_window: turns.selected_window,
+            selected_window: turns.selected_window.map(mixdog_acp::runs::AcpWindow::Tokens).unwrap_or_default(),
             pictures: Some(pictures),
             compaction_guard,
             ..self.context(CancellationToken::new())
@@ -13327,4 +14151,97 @@ async fn acp_compaction_guard_tells_model_once_in_continuing_session_and_skips_o
             "overflow break with no follow-up prompt must not consume or inject the model notice"
         );
     }
+}
+
+fn assert_unique_multi_segment_call_ids(surface: &Surface, label: &str) {
+    let rows = surface.rows();
+    let assistant_calls: Vec<(String, String)> = rows
+        .iter()
+        .filter_map(|row| row["toolCalls"].as_array())
+        .flatten()
+        .filter_map(|call| Some((call["id"].as_str()?.to_owned(), call["name"].as_str()?.to_owned())))
+        .collect();
+    let result_ids: Vec<String> = rows.iter().filter_map(|row| row["toolCallId"].as_str().map(str::to_owned)).collect();
+
+    assert_eq!(assistant_calls.len(), 6, "{label}: expected 2 handed + 2 plan + 2 native calls, got {assistant_calls:?}");
+    assert_eq!(result_ids.len(), 6, "{label}: expected 6 matching tool results, got {result_ids:?}");
+
+    let call_ids: Vec<&str> = assistant_calls.iter().map(|(id, _)| id.as_str()).collect();
+    let unique_calls: HashSet<&str> = call_ids.iter().copied().collect();
+    let unique_results: HashSet<&str> = result_ids.iter().map(String::as_str).collect();
+    assert_eq!(unique_calls.len(), call_ids.len(), "{label}: assistant tool call ids must be unique across segments: {assistant_calls:?}");
+    assert_eq!(unique_results.len(), result_ids.len(), "{label}: tool result ids must be unique across segments: {result_ids:?}");
+    assert_eq!(unique_calls, unique_results, "{label}: every tool result must pair 1-to-1 with a unique call card");
+    assert!(unique_calls.contains("turn-1.mixdog-1") && unique_calls.contains("turn-1.mixdog-2"), "{label}: handed ids must advance: {assistant_calls:?}");
+    assert!(unique_calls.contains("turn-1.plan-1") && unique_calls.contains("turn-1.plan-2"), "{label}: plan ids must advance: {assistant_calls:?}");
+    let native_ids: Vec<&str> = call_ids.iter().copied().filter(|id| id.contains("native-1")).collect();
+    assert_eq!(native_ids.len(), 2, "{label}: expected two distinct ids for reused native toolCallId: {assistant_calls:?}");
+    assert_ne!(native_ids[0], native_ids[1], "{label}: reused native toolCallId must be disambiguated: {native_ids:?}");
+}
+
+#[tokio::test]
+async fn multi_segment_same_session_continuations_issue_unique_call_ids() {
+    // 1. `CompactionWithdrawn` continuation on the same session.
+    {
+        let (world, tools) = handing_in(World::official(&[("FAKE_AGENT_CONTINUE_TOOL", "read"), ("FAKE_AGENT_SEGMENT_CALLS", "1")]));
+        let surface = Surface::default();
+        let turns = Turns { summary: Some(Ok("SHOULD_NOT_ROLL_OVER")), calls: Some(tools.calls(&surface)), auto_compact: true, ..Turns::default() };
+        let release = async {
+            surface.until_context(264_000).await;
+            tools.release.add_permits(1);
+        };
+        let (end, ()) = tokio::join!(world.ask(&surface, "withdrawcancel 264000 28000 1048576", turns), release);
+        assert!(completed_text(&end).contains("session=sess-1"), "withdrawn rollover must stay on same session: {end:?}");
+        assert_eq!(world.logged("start acp"), 1, "withdrawn rollover must not open a fresh session");
+        assert_unique_multi_segment_call_ids(&surface, "compaction-withdrawn");
+    }
+
+    // 2. Failed mid-turn compaction continuation on the same session.
+    {
+        let (world, tools) = handing_in(World::official(&[("FAKE_AGENT_CONTINUE_TOOL", "read"), ("FAKE_AGENT_SEGMENT_CALLS", "1")]));
+        let surface = Surface::default();
+        let turns = Turns { mid_turn_summary: Some(Err("summary unavailable")), calls: Some(tools.calls(&surface)), auto_compact: true, ..Turns::default() };
+        let release = async {
+            surface.until_context(255_999).await;
+            tools.release.add_permits(1);
+        };
+        let (end, ()) = tokio::join!(world.ask(&surface, "inflightcompact 255999 1048576 slow", turns), release);
+        assert!(completed_text(&end).contains("session=sess-1"), "failed compaction must stay on same session: {end:?}");
+        assert_eq!(world.logged("start acp"), 1, "failed compaction must not open a fresh session");
+        assert_unique_multi_segment_call_ids(&surface, "failed-mid-turn-compaction");
+    }
+
+    // 3. `max_tokens` recovery continuation on the same session.
+    {
+        let (world, tools) = handing_in(World::official(&[("FAKE_AGENT_CONTINUE_TOOL", "read"), ("FAKE_AGENT_SEGMENT_CALLS", "1")]));
+        let surface = Surface::default();
+        let turns = Turns { calls: Some(tools.calls(&surface)), ..Turns::default() };
+        let end = world.ask(&surface, "stopreason_n 1 max_tokens", turns).await;
+        assert!(matches!(&end, TurnEnd::Completed { stop_reason: Some(r), .. } if r == "end_turn"), "{end:?}");
+        assert_unique_multi_segment_call_ids(&surface, "max-tokens-recovery");
+    }
+}
+
+#[tokio::test]
+async fn multi_segment_mid_turn_rollover_issues_unique_call_ids_across_sessions() {
+    let (world, tools) = handing_in(World::official(&[("FAKE_AGENT_CONTINUE_TOOL", "read"), ("FAKE_AGENT_SEGMENT_CALLS", "1")]));
+    let surface = Surface::default();
+    let mid_compacts = Arc::new(AtomicUsize::new(0));
+    let turns = Turns {
+        summary: Some(Ok("MIXDOG_MID_TURN_SUMMARY")),
+        calls: Some(tools.calls(&surface)),
+        auto_compact: true,
+        mid_turn_compacts: Some(mid_compacts.clone()),
+        ..Turns::default()
+    };
+
+    let end = world.ask(&surface, "midcompact 260687 1048576 read shell", turns).await;
+    let tool_calls = match &end {
+        TurnEnd::Completed { tool_calls, .. } => *tool_calls,
+        other => panic!("expected TurnEnd::Completed after mid-turn rollover, got {other:?}"),
+    };
+    assert_eq!(mid_compacts.load(Ordering::SeqCst), 1, "mid-turn compaction must fire once");
+    assert_eq!(world.logged("start acp"), 2, "rollover must open a fresh session");
+    assert_eq!(tool_calls, 4, "accumulated tool_calls across old + fresh sessions must count 2 handed + 2 native calls without double-counting");
+    assert_unique_multi_segment_call_ids(&surface, "mid-turn-rollover");
 }

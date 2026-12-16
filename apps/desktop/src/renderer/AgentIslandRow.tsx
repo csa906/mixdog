@@ -7,7 +7,9 @@ import { useAgentRouteText } from './agent-row-parts';
 import { AgentTodoRing, type StepGlyph, agentTodoFigure, agentTodoLabel } from './AgentTodoMark';
 import { formatCompactTokens, tokensReadoutItem } from './composer-usage-readout';
 import { t } from './i18n';
-import { formatWorkClock, formatWorkElapsed, timeMs } from './transcript-primitives';
+import { pinnedAccountProblemText, usePinnedAccount } from './route-account';
+import { formatCompactElapsed, formatElapsed } from './text-format';
+import { timeMs } from './transcript-primitives';
 import { plainFloorNote } from './usage-stats-model';
 
 /** An agent's own name under its kind's group: its tag, or its kind when the tag says no more (the Lead). */
@@ -68,10 +70,14 @@ export function AgentIslandRow({
   const statusId = useId();
   const detailId = useId();
   const worked = finished ? workedMs(agent) : 0;
+  const routeText = useAgentRouteText(agent);
+  const pin = usePinnedAccount(String(agent.provider || ''), String(agent.model || ''), String(agent.account || ''));
+  const problem = pin?.problem ? pinnedAccountProblemText(pin.problem) : '';
   const detail = [
-    useAgentRouteText(agent),
+    pin && routeText ? `${routeText} · ${pin.label}` : routeText,
+    problem,
     agent.todo?.current ? agentTodoLabel(agent.todo) : '',
-    worked ? t('Worked {{time}}', { time: formatWorkElapsed(worked) }) : '',
+    worked ? t('Worked {{time}}', { time: formatElapsed(worked) }) : '',
     agentRowTokensText(tokens, tokensFloor),
   ]
     .filter(Boolean)
@@ -96,6 +102,7 @@ export function AgentIslandRow({
       </span>
       <span className="schedules-row-copy agent-pool-heading">
         <b className="agent-pool-name">{agentOwnName(agent, node.sessionId === ownerSessionId)}</b>
+        {problem && <i className="route-account-dot" role="img" aria-label={problem} />}
       </span>
       <span className="agent-activity-status" id={statusId}>
         {agent.todo && (
@@ -114,7 +121,7 @@ export function AgentIslandRow({
             </span>
           </>
         )}
-        <AgentRowElapsed state={state} agent={agent} clock={clock} format={formatWorkClock} />
+        <AgentRowElapsed state={state} agent={agent} clock={clock} format={formatCompactElapsed} />
       </span>
       {detail && (
         <span id={detailId} hidden>

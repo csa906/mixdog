@@ -29,6 +29,9 @@ pub fn append_stderr_tail(message: &str, tail: &str) -> String {
 pub type IncomingRx = mpsc::UnboundedReceiver<Incoming>;
 pub type IncomingTx = mpsc::UnboundedSender<Incoming>;
 
+/// A hold on secrets a request in flight may see echoed ([`Authorizer::hold_secrets`]).
+pub type SecretHold = Box<dyn Send + Sync>;
+
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
     /// Node's `ErrnoException` for a failed spawn: `spawn <command> <code>`.
@@ -82,10 +85,10 @@ pub trait Authorizer: Send + Sync {
     /// token. `challenge` is the response's `WWW-Authenticate` value. `Ok(())` means a new token
     /// may be fetched with [`token`](Self::token); `AuthRequired` means the user must sign in again.
     async fn renew(&self, rejected: Option<String>, challenge: Option<String>) -> Result<(), TransportError>;
-    /// A request sent with sent (the token it carried, none when it carried none) was answered by a
+    /// A request sent with `sent` (the token it carried, none when it carried none) was answered by a
     /// success.
     fn answered(&self, _sent: Option<&str>) {}
-    /// The token ttempted was refused, renewed, and the renewed one was refused too.
+    /// The token `attempted` was refused, renewed, and the renewed one was refused too.
     /// `challenge` is the `WWW-Authenticate` value of that last refusal.
     fn refused_after_renewal(&self, _attempted: Option<&str>, _challenge: Option<&str>) {}
 
@@ -107,6 +110,20 @@ pub trait Authorizer: Send + Sync {
     /// [`token`](Self::token) with the sign-in it is of, from one read. `Ok(None)`: the store did not answer.
     async fn token_as(&self) -> Result<Option<(u64, Option<String>)>, TransportError> {
         Ok(Some((self.sign_in(), self.token().await?)))
+    }
+
+    /// The tokens an answer may echo now: the current ones, and every one current while a [`hold_secrets`] still held
+    /// was taken.
+    ///
+    /// [`hold_secrets`]: Self::hold_secrets
+    fn secrets(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Held by a request for as long as its answer may still be read: the tokens current from now until it drops
+    /// stay among [`secrets`](Self::secrets), however often they rotate meanwhile.
+    fn hold_secrets(&self) -> Option<SecretHold> {
+        None
     }
 }
 
@@ -185,6 +202,14 @@ impl Authorizer for OpenedAs {
 
     fn sign_in(&self) -> u64 {
         self.opened_as().unwrap_or_else(|| self.inner.sign_in())
+    }
+
+    fn secrets(&self) -> Vec<String> {
+        self.inner.secrets()
+    }
+
+    fn hold_secrets(&self) -> Option<SecretHold> {
+        self.inner.hold_secrets()
     }
 }
 

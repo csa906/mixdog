@@ -15,6 +15,17 @@ use mixdog_protocol::*;
 use serde::Deserialize;
 use serde::Serialize;
 
+macro_rules! has_op_id {
+    ($($ty:ty),* $(,)?) => {$(
+        impl mixdog_app_wire::common::HasOpId for $ty {
+            fn op_id(&self) -> &OpId {
+                &self.op_id
+            }
+        }
+    )*};
+}
+pub(super) use has_op_id;
+
 /// Params of `model/list`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
@@ -41,11 +52,7 @@ pub struct FeedbackUploadParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for FeedbackUploadParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(FeedbackUploadParams);
 
 /// Params of `route/set`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -61,11 +68,7 @@ pub struct RouteSetParams {
     pub route: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for RouteSetParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RouteSetParams);
 
 /// Params of `fast/set`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -79,11 +82,7 @@ pub struct FastSetParams {
     pub on: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for FastSetParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(FastSetParams);
 
 /// Params of `thread/contextStatus`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -181,11 +180,7 @@ pub struct ThreadAskSideParams {
     pub background: Option<bool>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadAskSideParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadAskSideParams);
 
 /// Params of `thread/cancelSide`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -200,11 +195,7 @@ pub struct ThreadCancelSideParams {
     pub target_thread_id: Option<ThreadId>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadCancelSideParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadCancelSideParams);
 
 /// Params of `thread/agentControl`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -219,11 +210,7 @@ pub struct ThreadAgentControlParams {
     pub args: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadAgentControlParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadAgentControlParams);
 
 /// Params of `thread/switchContext`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -238,11 +225,7 @@ pub struct ThreadSwitchContextParams {
     pub input: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadSwitchContextParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadSwitchContextParams);
 
 /// Params of `thread/setCwd`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -256,11 +239,7 @@ pub struct ThreadSetCwdParams {
     pub path: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadSetCwdParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadSetCwdParams);
 
 /// Params of `thread/setEffort`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -276,11 +255,7 @@ pub struct ThreadSetEffortParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadSetEffortParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadSetEffortParams);
 
 /// Params of `thread/setToolMode`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -294,11 +269,7 @@ pub struct ThreadSetToolModeParams {
     pub mode: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadSetToolModeParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadSetToolModeParams);
 
 /// Params of `thread/setWorkflow`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -314,11 +285,7 @@ pub struct ThreadSetWorkflowParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadSetWorkflowParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadSetWorkflowParams);
 
 /// Params of `thread/setOrchestrationMode`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -334,11 +301,7 @@ pub struct ThreadSetOrchestrationModeParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadSetOrchestrationModeParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadSetOrchestrationModeParams);
 
 /// Params of `thread/setOutputStyle`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -352,11 +315,7 @@ pub struct ThreadSetOutputStyleParams {
     pub value: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadSetOutputStyleParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadSetOutputStyleParams);
 
 /// Params of `thread/revertTurnReview`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -371,11 +330,7 @@ pub struct ThreadRevertTurnReviewParams {
     pub checkpoint_id: Option<String>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadRevertTurnReviewParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadRevertTurnReviewParams);
 
 /// Params of `thread/revertTurnReviewFile`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -391,11 +346,7 @@ pub struct ThreadRevertTurnReviewFileParams {
     pub checkpoint_id: Option<String>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadRevertTurnReviewFileParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadRevertTurnReviewFileParams);
 
 /// Params of `thread/revertTurnChanges`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -412,11 +363,7 @@ pub struct ThreadRevertTurnChangesParams {
     pub revision: i64,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadRevertTurnChangesParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadRevertTurnChangesParams);
 
 /// Params of `thread/reapplyTurnChanges`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -433,11 +380,7 @@ pub struct ThreadReapplyTurnChangesParams {
     pub revision: i64,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadReapplyTurnChangesParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadReapplyTurnChangesParams);
 
 /// Params of `thread/clearSessionChangeHistory`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -450,11 +393,7 @@ pub struct ThreadClearSessionChangeHistoryParams {
     pub thread_id: Option<ThreadId>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadClearSessionChangeHistoryParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadClearSessionChangeHistoryParams);
 
 /// Params of `thread/stageAttachmentOriginal`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -468,11 +407,7 @@ pub struct ThreadStageAttachmentOriginalParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadStageAttachmentOriginalParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadStageAttachmentOriginalParams);
 
 /// Params of `thread/resizeImage`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -486,11 +421,7 @@ pub struct ThreadResizeImageParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadResizeImageParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadResizeImageParams);
 
 /// One image of a conversation, by the message it sits in and its position there (the ids a refusal names it by).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -536,11 +467,7 @@ pub struct ThreadImageRecoveryParams {
     pub action: ImageRecoveryAction,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadImageRecoveryParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadImageRecoveryParams);
 
 /// Params of `thread/pushNotice`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -562,11 +489,7 @@ pub struct ThreadPushNoticeParams {
     pub detail: Option<String>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadPushNoticeParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadPushNoticeParams);
 
 /// Params of `thread/setProgressHint`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -597,11 +520,7 @@ pub struct ThreadRememberPromptHistoryParams {
     pub text: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadRememberPromptHistoryParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadRememberPromptHistoryParams);
 
 /// Params of `thread/restoreOlderTranscript` and `thread/restoreNewerTranscript`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -637,11 +556,7 @@ pub struct ThreadRequestWorktreeParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadRequestWorktreeParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadRequestWorktreeParams);
 
 /// Params of `thread/mergeWorkspace`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -655,11 +570,7 @@ pub struct ThreadMergeWorkspaceParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadMergeWorkspaceParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadMergeWorkspaceParams);
 
 /// Params of `thread/selectBranch`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -673,11 +584,7 @@ pub struct ThreadSelectBranchParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ThreadSelectBranchParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ThreadSelectBranchParams);
 
 /// Params of `project/inspectProjectBranch`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -746,11 +653,7 @@ pub struct ProjectSelectProjectBranchParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectSelectProjectBranchParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectSelectProjectBranchParams);
 
 /// Params of `project/mergeProjectBranch`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -764,11 +667,7 @@ pub struct ProjectMergeProjectBranchParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectMergeProjectBranchParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectMergeProjectBranchParams);
 
 /// Params of `project/manageProjectBranch`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -782,11 +681,7 @@ pub struct ProjectManageProjectBranchParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectManageProjectBranchParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectManageProjectBranchParams);
 
 /// Params of `project/removeWorktree`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -803,11 +698,7 @@ pub struct ProjectRemoveWorktreeParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectRemoveWorktreeParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectRemoveWorktreeParams);
 
 /// Params of `project/pruneWorktrees`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -822,11 +713,7 @@ pub struct ProjectPruneWorktreesParams {
     pub input: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectPruneWorktreesParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectPruneWorktreesParams);
 
 /// Params of `project/deleteWorktree`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -840,11 +727,7 @@ pub struct ProjectDeleteWorktreeParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectDeleteWorktreeParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectDeleteWorktreeParams);
 
 /// Params of `project/setArchivedSessionWorktrees`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -858,11 +741,7 @@ pub struct ProjectSetArchivedSessionWorktreesParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectSetArchivedSessionWorktreesParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectSetArchivedSessionWorktreesParams);
 
 /// Params of `project/setProjectConnectorEnabled`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -880,11 +759,7 @@ pub struct ProjectSetProjectConnectorEnabledParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectSetProjectConnectorEnabledParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectSetProjectConnectorEnabledParams);
 
 /// Params of `agent/agentDefinitionPresence`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1038,11 +913,7 @@ pub struct AgentSaveAgentDefinitionParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for AgentSaveAgentDefinitionParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AgentSaveAgentDefinitionParams);
 
 /// Params of `agent/deleteAgentDefinition`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1056,11 +927,7 @@ pub struct AgentDeleteAgentDefinitionParams {
     pub agent_id: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for AgentDeleteAgentDefinitionParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AgentDeleteAgentDefinitionParams);
 
 /// Params of `agent/restoreAgentDefinition`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1074,11 +941,7 @@ pub struct AgentRestoreAgentDefinitionParams {
     pub agent_id: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for AgentRestoreAgentDefinitionParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AgentRestoreAgentDefinitionParams);
 
 /// Params of `agent/purgeAgentDefinition`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1092,11 +955,7 @@ pub struct AgentPurgeAgentDefinitionParams {
     pub agent_id: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for AgentPurgeAgentDefinitionParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AgentPurgeAgentDefinitionParams);
 
 /// Params of `agent/setAgentConnectors`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1113,11 +972,7 @@ pub struct AgentSetAgentConnectorsParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for AgentSetAgentConnectorsParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AgentSetAgentConnectorsParams);
 
 /// Params of `agent/setAgentConnectorEnabled`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1135,11 +990,7 @@ pub struct AgentSetAgentConnectorEnabledParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for AgentSetAgentConnectorEnabledParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AgentSetAgentConnectorEnabledParams);
 
 /// Params of `agent/setAgentConnectorToolPermission`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1158,11 +1009,7 @@ pub struct AgentSetAgentConnectorToolPermissionParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for AgentSetAgentConnectorToolPermissionParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AgentSetAgentConnectorToolPermissionParams);
 
 /// Params of `agent/setAgentPermission`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1180,11 +1027,7 @@ pub struct AgentSetAgentPermissionParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for AgentSetAgentPermissionParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AgentSetAgentPermissionParams);
 
 /// Params of `agent/recordAgentApprovalAudit`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1200,11 +1043,7 @@ pub struct AgentRecordAgentApprovalAuditParams {
     pub decision: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for AgentRecordAgentApprovalAuditParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AgentRecordAgentApprovalAuditParams);
 
 /// Params of `agent/saveLeadPersona`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1218,11 +1057,7 @@ pub struct AgentSaveLeadPersonaParams {
     pub text: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for AgentSaveLeadPersonaParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AgentSaveLeadPersonaParams);
 
 /// Params of `agent/saveLeadAgentBody`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1236,11 +1071,7 @@ pub struct AgentSaveLeadAgentBodyParams {
     pub text: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for AgentSaveLeadAgentBodyParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AgentSaveLeadAgentBodyParams);
 
 /// Params of `agent/setLeadCreated`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1256,11 +1087,7 @@ pub struct AgentSetLeadCreatedParams {
     pub description: Option<String>,
 }
 
-impl mixdog_app_wire::common::HasOpId for AgentSetLeadCreatedParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AgentSetLeadCreatedParams);
 
 /// Params of `agent/saveLeadIdentity`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1274,11 +1101,7 @@ pub struct AgentSaveLeadIdentityParams {
     pub payload: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for AgentSaveLeadIdentityParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AgentSaveLeadIdentityParams);
 
 /// Params of `agent/setLeadAppearance`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1292,11 +1115,7 @@ pub struct AgentSetLeadAppearanceParams {
     pub avatar: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for AgentSetLeadAppearanceParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AgentSetLeadAppearanceParams);
 
 /// Params of `config/getBotOrder`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1331,11 +1150,7 @@ pub struct ConfigSetBotOrderParams {
     pub order: Vec<String>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetBotOrderParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetBotOrderParams);
 
 /// Params of `agent/home/open`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1346,11 +1161,7 @@ pub struct AgentHomeOpenParams {
     pub agent_id: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for AgentHomeOpenParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AgentHomeOpenParams);
 
 /// Params of `agent/home/reset`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1361,11 +1172,7 @@ pub struct AgentHomeResetParams {
     pub agent_id: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for AgentHomeResetParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AgentHomeResetParams);
 
 /// Params of `agent/memory/list`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1386,11 +1193,7 @@ pub struct AgentMemoryDeleteParams {
     pub index_revision: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for AgentMemoryDeleteParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AgentMemoryDeleteParams);
 
 /// Params of `agent/pool/list`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1407,11 +1210,7 @@ pub struct RoomCreateParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for RoomCreateParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RoomCreateParams);
 
 /// Params of `room/update`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1422,11 +1221,7 @@ pub struct RoomUpdateParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for RoomUpdateParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RoomUpdateParams);
 
 /// Params of `room/continue`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1437,11 +1232,7 @@ pub struct RoomContinueParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for RoomContinueParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RoomContinueParams);
 
 /// Params of `room/leave`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1452,11 +1243,7 @@ pub struct RoomLeaveParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for RoomLeaveParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RoomLeaveParams);
 
 /// Params of `room/send`: `input` is `{ threadId, prompt, options }`, the room log and the turn input `turn/start` takes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1467,11 +1254,7 @@ pub struct RoomSendParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for RoomSendParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RoomSendParams);
 
 /// Params of `room/reset`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1482,11 +1265,7 @@ pub struct RoomResetParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for RoomResetParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RoomResetParams);
 
 /// Params of `room/remove`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1497,11 +1276,7 @@ pub struct RoomRemoveParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for RoomRemoveParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RoomRemoveParams);
 
 /// Params of `instructions/listInstructionFiles`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1537,11 +1312,7 @@ pub struct InstructionsSaveInstructionFileParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for InstructionsSaveInstructionFileParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(InstructionsSaveInstructionFileParams);
 
 /// Params of `instructions/resetInstructionFile`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1558,11 +1329,7 @@ pub struct InstructionsResetInstructionFileParams {
     pub expected_revision: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for InstructionsResetInstructionFileParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(InstructionsResetInstructionFileParams);
 
 /// Params of `instructions/setInstructionFiles`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1576,11 +1343,7 @@ pub struct InstructionsSetInstructionFilesParams {
     pub mode: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for InstructionsSetInstructionFilesParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(InstructionsSetInstructionFilesParams);
 
 /// Params of `connector/listConnectorTools`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1605,11 +1368,7 @@ pub struct ConnectorAddConnectorAccountParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConnectorAddConnectorAccountParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConnectorAddConnectorAccountParams);
 
 /// Params of `config/getAutoClear`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1850,11 +1609,7 @@ pub struct ConfigSetAutoUpdateParams {
     pub enabled: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetAutoUpdateParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetAutoUpdateParams);
 
 /// Params of `config/setCacheWarmingEnabled`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1868,11 +1623,7 @@ pub struct ConfigSetCacheWarmingEnabledParams {
     pub enabled: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetCacheWarmingEnabledParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetCacheWarmingEnabledParams);
 
 /// Params of `config/setCacheWarmingLevel`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1923,11 +1674,7 @@ pub struct ConfigSetRecapEnabledParams {
     pub enabled: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetRecapEnabledParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetRecapEnabledParams);
 
 /// Params of `config/setAiSessionTitles`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1941,11 +1688,7 @@ pub struct ConfigSetAiSessionTitlesParams {
     pub enabled: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetAiSessionTitlesParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetAiSessionTitlesParams);
 
 /// Params of `config/setHeartbeatEnabled`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1959,11 +1702,7 @@ pub struct ConfigSetHeartbeatEnabledParams {
     pub enabled: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetHeartbeatEnabledParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetHeartbeatEnabledParams);
 
 /// Params of `config/setReactionsEnabled`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1977,11 +1716,7 @@ pub struct ConfigSetReactionsEnabledParams {
     pub enabled: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetReactionsEnabledParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetReactionsEnabledParams);
 
 /// Params of `config/setWebSearchEnabled`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1995,11 +1730,7 @@ pub struct ConfigSetWebSearchEnabledParams {
     pub enabled: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetWebSearchEnabledParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetWebSearchEnabledParams);
 
 /// Params of `config/setMemoryToolsEnabled`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2013,11 +1744,7 @@ pub struct ConfigSetMemoryToolsEnabledParams {
     pub enabled: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetMemoryToolsEnabledParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetMemoryToolsEnabledParams);
 
 /// Params of `config/setAutoClear`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2032,11 +1759,7 @@ pub struct ConfigSetAutoClearParams {
     pub input: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetAutoClearParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetAutoClearParams);
 
 /// Params of `config/setCompactionSettings`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2051,11 +1774,7 @@ pub struct ConfigSetCompactionSettingsParams {
     pub input: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetCompactionSettingsParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetCompactionSettingsParams);
 
 /// Params of `config/setDeveloperOption`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2070,11 +1789,7 @@ pub struct ConfigSetDeveloperOptionParams {
     pub enabled: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetDeveloperOptionParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetDeveloperOptionParams);
 
 /// Params of `config/setProfile`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2089,11 +1804,7 @@ pub struct ConfigSetProfileParams {
     pub input: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetProfileParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetProfileParams);
 
 /// Params of `config/setHeartbeatInterval`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2108,11 +1819,7 @@ pub struct ConfigSetHeartbeatIntervalParams {
     pub minutes: i64,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetHeartbeatIntervalParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetHeartbeatIntervalParams);
 
 /// Params of `config/setSystemShell`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2126,11 +1833,7 @@ pub struct ConfigSetSystemShellParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetSystemShellParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetSystemShellParams);
 
 /// Params of `config/setTheme`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2146,11 +1849,7 @@ pub struct ConfigSetThemeParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetThemeParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetThemeParams);
 
 /// Params of `config/setWebSearchRoute`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2164,11 +1863,7 @@ pub struct ConfigSetWebSearchRouteParams {
     pub next: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetWebSearchRouteParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetWebSearchRouteParams);
 
 /// Params of `config/setKeylessSearch`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2222,11 +1917,7 @@ pub struct ConfigSetAutoEffortBaseParams {
     pub level: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetAutoEffortBaseParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetAutoEffortBaseParams);
 
 /// Params of `config/setEffortJudge`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2263,11 +1954,7 @@ pub struct ConfigSetBuiltinToolEnabledParams {
     pub enabled: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetBuiltinToolEnabledParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetBuiltinToolEnabledParams);
 
 /// Params of `config/installBuiltinFeature`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2283,11 +1970,7 @@ pub struct ConfigInstallBuiltinFeatureParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigInstallBuiltinFeatureParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigInstallBuiltinFeatureParams);
 
 /// Params of `config/setWorktreeSettings`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2301,11 +1984,7 @@ pub struct ConfigSetWorktreeSettingsParams {
     pub patch: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetWorktreeSettingsParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetWorktreeSettingsParams);
 
 /// Params of `config/setNetworkProxy`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2321,11 +2000,7 @@ pub struct ConfigSetNetworkProxyParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetNetworkProxyParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetNetworkProxyParams);
 
 /// Params of `config/saveWorkflowPack`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2339,11 +2014,7 @@ pub struct ConfigSaveWorkflowPackParams {
     pub payload: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSaveWorkflowPackParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSaveWorkflowPackParams);
 
 /// Params of `config/createWorkflow`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2357,11 +2028,7 @@ pub struct ConfigCreateWorkflowParams {
     pub payload: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigCreateWorkflowParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigCreateWorkflowParams);
 
 /// Params of `config/deleteWorkflow`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2375,11 +2042,7 @@ pub struct ConfigDeleteWorkflowParams {
     pub workflow_id: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigDeleteWorkflowParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigDeleteWorkflowParams);
 
 /// Params of `config/setModelPreferences`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2394,11 +2057,7 @@ pub struct ConfigSetModelPreferencesParams {
     pub changes: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetModelPreferencesParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetModelPreferencesParams);
 
 /// Params of `config/skipOnboarding`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2411,11 +2070,7 @@ pub struct ConfigSkipOnboardingParams {
     pub thread_id: Option<ThreadId>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSkipOnboardingParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSkipOnboardingParams);
 
 /// Params of `config/completeOnboarding`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2430,11 +2085,7 @@ pub struct ConfigCompleteOnboardingParams {
     pub payload: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigCompleteOnboardingParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigCompleteOnboardingParams);
 
 /// Params of `config/saveStarterGuideState`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2448,11 +2099,7 @@ pub struct ConfigSaveStarterGuideStateParams {
     pub state: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSaveStarterGuideStateParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSaveStarterGuideStateParams);
 
 /// Params of `config/claimSetupRequest`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2467,11 +2114,7 @@ pub struct ConfigClaimSetupRequestParams {
     pub owner: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigClaimSetupRequestParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigClaimSetupRequestParams);
 
 /// Params of `config/completeSetupRequest`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2487,11 +2130,7 @@ pub struct ConfigCompleteSetupRequestParams {
     pub receipt: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigCompleteSetupRequestParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigCompleteSetupRequestParams);
 
 /// Params of `config/setExtensionScope`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2508,11 +2147,7 @@ pub struct ConfigSetExtensionScopeParams {
     pub projects: Option<Vec<String>>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ConfigSetExtensionScopeParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ConfigSetExtensionScopeParams);
 
 /// Params of `channel/getChannelSettings`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2558,11 +2193,7 @@ pub struct ChannelSetWebhookConfigParams {
     pub patch: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ChannelSetWebhookConfigParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ChannelSetWebhookConfigParams);
 
 /// Params of `channel/saveSchedule`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2576,11 +2207,7 @@ pub struct ChannelSaveScheduleParams {
     pub entry: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ChannelSaveScheduleParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ChannelSaveScheduleParams);
 
 /// Params of `channel/deleteSchedule`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2594,11 +2221,7 @@ pub struct ChannelDeleteScheduleParams {
     pub name: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ChannelDeleteScheduleParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ChannelDeleteScheduleParams);
 
 /// Params of `channel/setScheduleEnabled`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2613,11 +2236,7 @@ pub struct ChannelSetScheduleEnabledParams {
     pub enabled: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for ChannelSetScheduleEnabledParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ChannelSetScheduleEnabledParams);
 
 /// Params of `channel/runScheduleNow`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2631,11 +2250,7 @@ pub struct ChannelRunScheduleNowParams {
     pub name: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ChannelRunScheduleNowParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ChannelRunScheduleNowParams);
 
 /// Params of `channel/runWebhookNow`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2649,11 +2264,7 @@ pub struct ChannelRunWebhookNowParams {
     pub name: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ChannelRunWebhookNowParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ChannelRunWebhookNowParams);
 
 /// Params of `channel/retryRoutineDelivery`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2668,11 +2279,7 @@ pub struct ChannelRetryRoutineDeliveryParams {
     pub name: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ChannelRetryRoutineDeliveryParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ChannelRetryRoutineDeliveryParams);
 
 /// Params of `channel/testWebhook`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2686,11 +2293,7 @@ pub struct ChannelTestWebhookParams {
     pub name: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ChannelTestWebhookParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ChannelTestWebhookParams);
 
 /// Params of `channel/saveWebhook`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2704,11 +2307,7 @@ pub struct ChannelSaveWebhookParams {
     pub entry: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ChannelSaveWebhookParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ChannelSaveWebhookParams);
 
 /// Params of `channel/deleteWebhook`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2722,11 +2321,7 @@ pub struct ChannelDeleteWebhookParams {
     pub name: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ChannelDeleteWebhookParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ChannelDeleteWebhookParams);
 
 /// Params of `channel/setWebhookEnabled`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2741,11 +2336,7 @@ pub struct ChannelSetWebhookEnabledParams {
     pub enabled: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for ChannelSetWebhookEnabledParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ChannelSetWebhookEnabledParams);
 
 /// Params of `import/getConversationImportJobs`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2782,11 +2373,7 @@ pub struct ImportStartConversationImportParams {
     pub params: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ImportStartConversationImportParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ImportStartConversationImportParams);
 
 /// Params of `import/cancelConversationImport`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2800,11 +2387,7 @@ pub struct ImportCancelConversationImportParams {
     pub params: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ImportCancelConversationImportParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ImportCancelConversationImportParams);
 
 /// Params of `import/registerConversationImportFile`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2818,11 +2401,7 @@ pub struct ImportRegisterConversationImportFileParams {
     pub params: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ImportRegisterConversationImportFileParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ImportRegisterConversationImportFileParams);
 
 /// Params of `media/getMediaDefault`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2928,11 +2507,7 @@ pub struct MediaStartMediaJobParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for MediaStartMediaJobParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(MediaStartMediaJobParams);
 
 /// Params of `media/cancelMediaJob`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2946,11 +2521,7 @@ pub struct MediaCancelMediaJobParams {
     pub id: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for MediaCancelMediaJobParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(MediaCancelMediaJobParams);
 
 /// Params of `media/deleteMediaAsset`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2964,11 +2535,7 @@ pub struct MediaDeleteMediaAssetParams {
     pub id: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for MediaDeleteMediaAssetParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(MediaDeleteMediaAssetParams);
 
 /// Params of `media/deleteMediaAssets`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2982,11 +2549,7 @@ pub struct MediaDeleteMediaAssetsParams {
     pub filter: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for MediaDeleteMediaAssetsParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(MediaDeleteMediaAssetsParams);
 
 /// Params of `media/createMediaBoard`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3000,11 +2563,7 @@ pub struct MediaCreateMediaBoardParams {
     pub name: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for MediaCreateMediaBoardParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(MediaCreateMediaBoardParams);
 
 /// Params of `media/renameMediaBoard`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3019,11 +2578,7 @@ pub struct MediaRenameMediaBoardParams {
     pub name: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for MediaRenameMediaBoardParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(MediaRenameMediaBoardParams);
 
 /// Params of `media/deleteMediaBoard`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3037,11 +2592,7 @@ pub struct MediaDeleteMediaBoardParams {
     pub id: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for MediaDeleteMediaBoardParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(MediaDeleteMediaBoardParams);
 
 /// Params of `media/setMediaAssetBoard`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3056,11 +2607,7 @@ pub struct MediaSetMediaAssetBoardParams {
     pub board_id: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for MediaSetMediaAssetBoardParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(MediaSetMediaAssetBoardParams);
 
 /// Params of `media/setMediaDefault`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3074,11 +2621,7 @@ pub struct MediaSetMediaDefaultParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for MediaSetMediaDefaultParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(MediaSetMediaDefaultParams);
 
 /// Params of `media/setMediaPin`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3092,11 +2635,7 @@ pub struct MediaSetMediaPinParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for MediaSetMediaPinParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(MediaSetMediaPinParams);
 
 /// Params of `media/cacheMediaThumbnail`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3111,11 +2650,7 @@ pub struct MediaCacheMediaThumbnailParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for MediaCacheMediaThumbnailParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(MediaCacheMediaThumbnailParams);
 
 /// Params of `media/openMediaAsset`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3129,11 +2664,7 @@ pub struct MediaOpenMediaAssetParams {
     pub id: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for MediaOpenMediaAssetParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(MediaOpenMediaAssetParams);
 
 /// Params of `media/openMediaFolder`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3148,11 +2679,7 @@ pub struct MediaOpenMediaFolderParams {
     pub id: Option<String>,
 }
 
-impl mixdog_app_wire::common::HasOpId for MediaOpenMediaFolderParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(MediaOpenMediaFolderParams);
 
 /// Params of `media/getMediaPrice`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3187,11 +2714,7 @@ pub struct MediaSetDreaminaConnectorParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for MediaSetDreaminaConnectorParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(MediaSetDreaminaConnectorParams);
 
 /// Params of `mcp/getMcpServerConfig`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3239,11 +2762,7 @@ pub struct McpAddMcpServerParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for McpAddMcpServerParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(McpAddMcpServerParams);
 
 /// Params of `mcp/saveMcpServer`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3257,11 +2776,7 @@ pub struct McpSaveMcpServerParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for McpSaveMcpServerParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(McpSaveMcpServerParams);
 
 /// Params of `mcp/removeMcpServer`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3275,11 +2790,7 @@ pub struct McpRemoveMcpServerParams {
     pub name: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for McpRemoveMcpServerParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(McpRemoveMcpServerParams);
 
 /// Params of `mcp/setMcpServerEnabled`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3294,11 +2805,7 @@ pub struct McpSetMcpServerEnabledParams {
     pub enabled: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for McpSetMcpServerEnabledParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(McpSetMcpServerEnabledParams);
 
 /// Params of `mcp/reconnectMcp`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3313,11 +2820,7 @@ pub struct McpReconnectMcpParams {
     pub name: Option<String>,
 }
 
-impl mixdog_app_wire::common::HasOpId for McpReconnectMcpParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(McpReconnectMcpParams);
 
 /// Params of `mcp/beginMcpOAuthLogin`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3333,11 +2836,7 @@ pub struct McpBeginMcpOAuthLoginParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for McpBeginMcpOAuthLoginParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(McpBeginMcpOAuthLoginParams);
 
 /// Params of `mcp/cancelMcpOAuthLogin`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3351,11 +2850,7 @@ pub struct McpCancelMcpOAuthLoginParams {
     pub flow_id: LoginFlowId,
 }
 
-impl mixdog_app_wire::common::HasOpId for McpCancelMcpOAuthLoginParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(McpCancelMcpOAuthLoginParams);
 
 /// Params of `mcp/completeMcpOAuthLogin`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3370,11 +2865,7 @@ pub struct McpCompleteMcpOAuthLoginParams {
     pub callback_url: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for McpCompleteMcpOAuthLoginParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(McpCompleteMcpOAuthLoginParams);
 
 /// Params of `mcp/signOutMcpServer`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3388,11 +2879,7 @@ pub struct McpSignOutMcpServerParams {
     pub name: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for McpSignOutMcpServerParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(McpSignOutMcpServerParams);
 
 /// Params of `mcp/probeMcpServerAuth`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3406,11 +2893,7 @@ pub struct McpProbeMcpServerAuthParams {
     pub cfg: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for McpProbeMcpServerAuthParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(McpProbeMcpServerAuthParams);
 
 /// Params of `mcp/enablePluginMcp`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3424,11 +2907,7 @@ pub struct McpEnablePluginMcpParams {
     pub plugin: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for McpEnablePluginMcpParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(McpEnablePluginMcpParams);
 
 /// Params of `account/getOAuthProviderLoginStatus`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3478,11 +2957,7 @@ pub struct AccountAuthenticateProviderParams {
     pub secret: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for AccountAuthenticateProviderParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AccountAuthenticateProviderParams);
 
 /// Params of `account/beginOAuthProviderLogin`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3498,11 +2973,7 @@ pub struct AccountBeginOAuthProviderLoginParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for AccountBeginOAuthProviderLoginParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AccountBeginOAuthProviderLoginParams);
 
 /// Params of `account/completeOAuthProviderLogin`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3517,11 +2988,7 @@ pub struct AccountCompleteOAuthProviderLoginParams {
     pub callback_url: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for AccountCompleteOAuthProviderLoginParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AccountCompleteOAuthProviderLoginParams);
 
 /// Params of `account/cancelOAuthProviderLogin`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3535,11 +3002,7 @@ pub struct AccountCancelOAuthProviderLoginParams {
     pub flow_id: LoginFlowId,
 }
 
-impl mixdog_app_wire::common::HasOpId for AccountCancelOAuthProviderLoginParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AccountCancelOAuthProviderLoginParams);
 
 /// Params of `account/loginOAuthProvider`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3553,11 +3016,7 @@ pub struct AccountLoginOAuthProviderParams {
     pub provider_id: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for AccountLoginOAuthProviderParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AccountLoginOAuthProviderParams);
 
 /// Params of `account/forgetProviderAuth`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3573,11 +3032,7 @@ pub struct AccountForgetProviderAuthParams {
     pub account_id: Option<String>,
 }
 
-impl mixdog_app_wire::common::HasOpId for AccountForgetProviderAuthParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AccountForgetProviderAuthParams);
 
 /// Params of `account/updateProviderAccounts`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3592,11 +3047,7 @@ pub struct AccountUpdateProviderAccountsParams {
     pub change: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for AccountUpdateProviderAccountsParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AccountUpdateProviderAccountsParams);
 
 /// Params of `account/saveProviderApiKey`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3613,11 +3064,7 @@ pub struct AccountSaveProviderApiKeyParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for AccountSaveProviderApiKeyParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AccountSaveProviderApiKeyParams);
 
 /// Params of `account/saveCustomProvider`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3631,11 +3078,7 @@ pub struct AccountSaveCustomProviderParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for AccountSaveCustomProviderParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AccountSaveCustomProviderParams);
 
 /// Params of `account/saveCustomProviderKey`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3650,11 +3093,7 @@ pub struct AccountSaveCustomProviderKeyParams {
     pub secret: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for AccountSaveCustomProviderKeyParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AccountSaveCustomProviderKeyParams);
 
 /// Params of `account/removeCustomProvider`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3668,11 +3107,7 @@ pub struct AccountRemoveCustomProviderParams {
     pub provider_id: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for AccountRemoveCustomProviderParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AccountRemoveCustomProviderParams);
 
 /// Params of `account/updateCustomProviderModel`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3688,11 +3123,7 @@ pub struct AccountUpdateCustomProviderModelParams {
     pub patch: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for AccountUpdateCustomProviderModelParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AccountUpdateCustomProviderModelParams);
 
 /// Params of `account/testCustomProvider`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3706,11 +3137,7 @@ pub struct AccountTestCustomProviderParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for AccountTestCustomProviderParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AccountTestCustomProviderParams);
 
 /// Params of `account/checkCustomProviderKeyEnv`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3724,11 +3151,7 @@ pub struct AccountCheckCustomProviderKeyEnvParams {
     pub name: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for AccountCheckCustomProviderKeyEnvParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AccountCheckCustomProviderKeyEnvParams);
 
 /// Params of `account/discoverCustomProviderModels`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3742,11 +3165,7 @@ pub struct AccountDiscoverCustomProviderModelsParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for AccountDiscoverCustomProviderModelsParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AccountDiscoverCustomProviderModelsParams);
 
 /// Params of `account/saveOpenAIUsageSessionKey`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3760,11 +3179,7 @@ pub struct AccountSaveOpenAIUsageSessionKeyParams {
     pub secret: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for AccountSaveOpenAIUsageSessionKeyParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AccountSaveOpenAIUsageSessionKeyParams);
 
 /// Params of `account/consumeCodexRateLimitResetCredit`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3779,11 +3194,7 @@ pub struct AccountConsumeCodexRateLimitResetCreditParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for AccountConsumeCodexRateLimitResetCreditParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AccountConsumeCodexRateLimitResetCreditParams);
 
 /// Params of `account/refreshProviderSetup`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3809,11 +3220,7 @@ pub struct AccountRefreshProviderSetupParams {
     pub minimum_validity_ms: Option<u64>,
 }
 
-impl mixdog_app_wire::common::HasOpId for AccountRefreshProviderSetupParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(AccountRefreshProviderSetupParams);
 
 /// Params of `localProvider/searchLocalProviderModels`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3860,11 +3267,7 @@ pub struct LocalProviderInstallLocalProviderModelParams {
     pub model_id: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for LocalProviderInstallLocalProviderModelParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(LocalProviderInstallLocalProviderModelParams);
 
 /// Params of `localProvider/startLocalProviderInstallation`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3880,11 +3283,7 @@ pub struct LocalProviderStartLocalProviderInstallationParams {
     pub model_id: Option<String>,
 }
 
-impl mixdog_app_wire::common::HasOpId for LocalProviderStartLocalProviderInstallationParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(LocalProviderStartLocalProviderInstallationParams);
 
 /// Params of `localProvider/cancelLocalProviderInstallation`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3898,11 +3297,7 @@ pub struct LocalProviderCancelLocalProviderInstallationParams {
     pub job_id: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for LocalProviderCancelLocalProviderInstallationParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(LocalProviderCancelLocalProviderInstallationParams);
 
 /// Params of `localProvider/discardLocalProviderInstallation`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3918,11 +3313,7 @@ pub struct LocalProviderDiscardLocalProviderInstallationParams {
     pub model_id: Option<String>,
 }
 
-impl mixdog_app_wire::common::HasOpId for LocalProviderDiscardLocalProviderInstallationParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(LocalProviderDiscardLocalProviderInstallationParams);
 
 /// Params of `localProvider/setLocalProviderIdleTtl`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3937,11 +3328,7 @@ pub struct LocalProviderSetLocalProviderIdleTtlParams {
     pub seconds: i64,
 }
 
-impl mixdog_app_wire::common::HasOpId for LocalProviderSetLocalProviderIdleTtlParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(LocalProviderSetLocalProviderIdleTtlParams);
 
 /// Params of `localProvider/setLocalProviderContext`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3959,11 +3346,7 @@ pub struct LocalProviderSetLocalProviderContextParams {
     pub tokens: Option<i64>,
 }
 
-impl mixdog_app_wire::common::HasOpId for LocalProviderSetLocalProviderContextParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(LocalProviderSetLocalProviderContextParams);
 
 /// Params of `localProvider/registerHuggingFaceModel`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3978,11 +3361,7 @@ pub struct LocalProviderRegisterHuggingFaceModelParams {
     pub license_accepted: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for LocalProviderRegisterHuggingFaceModelParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(LocalProviderRegisterHuggingFaceModelParams);
 
 /// Params of `localProvider/startLocalProviderModelMaintenance`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3997,11 +3376,7 @@ pub struct LocalProviderStartLocalProviderModelMaintenanceParams {
     pub operation: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for LocalProviderStartLocalProviderModelMaintenanceParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(LocalProviderStartLocalProviderModelMaintenanceParams);
 
 /// Params of `localProvider/deleteLocalProviderModel`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4015,11 +3390,7 @@ pub struct LocalProviderDeleteLocalProviderModelParams {
     pub confirmation_token: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for LocalProviderDeleteLocalProviderModelParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(LocalProviderDeleteLocalProviderModelParams);
 
 /// Params of `localProvider/checkLocalProviderRuntimeUpdate`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4042,11 +3413,7 @@ pub struct LocalProviderInstallLocalProviderRuntimeUpdateParams {
     pub thread_id: Option<ThreadId>,
 }
 
-impl mixdog_app_wire::common::HasOpId for LocalProviderInstallLocalProviderRuntimeUpdateParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(LocalProviderInstallLocalProviderRuntimeUpdateParams);
 
 /// Params of `localProvider/revertLocalProviderRuntime`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4059,11 +3426,7 @@ pub struct LocalProviderRevertLocalProviderRuntimeParams {
     pub thread_id: Option<ThreadId>,
 }
 
-impl mixdog_app_wire::common::HasOpId for LocalProviderRevertLocalProviderRuntimeParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(LocalProviderRevertLocalProviderRuntimeParams);
 
 /// Params of `usage/getUsageDashboard`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4139,11 +3502,7 @@ pub struct UpdateCheckForUpdateParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for UpdateCheckForUpdateParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(UpdateCheckForUpdateParams);
 
 /// Params of `update/runUpdateNow`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4156,11 +3515,7 @@ pub struct UpdateRunUpdateNowParams {
     pub thread_id: Option<ThreadId>,
 }
 
-impl mixdog_app_wire::common::HasOpId for UpdateRunUpdateNowParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(UpdateRunUpdateNowParams);
 
 /// Params of `voice/getVoiceStatus`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4184,11 +3539,22 @@ pub struct VoiceToggleVoiceParams {
     pub enabled: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for VoiceToggleVoiceParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
+has_op_id!(VoiceToggleVoiceParams);
+
+/// Params of `voice/setVoiceVocabulary`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "codegen", ts(optional_fields))]
+pub struct VoiceSetVoiceVocabularyParams {
+    pub op_id: OpId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    /// The vocabulary field's lines, top priority first.
+    pub terms: Vec<String>,
 }
+
+has_op_id!(VoiceSetVoiceVocabularyParams);
 
 /// Params of `voice/transcribeAudio`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4202,11 +3568,7 @@ pub struct VoiceTranscribeAudioParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for VoiceTranscribeAudioParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(VoiceTranscribeAudioParams);
 
 /// Params of `voice/prepareTranscription`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4219,11 +3581,7 @@ pub struct VoicePrepareTranscriptionParams {
     pub thread_id: Option<ThreadId>,
 }
 
-impl mixdog_app_wire::common::HasOpId for VoicePrepareTranscriptionParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(VoicePrepareTranscriptionParams);
 
 /// Params of `tidy/getTidyEngineStatus`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4291,11 +3649,7 @@ pub struct SkillsAddSkillParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for SkillsAddSkillParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(SkillsAddSkillParams);
 
 /// Params of `skills/saveSkill`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4309,11 +3663,7 @@ pub struct SkillsSaveSkillParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for SkillsSaveSkillParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(SkillsSaveSkillParams);
 
 /// Params of `skills/removeSkill`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4327,11 +3677,7 @@ pub struct SkillsRemoveSkillParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for SkillsRemoveSkillParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(SkillsRemoveSkillParams);
 
 /// Params of `skills/reloadSkills`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4344,11 +3690,7 @@ pub struct SkillsReloadSkillsParams {
     pub thread_id: Option<ThreadId>,
 }
 
-impl mixdog_app_wire::common::HasOpId for SkillsReloadSkillsParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(SkillsReloadSkillsParams);
 
 /// Params of `skills/setDisabledSkills`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4362,11 +3704,7 @@ pub struct SkillsSetDisabledSkillsParams {
     pub names: Vec<String>,
 }
 
-impl mixdog_app_wire::common::HasOpId for SkillsSetDisabledSkillsParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(SkillsSetDisabledSkillsParams);
 
 /// Params of `skills/setSkillEnabled`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4382,11 +3720,7 @@ pub struct SkillsSetSkillEnabledParams {
     pub enabled: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for SkillsSetSkillEnabledParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(SkillsSetSkillEnabledParams);
 
 /// Params of `plugins/pluginsStatus`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4410,11 +3744,7 @@ pub struct PluginsAddPluginParams {
     pub source: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for PluginsAddPluginParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(PluginsAddPluginParams);
 
 /// Params of `plugins/updatePlugin`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4428,11 +3758,7 @@ pub struct PluginsUpdatePluginParams {
     pub plugin: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for PluginsUpdatePluginParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(PluginsUpdatePluginParams);
 
 /// Params of `plugins/setPluginEnabled`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4447,11 +3773,7 @@ pub struct PluginsSetPluginEnabledParams {
     pub enabled: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for PluginsSetPluginEnabledParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(PluginsSetPluginEnabledParams);
 
 /// Params of `plugins/removePlugin`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4465,11 +3787,7 @@ pub struct PluginsRemovePluginParams {
     pub plugin: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for PluginsRemovePluginParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(PluginsRemovePluginParams);
 
 /// Params of `plugins/reloadPlugins`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4482,11 +3800,7 @@ pub struct PluginsReloadPluginsParams {
     pub thread_id: Option<ThreadId>,
 }
 
-impl mixdog_app_wire::common::HasOpId for PluginsReloadPluginsParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(PluginsReloadPluginsParams);
 
 /// Params of `tools/toolsStatus`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4521,11 +3835,7 @@ pub struct MemoryMemoryControlParams {
     pub args: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for MemoryMemoryControlParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(MemoryMemoryControlParams);
 
 /// Params of `memory/recall`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4541,11 +3851,7 @@ pub struct MemoryRecallParams {
     pub args: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for MemoryRecallParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(MemoryRecallParams);
 
 /// Params of `diagnostics/runDoctor`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4560,11 +3866,7 @@ pub struct DiagnosticsRunDoctorParams {
     pub options: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for DiagnosticsRunDoctorParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(DiagnosticsRunDoctorParams);
 
 /// Params of `project/list`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4589,11 +3891,7 @@ pub struct ProjectCreateParams {
     pub path: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectCreateParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectCreateParams);
 
 /// Params of `project/touch`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4604,11 +3902,7 @@ pub struct ProjectTouchParams {
     pub path: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectTouchParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectTouchParams);
 
 /// Params of `project/update`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4620,11 +3914,7 @@ pub struct ProjectUpdateParams {
     pub alias: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectUpdateParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectUpdateParams);
 
 /// Params of `project/delete`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4635,11 +3925,7 @@ pub struct ProjectDeleteParams {
     pub path: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectDeleteParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectDeleteParams);
 
 /// Params of `project/ensureDirectory`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4650,11 +3936,7 @@ pub struct ProjectEnsureDirectoryParams {
     pub path: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectEnsureDirectoryParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectEnsureDirectoryParams);
 
 /// Params of `project/directory`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4748,11 +4030,7 @@ pub struct ProjectFsWriteTextParams {
     pub access_token: Option<String>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectFsWriteTextParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectFsWriteTextParams);
 
 /// Params of `projectFs/writeTextBatch`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4764,11 +4042,7 @@ pub struct ProjectFsWriteTextBatchParams {
     pub files: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectFsWriteTextBatchParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectFsWriteTextBatchParams);
 
 /// Params of `projectFs/stat`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4795,11 +4069,7 @@ pub struct ProjectFsCreateParams {
     pub directory: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectFsCreateParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectFsCreateParams);
 
 /// Params of `projectFs/rename`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4812,11 +4082,7 @@ pub struct ProjectFsRenameParams {
     pub new_name: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectFsRenameParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectFsRenameParams);
 
 /// Params of `projectFs/move`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4829,11 +4095,7 @@ pub struct ProjectFsMoveParams {
     pub target_dir_rel: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectFsMoveParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectFsMoveParams);
 
 /// Params of `projectFs/copy`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4846,11 +4108,7 @@ pub struct ProjectFsCopyParams {
     pub target_dir_rel: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectFsCopyParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectFsCopyParams);
 
 /// Params of `projectFs/trash`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4866,11 +4124,7 @@ pub struct ProjectFsTrashParams {
     pub via_host: Option<bool>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectFsTrashParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectFsTrashParams);
 
 /// Params of `projectFs/entryPath`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4939,11 +4193,7 @@ pub struct ProjectFsReplaceTextParams {
     pub rel_paths: Option<Vec<String>>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectFsReplaceTextParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectFsReplaceTextParams);
 
 /// Params of `projectFs/recovery`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4960,11 +4210,7 @@ pub struct ProjectFsRecoveryParams {
     pub revision: Option<String>,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectFsRecoveryParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectFsRecoveryParams);
 
 /// Params of `projectFs/backup/read`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4985,11 +4231,7 @@ pub struct ProjectFsBackupWriteParams {
     pub expected_content: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectFsBackupWriteParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectFsBackupWriteParams);
 
 /// Params of `projectFs/backup/delete`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5000,11 +4242,7 @@ pub struct ProjectFsBackupDeleteParams {
     pub source_path: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectFsBackupDeleteParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectFsBackupDeleteParams);
 
 /// Params of `projectFs/workspaceFile/read`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5024,11 +4262,7 @@ pub struct ProjectFsWorkspaceFileWriteParams {
     pub folders: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for ProjectFsWorkspaceFileWriteParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(ProjectFsWorkspaceFileWriteParams);
 
 /// Params of `projectFs/readEditorSettings`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5269,11 +4503,7 @@ pub struct TransferBeginWriteParams {
     pub scope: Option<String>,
 }
 
-impl mixdog_app_wire::common::HasOpId for TransferBeginWriteParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(TransferBeginWriteParams);
 
 /// Params of `transfer/writeChunk`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5295,11 +4525,7 @@ pub struct TransferCommitParams {
     pub transfer_id: TransferId,
 }
 
-impl mixdog_app_wire::common::HasOpId for TransferCommitParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(TransferCommitParams);
 
 /// Params of `transfer/abort`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5330,11 +4556,7 @@ pub struct TransferTrashEntryParams {
     pub permanent: Option<bool>,
 }
 
-impl mixdog_app_wire::common::HasOpId for TransferTrashEntryParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(TransferTrashEntryParams);
 
 /// Params of `transfer/grant/mint`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5382,11 +4604,7 @@ pub struct LspRequestParams {
     pub request: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for LspRequestParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(LspRequestParams);
 
 /// Params of `document/preview`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5430,11 +4648,7 @@ pub struct DocumentInstallLibreOfficeParams {
     pub op_id: OpId,
 }
 
-impl mixdog_app_wire::common::HasOpId for DocumentInstallLibreOfficeParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(DocumentInstallLibreOfficeParams);
 
 /// Params of `git/status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5615,11 +4829,7 @@ pub struct GitStageParams {
     pub paths: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitStageParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitStageParams);
 
 /// Params of `git/unstage`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5633,11 +4843,7 @@ pub struct GitUnstageParams {
     pub paths: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitUnstageParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitUnstageParams);
 
 /// Params of `git/commit`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5651,11 +4857,7 @@ pub struct GitCommitParams {
     pub message: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitCommitParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitCommitParams);
 
 /// Params of `git/commitPaths`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5681,11 +4883,7 @@ pub struct GitCommitPathsInput {
     pub paths: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitCommitPathsParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitCommitPathsParams);
 
 /// Params of `git/amend`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5707,11 +4905,7 @@ pub struct GitAmendParams {
     pub expected_head: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitAmendParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitAmendParams);
 
 /// Params of `git/undoLastCommit`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5727,11 +4921,7 @@ pub struct GitUndoLastCommitParams {
     pub expected_head: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitUndoLastCommitParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitUndoLastCommitParams);
 
 /// Params of `git/push`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5743,11 +4933,7 @@ pub struct GitPushParams {
     pub cwd: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitPushParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitPushParams);
 
 /// Params of `git/pull`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5759,11 +4945,7 @@ pub struct GitPullParams {
     pub cwd: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitPullParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitPullParams);
 
 /// Params of `git/fetch`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5775,11 +4957,7 @@ pub struct GitFetchParams {
     pub cwd: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitFetchParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitFetchParams);
 
 /// Params of `git/sync`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5791,11 +4969,7 @@ pub struct GitSyncParams {
     pub cwd: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitSyncParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitSyncParams);
 
 /// Params of `git/stash`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5811,11 +4985,7 @@ pub struct GitStashParams {
     pub message: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitStashParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitStashParams);
 
 /// Params of `git/stashPop`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5827,11 +4997,7 @@ pub struct GitStashPopParams {
     pub cwd: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitStashPopParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitStashPopParams);
 
 /// Params of `git/stashApply`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5845,11 +5011,7 @@ pub struct GitStashApplyParams {
     pub r#ref: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitStashApplyParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitStashApplyParams);
 
 /// Params of `git/stashDrop`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5863,11 +5025,7 @@ pub struct GitStashDropParams {
     pub r#ref: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitStashDropParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitStashDropParams);
 
 /// Params of `git/createTag`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5883,11 +5041,7 @@ pub struct GitCreateTagParams {
     pub at: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitCreateTagParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitCreateTagParams);
 
 /// Params of `git/deleteTag`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5901,11 +5055,7 @@ pub struct GitDeleteTagParams {
     pub value: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitDeleteTagParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitDeleteTagParams);
 
 /// Params of `git/deleteBranch`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5927,11 +5077,7 @@ pub struct GitDeleteBranchInput {
     pub branch: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitDeleteBranchParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitDeleteBranchParams);
 
 /// Params of `git/renameBranch`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5955,11 +5101,7 @@ pub struct GitRenameBranchInput {
     pub next_branch: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitRenameBranchParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitRenameBranchParams);
 
 /// Params of `git/resetToCommit`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5979,11 +5121,7 @@ pub struct GitResetToCommitParams {
     pub confirmed_dirty: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitResetToCommitParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitResetToCommitParams);
 
 /// Params of `git/revertCommit`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5997,11 +5135,7 @@ pub struct GitRevertCommitParams {
     pub value: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitRevertCommitParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitRevertCommitParams);
 
 /// Params of `git/revertFile`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6021,11 +5155,7 @@ pub struct GitRevertFileParams {
     pub mode: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitRevertFileParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitRevertFileParams);
 
 /// Params of `git/cherryPickCommit`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6039,11 +5169,7 @@ pub struct GitCherryPickCommitParams {
     pub value: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitCherryPickCommitParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitCherryPickCommitParams);
 
 /// Params of `git/applyPatch`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6063,11 +5189,7 @@ pub struct GitApplyPatchParams {
     pub reverse: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitApplyPatchParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitApplyPatchParams);
 
 /// Params of `git/ignore`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6085,11 +5207,7 @@ pub struct GitIgnoreParams {
     pub scope: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitIgnoreParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitIgnoreParams);
 
 /// Params of `git/continue`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6101,11 +5219,7 @@ pub struct GitContinueParams {
     pub cwd: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitContinueParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitContinueParams);
 
 /// Params of `git/abortOperation`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6117,11 +5231,7 @@ pub struct GitAbortOperationParams {
     pub cwd: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitAbortOperationParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitAbortOperationParams);
 
 /// Params of `git/globalConfig/write`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6135,11 +5245,7 @@ pub struct GitGlobalConfigWriteParams {
     pub value: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitGlobalConfigWriteParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitGlobalConfigWriteParams);
 
 /// Params of `git/cli/install`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6149,11 +5255,7 @@ pub struct GitCliInstallParams {
     pub op_id: OpId,
 }
 
-impl mixdog_app_wire::common::HasOpId for GitCliInstallParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GitCliInstallParams);
 
 /// Params of `github/status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6184,11 +5286,7 @@ pub struct GithubLoginStartParams {
     pub open_browser: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GithubLoginStartParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GithubLoginStartParams);
 
 /// Params of `github/login/status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6209,11 +5307,7 @@ pub struct GithubLoginOpenBrowserParams {
     pub flow_id: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GithubLoginOpenBrowserParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GithubLoginOpenBrowserParams);
 
 /// Params of `github/login/cancel`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6225,11 +5319,7 @@ pub struct GithubLoginCancelParams {
     pub flow_id: Option<JsonValue>,
 }
 
-impl mixdog_app_wire::common::HasOpId for GithubLoginCancelParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GithubLoginCancelParams);
 
 /// Params of `github/logout`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6239,11 +5329,7 @@ pub struct GithubLogoutParams {
     pub op_id: OpId,
 }
 
-impl mixdog_app_wire::common::HasOpId for GithubLogoutParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GithubLogoutParams);
 
 /// Params of `github/install`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6253,11 +5339,7 @@ pub struct GithubInstallParams {
     pub op_id: OpId,
 }
 
-impl mixdog_app_wire::common::HasOpId for GithubInstallParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GithubInstallParams);
 
 /// Params of `github/request`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6270,11 +5352,7 @@ pub struct GithubRequestParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for GithubRequestParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GithubRequestParams);
 
 /// Params of `github/starStatus`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6290,11 +5368,7 @@ pub struct GithubStarParams {
     pub op_id: OpId,
 }
 
-impl mixdog_app_wire::common::HasOpId for GithubStarParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GithubStarParams);
 
 /// Params of `github/pr/list`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6345,11 +5419,7 @@ pub struct GithubPrCreateParams {
     pub value: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for GithubPrCreateParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GithubPrCreateParams);
 
 /// Params of `github/pr/checkout`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6362,11 +5432,7 @@ pub struct GithubPrCheckoutParams {
     pub value: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for GithubPrCheckoutParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GithubPrCheckoutParams);
 
 /// Params of `github/pr/merge`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6380,11 +5446,7 @@ pub struct GithubPrMergeParams {
     pub method: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for GithubPrMergeParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(GithubPrMergeParams);
 
 /// Params of `process/kill`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6428,11 +5490,7 @@ pub struct TerminalEnsureParams {
     pub options: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for TerminalEnsureParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(TerminalEnsureParams);
 
 /// Params of `terminal/attach`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6485,11 +5543,7 @@ pub struct TerminalDisposeParams {
     pub tab_id: TerminalTabId,
 }
 
-impl mixdog_app_wire::common::HasOpId for TerminalDisposeParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(TerminalDisposeParams);
 
 /// Params of `system/ports/subscribe`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6512,11 +5566,7 @@ pub struct RemoteAccessSetEnabledParams {
     pub enabled: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for RemoteAccessSetEnabledParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RemoteAccessSetEnabledParams);
 
 /// Params of `remoteAccess/setName`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6527,11 +5577,7 @@ pub struct RemoteAccessSetNameParams {
     pub name: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for RemoteAccessSetNameParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RemoteAccessSetNameParams);
 
 /// Params of `remoteAccess/setClientAlias`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6543,11 +5589,7 @@ pub struct RemoteAccessSetClientAliasParams {
     pub alias: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for RemoteAccessSetClientAliasParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RemoteAccessSetClientAliasParams);
 
 /// Params of `remoteAccess/rotate`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6557,11 +5599,7 @@ pub struct RemoteAccessRotateParams {
     pub op_id: OpId,
 }
 
-impl mixdog_app_wire::common::HasOpId for RemoteAccessRotateParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RemoteAccessRotateParams);
 
 /// Params of `remoteAccess/resolveClaim`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6573,11 +5611,7 @@ pub struct RemoteAccessResolveClaimParams {
     pub approve: bool,
 }
 
-impl mixdog_app_wire::common::HasOpId for RemoteAccessResolveClaimParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RemoteAccessResolveClaimParams);
 
 /// Params of `remoteAccess/pairCode`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6588,11 +5622,7 @@ pub struct RemoteAccessPairCodeParams {
     pub action: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for RemoteAccessPairCodeParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RemoteAccessPairCodeParams);
 
 /// Params of `remoteAccess/revokeClient`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6603,11 +5633,7 @@ pub struct RemoteAccessRevokeClientParams {
     pub client_id: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for RemoteAccessRevokeClientParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RemoteAccessRevokeClientParams);
 
 /// Params of `remoteAccess/settleOwedControllerKeys`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6618,11 +5644,7 @@ pub struct RemoteAccessSettleOwedControllerKeysParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for RemoteAccessSettleOwedControllerKeysParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RemoteAccessSettleOwedControllerKeysParams);
 
 /// Params of `remoteAccess/deliverScreenControllerKey`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6633,11 +5655,7 @@ pub struct RemoteAccessDeliverScreenControllerKeyParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for RemoteAccessDeliverScreenControllerKeyParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RemoteAccessDeliverScreenControllerKeyParams);
 
 /// Params of `remoteAccess/pushPublicKey`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6653,11 +5671,7 @@ pub struct RemoteAccessActivateParams {
     pub op_id: OpId,
 }
 
-impl mixdog_app_wire::common::HasOpId for RemoteAccessActivateParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RemoteAccessActivateParams);
 
 /// Params of `remoteAccess/state`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6673,11 +5687,7 @@ pub struct RemoteAccessRegisterPushSubscriptionParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for RemoteAccessRegisterPushSubscriptionParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RemoteAccessRegisterPushSubscriptionParams);
 
 /// Params of `remoteAccess/removePushSubscription`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6688,11 +5698,7 @@ pub struct RemoteAccessRemovePushSubscriptionParams {
     pub endpoint: String,
 }
 
-impl mixdog_app_wire::common::HasOpId for RemoteAccessRemovePushSubscriptionParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RemoteAccessRemovePushSubscriptionParams);
 
 /// Params of `remoteAccess/registerNativePush`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6703,11 +5709,7 @@ pub struct RemoteAccessRegisterNativePushParams {
     pub input: JsonValue,
 }
 
-impl mixdog_app_wire::common::HasOpId for RemoteAccessRegisterNativePushParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RemoteAccessRegisterNativePushParams);
 
 /// Params of `remoteAccess/removeNativePush`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6720,11 +5722,7 @@ pub struct RemoteAccessRemoveNativePushParams {
     pub token: Option<String>,
 }
 
-impl mixdog_app_wire::common::HasOpId for RemoteAccessRemoveNativePushParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(RemoteAccessRemoveNativePushParams);
 
 /// Params of `browser/command`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6759,8 +5757,4 @@ pub struct NotifyTestParams {
     pub target: Option<String>,
 }
 
-impl mixdog_app_wire::common::HasOpId for NotifyTestParams {
-    fn op_id(&self) -> &OpId {
-        &self.op_id
-    }
-}
+has_op_id!(NotifyTestParams);

@@ -104,7 +104,7 @@ where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = Result<T, HostCallError>>,
 {
-    let Some(source) = context.source.as_ref().and_then(|set| set.get(source_ref)).cloned() else {
+    let Some((origin, source)) = context.source.as_ref().and_then(|set| Some((set, set.get(source_ref)?))) else {
         return Err(RecoveryFailure::Message(format!("ref {source_ref} is not from the latest snapshot; take a fresh snapshot first")));
     };
     let effective = context.effective_ref(source_ref).to_string();
@@ -124,19 +124,31 @@ where
         return Err(RecoveryFailure::Message(dialog));
     }
     let fresh = host.fresh_snapshot().await.map_err(RecoveryFailure::Host)?;
-    if let Some(origin) = context.source.as_ref() {
-        for fingerprint in origin.iter() {
-            if let Refind::Found(found) = Recovery::refind(fingerprint, &fresh.refs) {
-                context.replacements.insert(fingerprint.ref_id.clone(), found);
-            }
+    context.replacements.clear();
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    let mut target_counts: HashMap<String, usize> = HashMap::new();
+    for fingerprint in origin.iter() {
+        if let Refind::Found(found) = Recovery::refind_from(fingerprint, origin, &fresh.refs) {
+            *target_counts.entry(found.clone()).or_insert(0) += 1;
+            candidates.push((fingerprint.ref_id.clone(), found));
         }
     }
-    match Recovery::refind(&source, &fresh.refs) {
+    for (original_ref, target_ref) in candidates {
+        if target_counts.get(&target_ref).copied() == Some(1) {
+            context.replacements.insert(original_ref, target_ref);
+        }
+    }
+    match Recovery::refind_from(source, origin, &fresh.refs) {
         Refind::Stopped(reason) => {
             Err(RecoveryFailure::Message(format!("ref {source_ref} became stale; automatic recovery stopped because {reason}.\n\n{}", fresh.report)))
         }
         Refind::Found(found) => {
-            context.replacements.insert(source_ref.to_string(), found.clone());
+            if context.replacements.get(source_ref).map(String::as_str) != Some(found.as_str()) {
+                return Err(RecoveryFailure::Message(format!(
+                    "ref {source_ref} became stale; automatic recovery stopped because multiple original refs mapped to the same fresh element.\n\n{}",
+                    fresh.report
+                )));
+            }
             context.notes.push(format!("{source_ref} -> {found}"));
             operation(found).await.map_err(RecoveryFailure::Host)
         }

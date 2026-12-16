@@ -48,6 +48,7 @@ use crate::actions::pointer;
 use crate::actions::registry::Action;
 use crate::actions::sequence::sequence;
 use crate::actions::target::ActionError;
+use crate::actions::target::text_of;
 use crate::actions::target::truthy;
 use crate::actions::upload;
 use crate::actions::upload::UploadError;
@@ -58,6 +59,7 @@ use crate::approval::classify::plan;
 use crate::error::HostCallError;
 use crate::lane::mirror::Mirror;
 use crate::limits::COMMAND_TIMEOUT;
+use crate::limits::OBSERVATION_ACTIONS;
 use crate::port::ApprovalPort;
 use crate::port::BlobPort;
 use crate::port::BrowserHost;
@@ -72,6 +74,9 @@ use crate::queue::queue::Deadline;
 use crate::queue::queue::Kind;
 use crate::queue::queue::RunContext;
 use crate::queue::user_hold::LOCAL_INPUT_TAKEOVER;
+use crate::queue::user_hold::PAGE_CLOSED_WAITING;
+use crate::queue::user_hold::Seen;
+use crate::queue::user_hold::USER_CHANGED_PAGE;
 use crate::queue::user_hold::UserHold;
 use crate::queue::user_wait::UserWait;
 use crate::refs::access::RefError;
@@ -183,8 +188,6 @@ fn gone_facts(page_id: &str) -> PageFacts {
         refused_requests: None,
     }
 }
-
-// the engine
 
 /// What a page's replies remember: its latest observation (the ref set the agent addresses), the screenshot coordinates are
 /// expressed in, and what was already said.
@@ -439,6 +442,13 @@ impl Inner {
         self.ports.mirror.forget(page_id);
     }
 
+    /// The session's pages as the host lists them now, which the directory takes as the session's whole list.
+    async fn list_pages(&self, session: &str, cancel: &CancellationToken) -> Result<HostBrowserPagesListResult, HostCallError> {
+        let listed = self.host.pages_list(HostBrowserPagesListParams { session_id: session.to_owned() }, cancel).await?;
+        locked(&self.directory).observe_list(session, &listed.pages, listed.active_page_id.as_deref());
+        Ok(listed)
+    }
+
     #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     async fn run_command(
         self: &Arc<Self>,
@@ -534,21 +544,49 @@ impl Inner {
     ) -> Result<ToolReply, RunError> {
         let Prepared { action, mut command, background, background_asked, tab, expected, has_screenshot_options } = prepared;
         let session = thread.as_str();
+        // A command that waited for the person was aimed from an observation older than their input: only an observation goes on.
+        let observation = OBSERVATION_ACTIONS.contains(&action.name());
         if action.is_tabless() {
+            if ctx.hold.waited() && !observation {
+                return Err(RunError::Failed(USER_CHANGED_PAGE.to_owned()));
+            }
             // A tab-less step is asked about like any other, against the session itself.
-            self.approve(thread, &mut command, None, &ctx.cancel, &ctx.user_wait).await?;
+            self.approve(thread, &mut command, None, None, &ctx.cancel, &ctx.user_wait).await?;
             return self.tabless(action, &command, session, &tab, ctx).await;
         }
         locked(&self.tasks).begin(session, turn).map_err(RunError::Failed)?;
+        // It runs on the page it waited on or not at all, never on one that took that page's place.
+        let aimed = ctx.hold.waited_on();
+        if let Some(page_id) = &aimed {
+            let listed = self.list_pages(session, ctx.cancel.token()).await?;
+            if !listed.pages.iter().any(|page| &page.page_id == page_id) {
+                return Err(RunError::Failed(PAGE_CLOSED_WAITING.to_owned()));
+            }
+            // A command that named no tab was for the tab shown: the person on another one now is not taken back to it.
+            if tab.is_empty() && !background && listed.active_page_id.as_deref() != Some(page_id.as_str()) {
+                return Err(RunError::Failed(USER_CHANGED_PAGE.to_owned()));
+            }
+        }
+        if ctx.hold.waited() && !observation {
+            return Err(RunError::Failed(USER_CHANGED_PAGE.to_owned()));
+        }
+        let tab = aimed.unwrap_or(tab);
         if action == Action::Status && tab.is_empty() && background_asked != Some(true) {
-            let listed = self.host.pages_list(HostBrowserPagesListParams { session_id: session.to_owned() }, ctx.cancel.token()).await?;
-            locked(&self.directory).observe_list(session, &listed.pages, listed.active_page_id.as_deref());
+            let listed = self.list_pages(session, ctx.cancel.token()).await?;
             if let Some(text) = status_without_visible_page(&listed.pages, listed.active_page_id.as_deref()) {
                 return Ok(ToolReply::text(text));
             }
         }
         let (descriptor, placement, _lease) = self.resolve_page(session, action, background, background_asked, &tab, &ctx.cancel).await?;
         let page_id = descriptor.page_id.clone();
+        // From here a takeover of the page it acts on aborts it, whatever page its queue key named; a hold of that page since it
+        // came, or since the agent last observed it, means its observation is older than the person's input. A navigation or
+        // reload of that page would discard what they did there, so only an observation, or an `open` that loads nothing, goes on.
+        match ctx.hold.bind(&page_id) {
+            Seen::Held => return Err(RunError::Failed(LOCAL_INPUT_TAKEOVER.to_owned())),
+            Seen::Changed if !observation && action != Action::Open => return Err(RunError::Failed(USER_CHANGED_PAGE.to_owned())),
+            Seen::Changed | Seen::Unchanged => {}
+        }
         {
             // A page this command made (none was open) or a hidden helper of the agent is the turn's to reclaim, as the host says
             // (`disposable`); `open` keeps its page for the user.
@@ -583,6 +621,9 @@ impl Inner {
             Ok(reply) => reply,
             Err(error) => return Err(self.discard_created(&descriptor, error).await),
         };
+        if observation {
+            ctx.hold.observed();
+        }
         let popups = page.page_facts().opened_popups;
         let mut tasks = locked(&self.tasks);
         for popup in &popups {
@@ -645,8 +686,7 @@ impl Inner {
         let cancel = ctx.cancel.token();
         match action {
             Action::ListTabs => {
-                let listed = self.host.pages_list(HostBrowserPagesListParams { session_id: session.to_owned() }, cancel).await?;
-                locked(&self.directory).observe_list(session, &listed.pages, listed.active_page_id.as_deref());
+                let listed = self.list_pages(session, cancel).await?;
                 Ok(ToolReply::text(list_tabs_text(&listed.pages, listed.active_page_id.as_deref())))
             }
             Action::CloseTab => {
@@ -666,8 +706,7 @@ impl Inner {
                 if !all && requested.is_empty() {
                     return Err(RunError::Failed("a background tab name is required".to_owned()));
                 }
-                let listed = self.host.pages_list(HostBrowserPagesListParams { session_id: session.to_owned() }, cancel).await?;
-                locked(&self.directory).observe_list(session, &listed.pages, listed.active_page_id.as_deref());
+                let listed = self.list_pages(session, cancel).await?;
                 let mut targets: Vec<(String, String)> = Vec::new();
                 if all {
                     for page in &listed.pages {
@@ -820,8 +859,6 @@ impl SignInHints {
     }
 }
 
-// one command on one page
-
 /// Runs a future that cannot be pending (a reply built without a screenshot waits for nothing).
 fn finish_now<T>(operation: impl Future<Output = T>) -> T {
     let mut operation = pin!(operation);
@@ -899,10 +936,6 @@ fn ref_to_host(error: RefError) -> HostCallError {
 /// `boundedInteger` of the command contract: `fallback` for a value that is not a finite number.
 fn bounded(value: Option<&Value>, fallback: i64, min: i64, max: i64) -> i64 {
     value.and_then(Value::as_f64).filter(|number| number.is_finite()).map_or(fallback, |number| number.trunc() as i64).clamp(min, max)
-}
-
-fn text_of(value: Option<&Value>) -> String {
-    crate::actions::target::text_of(value)
 }
 
 #[cfg(test)]

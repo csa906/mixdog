@@ -69,10 +69,8 @@ use mixdog_core_domains::domains::DomainsError;
 use mixdog_rt::LaneTokens;
 use tokio::sync::watch;
 
-/// The app feed's ring (SPEC §3.1: 1 MiB for the app feed, 4 MiB per thread feed).
-const APP_RING_BYTES: usize = 1 << 20;
-/// `maxSnapshotBytes` (SPEC §3.1).
-const MAX_SNAPSHOT_BYTES: usize = 3 << 20;
+/// The feeds' limits (SPEC §3.1): the app feed's 1 MiB ring (a thread feed's is 4 MiB) and `maxSnapshotBytes`.
+const FEED_LIMITS: FeedLimits = FeedLimits { ring_bytes: 1 << 20, max_snapshot_bytes: 3 << 20 };
 /// Why the core is stopping, as Node words it; written once ([`ComposedCore::set_stop_reason`]).
 #[derive(Default)]
 pub struct StopReasonCell(std::sync::OnceLock<String>);
@@ -246,6 +244,20 @@ fn work_counts(
     })
 }
 
+/// Reads directory-scoped live-session residency counts and shallow published-buffer bytes for daemon telemetry.
+fn session_residency_reader(directory: Arc<mixdog_core_session::session::SessionDirectory>) -> crate::telemetry::SessionResidency {
+    Arc::new(move || {
+        let snap = directory.residency_snapshot();
+        crate::telemetry::SessionResidencySummary {
+            loaded_sessions: snap.loaded_sessions,
+            live_actors: snap.live_actors,
+            teardown_sessions: snap.teardown_sessions,
+            live_cells: snap.live_cells,
+            published_buffer_bytes: snap.published_buffer_bytes,
+        }
+    })
+}
+
 /// The telemetry of a composed core: its log is the daemon's, kept lag windows go under `<data dir>/profiles`.
 fn build_telemetry(
     data_dir: &Path,
@@ -253,8 +265,9 @@ fn build_telemetry(
     log: &crate::daemon_log::DaemonLog,
     stop: &tokio_util::sync::CancellationToken,
     work: Arc<dyn Fn() -> crate::telemetry::WorkCounts + Send + Sync>,
+    session_residency: Option<crate::telemetry::SessionResidency>,
 ) -> Arc<crate::telemetry::Telemetry> {
-    crate::telemetry::Telemetry::new(
+    crate::telemetry::Telemetry::with_session_residency(
         crate::telemetry::Seams {
             work,
             memory: Arc::new(crate::telemetry::process_memory),
@@ -267,6 +280,7 @@ fn build_telemetry(
         tokens.maintenance_io,
         stop.clone(),
         Arc::new(|| serde_json::Value::Null),
+        session_residency,
     )
 }
 
@@ -670,6 +684,66 @@ mod telemetry_work_tests {
         telemetry.tick(crate::telemetry::LagWindow::default());
         assert!(lines.lock().unwrap().last().unwrap().contains("activeCalls=0"), "the settle is activity of the next window");
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_residency_reader_tracks_loaded_actor_and_cell_counts() {
+        let rig = mixdog_core_session::session::testing::Rig::new();
+        let directory = Arc::new(mixdog_core_session::session::SessionDirectory::new(rig.deps()));
+        let read = session_residency_reader(directory.clone());
+        assert_eq!(read(), crate::telemetry::SessionResidencySummary::default());
+
+        let handle = mixdog_core_session::session::tests::start_thread(&directory).await;
+        assert_eq!(directory.loaded_count(), 1);
+        let live = read();
+        assert_eq!((live.loaded_sessions, live.live_actors, live.teardown_sessions, live.live_cells), (1, 1, 0, 1));
+
+        drop(handle);
+        directory.shutdown().await;
+        assert_eq!(read(), crate::telemetry::SessionResidencySummary::default());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn composed_telemetry_populates_loaded_sessions_from_session_residency_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = mixdog_rt::testing::tokens();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let late = Arc::new(crate::late_lifecycle::LateLifecycle::default());
+        let calls = Arc::new(AtomicU64::new(0));
+        let rig = mixdog_core_session::session::testing::Rig::new();
+        let directory = Arc::new(mixdog_core_session::session::SessionDirectory::new(rig.deps()));
+        let work = work_counts(late, calls, Arc::new(|| 0));
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = lines.clone();
+        let telemetry = crate::telemetry::Telemetry::with_session_residency(
+            crate::telemetry::Seams {
+                work: work.clone(),
+                memory: Arc::new(|| crate::telemetry::MemoryUsage { rss_bytes: Some(1), heap_bytes: None }),
+                log: Arc::new(move |line| sink.lock().unwrap().push(line.to_owned())),
+                now_ms: Arc::new(|| 0),
+                pid: 1,
+            },
+            Arc::new(crate::telemetry::DiskProfileStore::new(dir.path().to_path_buf())),
+            dir.path().join("profiles"),
+            tokens.maintenance_io,
+            stop,
+            Arc::new(|| serde_json::Value::Null),
+            Some(session_residency_reader(directory.clone())),
+        );
+
+        let handle = mixdog_core_session::session::tests::start_thread(&directory).await;
+        assert_eq!(work().loaded_sessions, 0, "work_counts does not scan SessionDirectory");
+        telemetry.note_activity();
+        telemetry.tick(crate::telemetry::LagWindow::default());
+        let line = lines.lock().unwrap().last().cloned().expect("active telemetry line");
+        assert!(line.contains("loadedSessions=1 liveActors=1 teardownSessions=0 liveCells=1 sessionPublishedBufBytes="), "unexpected line: {line}");
+
+        drop(handle);
+        directory.shutdown().await;
+        telemetry.note_activity();
+        telemetry.tick(crate::telemetry::LagWindow::default());
+        let after = lines.lock().unwrap().last().cloned().expect("post-shutdown telemetry line");
+        assert!(after.contains("loadedSessions=0 liveActors=0 teardownSessions=0 liveCells=0 sessionPublishedBufBytes=0"), "unexpected line: {after}");
+    }
 }
 
 /// The non-thread op scopes (protocol §9.2); each has a gate over its rows in state/core.sqlite.
@@ -875,7 +949,6 @@ pub enum ComposeError {
     Rooms(String),
     #[error("classifying bots before home history migration: {0}")]
     BotCutover(String),
-    // The failures of `compose_flip::real_core`, one per stage that can fail; each carries its own typed error.
     #[error("{0}")]
     Config(String),
     #[error("no home directory")]
@@ -1030,7 +1103,7 @@ async fn compose_inner(
     let data_dir = data_dir.as_path();
     log.boot_mark("compose-start");
     let (state, set_aside) = open_core_state(tokens, data_dir, &log).await?;
-    let feed_index = Arc::new(CoreScopedFeeds::new(FeedLimits { ring_bytes: APP_RING_BYTES, max_snapshot_bytes: MAX_SNAPSHOT_BYTES }, tokens.cpu_interactive));
+    let feed_index = Arc::new(CoreScopedFeeds::new(FEED_LIMITS, tokens.cpu_interactive));
     let scoped_feeds: Arc<dyn ScopedFeeds> = feed_index.clone();
     let js = &js_runtime;
     // The `mixdog-skill-node` launchers start the core executable as `skill-run`: it runs a shipped script itself and hands any
@@ -1077,13 +1150,7 @@ async fn compose_inner(
     let id = FeedId::from("app");
     let epoch = FeedEpoch::from(new_instance_id());
     // The app feed is of the ordered class (`SectionFeed::ordered`).
-    let app_feed = Arc::new(CoreFeed::new_ordered(
-        id.clone(),
-        epoch.clone(),
-        empty_view(&id, &epoch),
-        FeedLimits { ring_bytes: APP_RING_BYTES, max_snapshot_bytes: MAX_SNAPSHOT_BYTES },
-        tokens.cpu_interactive,
-    ));
+    let app_feed = Arc::new(CoreFeed::new_ordered(id.clone(), epoch.clone(), empty_view(&id, &epoch), FEED_LIMITS, tokens.cpu_interactive));
     let mut gates = Vec::with_capacity(OP_SCOPES.len());
     for scope in OP_SCOPES {
         let store = Arc::new(StateOpStore::new(state.clone(), scope.into()));
@@ -1188,16 +1255,14 @@ async fn compose_inner(
         stop.clone(),
     );
     let calls_in_flight = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let work = work_counts(real.late_lifecycle.clone(), calls_in_flight.clone(), {
-        let directory = real.directory.clone();
-        Arc::new(move || directory.loaded_ids().len())
-    });
-    let telemetry = build_telemetry(data_dir, tokens, &log, &stop, work);
+    // Telemetry derives loadedSessions from its single per-window session residency snapshot,
+    // and StallDescription never reports loaded_sessions: keep SessionDirectory shard locks out of work_counts.
+    let work = work_counts(real.late_lifecycle.clone(), calls_in_flight.clone(), Arc::new(|| 0));
+    let session_residency = session_residency_reader(real.directory.clone());
+    let telemetry = build_telemetry(data_dir, tokens, &log, &stop, work.clone(), Some(session_residency));
     mixdog_core_session::session::read_trace::log_to(log.line_log());
-    // StallDescription never reports loaded_sessions; keep SessionDirectory shard locks off the stall path.
-    let stall_work = work_counts(real.late_lifecycle.clone(), calls_in_flight.clone(), Arc::new(|| 0));
     let stall_description = crate::lifecycle::StallDescription {
-        work: stall_work,
+        work,
         spans: crate::lifecycle::SlowSpans::new(log.line_log()),
         reads: Arc::new(mixdog_core_session::session::read_trace::running),
     };
@@ -1379,11 +1444,6 @@ impl ComposedCore {
         std::sync::Arc::new(move || !runtime.native_platforms().is_empty())
     }
 
-    /// The host media router: bind a stream's target here, then host/browser/viewFrames pictures reach it.
-    pub fn host_media_router(&self) -> &Arc<HostMedia> {
-        &self.host_media
-    }
-
     /// The shell/task runtime; Exec::wakes is the hub SessionDeps::wakes shares.
     pub fn exec(&self) -> &Exec {
         &self.exec
@@ -1392,11 +1452,6 @@ impl ComposedCore {
     /// The one file service the tools and `WriteHost` share.
     pub fn file_service(&self) -> &Arc<dyn FileService> {
         &self.file_service
-    }
-
-    /// The shared render browser for WP-TOOLS-WEB's `BrowserEndpoint`.
-    pub fn render_browser(&self) -> mixdog_exthost::RenderBrowser {
-        self.ext_host.render_browser()
     }
 
     /// The provider catalog;`catalog().service().catalog()` is what `CatalogTraits::new` takes
@@ -1565,12 +1620,6 @@ impl ComposedCore {
         self.real.close_data_files();
     }
 
-    /// The memory database handle, for the readiness test that makes a first use.
-    #[cfg(test)]
-    pub fn memory_db(&self) -> Arc<mixdog_services::memory::pg::db::Db> {
-        self.real.memory.db()
-    }
-
     /// The idle sweep's store (`Real::sweep_store`).
     pub fn sweep_store(&self, data_dir: &std::path::Path, stop: tokio_util::sync::CancellationToken) -> Arc<crate::sweep_store::DirectorySweepStore> {
         self.real.sweep_store(data_dir, stop)
@@ -1609,12 +1658,6 @@ impl ComposedCore {
     /// The shell control: ShellJobsService::new takes it.
     pub fn shell_control(&self) -> &Arc<mixdog_tools::exec::ShellControl> {
         &self.shell_control
-    }
-
-    /// The same instance as OwnedShells, for SessionDeletion, AgentSessions, SessionClose
-    /// and SessionContextSwitch.
-    pub fn shells(&self) -> Arc<dyn mixdog_core_session::session::shell_jobs::OwnedShells> {
-        self.shell_control.clone()
     }
 
     /// The app feed's one section state (see the field).

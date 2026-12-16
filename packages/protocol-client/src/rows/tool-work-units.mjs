@@ -69,6 +69,7 @@ const TOOL_CATEGORY = new Map([
   ['search_replace', 'Patch'],
   ['git', 'Git'],
   ['git_stage', 'Git'],
+  ['worktree', 'Git'],
   ['github', 'Git'],
   ['bash', 'Shell'],
   ['shell', 'Shell'],
@@ -143,7 +144,7 @@ export function categoryCopy(category) {
   return CATEGORY_COPY.get(category) || CATEGORY_COPY.get('Other');
 }
 
-export function unitDescriptor(category, overrides = {}) {
+function unitDescriptor(category, overrides = {}) {
   const copy = categoryCopy(category);
   return {
     category,
@@ -597,12 +598,14 @@ function gitStageUnit(a) {
   });
 }
 
+// The `worktree` tool names its operation in `action`; the old git tool's
+// worktree action named it in `worktree_action`.
 function gitWorktreeUnit(a) {
   return unitDescriptor('Git', {
     active: 'Managing',
     done: 'Managed',
     noun: 'worktree',
-    effect: String(a.worktree_action || '').toLowerCase() !== 'list',
+    effect: String(a.worktree_action || a.action || '').toLowerCase() !== 'list',
   });
 }
 
@@ -773,6 +776,7 @@ const TOOL_UNITS = new Map([
   ['github', githubUnit],
   // Preserve the staging work unit when rendering historical transcripts.
   ['git_stage', gitStageUnit],
+  ['worktree', gitWorktreeUnit],
   ['agent', agentUnit],
   ['bridge', agentUnit],
   ['task', taskUnit],
@@ -818,6 +822,9 @@ function mcpUnit(name, a) {
 export function toolWorkUnit(name, args = {}, category = '') {
   const a = parseToolArgs(args);
   if (isExternalMcpToolName(name)) return mcpUnit(name, a);
+  if (normalizeToolName(name) === 'edit' && String(a.op ?? '').toLowerCase() === 'delete') {
+    return unitDescriptor('Patch', { active: 'Deleting', done: 'Deleted', noun: 'file', effect: true });
+  }
   const build = TOOL_UNITS.get(normalizeToolName(name));
   if (build) return build(a);
   return unitDescriptor(category || classifyToolCategory(name, a), {

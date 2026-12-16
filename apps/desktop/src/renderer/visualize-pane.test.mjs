@@ -53,7 +53,7 @@ const key = (k) =>
     )
   );
 
-test('the header keeps Comment and Versions inline; toggles live in ⋯ as checkboxes', async () => {
+test('the header keeps only Comment and the external open outside; Versions and toggles live in ⋯', async () => {
   setZoomBarVisible(true);
   putTab(
     {
@@ -68,18 +68,25 @@ test('the header keeps Comment and Versions inline; toggles live in ⋯ as check
     },
     { history: [] }
   );
+  const launched = [];
+  const browsed = [];
+  window.mixdogDesktop.visualizeOpenFile = async (...args) => void launched.push(args);
+  window.mixdogDesktop.openExternal = async (url) => void browsed.push(url);
   const root = await mount();
   try {
     const header = document.querySelector('.session-diff-header');
-    const inline = [...header.querySelectorAll('button')]
+    const inline = [...header.querySelectorAll('.dock-header-controls button')]
       .map((button) => button.getAttribute('aria-label'))
-      .filter((label) => label && !['Close tab', 'More actions'].includes(label));
-    assert.ok(inline.includes('Comment') && inline.includes('Versions'), inline.join(','));
-    for (const gone of ['All visuals', 'Source', 'Elements', 'Tweaks', 'Network allowed', 'Allow outside network']) {
-      assert.equal(inline.includes(gone), false, `${gone} is not a header button`);
-    }
+      .filter((label) => label && !['Close panel', 'More actions'].includes(label));
+    assert.deepEqual(inline, ['Comment', 'Open in default app']);
+    const external = header.querySelector('.dock-header-external');
+    assert.equal(external.disabled, false, 'a file’s page has an outside');
+    await click(external);
+    assert.deepEqual(launched, [['s1', 't1', 0]], 'the source file goes through the file launch');
+    assert.deepEqual(browsed, [], 'the internal page address never reaches the system browser');
     const menu = await openMenu();
     const byLabel = (label) => menu.find((item) => item.textContent.includes(label));
+    assert.equal(byLabel('Versions')?.getAttribute('aria-haspopup'), 'menu', 'Versions is a ⋯ submenu');
     for (const label of ['Source', 'Zoom bar']) {
       assert.equal(byLabel(label)?.getAttribute('role'), 'menuitemcheckbox', label);
     }
@@ -91,6 +98,28 @@ test('the header keeps Comment and Versions inline; toggles live in ⋯ as check
       false,
       'no network toggle'
     );
+  } finally {
+    await act(async () => root.unmount());
+    delete window.mixdogDesktop.visualizeOpenFile;
+    delete window.mixdogDesktop.openExternal;
+  }
+});
+
+test('a pasted (inline) visualization has no file outside: its external open is dimmed', async (t) => {
+  // The inline renderer reads the page theme.
+  globalThis.getComputedStyle = window.getComputedStyle.bind(window);
+  t.after(() => delete globalThis.getComputedStyle);
+  putTab({
+    id: 't-inline',
+    label: 'flow',
+    revision: 0,
+    panes: [{ kind: 'inline', label: 'flow', target: 'flow', url: '', inline: { kind: 'svg', source: '<svg/>' } }],
+  });
+  const root = await mount();
+  try {
+    const external = document.querySelector('.visualize-pane .dock-header-external');
+    assert.equal(external.disabled, true);
+    assert.equal(external.getAttribute('aria-label'), 'Open externally — no file');
   } finally {
     await act(async () => root.unmount());
   }
@@ -1052,6 +1081,103 @@ test('split panes stay stacked at fractional width 719.5px and only switch side-
     assert.equal(body.classList.contains('is-stacked'), false, '720px switches side-by-side');
   } finally {
     globalThis.ResizeObserver = OriginalResizeObserver;
+    await act(async () => root.unmount());
+  }
+});
+
+test('a hidden kept live image unmounts when missing, stays unmounted across return and switch-away, and recovers on a new revision', async () => {
+  const show = (tabs, active) =>
+    act(async () => applyVisualizeEvent({ sessionId: 's1', state: { sessionId: 's1', tabs, active } }));
+  const tabA = (extra = {}) => ({ id: 'img-a', label: 'a.png', revision: 0, panes: [image('a.png')], ...extra });
+  const tabB = { id: 'img-b', label: 'b.png', revision: 0, panes: [image('b.png')] };
+  const tabC = { id: 'img-c', label: 'c.png', revision: 0, panes: [image('c.png')] };
+
+  await show([tabA(), tabB, tabC], 'img-a');
+  const root = await mount();
+  try {
+    await show([tabA(), tabB, tabC], 'img-c');
+    await show([tabA(), tabB, tabC], 'img-b');
+    const keptSiblingImg = document.querySelector('img[src="x://c.png"]');
+    const activeImg = document.querySelector('img[src="x://b.png"]');
+    assert.ok(document.querySelector('img[src="x://a.png"]'), 'non-missing kept image stays mounted');
+    assert.ok(keptSiblingImg);
+    assert.ok(activeImg);
+
+    await show([tabA({ missing: true }), tabB, tabC], 'img-b');
+    assert.equal(document.querySelector('img[src="x://a.png"]'), null, 'hidden missing live image unmounts');
+    assert.equal(document.querySelector('.visualize-body[data-kept] [role="status"]'), null, 'no hidden status notice');
+    assert.equal(document.querySelector('img[src="x://c.png"]'), keptSiblingImg, 'non-missing kept sibling stays mounted');
+    assert.equal(document.querySelector('img[src="x://b.png"]'), activeImg, 'active sibling stays mounted');
+
+    await show([tabA({ missing: true }), tabB, tabC], 'img-a');
+    const notice = document.querySelector('[data-visualize-body][data-visualize-tab="img-a"] [role="status"]');
+    assert.ok(notice, 'returning to the missing tab shows the removed-file placeholder');
+    assert.match(notice.textContent, /This file was removed/);
+    assert.equal(document.querySelector('img[src="x://a.png"]'), null);
+
+    await show([tabA({ missing: true }), tabB, tabC], 'img-b');
+    assert.equal(document.querySelector('img[src="x://a.png"]'), null, 'switching away does not remount the missing image');
+    assert.equal(document.querySelector('.visualize-body[data-kept] [role="status"]'), null);
+    assert.equal(document.querySelector('img[src="x://b.png"]'), activeImg);
+    assert.equal(document.querySelector('img[src="x://c.png"]'), keptSiblingImg);
+
+    const recoveredA = tabA({ revision: 1, panes: [image('a.png', { url: 'x://a-recovered.png' })] });
+    await show([recoveredA, tabB, tabC], 'img-b');
+    const recoveredImg = document.querySelector('img[src="x://a-recovered.png"]');
+    assert.ok(recoveredImg, 'recovering on a new revision mounts the new image');
+    await show([recoveredA, tabB, tabC], 'img-a');
+    assert.equal(
+      document.querySelector('[data-visualize-body][data-visualize-tab="img-a"] img'),
+      recoveredImg,
+      'returning after recovery shows the recovered image'
+    );
+    assert.equal(document.querySelector('[data-visualize-body] [role="status"]'), null);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+test('a missing hidden image releases neither its media siblings nor a separate comparison', async () => {
+  const compareTab = {
+    id: 'keep-cmp',
+    label: 'compare',
+    revision: 0,
+    compare: true,
+    version: 1,
+    versions: [{ n: 1, at: 1 }],
+    panes: [image('v1.png', { version: 1 }), image('live.png')],
+  };
+  const mediaTab = {
+    id: 'keep-media',
+    label: 'mixed',
+    revision: 0,
+    panes: [
+      image('gone.png'),
+      { kind: 'video', label: 'clip.mp4', target: 'clip.mp4', url: 'x://clip.mp4' },
+      { kind: 'audio', label: 'note.mp3', target: 'note.mp3', url: 'x://note.mp3' },
+    ],
+  };
+  const show = (active, missing) => act(async () =>
+    applyVisualizeEvent({ sessionId: 's1', state: { sessionId: 's1', tabs: [compareTab, { ...mediaTab, missing }], active } })
+  );
+  await show('keep-media', false);
+  const root = await mount();
+  try {
+    await show('keep-cmp', false);
+    const cmpV1 = document.querySelector('img[src="x://v1.png"]');
+    const cmpLive = document.querySelector('img[src="x://live.png"]');
+    const video = document.querySelector('video[src="x://clip.mp4"]');
+    const audio = document.querySelector('audio[src="x://note.mp3"]');
+    assert.ok(cmpV1 && cmpLive && video && audio);
+    assert.ok(document.querySelector('img[src="x://gone.png"]'));
+
+    await show('keep-cmp', true);
+    assert.equal(document.querySelector('img[src="x://gone.png"]'), null, 'missing live image pane unmounts');
+    assert.equal(document.querySelector('video[src="x://clip.mp4"]'), video, 'hidden video pane stays mounted');
+    assert.equal(document.querySelector('audio[src="x://note.mp3"]'), audio, 'hidden audio pane stays mounted');
+    assert.equal(document.querySelector('img[src="x://v1.png"]'), cmpV1, 'compare kept-version pane stays mounted');
+    assert.equal(document.querySelector('img[src="x://live.png"]'), cmpLive, 'compare live pane stays mounted');
+  } finally {
     await act(async () => root.unmount());
   }
 });

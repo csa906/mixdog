@@ -88,6 +88,7 @@ pub use sanitize::Context as SanitizeContext;
 pub use sanitize::sanitize_model_list;
 pub use sanitize::stale_months;
 pub use service::CatalogService;
+pub use service::TablesPass;
 pub use sources::FullProviderConfig;
 pub use sources::ModelSource;
 pub use sources::ProviderEntry;
@@ -99,9 +100,11 @@ pub(crate) use sources::catalog_record;
 pub use sources::listed_row_of;
 pub use sources::stored_row;
 pub use store::Ask;
+pub use store::CatalogModels;
 pub use store::CatalogSnapshot;
 pub use store::LIST_DEADLINE;
 pub use store::ProviderCatalog;
+pub use store::ProviderModels;
 pub use store::ProviderStatus;
 pub use store::RETRY_AFTER_MS;
 pub use store::RefreshOutcome;
@@ -111,3 +114,5 @@ pub use traits::ModelTraits;
 mod composed_tests;
 #[cfg(test)]
 mod failures_tests;
+#[cfg(test)]
+mod projection_tests;

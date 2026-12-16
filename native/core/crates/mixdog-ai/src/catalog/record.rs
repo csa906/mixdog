@@ -110,6 +110,8 @@ pub struct ModelRecord {
     /// The provider catalog's word on reasoning summaries (`supportsReasoningSummaries`).
     #[serde(default)]
     pub supports_reasoning_summaries: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_turn_budget: Option<crate::providers::openai::config::CodexPersistent>,
     /// `thinkingTypes.adaptive` the listed row declares.
     #[serde(default)]
     pub thinking_adaptive: Option<bool>,
@@ -158,9 +160,6 @@ pub struct ModelRecord {
     pub reasoning_efforts: Vec<String>,
     /// Source of the limits and rates.
     pub source: MetadataSource,
-    /// The listing's persistent-mode `model_messages` entries (`ModelRecord::persistent_messages` of the listed record).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub persistent_messages: Option<serde_json::Value>,
 }
 
 impl ModelRecord {
@@ -179,6 +178,7 @@ impl ModelRecord {
             effective: false,
             supports_reasoning_effort_updates: None,
             supports_reasoning_summaries: None,
+            persistent_turn_budget: None,
             thinking_adaptive: None,
             thinking_enabled: None,
             efforts_stated: false,
@@ -202,7 +202,6 @@ impl ModelRecord {
             fast_mode: Capability::Unknown,
             reasoning_efforts: Vec::new(),
             source: MetadataSource::Native,
-            persistent_messages: None,
         }
     }
 }

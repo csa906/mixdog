@@ -178,22 +178,17 @@ impl EffortRoute {
                 changes.push((*index, snapshot.effort.clone()));
             }
         }
-        if marked.is_empty()
-            && seed.effort != current
+        // A hop changes the route seed, not the user row already stamped for the departing model.
+        if let Some(destination) = self.seed.as_ref().filter(|s| self.valid(s, mode))
+            && destination.effort != current
+            && (marked.is_empty()
+                || (self.provider == "openai-oauth" && [current.as_str(), destination.effort.as_str()].contains(&mixdog_ai::effort::PERSISTENT_EFFORT)))
             && let Some(next_user) = messages.iter().rposition(|m| m.role() == Role::User)
+            && marked.last().is_none_or(|(index, _)| *index < next_user)
         {
-            changes.push((next_user, seed.effort.clone()));
+            changes.push((next_user, destination.effort.clone()));
         }
         EffortProjection::from_session(&seed.initial_effort, changes, &*self.wire)
-    }
-
-    /// The effort, in the session's own name, the request after `messages` runs at: the one the latest stamped row
-    /// recorded, else the turn's own. `None` for a route without effort configuration or a turn without a valid one.
-    pub fn effort_in_force<'a>(&'a self, messages: &'a [AgentMessage]) -> Option<&'a str> {
-        let mode = self.mode?;
-        let stamped = messages.iter().rev().filter(|m| matches!(m.role(), Role::User | Role::Tool)).filter_map(|m| m.effort.as_ref());
-        let latest = stamped.into_iter().find(|s| self.valid(s, mode)).or_else(|| self.seed.as_ref().filter(|s| self.valid(s, mode)));
-        latest.map(|snapshot| snapshot.effort.as_str())
     }
 }
 
@@ -307,6 +302,19 @@ mod tests {
     }
 
     #[test]
+    fn returning_to_a_subscription_uses_the_destination_persistent_setting() {
+        for (old, new) in [("persistent", "high"), ("high", "persistent")] {
+            let stamp = |level| EffortSnapshot { provider: "openai-oauth".into(), ..snap(old, level) };
+            let mut r = EffortRoute { provider: "openai-oauth".into(), seed: Some(stamp(new)), ..route() };
+            r.allowed.push("persistent".into());
+            let messages = vec![marked(Role::User, Some(stamp(old))), AgentMessage::assistant("done", vec![]), marked(Role::User, Some(snap("low", "low")))];
+            let projection = r.project(&messages).unwrap();
+            assert_eq!(projection.initial_effort, old);
+            assert_eq!(projection.updates, [(2, new.to_owned())].into());
+        }
+    }
+
+    #[test]
     fn invalid_snapshots_other_routes_and_unwired_efforts_project_nothing() {
         let other = EffortSnapshot { provider: "anthropic".into(), ..snap("low", "low") };
         assert!(route().project(&[marked(Role::User, Some(other))]).is_none());
@@ -352,24 +360,6 @@ mod tests {
         // The first two turns project as they did when they were sent: a later row adds an update and moves none.
         let earlier = route(None).project(&messages[..3]).unwrap();
         assert_eq!(earlier.updates.into_iter().collect::<Vec<_>>(), updates[..1]);
-    }
-
-    /// The effort a request runs at is the one its projection ends on: a step's mark over the turn's, the turn's own
-    /// when no row is stamped, none where the route has no configuration.
-    #[test]
-    fn the_effort_in_force_is_the_latest_stamped_rows_else_the_turns_own() {
-        let mut r = route();
-        r.seed = Some(snap("low", "medium"));
-        assert_eq!(r.effort_in_force(&[AgentMessage::user("u")]), Some("medium"));
-        let messages = vec![
-            marked(Role::User, Some(snap("low", "low"))),
-            marked(Role::Tool, Some(snap("low", "high"))),
-            AgentMessage::assistant("a", Vec::new()),
-            marked(Role::User, Some(EffortSnapshot { provider: "anthropic".into(), ..snap("low", "medium") })),
-        ];
-        assert_eq!(r.effort_in_force(&messages), Some("high"), "another route's stamp is not this route's effort");
-        r.mode = None;
-        assert_eq!(r.effort_in_force(&messages), None);
     }
 
     #[test]

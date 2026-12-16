@@ -2,13 +2,15 @@
 // real lane store, fed by a core stand-in that folds its threads with the protocol client's own reducer. A thread is
 // followed only while a pane shows it, and is resumed with the default tail, as service-route.ts does.
 import { parseMarkdownToHast } from '../markdown-ast';
-import { resetTurnChangesCache } from '../turn-changes-model';
-import { _failMarkdownParsersForTest } from '../markdown-worker-client';
+import { bumpTurnChangesEpoch, resetTurnChangesCache } from '../turn-changes-model';
+import { _failMarkdownParsersForTest, readCachedStreamingMarkdownAst } from '../markdown-worker-client';
+import { preloadMarkdownBody } from '../markdown-body-loader';
 import { _runIdleReclaimForTest } from '../idle-reclaim';
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { PaneConversation } from '../app-snapshot-views';
+import { AgentSessionPanel } from '../AgentSessionPanel';
 import { PaneWorkspace } from '../PaneWorkspace';
 import { defaultSessionLaneStore } from '../session-lane-store';
 import { publishSessionRailSlot } from '../session-rail-layout';
@@ -18,18 +20,21 @@ import {
   createPaneLeaf,
   findPaneLeaf,
   openTabInPaneLeaf,
+  paneActiveSelection,
   paneLeaves,
   splitPaneLeaf,
 } from '../pane-layout';
+import { PaneSideDock } from '../pane-side-dock';
+import { setSessionPanelShown } from '../side-panel-preferences';
 import { navigationKey } from '../text-format';
 import { DESKTOP_TRANSCRIPT_TAIL_ITEMS } from '../../shared/desktop-transcript-limits';
 import { desktopSessionState, sessionReducer, windowWant } from '../../../../../packages/protocol-client/src/index.ts';
 import { rangeRows } from '../../../../../packages/protocol-client/src/positioned.ts';
-import { windowOwes } from '../../../../../packages/protocol-client/src/transcript-window.ts';
+import { windowDrawsFrom, windowOwes } from '../../../../../packages/protocol-client/src/transcript-window.ts';
 import { installChatTextSize, setChatTextSize } from '../chat-text-size-preference';
 import { requestTranscriptJump } from '../transcript-jump';
 import { readerPlaceCount } from '../transcript-list-reader-place';
-import { transcriptVirtualCacheStats } from '../transcript-virtual-cache';
+import { forgetTranscriptVirtualSnapshot, transcriptVirtualCacheStats } from '../transcript-virtual-cache';
 
 const pos = (id) => `h1:0:${id}`;
 const cont = (position) => ({ kind: 'continuation', position });
@@ -123,7 +128,7 @@ function resume(t) {
   if (t.live) loose.push({ type: 'agentMessage', id: t.live.id, text: t.live.text, meta: { status: 'inProgress' } });
   const fold = sessionReducer.initial({
     thread: { id: t.id },
-    state: { runtime: t.runtime, route: { provider: 'openai-oauth', model: 'test-model' } },
+    state: { runtime: t.runtime, queued: t.queued, route: { provider: 'openai-oauth', model: 'test-model' } },
     items: loose,
     hasOlder: from > 0,
     window: {
@@ -246,8 +251,11 @@ function move(id, to) {
   const t = thread(id);
   const sub = t.sub;
   const held = sub?.fold.held;
-  // Served: the window the move left holds rows of the record asked for (`at`), as the client's driver answers.
-  const served = () => to.kind !== 'at' || (t.sub?.fold.held?.units.get(to.position)?.rows.length ?? 0) > 0;
+  // Served: the window the move left draws a row at or after the record asked for (`at`), as the client's driver answers.
+  const served = () => {
+    const now = t.sub?.fold.held;
+    return to.kind !== 'at' || (now !== undefined && windowDrawsFrom(now, to.position));
+  };
   if (!held || sub.restoring) return Promise.resolve(false);
   // Where each reader stands, as the client's driver keeps it (protocol-client `moveTranscriptWindow`).
   sub.readers ??= new Map();
@@ -260,9 +268,7 @@ function move(id, to) {
       const change = windowChange(t, to);
       if (!change) return resolve(change === null && served());
       sub.moving = true;
-      const out = { reject };
-      outstanding.add(out);
-      deliver(() => {
+      const work = () => {
         outstanding.delete(out);
         sub.moving = false;
         if (t.sub === sub && sub.fold.held === now) {
@@ -272,7 +278,22 @@ function move(id, to) {
         }
         resolve(served());
         sub.queue?.shift()?.();
-      });
+      };
+      const out = {
+        reject,
+        // The client's bound on the request passed (protocol-client `TRANSCRIPT_WINDOW_TIMEOUT_MS`): the move fails, its
+        // answer never comes, and the thread's next move goes out.
+        expire() {
+          outstanding.delete(out);
+          const at = pending.indexOf(work);
+          if (at >= 0) pending.splice(at, 1);
+          sub.moving = false;
+          reject(new Error('The transcript window request was not answered.'));
+          sub.queue?.shift()?.();
+        },
+      };
+      outstanding.add(out);
+      deliver(work);
     };
     if (!sub.moving) return run();
     // A record asked for while a move is out is read after it; any other move is served by the one that is out.
@@ -318,6 +339,11 @@ const core = {
     delivery = 'now';
     for (const out of [...outstanding]) out.reject(new Error('The core connection is not open.'));
     outstanding.clear();
+  },
+  /** Every window move out and unanswered passes the client's bound on it: each fails, and is never answered. */
+  expireMoves() {
+    for (const out of [...outstanding]) out.expire();
+    if (pending.length === 0) delivery = 'now';
   },
   /** The core grants a window around a record it does not hold, with no row of it. */
   grantAnything() {
@@ -435,8 +461,8 @@ const core = {
     );
     return n;
   },
-  /** A tool call: shown running until `done`, then stored as a record. */
-  tool(id, callId, { done = true, name = 'read', input = { path: 'src/app.ts' } } = {}) {
+  /** A tool call: shown running until `done`, then stored as a record with `output`. */
+  tool(id, callId, { done = true, name = 'read', input = { path: 'src/app.ts' }, output = 'ok' } = {}) {
     const t = thread(id);
     const base = { type: 'toolCall', id: callId, name, input, run: { callId } };
     if (!t.loose.some((item) => item.id === callId)) {
@@ -445,8 +471,56 @@ const core = {
     }
     if (!done) return;
     t.loose = t.loose.filter((item) => item.id !== callId);
-    const item = stored({ ...base, output: 'ok', meta: { status: 'completed' } }, callId);
+    const item = stored({ ...base, output, meta: { status: 'completed' } }, callId);
     store(t, { id: callId, items: [item] });
+    tell(t, ['thread/transcript/changed', { lineage: 1, change: { op: 'insert', unit: unitOf(t.records.at(-1)) } }]);
+  },
+  /** A call the model has started and not committed, as the core shows it: the live card `call:<callId>` (observer.rs
+   *  `provisional_tool_item`) the session stamps `provisional` (actor.rs), told again as its arguments stream.
+   *  `core.commit` stores it, `core.withdraw` takes it back. */
+  started(id, callId, { name = 'read', input = {} } = {}) {
+    const t = thread(id);
+    const item = {
+      type: 'toolCall',
+      id: `call:${callId}`,
+      name,
+      input,
+      run: { callId, live: true, count: 1, completedCount: 0 },
+      meta: { status: 'inProgress', ext: { provisional: true } },
+    };
+    t.loose = [...t.loose.filter((held) => held.id !== item.id), item];
+    tell(t, ['item/started', { turnId: `turn${t.turn}`, item }]);
+  },
+  /** The provider names started call `cardCallId` late: its card keeps its id and takes `callId` as its call
+   *  (observer.rs `provisional_tool_item` with `replaces`). */
+  reconcile(id, cardCallId, callId) {
+    const t = thread(id);
+    const card = t.loose.find((held) => held.id === `call:${cardCallId}`);
+    const item = { ...card, run: { ...card.run, callId } };
+    t.loose = t.loose.map((held) => (held === card ? item : held));
+    tell(t, ['item/started', { turnId: `turn${t.turn}`, item }]);
+  },
+  withdraw(id, callId) {
+    const t = thread(id);
+    const item = t.loose.find((held) => held.id === `call:${callId}`);
+    t.loose = t.loose.filter((held) => held !== item);
+    const withdrawn = { ...item, meta: { status: 'interrupted', ext: { withdrawn: true } } };
+    tell(t, ['item/completed', { turnId: `turn${t.turn}`, item: withdrawn }]);
+  },
+  /** The model's message carrying the started calls `callIds` is stored before any of them runs: one record whose calls
+   *  are unanswered, as the core's window holds them (window.rs `open_call`: the provider id on `run.callId`, no `live`,
+   *  no result), each with the id of the card it started as (`apply_provisional_tool_identities`), else `call:<callId>`.
+   *  `input(callId)`: each call's completed arguments. */
+  commit(id, callIds, input = () => ({})) {
+    const t = thread(id);
+    const record = `${id}-m${t.turn}`;
+    const items = callIds.map((callId) => {
+      const live = t.loose.find((held) => held.run?.callId === callId);
+      const call = { type: 'toolCall', id: live?.id ?? `call:${callId}`, name: live?.name ?? 'read', input: input(callId) };
+      return stored({ ...call, run: { callId, count: 1, completedCount: 0 }, meta: {} }, record);
+    });
+    t.loose = t.loose.filter((held) => !items.some((item) => item.id === held.id));
+    store(t, { id: record, items });
     tell(t, ['thread/transcript/changed', { lineage: 1, change: { op: 'insert', unit: unitOf(t.records.at(-1)) } }]);
   },
   /** The reply starts streaming (a row no record holds). */
@@ -523,6 +597,54 @@ const core = {
     }));
     tell(thread(id), ['thread/shellJobs/updated', { value: { count, elapsedLabel: '', jobs, finished: [] } }]);
   },
+  /** The session's sub-agents: `running` tags at work (`steps` each: its turn count so far), `done` tags finished. */
+  agents(id, running, { done = [], steps = 1, startedAt = Date.now() - 60_000 } = {}) {
+    const row = (tag, status) => ({
+      tag,
+      agent: 'worker',
+      status,
+      stage: status === 'running' ? 'running' : 'done',
+      task_id: `${id}-${tag}`,
+      startedAt: new Date(startedAt).toISOString(),
+      turnStartedAt: new Date(startedAt).toISOString(),
+      turns: steps,
+    });
+    const agentWorkers = [...running.map((tag) => row(tag, 'running')), ...done.map((tag) => row(tag, 'completed'))];
+    const agentJobs = agentWorkers.map(({ tag, status, task_id, startedAt: at }) => ({
+      task_id,
+      tag,
+      status,
+      startedAt: at,
+    }));
+    tell(thread(id), ['thread/agents/updated', { value: { agentWorkers, agentJobs } }]);
+  },
+  /** The session's changed files as the dock's changes section reads them: `count` files, each with a small patch. */
+  sessionChanges(id, count) {
+    const files = Array.from({ length: count }, (_, at) => ({
+      path: `src/dir${at % 12}/file-${at}.ts`,
+      status: 'M',
+      additions: 3,
+      deletions: 1,
+    }));
+    const patch = files
+      .map(
+        ({ path }) =>
+          `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1,2 +1,4 @@\n line\n-old\n+new\n+more\n+again\n`
+      )
+      .join('');
+    sessionChanges.set(id, { files, patch });
+  },
+  /** The session's step list: `done` of `total` steps completed, the next in progress. */
+  todo(id, total, done) {
+    const tasks = Array.from({ length: total }, (_, at) => ({
+      content: `Step ${at + 1}`,
+      status: at < done ? 'completed' : at === done ? 'in_progress' : 'pending',
+    }));
+    tell(thread(id), [
+      'thread/todo/updated',
+      { value: { phases: [{ name: 'Work', tasks }], completed: done, total, abandoned: 0 } },
+    ]);
+  },
   /** A question (`ask_user`) or an approval waits on the session. */
   ask(id, kind = 'question') {
     const t = thread(id);
@@ -550,8 +672,11 @@ const core = {
   },
 };
 
+// What the renderer writes to the desktop diagnostics file.
+const diagnostics = [];
 window.mixdogDesktop = {
   previewSession: async () => null,
+  rendererDiagnostic: (entry) => diagnostics.push(entry),
   // A card's own answer: the core takes the request off the session and accepts it.
   resolveToolApprovalForSession: async (sessionId) => {
     core.answer(sessionId);
@@ -579,25 +704,25 @@ window.mixdogDesktop = {
   resyncSessionState: (id) => publish(thread(id)),
   // A turn's changed files and the review bar: read, and empty, but for the turns `core.changes` gave files. A read of
   // a turn's changes waits while `core.holdReads` holds them.
-  invokeCapability: async ({ capability, args }) => {
+  invokeCapability: async ({ capability, args, sessionId }) => {
     capabilityCalls.push(capability);
     if (capability !== 'getTurnChanges') {
       // The dock's reads (a turn's review, the session's changes): never answered while `core.holdReviews` holds them.
       if (reviewsHeld) await new Promise((answer) => heldReviews.push(answer));
-      return NO_CHANGES(args);
+      const listed = capability === 'getSessionReviewDiff' ? sessionChanges.get(sessionId) : undefined;
+      if (listed) return { value: { ...NO_CHANGES().value, status: 'ready', ...listed } };
+      return NO_CHANGES();
     }
     if (readsHeld) await new Promise((answer) => heldReads.push(answer));
     const checkpointId = args?.[0]?.checkpointId ?? '';
     const files = changedFiles.get(checkpointId);
-    if (!files) return NO_CHANGES(args);
+    if (!files) return NO_CHANGES();
     const toolFiles = files.filter((entry) => !entry.outsideTools && !entry.outside);
     const appliedTools = toolFiles.filter((entry) => entry.state !== 'reverted');
     const canUndo = appliedTools.length > 0 && appliedTools.every((entry) => entry.revertable !== false);
     const canReapply = toolFiles.some((entry) => entry.state === 'reverted' && entry.revertable !== false);
     const reason =
-      toolFiles.length === 0 && files.some((entry) => entry.outsideTools)
-        ? OUTSIDE_FILE_TOOLS_REASON
-        : undefined;
+      toolFiles.length === 0 && files.some((entry) => entry.outsideTools) ? OUTSIDE_FILE_TOOLS_REASON : undefined;
     return {
       value: {
         status: 'ready',
@@ -659,6 +784,7 @@ function turnEndChangesOf(files) {
 }
 
 const changedFiles = new Map();
+const sessionChanges = new Map();
 const capabilityCalls = [];
 let readsHeld = false;
 const heldReads = [];
@@ -721,7 +847,7 @@ Object.assign(core, {
   },
 });
 
-const NO_CHANGES = (args) => ({
+const NO_CHANGES = () => ({
   value: {
     status: 'none',
     supported: true,
@@ -744,15 +870,68 @@ let setLayout = noop;
 let layoutNow = null;
 let focusedNow = '';
 
-function conversationProps(selection, focused, visible) {
+/** `rig.dock()`: each pane draws its side dock, folded, with its session panel beside the conversation, as the app's
+ *  renderPaneSideDockView does (app-shell-side-dock.tsx), and its conversation draws into that panel. */
+let docked = false;
+let dockOpen = false;
+const DOCK_GROUPS = [['source-control']];
+const DOCK_DESCRIPTORS = new Map([
+  ['source-control', { id: 'source-control', label: 'Source Control', icon: () => null }],
+]);
+const FOLDED_DOCK = { open: false, view: 'source-control', surface: '', diff: null };
+const OPEN_DOCK = { ...FOLDED_DOCK, open: true };
+/** An open dock's view: a list longer than the dock, as a changed-files list is. */
+const DOCK_FILES = Array.from({ length: 243 }, (_, at) => `src/feature/module-${at}/file-${at}.ts`);
+const dockView = () => (
+  <ul className="rig-dock-view">
+    {DOCK_FILES.map((path) => (
+      <li key={path}>{path}</li>
+    ))}
+  </ul>
+);
+const railOf = (selection) => ({
+  sessionId: selection?.kind === 'session' ? selection.id : '',
+  draftId: selection?.kind === 'new' ? selection.draftId || 'default' : '',
+});
+
+function sideDock(leaf, focused, presentedLeaf) {
+  if (!docked) return null;
+  const handingOver = Boolean(presentedLeaf && presentedLeaf !== leaf);
+  const shown = railOf(paneActiveSelection(handingOver ? presentedLeaf : leaf));
+  const incoming = handingOver ? railOf(paneActiveSelection(leaf)) : null;
+  return (
+    <PaneSideDock
+      leafId={leaf.id}
+      entry={dockOpen ? OPEN_DOCK : FOLDED_DOCK}
+      groups={DOCK_GROUPS}
+      descriptors={DOCK_DESCRIPTORS}
+      focused={focused}
+      sessionId={shown.sessionId}
+      draftId={shown.draftId || undefined}
+      handingOver={handingOver}
+      incomingRail={incoming && (incoming.sessionId || incoming.draftId) ? { ...incoming, dockOpen: false } : undefined}
+      sessionBound={Boolean(shown.sessionId)}
+      onSelect={noop}
+      onClose={noop}
+      onCloseDiff={noop}
+      onMoveGroup={noop}
+      onMoveView={noop}
+      onFocusPane={noop}
+      openFileTab={noop}
+      renderView={(_id, active) => (active ? dockView() : null)}
+    />
+  );
+}
+
+function conversationProps(selection, focused, visible, leafId) {
   const sessionId = selection.kind === 'session' ? selection.id : '';
   const draftKey = selection.kind === 'new' ? selection.draftId || 'default' : '';
   return {
+    ...(docked ? { paneLeafId: leafId } : {}),
     focused,
     sessionId,
     hidden: false,
     surfaceVisible: visible,
-    transcriptPending: false,
     reconcileOnMount: true,
     invokeResult: async (action) => action(),
     errors: [],
@@ -800,15 +979,17 @@ function Workspace() {
   return (
     <PaneWorkspace
       workspace={new Proxy(workspace, { get: (target, key) => (key in target ? target[key] : noop) })}
+      dockSessionIds={agentSessionIds}
       renderActive={() => null}
       renderStrip={(leaf) => (
         <div className="rig-strip" data-leaf={leaf.id}>
           {leaf.tabs.map((tab) => navigationKey(tab)).join(' | ')}
         </div>
       )}
-      renderConversation={(selection, focused, _focusPane, _leafId, _warm, visible) => (
-        <PaneConversation {...conversationProps(selection, focused, visible)} />
+      renderConversation={(selection, focused, _focusPane, leafId, _warm, visible) => (
+        <PaneConversation {...conversationProps(selection, focused, visible, leafId)} />
       )}
+      renderSideDock={sideDock}
       onFocusSelection={noop}
     />
   );
@@ -865,12 +1046,53 @@ let watched = null;
 const SLOT = 'pane-conversation-slot-';
 const paneIdOf = (cell) => cell.querySelector('.pane-conversation-slot')?.id.slice(SLOT.length) ?? '';
 const hostsOf = (leafId) => [...document.querySelectorAll(`#${SLOT}${leafId} > .persistent-pane-surface`)];
-const surfaceOf = (leafId) =>
-  hostsOf(leafId).find((host) => !host.hasAttribute('data-retained') && !host.hasAttribute('data-preparing'));
+const paintedOpacity = (element) => {
+  let opacity = 1;
+  for (let at = element; at; at = at.parentElement) opacity *= Number(getComputedStyle(at).opacity);
+  return opacity;
+};
+
+/** A conversation still prepared past the spinner's delay is put up over the one the pane shows (pane-layout.css). */
+const surfaceOf = (leafId) => {
+  const hosts = hostsOf(leafId);
+  return (
+    hosts.find((host) => host.hasAttribute('data-preparing') && paintedOpacity(host) > 0) ??
+    hosts.find((host) => !host.hasAttribute('data-retained') && !host.hasAttribute('data-preparing'))
+  );
+};
+
+function composerUsable(surface) {
+  const form = surface.querySelector('form.composer');
+  if (!form || form.closest('[inert]') || paintedOpacity(form) === 0) return false;
+  const box = form.getBoundingClientRect();
+  const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+  return Boolean(hit && form.contains(hit));
+}
+
+function indicatorOpacity(surface) {
+  const mark = surface.querySelector('.pane-surface-cover > .desktop-loading-surface');
+  return mark ? round(paintedOpacity(mark)) : null;
+}
 
 function paneView(cell) {
   const pane = paneIdOf(cell);
-  const surface = surfaceOf(pane);
+  return { ...surfaceView(pane, surfaceOf(pane), cell), drawn: drawnOf(pane) };
+}
+
+/** Every conversation host of the pane the compositor draws, whichever the pane presents: one not skipped (a retained
+ *  host's content-visibility) and not transparent (a preparing host's opacity), by the session its transcript names ('' for
+ *  one that names none yet). More than one is two conversations painting into the pane at once: under a skin every plate
+ *  over them is a translucent veil, so each shows through the other. */
+function drawnOf(leafId) {
+  return hostsOf(leafId)
+    .filter((host) =>
+      host.querySelector('.conversation')?.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+    )
+    .map((host) => host.querySelector('.transcript')?.dataset.sessionKey ?? '');
+}
+
+/** A conversation surface as painted now: a pane's (`cell`: its cell), or the side dock's agent session panel's. */
+function surfaceView(pane, surface, cell) {
   const view = surface?.querySelector('.transcript');
   if (!view) return { pane, session: null };
   const box = view.getBoundingClientRect();
@@ -890,6 +1112,7 @@ function paneView(cell) {
     ({ box: row }) => row.bottom > box.top + 0.5 && row.top < box.bottom - 0.5 && row.height > 0
   );
   const composer = surface.querySelector('form.composer')?.getBoundingClientRect();
+  const dock = surface.querySelector('.composer-region')?.getBoundingClientRect();
   const rail = cell.querySelector('.session-rail')?.getBoundingClientRect();
   return {
     pane,
@@ -904,6 +1127,8 @@ function paneView(cell) {
       cover || hidden || (visible.length === 0 && view.dataset.sessionKey !== 'new-task')
         ? null
         : visible.map(({ key, box: row }) => `${key}@${Math.round(row.top - box.top)}`),
+    /** Each row in view's top from the view's top, to the tenth of a px, by key. */
+    offsets: Object.fromEntries(visible.map(({ key, box: row }) => [key, round(row.top - box.top)])),
     blank: visible.length === 0,
     /** The session the pane is switching to, while it still shows another. */
     preparing:
@@ -911,6 +1136,10 @@ function paneView(cell) {
         .find((host) => host.hasAttribute('data-preparing'))
         ?.querySelector('.transcript')?.dataset.sessionKey ?? null,
     mounted: rows.map(({ index, key }) => `${index}:${key}`),
+    /** The mounted rows a body of which still waits for its parse, by key. */
+    pending: rows
+      .filter(({ row }) => row.querySelector('[data-transcript-pending]:not([data-transcript-pending="read"])'))
+      .map(({ key }) => key),
     /** How far from the view the farthest mounted row in the flow reaches, in px. */
     reach: Math.max(
       0,
@@ -920,29 +1149,98 @@ function paneView(cell) {
     ),
     first: visible[0] ? { key: visible[0].key, offset: round(visible[0].box.top - box.top) } : null,
     last: visible.at(-1) ? { key: visible.at(-1).key, bottom: round(visible.at(-1).box.bottom - box.top) } : null,
+    /** The last row's content box across the page (its column's place and width). */
+    lastBox: (() => {
+      const body = visible.at(-1)?.row.querySelector('.message, .turn-status, .tool-activity, .transcript-row');
+      const area = (body ?? visible.at(-1)?.row)?.getBoundingClientRect();
+      return area ? { left: round(area.left), width: round(area.width) } : null;
+    })(),
     gap: round(view.scrollHeight - view.clientHeight - view.scrollTop),
     top: round(view.scrollTop),
     height: round(view.scrollHeight),
     column: threadBox ? { left: round(threadBox.left), width: round(threadBox.width) } : null,
     viewport: { left: round(box.left), width: round(box.width), top: round(box.top), height: round(box.height) },
     composer: composer ? { left: round(composer.left), width: round(composer.width), top: round(composer.top) } : null,
+    /** The top of the dock (composer, island and all) from the view's top, in px. */
+    dock: dock ? round(dock.top - box.top) : null,
+    /** The composer is painted and takes the pointer: no inert host, and its middle hits it. */
+    composerUsable: composerUsable(surface),
+    /** The conversation is covered whole, composer too, while its session's lane is read. */
+    laneCover: Boolean(surface.querySelector('.pane-surface-cover[data-lane-pending]')),
+    /** How opaque the cover's loading indicator paints, or null with no cover. */
+    indicator: indicatorOpacity(surface),
     island: Boolean(surface.querySelector('.composer-island-slot')),
     rail: rail ? { left: round(rail.left), width: round(rail.width) } : null,
     busy: view.getAttribute('aria-busy') === 'true',
     question: Boolean(surface.querySelector('.question-option')),
     approval: Boolean(surface.querySelector('.approval-card, .approval-prompt')),
     liveBand: Boolean(view.querySelector('.live-activity-slot[data-busy="true"]')),
+    ...(watchingCalls ? callsOf(view, box) : {}),
     ...(watched ? { watched: rows.find(({ key }) => key === watched)?.row.textContent ?? null } : {}),
   };
 }
 
-const view = () => [...document.querySelectorAll('.pane-cell')].map(paneView);
+/** `rig.watchCalls()`: every view also reads the tool call rows of the transcript (`calls`: how many, `callText`: their
+ *  text in order) and where the working band stands from the view's top (`band`, to the tenth of a px). */
+let watchingCalls = false;
+function callsOf(view, box) {
+  const calls = [...view.querySelectorAll('.tool-activity-item')];
+  const band = view.querySelector('.live-activity-slot[data-busy="true"]')?.getBoundingClientRect();
+  return {
+    calls: calls.length,
+    callText: calls.map((call) => call.querySelector('.tool-header, header, button')?.textContent ?? call.textContent),
+    band: band ? round(band.top - box.top) : null,
+  };
+}
+
+/** The side dock's agent session panel (`rig.agentPanel`), mounted beside the panes; null while none is. */
+let agentHost = null;
+let agentRoot = null;
+/** The sessions the side dock shows: the workspace names them visible with its panes' (`dockSessionIds`). */
+let agentSessionIds = [];
+const agentView = () => {
+  const body = agentHost?.querySelector('.agent-session-panel-body');
+  return body ? [surfaceView('agent', body, agentHost)] : [];
+};
+
+const view = () => [...[...document.querySelectorAll('.pane-cell')].map(paneView), ...agentView()];
+
+/** The side dock shows session `id`'s conversation in its agent session panel, as a click on an agent row does
+ *  (app-root/use-app-workbench-views.tsx); closed with none. */
+function agentPanel(id) {
+  if (!agentHost) {
+    agentHost = document.createElement('div');
+    agentHost.className = 'rig-agent-dock';
+    agentHost.style.cssText =
+      'position:fixed;right:0;top:0;bottom:0;width:520px;display:flex;flex-direction:column;z-index:10';
+    document.body.append(agentHost);
+    agentRoot = createRoot(agentHost);
+  }
+  agentSessionIds = id ? [id] : [];
+  setLayout((current) => ({ ...current }));
+  flushSync(() =>
+    agentRoot.render(
+      id ? (
+        <AgentSessionPanel
+          key={id}
+          target={{ sessionId: id, title: id }}
+          active
+          renderConversation={(sessionId, _title, held) => (
+            <PaneConversation {...conversationProps(session(sessionId), false, true, 'pane-1')} heldSnapshot={held} />
+          )}
+          onOpenAsTab={noop}
+          onClose={noop}
+        />
+      ) : null
+    )
+  );
+}
 
 const nextFrame = () => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
 
 /** What the panes still owe, by their own signals: a handover not made, an entry not revealed, a reader's gesture the
- *  list holds its corrections for, sizes it has yet to relearn, a request the core stand-in has yet to answer. '' when
- *  they owe nothing. */
+ *  list holds its corrections for, sizes it has yet to relearn, a row height still easing (its last steps move a line by
+ *  less than the view rounds to), a request the core stand-in has yet to answer. '' when they owe nothing. */
 function owed() {
   if (document.querySelector('.persistent-pane-surface[data-preparing]')) return 'a pane is switching';
   for (const cell of document.querySelectorAll('.pane-cell')) {
@@ -950,6 +1248,7 @@ function owed() {
     if (!surface) return 'a pane presents nothing';
     if (surface.querySelector('.conversation[data-transcript-entering]')) return 'an entry is not revealed';
     if (surface.querySelector('.transcript[data-transcript-relearn]')) return 'row sizes are being relearned';
+    if (surface.querySelector('[data-disclosure-animating="true"]')) return 'a row height is easing';
   }
   if (delivery === 'now' && pending.length > 0) return 'the core has not answered';
   return '';
@@ -959,6 +1258,14 @@ function owed() {
 // one is open). The rig is the reader: it says when its gesture is over by moving that clock past every such window,
 // and never waits one out.
 const wallClock = Date.now.bind(Date);
+// The page's origin is not a secure context, where the app's is: ids a read's trace takes (session-read-diagnostics.ts).
+if (typeof crypto.randomUUID !== 'function') {
+  let uuids = 0;
+  crypto.randomUUID = () => {
+    uuids += 1;
+    return `00000000-0000-4000-8000-${String(uuids).padStart(12, '0')}`;
+  };
+}
 let clockAhead = 0;
 Date.now = () => wallClock() + clockAhead;
 // The page's other clock, moved with it by `advance`: nothing the panes present may depend on either.
@@ -995,8 +1302,9 @@ async function settle() {
   }
 }
 
-/** What each of `count` frames paints: sampled after its layout (a ResizeObserver created last), with `act` run inside
- *  frame 1's animation callback and `then[k]` inside frame k's. */
+/** What each of `count` frames paints: sampled after its layout (by a ResizeObserver made in the frame, so after every
+ *  observer of the panes, also one a pane made during the frames), with `act` run inside frame 1's animation callback and
+ *  `then[k]` inside frame k's. */
 function frames(count, act, then = {}) {
   return new Promise((done) => {
     const out = [];
@@ -1004,19 +1312,17 @@ function frames(count, act, then = {}) {
     probe.style.cssText = 'position:fixed;left:-20px;top:0;width:1px;height:1px';
     document.body.append(probe);
     let frame = 0;
-    let armed = false;
-    const observer = new ResizeObserver(() => {
-      if (armed) out.push(view());
-    });
-    observer.observe(probe);
+    let observer = null;
     const tick = () => {
       frame += 1;
-      if (frame === 1) {
-        armed = true;
-        act();
-      }
+      if (frame === 1) act();
       then[frame]?.();
-      probe.style.width = `${(frame % 2) + 1}px`;
+      observer?.disconnect();
+      observer = new ResizeObserver(() => {
+        // `time`: the page's own clock when the frame was sampled, in ms.
+        out.push(view().map((pane) => ({ ...pane, time: round(frameClock()) })));
+      });
+      observer.observe(probe);
       if (frame < count) requestAnimationFrame(tick);
       else
         requestAnimationFrame(() => {
@@ -1029,12 +1335,20 @@ function frames(count, act, then = {}) {
   });
 }
 
-/** Scrolls the pane's transcript as a reader's wheel does. */
-async function wheel(leafId, deltaY) {
+/** One wheel notch and the scroll it makes. Chrome delivers a notch's scroll event in the frame of the notch; a
+ *  scrollTop write's own event waits for the next frame, behind whatever tasks are queued, and the product takes a
+ *  notch's scroll as the reader's only within a window of wall time (transcript-follow-rules.ts `wheelUpRecent`). */
+function notch(leafId, deltaY) {
   gesturing = true;
   const log = surfaceOf(leafId).querySelector('.transcript');
   log.dispatchEvent(new WheelEvent('wheel', { deltaY, bubbles: true, cancelable: true }));
   log.scrollTop += deltaY;
+  log.dispatchEvent(new Event('scroll'));
+}
+
+/** Scrolls the pane's transcript as a reader's wheel does. */
+async function wheel(leafId, deltaY) {
+  notch(leafId, deltaY);
   await settle();
 }
 
@@ -1046,10 +1360,7 @@ function jump(leafId, top) {
 
 /** One wheel notch, with no wait after it. */
 function nudge(leafId, deltaY) {
-  gesturing = true;
-  const log = surfaceOf(leafId).querySelector('.transcript');
-  log.dispatchEvent(new WheelEvent('wheel', { deltaY, bubbles: true, cancelable: true }));
-  log.scrollTop += deltaY;
+  notch(leafId, deltaY);
 }
 
 /** Opens the session at a stored record, as choosing a search hit does (SessionSearchDialog.tsx `openRow`). */
@@ -1096,6 +1407,8 @@ window.rig = {
   reclaim: _runIdleReclaimForTest,
   /** No reply of a turn's changes is held: each card reads again. */
   forgetChanges: resetTurnChangesCache,
+  /** A history mutation of session `id` landed (an Undo): its session changes are read again. */
+  mutated: bumpTurnChangesEpoch,
   core,
   ws,
   view,
@@ -1106,15 +1419,86 @@ window.rig = {
   nudge,
   jump,
   openAt,
+  agentPanel,
   memory,
   setTextSize: setChatTextSize,
   laneRows,
   rowText,
+  /** Every record the renderer wrote to the desktop diagnostics file, in order. */
+  diagnostics: () => [...diagnostics],
+  /** Loads the Markdown body and the page's parser, as the app does once it starts
+   *  (app-root/use-transcript-renderer-preload.ts). */
+  loadParser: preloadMarkdownBody,
+  /** Whether the reply of record `record` in `id` is parsed and kept (markdown-worker-client.ts): while `holdParses`
+   *  holds the worker's answers, a reply parsed on the page. */
+  replyParsed(id, record) {
+    const reply = thread(id)
+      .records.find((candidate) => candidate.id === record)
+      ?.items.find((item) => item.type === 'agentMessage');
+    return Boolean(reply && readCachedStreamingMarkdownAst(reply.text));
+  },
+  /** The row sizes the renderer learned of session `id` are let go: shown again, its rows stand at their estimates. */
+  forgetSizes: forgetTranscriptVirtualSnapshot,
   /** Every view reads the text of the row `key` from now on (`watched`). */
   watch(key) {
     watched = key;
   },
+  watchCalls() {
+    watchingCalls = true;
+  },
   store: defaultSessionLaneStore,
+  /** Every pane draws its side dock, folded, and its session panel beside the conversation (`sideDock`). */
+  dock() {
+    docked = true;
+    setLayout((current) => ({ ...current }));
+  },
+  /** The session panel shown or hidden by the pane header's toggle (side-panel-preferences.ts). */
+  panelShown: setSessionPanelShown,
+  /** A skin on (`tint`, its plate tone) or off, as desktop-skin.ts marks the document: every plate over the panes, the
+   *  conversation's covers included, turns a translucent veil (33-skin.css). */
+  skin(tint) {
+    const root = document.documentElement;
+    if (tint) {
+      root.setAttribute('data-mixdog-skin', 'rig');
+      root.style.setProperty('--mx-skin-tint', tint);
+    } else {
+      root.removeAttribute('data-mixdog-skin');
+      root.style.removeProperty('--mx-skin-tint');
+    }
+  },
+  /** Each session's rows painted one flat colour (`colours`: by session id), so a screenshot tells whose rows it shows. */
+  paintRows(colours) {
+    let sheet = document.getElementById('rig-row-colours');
+    if (!sheet) {
+      sheet = document.createElement('style');
+      sheet.id = 'rig-row-colours';
+      document.head.append(sheet);
+    }
+    sheet.textContent = Object.entries(colours)
+      .map(
+        ([id, colour]) =>
+          `.transcript[data-session-key="${id}"] .transcript-virtual-row { background: ${colour} !important; }`
+      )
+      .join('\n');
+  },
+  /** The page's clock as the browser's own (epoch ms): what a screencast frame's timestamp is read against. */
+  wallNow: () => performance.timeOrigin + frameClock(),
+  /** The box of the pane's conversation slot, and of the transcript it presents, in CSS px. */
+  boxes(leafId = 'pane-1') {
+    const box = (element) => {
+      const rect = element?.getBoundingClientRect();
+      return rect ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height } : null;
+    };
+    return {
+      slot: box(document.getElementById(`${SLOT}${leafId}`)),
+      transcript: box(surfaceOf(leafId)?.querySelector('.transcript')),
+    };
+  },
+  /** The side dock opened on its view (`open`), or folded. */
+  openDock(open) {
+    dockOpen = open;
+    setLayout((current) => ({ ...current }));
+  },
   /** The pane's session panel shown for session `id`, taking its conversation's island; closed without one. */
   panel(id) {
     if (id && !panelHost) {

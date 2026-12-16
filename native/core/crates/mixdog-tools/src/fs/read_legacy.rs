@@ -1,17 +1,15 @@
 use mixdog_protocol::JsonValue;
 use serde_json::Map;
 
+use super::common::fixed_regex as regex;
+
 pub(super) type Obj = Map<String, JsonValue>;
 
 const MAX_INT: f64 = 100_000.0;
 /// `Number.MAX_SAFE_INTEGER`: a start line only positions the window, so it is not capped like the limit.
 const READ_OFFSET_MAX: f64 = 9_007_199_254_740_991.0;
-const GUARD_DEFAULT_LIMIT: i64 = 500;
+const GUARD_DEFAULT_LIMIT: i64 = 2000;
 const LINE_SEP: char = '→';
-
-fn regex(cell: &'static std::sync::OnceLock<regex::Regex>, pattern: &str) -> &'static regex::Regex {
-    cell.get_or_init(|| regex::Regex::new(pattern).expect("a fixed pattern"))
-}
 
 pub(super) fn describe_type(v: &JsonValue) -> &'static str {
     match v {
@@ -451,8 +449,6 @@ pub(super) fn guard_read(a: &mut Obj) -> Result<bool, String> {
     Ok(defaulted)
 }
 
-// The glance modes: head, tail, count, summary, hex
-
 /// `parseInt(value ?? default) || default`, clamped: `0` and what is not a number take the default.
 pub(super) fn mode_count(v: Option<&JsonValue>, default: i64, min: i64, max: i64) -> i64 {
     let n = v.and_then(JsonValue::as_f64).map_or(default, |f| f.trunc() as i64);
@@ -583,8 +579,7 @@ pub(super) fn summary_render(shown: &str, stats: &str, symbols: Vec<String>, lim
 pub(super) fn summary_text(shown: &str, content: &str, bytes: u64, limit: usize, render_line: &dyn Fn(u64, &str) -> String) -> String {
     let mut symbols: Vec<String> = Vec::new();
     for (i, raw) in content.split('\n').enumerate() {
-        let raw = raw.strip_suffix('\r').unwrap_or(raw);
-        let line = if i == 0 { raw.strip_prefix('\u{feff}').unwrap_or(raw) } else { raw };
+        let line = display_line(raw, i);
         if let Some(row) = symbol_row(i as u64 + 1, line, render_line) {
             symbols.push(row);
             if symbols.len() >= limit {
@@ -695,6 +690,7 @@ pub(super) fn large_tail_text(lines: &[String], line_cap: Option<usize>, window_
     }
     out
 }
+
 /// `executeHexTool`'s text: `bytes` is the window read from `offset` of a file of `size` bytes.
 pub(super) fn hex_text(shown: &str, bytes: &[u8], offset: u64, size: u64) -> String {
     let mut lines = vec![format!("hex {shown} offset={offset} read={}/{size}", bytes.len())];
@@ -725,10 +721,10 @@ mod tests {
     #[test]
     fn a_plain_read_gets_the_default_limit_and_a_window_or_a_mode_keeps_its_own() {
         use serde_json::json;
-        assert_eq!(guarded(json!({"path": "hello.txt"})), Ok((json!({"path": "hello.txt", "limit": 500}), true)));
+        assert_eq!(guarded(json!({"path": "hello.txt"})), Ok((json!({"path": "hello.txt", "limit": 2000}), true)));
         assert_eq!(
             guarded(json!({"path": ["a.txt", "nope.txt"], "reject_partial": true})),
-            Ok((json!({"path": ["a.txt", "nope.txt"], "reject_partial": true, "limit": 500}), true))
+            Ok((json!({"path": ["a.txt", "nope.txt"], "reject_partial": true, "limit": 2000}), true))
         );
         for input in [
             json!({"path": "lines.txt", "offset": 10, "limit": 5}),

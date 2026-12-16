@@ -11,6 +11,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use mixdog_core_api::domain::provider::ToolCall;
+use mixdog_tools::state::todo::{todo_call_mutates, todo_waits_for_user};
 
 use crate::env::TurnGuards;
 use crate::message::AgentMessage;
@@ -20,6 +21,8 @@ pub const MAX_REMINDERS: u32 = 3;
 /// Successful mutating calls without a todo call before the mid-turn nudge.
 pub const STALE_MUTATIONS: u32 = 10;
 pub const TODO_TOOL: &str = "todo";
+/// The owner receives a delegated agent's last answer only.
+const REPORT_STANDS: &str = "Your last answer stands as your report if you end the turn without text. Any text you end with replaces it, so it must be the whole report again, not a note about the earlier one.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TodoStatus {
@@ -68,7 +71,7 @@ pub trait TodoView: Send + Sync {
     /// Whether a call changes files, runs commands or mutates a repository
     /// (typed from the tool's annotations by the host).
     fn is_mutation(&self, call: &ToolCall) -> bool;
-    /// A turn started: clear any unanswered `ask_user` wait on this thread (`beginTodoTurn`).
+    /// A real user prompt clears any unanswered `ask_user` wait on this thread.
     fn turn_started(&self) {}
     /// A genuine user prompt arrived: the host's side of `beginTodoTurn` (a finished list's clearing).
     async fn genuine_prompt(&self);
@@ -78,6 +81,7 @@ pub trait TodoView: Send + Sync {
 struct Check {
     reminders: u32,
     awaiting_progress: bool,
+    reminded_list: Vec<TodoPhase>,
     audit_asked: bool,
     /// `todoCheck.staleMutations`: absent until a todo call, a mutating call, a closed list or a fired reminder
     /// sets it, and a reset leaves a stored 0 (`todo-check.mjs` `staleTodoReminder`).
@@ -90,18 +94,19 @@ struct Check {
 }
 
 impl Check {
-    /// `session.todoCheck` as the record holds it; the wait is in memory only (`userWaits`).
+    /// `session.todoCheck` as the record holds it.
     fn from_saved(saved: &serde_json::Value) -> Self {
         let count = |key: &str| saved.get(key).and_then(serde_json::Value::as_u64).map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
         let flag = |key: &str| saved.get(key).and_then(serde_json::Value::as_bool).unwrap_or(false);
         Self {
             reminders: count("reminders"),
             awaiting_progress: flag("awaitingProgress"),
+            reminded_list: Vec::new(),
             audit_asked: flag("auditAsked"),
             stale_mutations: saved.get("staleMutations").is_some().then(|| count("staleMutations")),
             prompts_since_todo: count("promptsSinceTodo"),
             create_nudged: flag("createNudged"),
-            user_wait: false,
+            user_wait: flag("userWait"),
             kept: saved.is_object(),
         }
     }
@@ -120,6 +125,9 @@ impl Check {
         if self.create_nudged {
             saved["createNudged"] = true.into();
         }
+        if self.user_wait {
+            saved["userWait"] = true.into();
+        }
         Some(saved)
     }
 }
@@ -128,6 +136,8 @@ pub struct TodoGuards {
     view: Arc<dyn TodoView>,
     /// Hidden roles define their own output contract.
     hidden_agent: bool,
+    /// A delegated agent: its owner receives its last answer as the report.
+    delegated: bool,
     check: Mutex<Check>,
 }
 
@@ -137,7 +147,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl TodoGuards {
     pub fn new(view: Arc<dyn TodoView>, hidden_agent: bool) -> Self {
-        Self { view, hidden_agent, check: Mutex::new(Check::default()) }
+        Self { view, hidden_agent, delegated: false, check: Mutex::new(Check::default()) }
+    }
+
+    pub fn delegated(mut self, delegated: bool) -> Self {
+        self.delegated = delegated;
+        self
     }
 
     /// The cycle state the session record carries (`session.todoCheck`), when it has any.
@@ -150,9 +165,9 @@ impl TodoGuards {
 
     /// A turn starts: `genuine` (a real user prompt) opens a new cycle while keeping the stale-list counter.
     pub fn begin_turn(&self, genuine: bool) {
-        let mut check = lock(&self.check);
-        check.user_wait = false;
         if genuine {
+            self.view.turn_started();
+            let mut check = lock(&self.check);
             let stale_mutations = check.stale_mutations;
             let prompts_since_todo = if stale_mutations.is_some() || check.prompts_since_todo > 0 { check.prompts_since_todo.saturating_add(1) } else { 0 };
             *check = Check { kept: true, stale_mutations, prompts_since_todo, ..Check::default() };
@@ -161,10 +176,13 @@ impl TodoGuards {
 
     /// `beginTodoTurn` whole: the cycle state, and what the host does for a genuine prompt.
     pub async fn start_turn(&self, genuine: bool) {
-        self.view.turn_started();
         self.begin_turn(genuine);
         if genuine {
             self.view.genuine_prompt().await;
+        } else if lock(&self.check).awaiting_progress {
+            // The session already stores the list; don't duplicate it in todoCheck.
+            let phases = self.view.phases().await;
+            lock(&self.check).reminded_list = phases;
         }
     }
 }
@@ -178,12 +196,14 @@ fn reminder(lines: impl IntoIterator<Item = String>) -> String {
 
 #[async_trait]
 impl TurnGuards for TodoGuards {
-    fn note_progress(&self) {
-        lock(&self.check).awaiting_progress = false;
+    fn note_user_input(&self) {
+        self.begin_turn(true);
     }
 
     fn note_user_wait(&self) {
-        lock(&self.check).user_wait = true;
+        let mut check = lock(&self.check);
+        check.kept = true;
+        check.user_wait = true;
     }
 
     /// The no-list reminder of `stale_reminder` shares this state, so a cycle carries one creation reminder,
@@ -204,22 +224,31 @@ impl TurnGuards for TodoGuards {
         }
         // Read before taking the lock: it is never held across an await.
         let phases = self.view.phases().await;
+        let user_waiting = self.view.user_waiting().await;
         let mut check = lock(&self.check);
         check.kept = true;
+        check.user_wait |= user_waiting;
         for call in calls {
+            let kind = results.iter().find(|m| m.tool_call_id() == Some(call.id.as_str())).and_then(|m| m.tool_kind);
             if call.name == TODO_TOOL {
-                check.stale_mutations = Some(0);
-                check.prompts_since_todo = 0;
+                if kind == Some(ToolKind::Normal) && todo_call_mutates(&call.arguments) {
+                    check.user_wait |= todo_waits_for_user(&call.arguments);
+                    if check.awaiting_progress && check.reminded_list != phases {
+                        check.awaiting_progress = false;
+                    }
+                    check.stale_mutations = Some(0);
+                    check.prompts_since_todo = 0;
+                }
                 continue;
             }
             // `mutatingCall`: `result?.toolKind` is neither `error` nor `skipped`, so a call with no result
             // message counts too.
-            let landed = !results
-                .iter()
-                .find(|m| m.tool_call_id() == Some(call.id.as_str()))
-                .is_some_and(|m| matches!(m.tool_kind, Some(ToolKind::Error | ToolKind::Skipped)));
+            let landed = !matches!(kind, Some(ToolKind::Error | ToolKind::Skipped));
             if landed && self.view.is_mutation(call) {
                 check.stale_mutations = Some(check.stale_mutations.unwrap_or(0) + 1);
+                if kind == Some(ToolKind::Normal) {
+                    check.awaiting_progress = false;
+                }
             }
         }
         let has_open = phases.iter().flat_map(|p| &p.tasks).any(|t| t.status.open());
@@ -228,7 +257,7 @@ impl TurnGuards for TodoGuards {
             check.prompts_since_todo = 0;
             return None;
         }
-        if phases.is_empty() && check.create_nudged {
+        if check.user_wait || (phases.is_empty() && check.create_nudged) {
             return None;
         }
         if check.stale_mutations.unwrap_or(0) < STALE_MUTATIONS {
@@ -262,7 +291,8 @@ impl TurnGuards for TodoGuards {
         let user_waiting = self.view.user_waiting().await;
         let mut check = lock(&self.check);
         check.kept = true;
-        if check.awaiting_progress || check.user_wait || user_waiting {
+        check.user_wait |= user_waiting;
+        if check.awaiting_progress || check.user_wait {
             return None;
         }
         let open: Vec<&TodoTask> = phases.iter().flat_map(|p| &p.tasks).filter(|t| t.status.open()).collect();
@@ -274,8 +304,15 @@ impl TurnGuards for TodoGuards {
             check.awaiting_progress = true;
             let mut lines = vec![format!("You ended the turn with {} open todo item(s):", open.len())];
             lines.extend(open.iter().map(|t| format!("- {}", t.content)));
-            lines.push("Continue them, or close each with the todo tool (done or drop).".to_owned());
+            lines.push(
+                "Continue them. Mark finished steps done; drop a step only if its requirement was withdrawn or is covered elsewhere; leave blocked steps open."
+                    .to_owned(),
+            );
+            if self.delegated {
+                lines.push(REPORT_STANDS.to_owned());
+            }
             lines.push(format!("(Reminder {}/{MAX_REMINDERS})", check.reminders));
+            check.reminded_list = phases;
             return Some(reminder(lines));
         }
         if check.audit_asked || !goal || background {
@@ -283,6 +320,7 @@ impl TurnGuards for TodoGuards {
         }
         check.audit_asked = true;
         check.awaiting_progress = true;
+        check.reminded_list = phases;
         Some(reminder([
             "Every todo item is closed but the Goal is still active. Audit each user condition of the Goal objective against current evidence: when all are proven met, call goal with action complete; otherwise set the remaining work in todo and continue.".to_owned(),
         ]))
@@ -427,13 +465,34 @@ mod tests {
         let first = guards.completion_reminder(false).await.unwrap();
         assert!(first.contains("1 open todo item(s)") && first.contains("(Reminder 1/3)"));
         assert!(guards.completion_reminder(false).await.is_none(), "no progress yet");
-        guards.note_progress();
-        assert!(guards.completion_reminder(false).await.is_some());
-        guards.note_progress();
-        assert!(guards.completion_reminder(false).await.is_some());
-        guards.note_progress();
+        let (mut calls, mut results) = batch(&["read", TODO_TOOL, TODO_TOOL, "edit", "edit", "edit", "edit"]);
+        calls[1].arguments = serde_json::json!({"op": "view"});
+        calls[2].arguments = serde_json::json!({"op": "set", "items": ["write"]});
+        results[3].tool_kind = Some(ToolKind::Error);
+        results[4].tool_kind = Some(ToolKind::Skipped);
+        results[5].tool_kind = Some(ToolKind::CacheHit);
+        results.pop();
+        guards.stale_reminder(&calls, &results).await;
+        assert!(guards.completion_reminder(false).await.is_none(), "no change landed");
+        let (calls, results) = batch(&["edit"]);
+        for expected in ["Reminder 2/3", "Reminder 3/3"] {
+            guards.stale_reminder(&calls, &results).await;
+            assert!(guards.completion_reminder(false).await.unwrap().contains(expected));
+        }
+        guards.stale_reminder(&calls, &results).await;
         assert!(guards.completion_reminder(false).await.is_none(), "cap of three");
         assert!(guards.completion_reminder(true).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn only_a_delegated_agent_is_told_how_its_report_stands() {
+        let reminder = |delegated: bool| async move {
+            let guards = TodoGuards::new(Arc::new(View { phases: open_list(), goal: false }), false).delegated(delegated);
+            guards.completion_reminder(false).await.unwrap()
+        };
+        let open = "<system-reminder>\nYou ended the turn with 1 open todo item(s):\n- write\nContinue them. Mark finished steps done; drop a step only if its requirement was withdrawn or is covered elsewhere; leave blocked steps open.\n";
+        assert_eq!(reminder(false).await, format!("{open}(Reminder 1/3)\n</system-reminder>"), "the lead's reminder is unchanged");
+        assert_eq!(reminder(true).await, format!("{open}{REPORT_STANDS}\n(Reminder 1/3)\n</system-reminder>"));
     }
 
     #[tokio::test]
@@ -442,7 +501,28 @@ mod tests {
         guards.note_user_wait();
         assert!(guards.completion_reminder(false).await.is_none());
         guards.begin_turn(false);
+        assert!(guards.completion_reminder(false).await.is_none(), "an automatic continuation is not an answer");
+        guards.begin_turn(true);
         assert!(guards.completion_reminder(false).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn only_a_successful_todo_can_mark_a_plain_question_as_waiting() {
+        let view = || Arc::new(View { phases: open_list(), goal: false });
+        let (mut calls, results) = batch(&[TODO_TOOL]);
+        calls[0].arguments = serde_json::json!({"op": "view", "waitForUser": true});
+        let failed = TodoGuards::new(view(), false);
+        failed.stale_reminder(&calls, &[AgentMessage::tool_text("c0", "invalid", ToolKind::Error)]).await;
+        assert!(failed.completion_reminder(false).await.is_some());
+
+        let guards = TodoGuards::new(view(), false);
+        guards.stale_reminder(&calls, &results).await;
+        assert!(guards.completion_reminder(false).await.is_none(), "the question must stand without a second send");
+        let resumed = TodoGuards::new(view(), false).with_saved(guards.saved().as_ref());
+        resumed.start_turn(false).await;
+        assert!(resumed.completion_reminder(false).await.is_none(), "reopening the session is not an answer");
+        resumed.start_turn(true).await;
+        assert!(resumed.completion_reminder(false).await.unwrap().contains("Reminder 1/3"));
     }
 
     /// A question left unanswered is recorded outside the loop (the todo store): the check

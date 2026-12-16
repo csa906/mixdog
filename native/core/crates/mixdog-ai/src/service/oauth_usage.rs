@@ -51,9 +51,7 @@ const CODEX_RESET_CONSUME_URL: &str = "https://chatgpt.com/backend-api/wham/rate
 /// is already applying.
 const CODEX_REDEEM_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
+pub use mixdog_rt::time::now_ms;
 
 /// A failed usage request; `status` is the HTTP status when the server answered.
 #[derive(Clone, Debug, thiserror::Error)]
@@ -269,12 +267,26 @@ pub fn stamp_reading(reading: &mut Value, stamp: Option<String>) {
     }
 }
 
+fn canonical_usage_provider(provider: &str) -> String {
+    let lowered = mixdog_js::js_trim(provider).to_lowercase();
+    let canonical = crate::service::routes::canonical_route_provider(&lowered);
+    if canonical == "opencode-go" { "opencode-go-oauth".to_owned() } else { canonical }
+}
+
+/// Whether `provider` participates in OAuth/account plan-usage measurement.
+pub fn is_oauth_usage_provider(provider: &str) -> bool {
+    let canonical = canonical_usage_provider(provider);
+    ACCOUNT_PROVIDERS.contains(&canonical.as_str())
+}
+
 /// The one definition of an account slot's stamp, over its stored credential document: the account it names (id, user id,
 /// project, email or user name, whichever the file holds) so a routine token refresh keeps it, else the token itself, which
 /// is what every provider whose file names no account stands on. A document with no token (a logged-out file) has none.
 /// Readings are saved with the stamp of the credential their request was sent with and served only while it is the slot's
 /// ([`reading_belongs`]).
 pub fn credential_stamp(provider: &str, doc: &serde_json::Map<String, Value>) -> Option<String> {
+    let canonical = canonical_usage_provider(provider);
+    let provider = canonical.as_str();
     let nested = doc.get("claudeAiOauth").and_then(Value::as_object).unwrap_or(doc);
     let pick = |keys: &[&str]| keys.iter().find_map(|k| nested.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()));
     let token = match provider {
@@ -297,7 +309,7 @@ pub fn credential_stamp(provider: &str, doc: &serde_json::Map<String, Value>) ->
 /// sign-in in force for its slot now, `current` (that slot's [`credential_stamp`], `accounts::slot_stamp`), by the stamp
 /// the reading was saved with. A reading without a stamp, or of a slot with no sign-in, is never shown.
 pub fn reading_belongs(provider: &str, reading: &Value, current: Option<&str>) -> bool {
-    !ACCOUNT_PROVIDERS.contains(&provider) || current.is_some_and(|now| reading.get(CREDENTIAL_STAMP).and_then(Value::as_str) == Some(now))
+    !is_oauth_usage_provider(provider) || current.is_some_and(|now| reading.get(CREDENTIAL_STAMP).and_then(Value::as_str) == Some(now))
 }
 
 /// What the window states is left of it (dollars or credits), kept beside its percent, which is stored as observed: a
@@ -324,7 +336,7 @@ fn snapshot_windows(snapshot: &Value) -> Option<(Vec<crate::accounts::Window>, i
 }
 
 fn provider_key(route: &RouteInfo) -> String {
-    route.provider.to_lowercase()
+    canonical_usage_provider(&route.provider)
 }
 
 fn cache_provider_key(route: &RouteInfo) -> String {
@@ -620,27 +632,28 @@ impl OAuthUsage {
     }
 
     /// The sign-in in force now for the route's account slot ([`credential_stamp`] of its credential).
-    async fn current_stamp(&self, route: &RouteInfo) -> Option<String> {
-        let provider = provider_key(route);
-        if !ACCOUNT_PROVIDERS.contains(&provider.as_str()) {
+    async fn current_stamp(&self, provider: &str, account_id: &str) -> Option<String> {
+        if !ACCOUNT_PROVIDERS.contains(&provider) {
             return None;
         }
-        self.deps.store.quota_credential(&provider, &route.account_id).await
+        self.deps.store.quota_credential(provider, account_id).await
     }
 
     /// [`reading_belongs`] for the route's slot: the reading, while the sign-in it was measured under is the one in force.
     async fn belongs(&self, route: &RouteInfo, reading: Value) -> Option<Value> {
-        let current = self.current_stamp(route).await;
-        reading_belongs(&provider_key(route), &reading, current.as_deref()).then_some(reading)
+        let provider = provider_key(route);
+        let current = self.current_stamp(&provider, &route.account_id).await;
+        reading_belongs(&provider, &reading, current.as_deref()).then_some(reading)
     }
 
     /// The stored `default`-slot reading of `provider`, only when it was measured for this provider under the sign-in
     /// `stamp` names ([`credential_stamp`]): another credential's, an unstamped or a foreign reading is none.
     pub async fn read_bound(&self, provider: &str, stamp: &str) -> Option<(Vec<crate::accounts::Window>, i64)> {
-        let route = RouteInfo { provider: provider.to_owned(), model: String::new(), account_id: "default".to_owned() };
+        let canonical = canonical_usage_provider(provider);
+        let route = RouteInfo { provider: canonical.clone(), model: String::new(), account_id: "default".to_owned() };
         let snapshot = self.read_cached(&route, false).await?;
         let named = |field: &str| snapshot.get(field).and_then(Value::as_str);
-        if named("accountId") != Some("default") || named("provider") != Some(provider) || named(CREDENTIAL_STAMP) != Some(stamp) {
+        if named("accountId") != Some("default") || named("provider") != Some(canonical.as_str()) || named(CREDENTIAL_STAMP) != Some(stamp) {
             return None;
         }
         snapshot_windows(&snapshot)
@@ -650,7 +663,7 @@ impl OAuthUsage {
     /// mutation that changes quota server-side must not keep serving the
     /// pre-mutation meters.
     pub async fn invalidate(&self, provider: &str) {
-        let provider_only = provider.to_lowercase();
+        let provider_only = canonical_usage_provider(provider);
         if provider_only.is_empty() {
             return;
         }
@@ -896,7 +909,7 @@ impl OAuthUsage {
             "openai-oauth" => self.fetch_codex_usage(&route.account_id, rejected, sent).await,
             "anthropic-oauth" => self.fetch_anthropic_usage(&route.account_id, rejected, sent).await,
             "grok-oauth" => self.fetch_grok_usage(route, rejected, sent).await,
-            "cursor-oauth" | "cursor-api" | "antigravity-oauth" | "muse-code-oauth" | "command-code-oauth" | "opencode-go-oauth" => {
+            "cursor-oauth" | "cursor-api" | "antigravity-oauth" | "acp-antigravity" | "muse-code-oauth" | "command-code-oauth" | "opencode-go-oauth" => {
                 self.deps.source.provider_snapshot(&provider, &route.account_id, sent).await
             }
             _ => Ok(None),
@@ -938,8 +951,7 @@ impl OAuthUsage {
     fn cache_snapshot(&self, ticket: &cache::Ticket, snapshot: &Value, route: &RouteInfo, provider: &str, provider_only: &str) -> Value {
         let model = cache_model_id(Some(&Value::String(route.model.clone()))).or_else(|| cache_model_id(snapshot.get("model")));
         let mut provider_snapshot = snapshot.as_object().cloned().unwrap_or_default();
-        let provider_name =
-            if route.provider.is_empty() { clean_token(snapshot.get("provider")).unwrap_or_else(|| provider.to_owned()) } else { route.provider.clone() };
+        let provider_name = if provider.is_empty() { clean_token(snapshot.get("provider")).unwrap_or_default() } else { provider.to_owned() };
         provider_snapshot.insert("provider".into(), Value::String(provider_name));
         provider_snapshot.insert("accountId".into(), Value::String(route.account_id.clone()));
         provider_snapshot.insert("cachedAt".into(), Value::from(now_ms()));
@@ -1007,7 +1019,7 @@ impl OAuthUsage {
         if provider == "cursor-api" {
             return self.fetch_cursor_plan(route, force).await;
         }
-        if !provider.contains("oauth") {
+        if !is_oauth_usage_provider(&provider) {
             return None;
         }
         let key = route_key(route);
@@ -1020,7 +1032,7 @@ impl OAuthUsage {
                 return Some(own);
             }
             if self.cache.measured_nothing(&key, &provider_only).await {
-                let now = self.current_stamp(route).await;
+                let now = self.current_stamp(&provider, &route.account_id).await;
                 if self.caches().negative_stamps.get(&provider_only) == Some(&now) {
                     return None;
                 }
@@ -1082,7 +1094,7 @@ impl OAuthUsage {
             return None;
         }
         // Whose answer this is for the slot is decided by the sign-in in force when the measurement ends.
-        let current = self.current_stamp(route).await;
+        let current = self.current_stamp(provider, &route.account_id).await;
         let Some(snapshot) = snapshot.filter(contentful) else {
             // Nothing measured stands for the sign-in it was sent with (the one in force, when no credential went out),
             // and for that sign-in alone.
@@ -1147,3 +1159,127 @@ impl UsageProbe for Arc<OAuthUsage> {
 mod cache;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct StubHttp;
+
+    #[async_trait]
+    impl UsageHttp for StubHttp {
+        async fn get(&self, _: &str, _: &[(String, String)], _: Duration) -> Result<UsageResponse, UsageError> {
+            Err(UsageError::new("unused"))
+        }
+
+        async fn post_json(&self, _: &str, _: &[(String, String)], _: &Value, _: Duration) -> Result<UsageResponse, UsageError> {
+            Err(UsageError::new("unused"))
+        }
+    }
+
+    struct StubGrok;
+
+    #[async_trait]
+    impl GrokClient for StubGrok {
+        async fn warm(&self) {}
+
+        fn headers(&self) -> Vec<(String, String)> {
+            Vec::new()
+        }
+    }
+
+    #[derive(Default)]
+    struct StubHistory;
+
+    #[async_trait]
+    impl QuotaHistory for StubHistory {
+        async fn record(&self, _: Vec<QuotaSample>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct RecordingSource {
+        store: AccountStore,
+        snapshot_providers: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl UsageSource for RecordingSource {
+        async fn ensure_auth(&self, _: &str, _: &str, _: Option<&UsageAuth>) -> Result<Option<UsageAuth>, UsageError> {
+            Ok(None)
+        }
+
+        async fn provider_snapshot(&self, provider: &str, account_id: &str, sent: &mut Option<UsageAuth>) -> Result<Option<Value>, UsageError> {
+            self.snapshot_providers.lock().unwrap().push(provider.to_owned());
+            if let Ok(file) = self.store.credential_file(provider, account_id)
+                && let crate::oauth::Probe::Present(doc) = file.load_document().await
+            {
+                *sent = Some(UsageAuth::plain(Value::Object(doc)));
+            }
+            Ok(Some(serde_json::json!({
+                "provider": provider,
+                "quotaWindows": [{ "label": "7D Argon", "usedPct": 25.0, "resetAt": 4_070_908_800_000_i64 }]
+            })))
+        }
+    }
+
+    #[test]
+    fn is_oauth_usage_provider_allows_native_antigravity_and_aliases() {
+        for provider in [
+            "acp-antigravity",
+            "acp-antigravity-cli",
+            "ACP-ANTIGRAVITY-CLI",
+            "openai-oauth",
+            "anthropic-oauth",
+            "antigravity-oauth",
+            "opencode-go-oauth",
+            "opencode-go",
+        ] {
+            assert!(is_oauth_usage_provider(provider), "{provider} must pass oauth usage gate");
+        }
+        for provider in ["openai", "anthropic", "gemini", "cursor-api", "acp-unknown", "custom-11111111-1111-4111-8111-111111111111", ""] {
+            assert!(!is_oauth_usage_provider(provider), "{provider} must not pass oauth usage gate");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_snapshot_and_probe_do_not_filter_out_acp_antigravity() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = mixdog_rt::testing::tokens();
+        let io = CredentialIo { read: tokens.interactive_io, write: tokens.durability_io };
+        let store = AccountStore::new(dir.path().to_path_buf(), io);
+        let login = serde_json::json!({ "access_token": "tok", "refresh_token": "ref", "email": "agy@example.com" });
+        store.credential_file("acp-antigravity", "default").unwrap().save(&login).await.unwrap();
+
+        let source = Arc::new(RecordingSource { store: store.clone(), snapshot_providers: Mutex::new(Vec::new()) });
+        let usage = OAuthUsage::new(UsageDeps {
+            http: Arc::new(StubHttp),
+            source: source.clone(),
+            grok: Arc::new(StubGrok),
+            history: Arc::new(StubHistory),
+            store,
+            io,
+            log: Arc::new(|_| {}),
+            data_dir: dir.path().join("data"),
+        });
+
+        let canonical = RouteInfo { provider: "acp-antigravity".into(), model: "gemini-3-flash".into(), account_id: "default".into() };
+        let snap = usage.fetch_snapshot(&canonical, true).await.expect("acp-antigravity snapshot must not be filtered out");
+        assert_eq!(snap["provider"], "acp-antigravity");
+        assert_eq!(snap["quotaWindows"][0]["usedPct"], 25.0);
+
+        let legacy = RouteInfo { provider: "acp-antigravity-cli".into(), model: "gemini-3-flash".into(), account_id: "default".into() };
+        let legacy_snap = usage.fetch_snapshot(&legacy, true).await.expect("acp-antigravity-cli snapshot must canonicalize to acp-antigravity");
+        assert_eq!(legacy_snap["provider"], "acp-antigravity");
+
+        assert!(usage.probe().measure_recorded("acp-antigravity", "default", true).await);
+        assert!(usage.probe().measure_recorded("acp-antigravity-cli", "default", true).await);
+
+        let unknown = RouteInfo { provider: "acp-unknown".into(), model: "m".into(), account_id: "default".into() };
+        assert!(usage.fetch_snapshot(&unknown, true).await.is_none());
+
+        let called = source.snapshot_providers.lock().unwrap().clone();
+        assert_eq!(called, ["acp-antigravity", "acp-antigravity", "acp-antigravity", "acp-antigravity"]);
+    }
+}

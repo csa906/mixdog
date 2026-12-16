@@ -114,7 +114,7 @@ test('the pane stacks every changed file with its diff in one scroll: no list le
     assert.equal(sections[0].querySelector('.session-diff-section-title').title, 'src/cart.js');
     assert.equal(q('.session-diff-back'), null);
     assert.equal(q('.session-diff-files'), null);
-    assert.match(q('.session-diff-toolbar .session-diff-scope').title, /2 files changed/);
+    assert.match(q('.session-diff-summary-line .session-diff-scope').title, /2 files changed/);
   } finally {
     await view.done();
   }
@@ -190,6 +190,52 @@ test('revert sends the turn checkpoint and is disabled while the session is busy
     assert.equal(revert().disabled, true);
     await view.click(revert());
     assert.equal(calls.filter((call) => call.capability === 'revertTurnReviewFile').length, before);
+  } finally {
+    await view.done();
+  }
+});
+
+test('a revert the core left untouched shows its reason instead of passing as done', async () => {
+  const sessionId = 'sd-revert-left-alone';
+  const view = await mount(h(SessionDiffPane, { sessionId, active: true, onClose() {} }), (win) => {
+    overrideConfirmAction(() => true);
+    win.mixdogDesktop = {
+      invokeCapability: async (request) => {
+        if (request.capability === 'getTurnReviewDiff') {
+          return { value: { checkpointId: 'cp-1', files: [{ path: 'src/cart.js' }] } };
+        }
+        if (request.capability === 'revertTurnReviewFile') {
+          return {
+            value: {
+              checkpointId: 'cp-1',
+              files: [{ path: 'src/cart.js', status: 'A' }],
+              undoResult: {
+                status: 'unchanged',
+                outcomes: [{ path: 'src/cart.js', status: 'left_untouched_conflict', detail: 'src/Cart.js existed at turn start' }],
+                notCoveredScopes: [],
+              },
+            },
+          };
+        }
+        return {
+          value: {
+            supported: true,
+            files: [{ path: 'src/cart.js', status: 'M', additions: 2, deletions: 1, binary: false }],
+            patch: PATCH,
+          },
+        };
+      },
+    };
+  });
+  try {
+    const wait = () => act(async () => new Promise((resolve) => setTimeout(resolve, 20)));
+    await wait();
+    await view.click(view.container.querySelector('[aria-label="Revert src/cart.js"]'));
+    await wait();
+    const notice = view.container.querySelector('.session-diff-notice');
+    assert.ok(notice, 'the left-alone file is reported');
+    assert.match(notice.textContent, /src\/cart\.js/);
+    assert.match(notice.textContent, /conflicts with a later change/);
   } finally {
     await view.done();
   }
@@ -452,9 +498,13 @@ for (const [state, sessionId, invoke, expectCount, expectRefreshDisabled] of [
       assert.equal(q('[data-dock-header]').length, 1);
       assert.equal(q('[aria-label="Changes"]').length >= 1, true);
       assert.equal(q('[aria-label="Close panel"]').length, 1);
-      assert.equal(q('.session-diff-toolbar .session-diff-scope[title]').length, expectCount ? 1 : 0);
-      const refresh = view.container.querySelector('[aria-label="Refresh"]');
-      if (refresh) assert.equal(refresh.disabled, expectRefreshDisabled);
+      assert.equal(q('.session-diff-summary-line .session-diff-scope[title]').length, expectCount ? 1 : 0);
+      // Refresh is a ⋯ item of the one row.
+      await view.click(view.container.querySelector('.dock-header-more'));
+      const refresh = [...document.querySelectorAll('.dock-header-menu button')].find(
+        (item) => item.textContent === 'Refresh'
+      );
+      assert.equal(refresh.disabled, expectRefreshDisabled);
     } finally {
       await view.done();
     }

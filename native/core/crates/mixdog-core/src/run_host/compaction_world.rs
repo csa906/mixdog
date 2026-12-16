@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mixdog_agent::compact::compactor::{Handoff, HandoffSource, PlannedHandoff};
-use mixdog_agent::env::{Clock, CompactError, SeatedRoute};
+use mixdog_agent::env::{Clock, CompactError, SeatedRoute, SummarySpendLog};
 use mixdog_agent::message::AgentMessage;
 use mixdog_ai::service::model_proxy_inline::AttachmentReader;
 use mixdog_core_api::domain::ext::DocumentText;
@@ -52,13 +52,11 @@ impl RegisteredRouteTraits {
     }
 }
 
-/// The route's provider as the compaction reads it from the session header.
 /// `isAgentOwner(session)`: the owner, trimmed and lower-cased, is `agent`. The one predicate of the
 /// run host's agent-owner gates (compaction facts, side-question capture and rebuild).
-pub(crate) fn is_agent_owner(header: &Header) -> bool {
-    header.get("owner").is_some_and(|owner| mixdog_js::js_trim(&mixdog_js::value_to_string(owner)).to_lowercase() == "agent")
-}
+pub(crate) use mixdog_store::agent_mode::is_agent_owner;
 
+/// The route's provider as the compaction reads it from the session header.
 fn route_provider(header: &Header) -> &str {
     header.get("provider").and_then(Value::as_str).map_or("", mixdog_js::js_trim)
 }
@@ -107,7 +105,7 @@ pub(crate) mod tests {
     use mixdog_core_api::domain::common::AbsPath;
     use mixdog_core_api::domain::ext::{ExtError, PdfIntake};
     use mixdog_core_api::domain::keepalive::KeepaliveSchedule;
-    use mixdog_core_api::domain::mock::{MockFileService, MockProcessManager, MockProgress, MockProvider};
+    use mixdog_core_api::domain::mock::{MockAttempt, MockFileService, MockProcessManager, MockProgress, MockProvider};
     use mixdog_core_api::domain::provider::{DeliveryState, ErrorKind, ModelRequest, ModelStream, ProviderAdapter, ProviderError, WireCodec, WireRequest};
     use mixdog_core_api::domain::retry::RetryPolicy;
     use mixdog_core_api::domain::tool::ToolIo;
@@ -203,6 +201,7 @@ pub(crate) mod tests {
     /// A scripted adapter that declares what its config entry says of its documents.
     struct Declared {
         inner: MockProvider,
+        exhausted: bool,
         native_pdf: bool,
         native_documents: Option<bool>,
     }
@@ -222,6 +221,12 @@ pub(crate) mod tests {
             self.inner.keepalive()
         }
         async fn attempt(&self, request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
+            if self.exhausted {
+                let mut error = ProviderError::new(ErrorKind::QuotaExhausted, DeliveryState::NotSent);
+                error.code = Some("provider_accounts_exhausted".into());
+                error.message = "private refusal".into();
+                return Err(error);
+            }
             self.inner.attempt(request).await
         }
         fn native_pdf(&self) -> bool {
@@ -235,11 +240,16 @@ pub(crate) mod tests {
     /// Builds a scripted adapter for any enabled name, declaring the `nativePdf` and
     /// `nativeDocuments` its config entry carries (a PDF-native adapter without one).
     struct Builder;
+    fn rejected(status: u16) -> MockAttempt {
+        MockAttempt::Rejected(mixdog_core_api::domain::provider::ErrorResponse { status: Some(status), headers: Vec::new(), body: Vec::new() })
+    }
+
     #[async_trait]
     impl ProviderBuilder for Builder {
         async fn build(&self, _: &str, config: &Value) -> Result<Arc<dyn ProviderAdapter>, String> {
             Ok(Arc::new(Declared {
-                inner: MockProvider::new([]),
+                inner: MockProvider::new(config["refusal"].as_u64().map(|status| rejected(u16::try_from(status).unwrap()))),
+                exhausted: config["exhausted"] == true,
                 native_pdf: config.get("nativePdf").and_then(Value::as_bool).unwrap_or(true),
                 native_documents: config.get("nativeDocuments").and_then(Value::as_bool),
             }))
@@ -409,6 +419,9 @@ pub(crate) mod tests {
     /// `acp-agent`, as the composition wraps them.
     pub(crate) fn route_facts(registry: Arc<ProviderRegistry>, catalog: Arc<CatalogService>, config: Config) -> Arc<dyn RouteFacts> {
         let readiness = mixdog_ai::catalog::ProviderReadiness::new(registry.clone(), catalog.clone());
+        if let Some(providers) = config.agent().get("providers").and_then(Value::as_object) {
+            readiness.set_providers(providers.clone());
+        }
         Arc::new(OutsideAgent(Arc::new(CatalogFacts { catalog, readiness, registry, config, unsupported: Arc::default() })))
     }
 
@@ -525,7 +538,7 @@ pub(crate) mod tests {
         assert_eq!(facts.redactor.redact(vec![json!({ "role": "user", "content": "s3cret" })]), [json!({ "role": "user", "content": "[redacted]" })]);
         assert_eq!(
             facts.summary.session(),
-            SessionRoute { provider: " anthropic ".into(), model: "m".into(), context_window: None, summary_model: None },
+            SessionRoute { provider: " anthropic ".into(), model: "m".into(), context_window: None, summary_model: None, account: None },
             "the summary route is the session's stored provider text"
         );
     }
@@ -535,7 +548,6 @@ pub(crate) mod tests {
         use mixdog_agent::env::{CompactRequest, CompactTrigger};
         use mixdog_agent::message::{ToolKind, content_text};
         use mixdog_agent::response::ModelResponse;
-        use mixdog_core_api::domain::mock::MockAttempt;
         use mixdog_core_api::domain::provider::{RequestOptions, ToolCall};
 
         use crate::run_host::side_requests::{RunSide, SideRequests};
@@ -604,6 +616,7 @@ pub(crate) mod tests {
                 reference_latest_attachments: false,
                 active_turn: true,
                 latest_user_prefix: "",
+                spent: None,
             })
             .await
             .unwrap();
@@ -613,6 +626,76 @@ pub(crate) mod tests {
         let calls = |provider: &MockProvider| provider.attempts.load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!((calls(&latest), calls(&old), calls(&other)), (1, 0, 0));
     }
+
+    #[tokio::test]
+    async fn smart_compaction_keeps_the_first_failure_when_the_maintenance_chain_also_fails() {
+        use mixdog_agent::boundary::CompactPolicy;
+        use mixdog_agent::env::{CompactRequest, CompactTrigger};
+        use mixdog_agent::response::ModelResponse;
+
+        use crate::run_host::side_requests::{RunSide, SideRequests};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = json!({
+            "compaction": { "summaryMode": "smart" },
+            "enabledAgents": ["maintainer"],
+            "providers": { "openai": { "enabled": true, "refusal": 403 }, "anthropic": { "enabled": true, "exhausted": true } },
+            "agents": { "maintainer": { "provider": "anthropic", "model": "haiku", "fallbacks": [{ "provider": "openai", "model": "sol" }] } }
+        });
+        let registry = registry_of(cfg["providers"].clone()).await;
+        let services = services_over(dir.path(), cfg.clone(), Arc::default(), Arc::default(), registry, cfg.as_object().unwrap().clone()).await;
+        let side = SideRequests {
+            store: services.requests.saved.clone(),
+            caching: Arc::new(|_, _| true),
+            docs: services.docs.clone(),
+            reader: services.reader.clone(),
+            facts: services.attachment_facts.clone(),
+            clock: Arc::new(Fixed),
+        };
+        let thread = thread();
+        let provider = Arc::new(MockProvider::new([rejected(502)]));
+        let tap = side.tap(RunSide { thread: thread.clone(), provider_name: "openai".into(), provider, agent_owner: false });
+        let mut messages = vec![AgentMessage::user("private input ".repeat(1400))];
+        let request =
+            ModelRequest { model: "astra".into(), messages: messages.iter().map(AgentMessage::wire).collect(), tools: vec![], options: Default::default() };
+        tap.begin(&request).settle(&ModelResponse { content: "private reply".into(), ..ModelResponse::default() });
+        messages.push(AgentMessage::assistant("private reply", vec![]));
+        messages.push(AgentMessage::user("continue"));
+        let settings = CompactSettings { auto: true, context_window: Some(16_384), auto_limit: Some(4_096), target_tokens: Some(2_048), ..Default::default() };
+        let policy = CompactPolicy::resolve(&settings).unwrap();
+        let mut header = header("openai");
+        header.insert("contextWindow".into(), json!(settings.context_window));
+        header.insert("model".into(), json!("astra"));
+        let compactors = SessionCompactors::new(Arc::new(ProcessCompactionWorld::new(services)), Arc::new(Fixed));
+        let input = CompactorInput { settings, rows: Arc::new(StoredRows::new()), archive: Arc::new(Archive), blobs: Arc::new(NoBlobs) };
+        let compactor = compactors.compactor(&thread, &header, &[], input).await.unwrap();
+        assert!(compactor.estimate_tokens(&messages) >= policy.trigger_tokens);
+        let (lines, _guard) = mixdog_rt::node_log::capture_trace();
+        let outcome = compactor
+            .compact(CompactRequest {
+                messages: &messages,
+                budget_tokens: policy.target_tokens,
+                trigger: CompactTrigger::Auto,
+                require_reduction: true,
+                reference_latest_attachments: false,
+                active_turn: true,
+                latest_user_prefix: "",
+                spent: None,
+            })
+            .await;
+        let captured = lines.lock().unwrap();
+        let log = captured.iter().map(|(_, _, text)| text.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(!log.contains("private input") && !log.contains("private reply") && !log.contains("private refusal"));
+        let error = outcome.err().expect("all summary routes failed");
+        assert!(matches!(&error, CompactError::RouteFailed(_, route) if route.model == "sol"), "{error:?}\n{log}");
+        assert!(log.contains("maintenance/anthropic/haiku request=isolated reason=provider_unavailable"), "{log}");
+        let failures: Vec<_> = log.lines().filter(|line| line.contains("[compact] provider-failure")).collect();
+        assert_eq!(failures.len(), 3, "{log}");
+        assert!(failures[0].contains("model=astra request=fork") && failures[0].contains("status=502"), "{log}");
+        assert!(failures[1].contains("model=haiku request=isolated") && failures[1].contains("code=provider_accounts_exhausted delivery=NotSent"), "{log}");
+        assert!(failures[2].contains("model=sol request=isolated") && failures[2].contains("status=403"), "{log}");
+    }
+
     /// `SessionCompactors` builds a real compactor over the real world: the session's threshold of
     /// 1 token summarizes even a one-line chat, and a window-less route has no policy.
     #[tokio::test]
@@ -731,7 +814,7 @@ impl HandoffSource for FoldHandoff {
         }))
     }
 
-    async fn handoff(&self, messages: &[AgentMessage], budget_tokens: u64) -> Result<Handoff, CompactError> {
+    async fn handoff(&self, messages: &[AgentMessage], budget_tokens: u64, spent: Option<&SummarySpendLog>) -> Result<Handoff, CompactError> {
         let (saved, sender) = fork_on_seated(&self.seated, self.store.compaction_fork(&self.thread));
         // The loop can settle more tool rounds after assembly. Warmth, sizing and the send
         // must all use this fold's entry, not independently look up whatever is latest.
@@ -741,7 +824,7 @@ impl HandoffSource for FoldHandoff {
             resolver: self.planned.resolver.clone(),
             config: self.planned.config.clone(),
         };
-        planned.handoff(messages, budget_tokens).await
+        planned.handoff(messages, budget_tokens, spent).await
     }
 }
 

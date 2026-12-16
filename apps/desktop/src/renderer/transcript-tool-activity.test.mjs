@@ -45,28 +45,38 @@ test('transcript row memoization retains no value-copy signature', () => {
   assert.equal(transcriptItemsEqual(item, { ...item }), false);
 });
 
-test('a running tool shows its elapsed time from the transcript `at` start', async () => {
+/** Stops the wall clock the renderer reads (`Date`, behind `useClock` and every elapsed readout) at one instant for
+ *  the test, so an elapsed time is exact however long the machine takes; timers stay real. */
+function freezeClock(t) {
+  const now = Date.UTC(2026, 0, 1, 12);
+  t.mock.timers.enable({ apis: ['Date'], now });
+  return now;
+}
+
+test('a running tool shows its elapsed time from the transcript `at` start', async (t) => {
   const dom = installToolActivityDom('Mozilla/5.0 Electron/41.0.0');
+  const now = freezeClock(t);
   try {
     await act(async () => {
       dom.root.render(
         React.createElement(ToolActivityGroup, {
           disclosureScope: 'elapsed',
           // Transcript items carry their start as `at` (no `startedAt`).
-          items: [{ kind: 'tool', id: 'sh', name: 'shell', args: { command: 'npm test' }, at: Date.now() - 12_000 }],
+          items: [{ kind: 'tool', id: 'sh', name: 'shell', args: { command: 'npm test' }, at: now - 12_000 }],
         })
       );
     });
     const elapsed = document.querySelector('.tool-activity-header .tool-working-elapsed');
     assert.ok(elapsed, 'elapsed time is shown once a call runs past 5s');
-    assert.match(elapsed.textContent, /1[12]/);
+    assert.equal(elapsed.textContent, '12s');
   } finally {
     await act(async () => dom.root.unmount());
     dom.close();
   }
 });
 
-test('desktop and mobile tool groups share details and a plain summary line', async () => {
+test('desktop and mobile tool groups share details and a plain summary line', async (t) => {
+  const now = freezeClock(t);
   const userAgents = [
     'Mozilla/5.0 Electron/41.0.0',
     'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/140.0 Mobile Safari/537.36',
@@ -84,7 +94,7 @@ test('desktop and mobile tool groups share details and a plain summary line', as
                 id: 'read',
                 name: 'read',
                 args: { file_path: 'src/a.ts' },
-                startedAt: Date.now(),
+                startedAt: now,
               },
             ],
           })
@@ -212,6 +222,18 @@ test('a live-only notice or compaction marker stays in chronological emission or
   assert.equal(live[3].open, true, 'the trailing live tool group stays open');
 });
 
+test('a waiting steer does not cut off the running shell group from its live output', () => {
+  const shell = { kind: 'tool', id: 'run', name: 'shell', args: { command: 'echo ready' } };
+  const settled = project([shell]);
+  const input = { sessionKey: 'session', settled, turnRunning: true, thinking: true };
+  const prior = appendLiveTranscriptRows(input);
+  const steer = { kind: 'user', id: 'next', text: 'next', steer: 'pending', pending: true };
+  const queued = appendLiveTranscriptRows({ ...input, steerItems: [steer], prior });
+  assert.equal(queued[0].open, true, 'live output stays attached while the prompt waits');
+  assert.equal(queued[0], prior[0]);
+  assert.equal(queued.find((row) => row._tag === 'UserMessage').item, steer);
+});
+
 test('a whitespace-only reply segment does not split the group, as after a reload', () => {
   const first = { kind: 'tool', id: 'first', name: 'read', result: 'ok' };
   const blank = { kind: 'assistant', id: 'blank', text: '\n\n' };
@@ -303,15 +325,16 @@ test('turn gap keeps its key when the optimistic prompt settles', () => {
   assert.deepEqual(gapKeys(settled), gapKeys(pending));
 });
 
-test('the thinking clock keeps the submit time when the spinner arrives', async () => {
+test('the thinking clock keeps the submit time when the spinner arrives', async (t) => {
   const dom = installToolActivityDom('Mozilla/5.0 Electron/41.0.0');
+  const now = freezeClock(t);
   const secondsOf = (text) => Number((String(text || '').match(/\d+/) || [])[0] || 0);
   try {
     await act(async () => {
       dom.root.render(
         React.createElement(LiveActivity, {
           snapshot: {},
-          optimisticStartedAt: Date.now() - 4_000,
+          optimisticStartedAt: now - 4_000,
         })
       );
     });
@@ -319,21 +342,21 @@ test('the thinking clock keeps the submit time when the spinner arrives', async 
     await act(async () => {
       dom.root.render(
         React.createElement(LiveActivity, {
-          snapshot: { spinner: { active: true, startedAt: Date.now(), mode: 'requesting' } },
+          snapshot: { spinner: { active: true, startedAt: now, mode: 'requesting' } },
           optimisticStartedAt: 0,
         })
       );
     });
     const after = secondsOf(document.querySelector('.live-activity-meta')?.textContent);
-    assert.ok(before >= 3);
-    assert.ok(after >= 3);
+    assert.equal(before, 4);
+    assert.equal(after, 4, 'the spinner arriving does not restart the clock');
   } finally {
     await act(async () => dom.root.unmount());
     dom.close();
   }
 });
 
-test('only the completion of a live activity turn in this view animates', async () => {
+test('a live turn and its history show the same steady completion mark and label', async () => {
   const dom = installToolActivityDom('Mozilla/5.0 Electron/41.0.0');
   const item = { kind: 'turndone', status: 'complete', elapsedMs: 20_000 };
   const animated = () => document.querySelector('.turn-status')?.getAttribute('data-animate') === 'true';
@@ -354,34 +377,30 @@ test('only the completion of a live activity turn in this view animates', async 
       dom.root.render(
         React.createElement(CompletionStatus, {
           item,
-          animateComplete: hadLiveActivity('live-s', 'live-t'),
           completionActivityKey: completionActivityKey('live-s', 'live-t'),
         })
       );
     });
-    assert.equal(animated(), true);
+    assert.equal(animated(), false, 'the check and text appear together without a fade');
+    const completed = document.querySelector('.turn-status.complete');
+    assert.ok(completed.querySelector('.turn-status-icon'));
+    assert.ok(completed.textContent.trim());
+    const settled = completed.innerHTML;
     assert.equal(hadLiveActivity('live-s', 'live-t'), false, 'completion consumes the live turn');
     await act(async () => {
       dom.root.render(
         React.createElement(CompletionStatus, {
           key: 'reentered',
           item,
-          animateComplete: true,
           completionActivityKey: completionActivityKey('live-s', 'live-t'),
         })
       );
     });
-    assert.equal(animated(), false, 'even a stale animation prop cannot replay a completed turn');
-    await act(async () => {
-      dom.root.render(
-        React.createElement(CompletionStatus, {
-          key: 'history',
-          item,
-          animateComplete: hadLiveActivity('live-s', 'old-t'),
-        })
-      );
-    });
     assert.equal(animated(), false);
+    await act(async () => {
+      dom.root.render(React.createElement(CompletionStatus, { key: 'history', item }));
+    });
+    assert.equal(document.querySelector('.turn-status.complete').innerHTML, settled);
   } finally {
     await act(async () => dom.root.unmount());
     dom.close();
@@ -983,6 +1002,18 @@ test('desktop activity cuts a read result into a numbered section', () => {
     },
   ]);
   assert.equal(read.sectionCopyText, 'const a = 1;\n');
+
+  const tabbed = desktopToolActivityItemPresentation({
+    kind: 'tool',
+    id: 'read-gutter-tab',
+    name: 'read',
+    args: { file_path: 'src/app/a.ts', offset: 7, limit: 2 },
+    result: '7\tconst a = 1;\n8\t\n[lines 7-8 of 20]',
+    completedAt: 1,
+  });
+  assert.equal(tabbed.subject, read.subject);
+  assert.equal(tabbed.outputText, read.outputText);
+  assert.deepEqual(tabbed.sections, read.sections);
 });
 
 test('desktop activity cuts a batch read result into one section per file', () => {
@@ -1020,6 +1051,74 @@ test('desktop activity cuts a grep result into per-file sections', () => {
       { path: 'src/b.ts', meta: '2 matches', rows: [3, 9, null, null] },
     ]
   );
+
+  const tabbed = desktopToolActivityItemPresentation({
+    kind: 'tool',
+    id: 'grep-sections-tab',
+    name: 'grep',
+    args: { pattern: 'x', path: 'src' },
+    result: '# grep src/a.ts\n74\t  x: true,\n\nsrc/b.ts (2 hits)\n3\tx()\n9\tx()\n\n(no matches) paths=["c.ts"]',
+    completedAt: 1,
+  });
+  assert.deepEqual(
+    tabbed.sections.map(({ path, meta, rows }) => ({ path, meta, rows })),
+    [
+      { path: 'src/a.ts', meta: '1 match', rows: [{ line: 74, text: '  x: true,' }] },
+      {
+        path: 'src/b.ts',
+        meta: '2 matches',
+        rows: [
+          { line: 3, text: 'x()' },
+          { line: 9, text: 'x()' },
+          { line: null, text: '' },
+          { line: null, text: '(no matches) paths=["c.ts"]' },
+        ],
+      },
+    ]
+  );
+});
+
+test('desktop activity keeps a final empty tab row of a grep result as a numbered row', () => {
+  const grep = desktopToolActivityItemPresentation({
+    kind: 'tool',
+    id: 'grep-empty-last-row',
+    name: 'grep',
+    args: { pattern: 'x', path: 'src' },
+    result: '# grep src/a.ts\n8\tx\n9\t\n',
+    completedAt: 1,
+  });
+  assert.deepEqual(
+    grep.sections.map(({ rows }) => rows),
+    [
+      [
+        { line: 8, text: 'x' },
+        { line: 9, text: '' },
+      ],
+    ]
+  );
+});
+
+test('desktop activity numbers code_graph body rows in the tab and colon forms alike', () => {
+  const graph = (result) =>
+    desktopToolActivityItemPresentation({
+      kind: 'tool',
+      id: 'graph-body',
+      name: 'code_graph',
+      args: { mode: 'find_symbol', symbols: 'f' },
+      result,
+      completedAt: 1,
+    }).sections.map(({ path, rows }) => ({ path, rows }));
+  const expected = [
+    {
+      path: 'src/a.js',
+      rows: [
+        { line: 8, text: 'function f() {' },
+        { line: 9, text: '  return 1;' },
+      ],
+    },
+  ];
+  assert.deepEqual(graph('src/a.js:8-9:1 (javascript)\n8: function f() {\n9:   return 1;'), expected);
+  assert.deepEqual(graph('src/a.js:8-9:1 (javascript)\n8\tfunction f() {\n9\t  return 1;'), expected);
 });
 
 test('desktop activity does not section a result with no numbered rows', () => {
@@ -1074,6 +1173,246 @@ test('desktop activity lists found files as rows and renders git diff as a patch
   });
   assert.equal(git.diffPatch.startsWith('diff --git'), true);
   assert.equal(git.outputText, '');
+});
+
+test('desktop activity renders a shell git run that printed a whole patch as the git row did', () => {
+  const patch = 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,2 +1,2 @@\n-old\n+new\n keep';
+  const shell = (id, command, result) =>
+    desktopToolActivityItemPresentation({ kind: 'tool', id, name: 'shell', args: { command }, result, completedAt: 1 });
+
+  const diff = shell('sh-diff', 'git diff -- a.ts', `[exit code: 0]\n\n${patch}\n`);
+  assert.equal(diff.diffPatch, patch);
+  assert.equal(diff.outputText, '');
+  assert.deepEqual(diff.diffCounts, { additions: 1, deletions: 1 });
+  assert.equal(diff.command, 'git diff -- a.ts', 'the heading keeps the command');
+  assert.equal(diff.resultLabel, '');
+
+  const cut = shell(
+    'sh-cut',
+    'git show HEAD',
+    `[exit code: 0]\n\n${patch}\n[… 40 lines, 2.0 KB omitted — read with offset/limit or grep, full log: /l]\n${patch}`
+  );
+  assert.equal(cut.diffPatch, '', 'output cut at the limit stays terminal text');
+  assert.equal(cut.diffCounts, null);
+  const wide = patch.replace('+new', '+new … [500 chars cut]');
+  assert.equal(shell('sh-wide', 'git diff', `[exit code: 0]\n\n${wide}`).diffPatch, '', 'a line cut at its width');
+  assert.equal(shell('sh-stat', 'git diff --stat', '[exit code: 0]\n\n a.ts | 2 +-\n').diffPatch, '');
+  assert.equal(shell('sh-cat', 'cat a.patch', `[exit code: 0]\n\n${patch}`).diffPatch, '', 'only a git run');
+
+  // A rename-only head, the shell's omission marker, then a whole tail section.
+  const marker = '[… 900 lines, 80.0 KB omitted — read with offset/limit or grep, full log: /l]';
+  const renamed = 'diff --git a/old.ts b/new.ts\nsimilarity index 100%\nrename from old.ts\nrename to new.ts';
+  const truncated = shell('sh-trunc', 'git diff -M', `[exit code: 0]\n\n${renamed}\n${marker}\n${patch}`);
+  assert.equal(truncated.diffPatch, '', 'an omission marker before the first hunk is still a cut');
+  assert.equal(truncated.diffCounts, null);
+  const gitTool = desktopToolActivityItemPresentation({
+    kind: 'tool',
+    id: 'git-trunc',
+    name: 'git',
+    args: { command: 'git diff -M' },
+    result: `${renamed}\n${marker}\n${patch}`,
+    completedAt: 1,
+  });
+  assert.equal(gitTool.diffPatch, '');
+
+  // A binary file's section is part of a patch, before or after the text hunks.
+  const binary =
+    'diff --git a/logo.png b/logo.png\nindex 1111111..2222222 100644\nBinary files a/logo.png and b/logo.png differ';
+  for (const [id, whole] of [
+    ['binary-first', `${binary}\n${patch}`],
+    ['binary-last', `${patch}\n${binary}`],
+  ]) {
+    const oldRow = desktopToolActivityItemPresentation({
+      kind: 'tool',
+      id: `git-${id}`,
+      name: 'git',
+      args: { command: 'git diff' },
+      result: whole,
+      completedAt: 1,
+    });
+    assert.equal(oldRow.diffPatch, whole, `old git row: ${id}`);
+    const shellRow = shell(`sh-${id}`, 'git diff', `[exit code: 0]\n\n${whole}`);
+    assert.equal(shellRow.diffPatch, whole, `shell row: ${id}`);
+    assert.deepEqual(shellRow.diffCounts, { additions: 1, deletions: 1 });
+  }
+  assert.equal(
+    shell('sh-binary-cut', 'git diff', `[exit code: 0]\n\n${binary}\n${marker}\n${patch}`).diffPatch,
+    '',
+    'a marker beside a binary section is still a cut'
+  );
+});
+
+test('desktop activity finds the git run of a cd chain and the patch after git show / log -p headers', () => {
+  const patch = (name) => `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-old\n+new`;
+  const commit = (sha, subject) =>
+    `commit ${sha} (HEAD -> main)\nAuthor: A <a@example.com>\nDate:   Mon Jan 1 00:00:00 2024 +0000\n\n    ${subject}\n\n    body line\n`;
+  const shell = (id, command, output) =>
+    desktopToolActivityItemPresentation({
+      kind: 'tool',
+      id,
+      name: 'shell',
+      args: { command },
+      result: `[exit code: 0]\n\n${output}`,
+      completedAt: 1,
+    });
+
+  for (const command of [
+    'cd C:\\repo && git diff',
+    'cd "C:\\My Repo"; git diff',
+    'Set-Location repo\ngit --no-pager diff 2>&1',
+    'git -C sub diff',
+  ]) {
+    assert.equal(shell(`chain-${command}`, command, patch('a.ts')).diffPatch, patch('a.ts'), command);
+  }
+  for (const command of [
+    'echo hi && git diff',
+    'git diff && echo done',
+    'git diff | head -40',
+    'git diff > out.patch',
+  ]) {
+    assert.equal(shell(`mixed-${command}`, command, patch('a.ts')).diffPatch, '', command);
+  }
+
+  const show = shell('show', 'cd repo && git show HEAD', `${commit('abc1234def', 'Fix login')}\n${patch('a.ts')}`);
+  assert.equal(show.diffPatch, patch('a.ts'));
+  assert.equal(show.outputText.startsWith('commit abc1234def'), true, 'the commit header stays as text');
+  assert.equal(show.outputText.includes('    Fix login'), true);
+  assert.deepEqual(show.diffCounts, { additions: 1, deletions: 1 });
+
+  const log = shell(
+    'log',
+    'git log -p -2',
+    `${commit('abc1234def', 'Second')}\n${patch('a.ts')}\n\n${commit('0123456789', 'First')}\n${patch('b.ts')}`
+  );
+  assert.deepEqual(log.diffCounts, { additions: 2, deletions: 2 });
+  assert.equal(log.diffPatch.includes('b/b.ts'), true);
+
+  const stat = shell('stat', 'git show --stat HEAD', `${commit('abc1234def', 'x')}\n a.ts | 2 +-\n\n${patch('a.ts')}`);
+  assert.equal(stat.diffPatch, '', 'a stat block is neither header nor patch');
+  const cutLog = shell(
+    'cut-log',
+    'git log -p',
+    `${commit('abc1234def', 'x')}\n${patch('a.ts').replace(/\n\+new$/, '')}`
+  );
+  assert.equal(cutLog.diffPatch, '');
+  assert.equal(
+    shell('diff-meta', 'git diff', `${commit('abc1234def', 'x')}\n${patch('a.ts')}`).diffPatch,
+    '',
+    'only show and log print headers'
+  );
+
+  for (const command of [
+    'git -C "C:\\My Repo" show HEAD',
+    "git -C 'C:\\My Repo' log -p -1",
+    'git -c "core.pager=less -R" show',
+    'git -C "C:\\My `"Repo`"" show',
+  ]) {
+    const quoted = shell(`quoted-${command}`, command, `${commit('abc1234def', 'Fix login')}\n${patch('a.ts')}`);
+    assert.equal(quoted.diffPatch, patch('a.ts'), command);
+  }
+});
+
+test('desktop activity draws a lone git diff --no-index patch under the shell differs status line, with no exit note', () => {
+  const patch =
+    'diff --git a/x.txt b/y.txt\nindex 1111111..2222222 100644\n--- a/x.txt\n+++ b/y.txt\n@@ -1 +1 @@\n-x\n+y';
+  const row = (id, result) =>
+    desktopToolActivityItemPresentation({
+      kind: 'tool',
+      id,
+      name: 'shell',
+      args: { command: 'git diff --no-index x.txt y.txt' },
+      result,
+      completedAt: 1,
+    });
+  const differs = row('no-index', `[exit code: 1]\n[outcome: differs]\n\n${patch}\n`);
+  assert.equal(differs.diffPatch, patch);
+  assert.equal(differs.outputText, '');
+  assert.equal(differs.outputNote, '');
+  assert.deepEqual(differs.diffCounts, { additions: 1, deletions: 1 });
+  const marker = '[… 9 lines, 1.0 KB omitted — read with offset/limit or grep, full log: /l]';
+  const cut = row('no-index-cut', `[exit code: 1]\n[outcome: differs]\n\n${patch}\n${marker}\n`);
+  assert.equal(cut.diffPatch, '', 'the truncation rule stays');
+  const printed = row('no-index-printed', `[exit code: 1]\n\n[outcome: differs]\n\n${patch}\n`);
+  assert.equal(printed.diffPatch, '', 'a line a program printed is no status line');
+  assert.equal(printed.outputNote, 'Exit code 1');
+});
+
+test('desktop activity keeps a hunk that ends in a blank context line whole, for old git rows and shell rows', () => {
+  const patch = 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,3 +1,3 @@\n-old\n+new\n context\n ';
+  const row = (id, name, command, result) =>
+    desktopToolActivityItemPresentation({ kind: 'tool', id, name, args: { command }, result, completedAt: 1 });
+  const oldRow = row('git-blank', 'git', 'git diff', `${patch}\n`);
+  assert.equal(oldRow.diffPatch, patch);
+  const shellRow = row('sh-blank', 'shell', 'git diff', `[exit code: 0]\n\n${patch}\n`);
+  assert.equal(shellRow.diffPatch, patch);
+  assert.deepEqual(shellRow.diffCounts, { additions: 1, deletions: 1 });
+  const short = patch.replace(/\n $/, '\n');
+  assert.equal(
+    row('sh-short', 'shell', 'git diff', `[exit code: 0]\n\n${short}`).diffPatch,
+    '',
+    'a missing context line is a cut'
+  );
+  assert.equal(
+    row(
+      'sh-blank-marked',
+      'shell',
+      'git diff',
+      `[exit code: 0]\n\n${patch}\n[… 9 lines, 1.0 KB omitted — read with offset/limit or grep, full log: /l]\n`
+    ).diffPatch,
+    '',
+    'nor does the blank line let an omission marker through'
+  );
+});
+
+test('desktop activity gives a worktree tool row the old git worktree identity', () => {
+  const row = (name, args) =>
+    desktopToolActivityItemPresentation({
+      kind: 'tool',
+      id: `${name}-row`,
+      name,
+      args,
+      result: '{"ok":true}',
+      completedAt: 1,
+    });
+  const snapshot = row('worktree', { action: 'snapshot' });
+  const old = row('git', { action: 'worktree', worktree_action: 'enter' });
+  assert.equal(snapshot.category, 'Git');
+  assert.equal(snapshot.category, old.category);
+  assert.equal(snapshot.verb, old.verb);
+  assert.equal(snapshot.subject, 'Create read-only snapshot');
+  assert.equal(old.subject, 'Enter worktree');
+  const failed = row('worktree', { action: 'enter', name: 'x' });
+  assert.equal(
+    failed.fields.some((field) => field.key === 'action'),
+    false,
+    'the operation is the subject'
+  );
+  assert.equal(
+    failed.fields.some((field) => field.key === 'name'),
+    true
+  );
+
+  const answered = (id, result) =>
+    desktopToolActivityItemPresentation({
+      kind: 'tool',
+      id,
+      name: 'worktree',
+      args: { action: 'remove' },
+      result,
+      completedAt: 1,
+    });
+  const refused = answered(
+    'wt-refused',
+    '{"ok":false,"code":"WORKTREE_UNMERGED","error":"The worktree branch has commits that are not merged."}'
+  );
+  assert.equal(refused.tone, 'error');
+  assert.match(refused.resultLabel, /not merged/);
+  const asked = answered(
+    'wt-asked',
+    '{"ok":false,"code":"WORKTREE_LARGE_REPO_CONFIRM","error":"The repository is large; confirm before creating a worktree."}'
+  );
+  assert.equal(asked.tone, 'neutral', 'a question for the user is no failure');
+  assert.equal(asked.resultLabel, 'The repository is large; confirm before creating a worktree.');
 });
 
 test('desktop activity treats only parseable output as JSON', () => {
@@ -1264,6 +1603,16 @@ test('desktop labels keep the code_graph direction and the overview file', () =>
     desktopToolActivityItemPresentation(item('code_graph', { mode: 'symbol_search', symbols: 'run' })).category,
     'Search'
   );
+  for (const mode of ['name_search', 'definition']) {
+    assert.equal(
+      desktopToolActivityItemPresentation(item('code_graph', { mode, symbols: 'run' })).category,
+      'Search',
+      mode
+    );
+  }
+  const outline = desktopToolActivityItemPresentation(item('code_graph', { mode: 'outline', files: 'src/a.ts' }));
+  assert.equal(outline.title, 'Code structure');
+  assert.equal(outline.subject, 'src/a.ts');
 });
 
 test('desktop group summaries use the canonical work-unit counts and categories', async () => {
@@ -1485,13 +1834,14 @@ test('a finished background task with nothing to read cannot open and shows its 
   }
 });
 
-test('the live status token readout is its own span, hidden only while the pinned bot stands over the transcript', async () => {
+test('the live status token readout is its own span, hidden only while the pinned bot stands over the transcript', async (t) => {
   const dom = installToolActivityDom('Mozilla/5.0 Electron/41.0.0');
+  const now = freezeClock(t);
   try {
     await act(async () => {
       dom.root.render(
         React.createElement(LiveActivity, {
-          snapshot: { spinner: { active: true, startedAt: Date.now() - 119_000, mode: 'working', outputTokens: 5900 } },
+          snapshot: { spinner: { active: true, startedAt: now - 119_000, mode: 'working', outputTokens: 5900 } },
         })
       );
     });
@@ -1499,7 +1849,7 @@ test('the live status token readout is its own span, hidden only while the pinne
     const tokens = meta?.querySelector('.live-activity-tokens');
     assert.ok(tokens, 'the readout has its own span');
     assert.match(tokens.textContent, /^ · .*tokens$/);
-    assert.match(meta.textContent, /^1m 5\ds · .*tokens$/, 'the same text as before');
+    assert.match(meta.textContent, /^1m 59s · .*tokens$/, 'the same text as before');
     assert.equal(meta.textContent.replace(tokens.textContent, '').trim().length > 0, true, 'the clock stays');
     // The shipped stylesheet decides visibility: shown by default, hidden only under the pet flag.
     const { readFile } = await import('node:fs/promises');
@@ -1519,13 +1869,14 @@ test('the live status token readout is its own span, hidden only while the pinne
   }
 });
 
-test('the thinking spinner shows the runtime-resolved turn effort, falling back to the saved level', async () => {
+test('the thinking spinner shows the runtime-resolved turn effort, falling back to the saved level', async (t) => {
   const dom = installToolActivityDom('Mozilla/5.0 Electron/41.0.0');
+  const now = freezeClock(t);
   const thinkingText = async (snapshot) => {
     await act(async () => {
       dom.root.render(
         React.createElement(LiveActivity, {
-          snapshot: { thinking: true, spinner: { active: true, startedAt: Date.now(), mode: 'thinking' }, ...snapshot },
+          snapshot: { thinking: true, spinner: { active: true, startedAt: now, mode: 'thinking' }, ...snapshot },
         })
       );
     });
@@ -1574,7 +1925,7 @@ test('the thinking spinner shows the runtime-resolved turn effort, falling back 
     );
     assert.match(await thinkingText({ ...capable, effort: 'high', effortAuto: true, turnEffort: null }), /Thinking$/);
     assert.match(await thinkingText({ ...capable, effort: 'high', effortAuto: true }), /Thinking$/);
-    // A saved max/ultra no longer disables Auto: no stand-in either.
+    // A saved max/ultra does not disable Auto: no stand-in either.
     assert.match(await thinkingText({ ...capable, effort: 'max', effortAuto: true }), /Thinking$/);
     // Explicit manual choice (`effortAuto: false`) keeps the saved level even while the old switch is on.
     assert.match(await thinkingText({ ...capable, effort: 'high', effortAuto: false }), /Thinking \(High\)/);
@@ -1587,9 +1938,10 @@ test('the thinking spinner shows the runtime-resolved turn effort, falling back 
   }
 });
 
-test('the spinner byline is translated on the desktop', async () => {
+test('the spinner byline is translated on the desktop', async (t) => {
   const { initUiLanguage, setUiLanguagePreference } = await import('./i18n.ts');
   const dom = installToolActivityDom('Mozilla/5.0 Electron/41.0.0');
+  const now = freezeClock(t);
   setUiLanguagePreference('ko');
   await initUiLanguage();
   const bylineFor = async (snapshot) => {
@@ -1597,7 +1949,7 @@ test('the spinner byline is translated on the desktop', async () => {
       dom.root.render(
         React.createElement(LiveActivity, {
           snapshot: {
-            spinner: { active: true, startedAt: Date.now(), mode: 'thinking', outputTokens: 340 },
+            spinner: { active: true, startedAt: now, mode: 'thinking', outputTokens: 340 },
             ...snapshot,
           },
         })
@@ -1614,7 +1966,7 @@ test('the spinner byline is translated on the desktop', async () => {
     assert.match(
       await bylineFor({
         thinking: false,
-        spinner: { active: true, startedAt: Date.now(), thinkingAccumulatedMs: 5000 },
+        spinner: { active: true, startedAt: now, thinkingAccumulatedMs: 5000 },
       }),
       /5초 동안 생각함/
     );
@@ -1855,8 +2207,9 @@ test('running, failed, stopped and other rows keep their states; read, search, w
   }
 });
 
-test('a group counts its settled changes while another call still runs', async () => {
+test('a group counts its settled changes while another call still runs', async (t) => {
   const dom = installToolActivityDom('Mozilla/5.0 Electron/41.0.0');
+  const now = freezeClock(t);
   try {
     const items = [
       {
@@ -1873,9 +2226,9 @@ test('a group counts its settled changes while another call still runs', async (
         id: 'e2',
         name: 'edit',
         args: { file_path: 'src/b.ts', old_string: 'a', new_string: 'b' },
-        startedAt: Date.now(),
+        startedAt: now,
       },
-      { kind: 'tool', id: 'r1', name: 'shell', args: { command: 'npm test' }, startedAt: Date.now() },
+      { kind: 'tool', id: 'r1', name: 'shell', args: { command: 'npm test' }, startedAt: now },
     ];
     await act(async () => {
       dom.root.render(React.createElement(ToolActivityGroup, { disclosureScope: 'pending-counts', items }));
@@ -2005,8 +2358,8 @@ test('a group header keeps the present form while any call runs and reads past t
     call('s2', 'shell', { command: 'b' }, done),
     call('e', 'edit', { file_path: 'a.ts', old_string: 'a', new_string: 'b' }, done),
   ];
-  assert.equal(desktopToolActivitySummary(calls), 'Edit 1 file, Read file, Search code, Run 2 commands');
-  assert.equal(desktopToolActivitySummary(calls, true), 'Edited 1 file, Read file, Searched code, Ran 2 commands');
+  assert.equal(desktopToolActivitySummary(calls), 'Read file, Search code, Run 2 commands, Edit 1 file');
+  assert.equal(desktopToolActivitySummary(calls, true), 'Read file, Searched code, Ran 2 commands, Edited 1 file');
 
   const dom = installToolActivityDom('Mozilla/5.0 Electron/41.0.0');
   try {
@@ -2226,9 +2579,10 @@ test('ToolActivityRichBody keeps raw pre visible while an async parse is pending
     assert.ok(document.querySelector('pre.raw-fallback'), 'keeps raw pre visible while async parse is in flight');
     assert.ok(document.querySelector('[data-transcript-pending]'), 'marks rich parse pending');
 
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 40));
-    });
+    // However long the parse takes: each turn lets it land and flushes what it renders.
+    while (document.querySelector('[data-transcript-pending]')) {
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    }
     assert.equal(document.querySelector('pre.raw-fallback'), null, 'replaces fallback once rich AST lands');
     assert.equal(document.querySelector('h2')?.textContent, 'Large Tool Result');
   } finally {
@@ -2509,54 +2863,185 @@ test('a live tool call that fails with empty output stays visible instead of van
   assert.equal(storedRows.length, liveRows.length);
 });
 
-test('uncommitted provisional tool calls add no row through rowsOf + mergeToolRows until committed so withdrawal drops no row', async () => {
-  const { rowsOf, mergeToolRows } = await import('../../../../packages/protocol-client/src/rows.ts');
-  const { projectSettledTranscriptRows } = await import('./transcript-rows.ts');
-  const promptItem = {
-    type: 'userMessage',
-    id: 'u-prov',
-    content: [{ type: 'text', text: 'check files' }],
-    meta: { at: 1 },
-  };
-  const provisionalRead = {
+/** A thread fold with one prompt, and the feed notifications of a streamed call (session actor.rs: a provisional call is
+ *  `item/started` stamped `meta.ext.provisional`; its commit is the same `call:<id>` item without it). */
+async function liveCallFold() {
+  const { sessionReducer, desktopSessionState } = await import(
+    '../../../../packages/protocol-client/src/session-state.ts'
+  );
+  let fold = sessionReducer.initial({
+    thread: { id: 'live-calls' },
+    items: [{ type: 'userMessage', id: 'u1', content: [{ type: 'text', text: 'check files' }], meta: { at: 1 } }],
+    state: {},
+  });
+  const call = (id, name, input, ext = { provisional: true }) => ({
     type: 'toolCall',
-    id: 'call:prov-read',
-    name: 'read',
-    input: { file_path: 'a.ts' },
-    meta: { status: 'inProgress', at: 2, ext: { provisional: true } },
-    run: { live: true, callId: 'call:prov-read' },
+    id: `call:${id}`,
+    name,
+    input,
+    meta: { status: 'inProgress', at: 2, ext },
+    run: { live: true, callId: id },
+  });
+  const tell = (method, item) => {
+    fold = sessionReducer.apply(fold, { method, params: { threadId: 'live-calls', turnId: 't1', item } });
+    return desktopSessionState(fold, []);
   };
-  const provisionalShell = {
-    type: 'toolCall',
-    id: 'call:prov-shell',
-    name: 'shell',
-    input: { command: 'ls' },
-    meta: { status: 'inProgress', at: 3, ext: { provisional: true } },
-    run: { live: true, callId: 'call:prov-shell' },
-  };
-  const committedRead = {
-    type: 'toolCall',
-    id: 'call:prov-read',
-    name: 'read',
-    input: { file_path: 'a.ts' },
-    meta: { status: 'inProgress', at: 2 },
-    run: { live: true, callId: 'call:prov-read' },
-  };
-  const project = (coreItems) => {
-    const merged = mergeToolRows(coreItems.flatMap((entry) => rowsOf(entry)));
-    return projectSettledTranscriptRows({
-      sessionKey: 's-prov',
-      items: merged,
-      turnKeys: merged.map(() => 't1'),
-      failedTurns: new Set(),
-    }).rows;
-  };
-  const before = project([promptItem]);
-  const streaming = project([promptItem, provisionalRead, provisionalShell]);
-  const withdrawn = project([promptItem]);
-  assert.equal(streaming.length, before.length, 'provisional live tool calls take no merged or projected row');
-  assert.equal(withdrawn.length, streaming.length, 'withdrawing provisional tool calls drops no row');
+  return { call, tell, state: () => desktopSessionState(fold, []) };
+}
 
-  const settled = project([promptItem, committedRead]);
-  assert.equal(settled.filter((row) => row._tag === 'ToolActivity').length, 1, 'committed tool call renders once');
+/** The calls a published state's transcript rows show, in order, each by its call id (`id*` while provisional). */
+function shownCalls(state) {
+  return (state.items ?? [])
+    .filter((row) => row.kind === 'tool')
+    .flatMap((row) => (Array.isArray(row.toolMembers) && row.toolMembers.length ? row.toolMembers : [row]))
+    .map((row) => `${String(row.id).replace(/^call:/, '')}${row.provisional === true ? '*' : ''}`);
+}
+
+/** The keys of the rows a state projects to, by kind. */
+function rowKeys(state) {
+  return projectSettledTranscriptRows({
+    sessionKey: 'live-calls',
+    items: state.items,
+    turnKeys: state.items.map(() => 't1'),
+    failedTurns: new Set(),
+  }).rows.map((row) => `${row._tag}:${row.key}`);
+}
+
+test('five parallel started calls are five tool rows before any commits, and each commit keeps its row', async () => {
+  const { call, tell } = await liveCallFold();
+  const ids = ['c1', 'c2', 'c3', 'c4', 'c5'];
+  let started;
+  for (const id of ids) started = tell('item/started', call(id, 'read', {}));
+  assert.deepEqual(
+    shownCalls(started),
+    ids.map((id) => `${id}*`),
+    'every started call shows at once, in order'
+  );
+  for (const id of ids) started = tell('item/started', call(id, 'read', { file_path: `src/${id}.ts` }));
+  const keys = rowKeys(started);
+  let committed = started;
+  for (const id of ids) {
+    committed = tell('item/completed', call(id, 'read', { file_path: `src/${id}.ts` }, {}));
+    assert.deepEqual(rowKeys(committed), keys, `the commit of ${id} keeps every row's key`);
+  }
+  assert.deepEqual(shownCalls(committed), ids, 'the committed calls are the same rows, once each');
+});
+
+test("a preview that grows one call's row leaves its siblings' rows the objects they were", async () => {
+  const { call, tell } = await liveCallFold();
+  const ids = ['c1', 'c2', 'c3', 'c4', 'c5'];
+  let state;
+  for (const id of ids) state = tell('item/started', call(id, 'read', { file_path: `src/${id}.ts` }));
+  // What a group hands each `ToolActivityItem`: its items flattened (ToolActivityGroup `calls`).
+  const rowsGiven = (published) => flattenedToolActivityItems(published.items.filter((row) => row.kind === 'tool'));
+  const before = rowsGiven(state);
+  const after = rowsGiven(tell('item/started', call('c5', 'read', { file_path: 'src/c5-renamed.ts' })));
+  assert.deepEqual(after.at(-1).args, { file_path: 'src/c5-renamed.ts' });
+  assert.ok(
+    after.slice(0, 4).every((row, at) => row === before[at]),
+    'the four calls whose rows did not change are given the same item, so their rows are not drawn again'
+  );
+});
+
+test('a withdrawn started call takes its row out and leaves the others', async () => {
+  const { call, tell } = await liveCallFold();
+  tell('item/started', call('r1', 'read', { file_path: 'src/a.ts' }));
+  const both = tell('item/started', call('s1', 'shell', { command: 'npm test' }));
+  assert.deepEqual(shownCalls(both), ['r1*', 's1*']);
+  const withdrawn = tell('item/completed', call('s1', 'shell', { command: 'npm test' }, { withdrawn: true }));
+  assert.deepEqual(shownCalls(withdrawn), ['r1*']);
+  const none = tell('item/completed', call('r1', 'read', { file_path: 'src/a.ts' }, { withdrawn: true }));
+  assert.deepEqual(shownCalls(none), []);
+});
+
+test('a started call the transcript keeps out takes no row: control tools, skills, task waits and bridged hidden tools', async () => {
+  const { call, tell } = await liveCallFold();
+  tell('item/started', call('g', 'todo', { phases: [] }));
+  tell('item/started', call('k', 'skill', { name: 'pdf' }));
+  tell('item/started', call('w', 'task', { action: 'wait', task_id: 't-1' }));
+  tell('item/started', call('b', 'call_tool', { name: 'load_tool', arguments: { names: 'x' } }));
+  const hidden = tell('item/started', call('l', 'load_tool', { names: 'browser' }));
+  assert.deepEqual(shownCalls(hidden), []);
+  const shown = tell('item/started', call('t', 'task', { action: 'status', task_id: 't-1' }));
+  assert.deepEqual(shownCalls(shown), ['t*']);
+});
+
+test('the live heading counts arrivals while each row tracks its own input, start and completion', async (t) => {
+  const { call, tell } = await liveCallFold();
+  const dom = installToolActivityDom('Mozilla/5.0 Electron/41.0.0');
+  const now = freezeClock(t);
+  const read = call('r', 'read', { file_path: 'src/plan.ts' });
+  const second = call('r2', 'read', { file_path: 'src/view.ts' });
+  const edit = call('p', 'apply_patch', {}, { provisional: true, inputStreaming: true });
+  read.run.startedAt = now - 40_000;
+  edit.run.startedAt = now - 12_000;
+  const show = async (item) => {
+    const items = tell('item/started', item).items.filter((row) => row.kind === 'tool');
+    await act(async () => dom.root.render(React.createElement(ToolActivityGroup, { items, running: true })));
+    return document.querySelector('.tool-activity-title').textContent;
+  };
+  const finish = (item) => ({
+    ...item,
+    meta: { ...item.meta, status: 'completed' },
+    run: { ...item.run, result: 'ok', completedAt: now },
+  });
+  try {
+    assert.equal(await show(read), 'Read file');
+    const header = document.querySelector('.tool-activity-header');
+    await act(async () => header.click());
+    assert.match(document.querySelector('.tool-activity-item-title').textContent, /plan\.ts/);
+    assert.equal(await show(second), 'Read 2 files');
+    assert.equal(await show(finish(second)), 'Read 2 files');
+    assert.equal(await show(edit), 'Read 2 files, Edit 1 file');
+    const patch = document.querySelector('.tool-activity-item:last-child');
+    assert.equal(patch.querySelector('.tool-activity-item-title b').textContent, 'Preparing edits');
+    assert.equal(patch.querySelector('.tool-working-elapsed').textContent, '12s');
+    assert.equal(header.querySelector('.tool-working-elapsed').textContent, '40s');
+    const ready = { ...edit, meta: { ...edit.meta, ext: { provisional: true, inputReadyAt: now } } };
+    assert.equal(await show(ready), 'Read 2 files, Edit 1 file');
+    assert.equal(patch.querySelector('.tool-activity-item-title b').textContent, 'Editing');
+    assert.equal(patch.querySelector('.tool-working-elapsed'), null);
+    assert.equal(header.querySelector('.tool-working-elapsed').textContent, '40s');
+    assert.equal(await show(finish(ready)), 'Read 2 files, Edit 1 file');
+    assert.equal(await show(finish(read)), 'Read 2 files, Edit 1 file');
+    assert.equal(header.querySelector('.tool-working-elapsed'), null);
+    assert.equal(
+      await show(call('g', 'grep', { pattern: 'private search literal' }, {})),
+      'Read 2 files, Edit 1 file, Search code'
+    );
+    assert.equal(document.querySelector('.tool-activity-header'), header);
+  } finally {
+    await act(async () => dom.root.unmount());
+    dom.close();
+  }
+});
+
+test('a started call grows its row with each preview, unannounced until its commit, which carries the completed arguments', async (t) => {
+  const { call, tell } = await liveCallFold();
+  tell('item/started', call('e1', 'edit', {}));
+  // What the session sends once a frame while the model streams the arguments (mixdog-agent tool_args_preview.rs): the
+  // call's subject read so far, never a body.
+  tell('item/started', call('e1', 'edit', { file_path: 'docs/pl' }));
+  const grown = tell('item/started', call('e1', 'edit', { file_path: 'docs/plan.md' }));
+  const groupItems = (state) => state.items.filter((row) => row.kind === 'tool');
+  const argsOf = (state) => groupItems(state).flatMap((row) => (row.toolMembers ?? [row]).map((member) => member.args));
+  assert.deepEqual(argsOf(grown), [{ file_path: 'docs/plan.md' }], 'the row takes the latest preview');
+  const dom = installToolActivityDom('Mozilla/5.0 Electron/41.0.0');
+  freezeClock(t);
+  const completed = { file_path: 'docs/plan.md', old_string: 'a', new_string: 'b' };
+  try {
+    const show = (state) =>
+      act(async () =>
+        dom.root.render(React.createElement(ToolActivityGroup, { disclosureScope: 'grow', items: groupItems(state) }))
+      );
+    await show(grown);
+    const group = document.querySelector('.tool-activity');
+    assert.equal(group.getAttribute('aria-live'), 'off', 'a provisional row is not announced as it grows');
+    await show(tell('item/completed', call('e1', 'edit', completed, {})));
+    assert.equal(document.querySelector('.tool-activity'), group, 'the commit keeps the same row element');
+    assert.equal(group.getAttribute('aria-live'), null, 'the committed row reads as any other');
+  } finally {
+    await act(async () => dom.root.unmount());
+    dom.close();
+  }
 });

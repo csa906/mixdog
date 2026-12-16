@@ -3,10 +3,13 @@ import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 
 import type {
   VisualizeGoneOpen,
+  VisualizeHostState,
+  VisualizeHostTab,
   VisualizeInlineContent,
   VisualizeInlineKind,
   VisualizePaneView,
   VisualizeProblem,
+  VisualizeSessionState,
   VisualizeTabView,
   VisualizeVersionTurn,
   VisualizeVersionView,
@@ -34,6 +37,9 @@ export interface VisualizeTabSummary {
   label: string;
   kind: string;
   target: string;
+  /** A file tab opened for another session's work: its files as resolved, which the conversation that holds the tab
+   *  reopens from whatever folder it is in. */
+  paths?: string[];
 }
 
 export interface VisualizeInlineImage {
@@ -117,13 +123,7 @@ export interface TabState {
   inline?: VisualizeInlineContent;
   /** Kept contents of an inline tab, oldest first (held in memory), with the
    *  card picture each version's turn ended on. */
-  inlineHistory?: Array<{
-    n: number;
-    at: number;
-    content: VisualizeInlineContent;
-    thumbnail?: string;
-    turns?: VisualizeVersionTurn[];
-  }>;
+  inlineHistory?: InlineHistoryEntry[];
   /** Displayed pane indices whose inline render finished since the last open. */
   rendered?: Set<number>;
   /** Render ids already spent, with the tab revision they were issued for. */
@@ -196,7 +196,7 @@ export const inlinePane = (content: VisualizeInlineContent): VisualizePaneView =
   label: content.title ?? INLINE_LABELS[content.kind],
   target: inlinePaneTarget(content),
   url: '',
-  inline: content,
+  inline: { ...content },
 });
 
 /** Reuse identity of an inline tab: its title, else its exact content. */
@@ -513,9 +513,8 @@ export function rekeyFileTab(
 /** Mark a file tab missing, clearing stale canonical target paths and migrating its key off
  *  any stale resolved destination onto its requested-path identity. */
 export function markFileTabMissing(state: Pick<SessionState, 'tabs' | 'history'> | undefined, tab: TabState): void {
-  if (tab.targets.length && tab.targets.every((target) => target.path)) {
-    tab.lastCanonicalKey = fileTargetsKey(tab.targets);
-  }
+  const canonicalKey = resolvedCanonicalKey(tab.targets);
+  if (canonicalKey) tab.lastCanonicalKey = canonicalKey;
   tab.missing = true;
   tab.targets = tab.targets.map((target) => ({ ...target, path: '' }));
   if (!state || !tab.targets.length) return;
@@ -537,17 +536,119 @@ export function installLivePanes(tab: TabState, panes: VisualizePaneView[], fiel
   tab.panes = panes;
   tab.missing = false;
   if (fields) Object.assign(tab, fields);
-  if (tab.targets.length && tab.targets.every((target) => target.path)) {
-    tab.lastCanonicalKey = fileTargetsKey(tab.targets);
-  }
+  const canonicalKey = resolvedCanonicalKey(tab.targets);
+  if (canonicalKey) tab.lastCanonicalKey = canonicalKey;
 }
 
 /** True when `tab`'s missing live files are part of what is currently displayed (live view or compare mode). */
 export const displaysMissingLive = (tab: Pick<TabState, 'missing' | 'shown' | 'compare'>): boolean =>
   tab.missing === true && (!tab.shown || tab.compare === true);
 
+export interface InlineHistoryEntry {
+  n: number;
+  at: number;
+  content: VisualizeInlineContent;
+  thumbnail?: string;
+  turns?: VisualizeVersionTurn[];
+}
+
 export const sameInline = (a: VisualizeInlineContent, b: VisualizeInlineContent): boolean =>
-  a.kind === b.kind && a.source === b.source && a.title === b.title;
+  a === b ||
+  (a.kind === b.kind &&
+    a.title === b.title &&
+    Boolean(a.deferred) === Boolean(b.deferred) &&
+    a.source.length === b.source.length &&
+    a.source === b.source);
+
+/** Return an existing identical immutable `source` string from `candidates` when present. */
+export function reuseInlineSource(source: string, candidates: Iterable<string | undefined>): string {
+  for (const existing of candidates) {
+    if (existing !== undefined && existing.length === source.length && existing === source) {
+      return existing;
+    }
+  }
+  return source;
+}
+
+/** Return an isolated `VisualizeInlineContent` shell whose immutable `source` string is interned in `pool`. */
+export function internInlineContent(
+  content: VisualizeInlineContent,
+  pool: Map<string, string>
+): VisualizeInlineContent {
+  if (content.deferred) return { ...content };
+  let shared = pool.get(content.source);
+  if (shared === undefined) {
+    shared = content.source;
+    pool.set(shared, shared);
+  }
+  return { ...content, source: shared };
+}
+
+export function* sessionInlineSources(
+  state: Pick<SessionState, 'tabs' | 'history'>,
+  preferredTab?: TabState
+): Generator<string> {
+  if (preferredTab?.inlineHistory) {
+    for (let i = preferredTab.inlineHistory.length - 1; i >= 0; i -= 1) {
+      if (!preferredTab.inlineHistory[i].content.deferred) yield preferredTab.inlineHistory[i].content.source;
+    }
+  }
+  if (preferredTab?.inline && !preferredTab.inline.deferred) yield preferredTab.inline.source;
+  for (const candidate of state.tabs) {
+    if (candidate === preferredTab) continue;
+    if (candidate.inline && !candidate.inline.deferred) yield candidate.inline.source;
+    if (candidate.inlineHistory) {
+      for (let i = candidate.inlineHistory.length - 1; i >= 0; i -= 1) {
+        if (!candidate.inlineHistory[i].content.deferred) yield candidate.inlineHistory[i].content.source;
+      }
+    }
+  }
+  for (const entry of state.history) {
+    if (entry.content && !entry.content.deferred) yield entry.content.source;
+  }
+}
+
+const cloneInlineShell = (inline: VisualizeInlineContent): VisualizeInlineContent => ({ ...inline });
+
+const cloneVersionView = (version: VisualizeVersionView): VisualizeVersionView => ({
+  ...version,
+  ...(version.turns ? { turns: version.turns.map((turn) => ({ ...turn })) } : {}),
+});
+
+const cloneTabView = <T extends VisualizeTabView | VisualizeHostTab>(tab: T): T => ({
+  ...tab,
+  panes: tab.panes.map((pane) => ({ ...pane, ...(pane.inline ? { inline: cloneInlineShell(pane.inline) } : {}) })),
+  ...(tab.problems ? { problems: tab.problems.map((problem) => ({ ...problem })) } : {}),
+  ...(tab.versions ? { versions: tab.versions.map(cloneVersionView) } : {}),
+  ...(tab.restoreAssets ? { restoreAssets: [...tab.restoreAssets] } : {}),
+  ...(tab.annotations ? { annotations: tab.annotations.map((mark) => ({ ...mark })) } : {}),
+});
+
+/** Structural clone of a session state that isolates mutable containers without duplicating immutable strings. */
+export const cloneSessionState = (state: VisualizeSessionState): VisualizeSessionState => ({
+  ...state,
+  ...(state.heldCalls ? { heldCalls: [...state.heldCalls] } : {}),
+  ...(state.goneOpens ? { goneOpens: state.goneOpens.map((entry) => ({ ...entry })) } : {}),
+  ...(state.history ? { history: state.history.map((entry) => ({ ...entry })) } : {}),
+  tabs: state.tabs.map(cloneTabView),
+});
+
+/** Structural clone of a host state that isolates mutable containers without duplicating immutable strings. */
+export const cloneHostState = (state: VisualizeHostState): VisualizeHostState => ({
+  ...state,
+  ...(state.heldCalls ? { heldCalls: [...state.heldCalls] } : {}),
+  ...(state.goneOpens ? { goneOpens: state.goneOpens.map((entry) => ({ ...entry })) } : {}),
+  ...(state.history ? { history: state.history.map((entry) => ({ ...entry })) } : {}),
+  tabs: state.tabs.map(cloneTabView),
+});
+
+/** Structural clone of history entries that isolates containers without duplicating inline source strings. */
+export const cloneHistoryEntries = (entries: readonly HistoryEntry[]): HistoryEntry[] =>
+  entries.map((entry) => ({
+    ...entry,
+    targets: [...entry.targets],
+    ...(entry.content ? { content: cloneInlineShell(entry.content) } : {}),
+  }));
 
 /** A target as a remote client may see it: relative to its root, or the file
  *  name when it is not representable that way. Pure path math: called on
@@ -597,9 +698,16 @@ export function shownLayout<T>(tab: TabState, old: T[], live: T[]): T[] {
 export function displayedPanes(tab: TabState): VisualizePaneView[] {
   const shown = tab.shown;
   if (!shown) return tab.panes;
-  const old = shown.panes.map((pane) => ({ ...pane, version: shown.n }));
-  return tab.compare ? interleave(old, tab.panes) : old;
+  return shownLayout(
+    tab,
+    shown.panes.map((pane) => ({ ...pane, version: shown.n })),
+    tab.panes
+  );
 }
+
+/** The file paths the tab draws, in `shownLayout` order. */
+export const shownFilePaths = (tab: TabState): string[] =>
+  shownLayout(tab, tab.shown?.targets ?? [], tab.targets).map((file) => file.path);
 
 function versionFields(
   tab: TabState

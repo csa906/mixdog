@@ -1,5 +1,5 @@
 // Real Chromium owns the layout/scroll/transition interaction; jsdom cannot
-// reproduce the transient overflow that used to pan the entire tab strip.
+// reproduce the transient overflow that would pan the entire tab strip.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawn } from 'node:child_process';
@@ -52,6 +52,7 @@ test('tab creation keeps fitting runs anchored and still reveals genuine overflo
                 'export const DiffView = pane;',
                 'export const prefetchEditorPane = prefetch;',
                 'export const prefetchSurfaceForSelection = () => {}, scheduleEditorPanePrefetch = () => {};',
+                'export const cancelEditorPanePrefetch = () => {};',
               ].join('\n'),
             }));
           },

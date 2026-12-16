@@ -49,6 +49,8 @@ type OAuthLoginFlowOptions = {
   onDone?(): void;
   /** Overrides "signs in on another machine" (default: a remote client). */
   remote?: boolean;
+  /** The client owns the page, which may arrive after the start reply. */
+  deferredPage?: boolean;
   /** The caller's dialog when it spans several flows (a sign-in of steps): Back closes it with the caller's close
    *  while it is open, between two flows too. */
   dialog?: { open: boolean; close(): void };
@@ -71,7 +73,7 @@ function mergeFlowStatus(current: RecordValue | null, next: RecordValue): Record
   return merged;
 }
 
-export type OAuthWaitLabels = {
+type OAuthWaitLabels = {
   /** What the wait says while the sign-in starts and before its sign-in page has arrived. */
   startingLabel?: string;
   /** What the wait says once the sign-in page is shown and the user finishes in the browser. */
@@ -80,10 +82,13 @@ export type OAuthWaitLabels = {
   settlingLabel?: string;
 };
 
+/** The sign-in page still to open or paste from; none once the core settles a finished sign-in. */
+function signInPageUrl(flow: RecordValue | null | undefined): string {
+  return flow?.settling === true ? '' : String(flow?.manualUrl || flow?.url || '');
+}
+
 function oauthPasteKey(flow: RecordValue | null | undefined): string {
-  const settling = flow?.settling === true;
-  const url = settling ? '' : String(flow?.manualUrl || flow?.url || '');
-  return `${String(flow?.flowId || '')}\0${url}`;
+  return `${String(flow?.flowId || '')}\0${signInPageUrl(flow)}`;
 }
 
 /** Single source for a pending sign-in flow's phase text across both the dialog and any calling row. */
@@ -92,10 +97,9 @@ export function oauthWaitText(
   labels: OAuthWaitLabels = {},
   pasted = false
 ): string {
-  const settling = flow?.settling === true;
-  if (settling && labels.settlingLabel) return labels.settlingLabel;
+  if (flow?.settling === true && labels.settlingLabel) return labels.settlingLabel;
   if (pasted) return t('Waiting…');
-  const url = settling ? '' : String(flow?.manualUrl || flow?.url || '');
+  const url = signInPageUrl(flow);
   if (!url && labels.startingLabel) return labels.startingLabel;
   if (url && labels.waitingLabel) return labels.waitingLabel;
   return t('Waiting…');
@@ -122,6 +126,17 @@ export function useOAuthLoginFlow(options: OAuthLoginFlowOptions) {
   const flowState = String(flow?.state || '');
   // A remote client signs in on its own machine.
   const remote = options.remote ?? isRemoteHostRenderer();
+  const attempt = useRef(0);
+  const opened = useRef('');
+  const page = options.deferredPage ? signInPageUrl(flow) : '';
+  useEffect(() => {
+    if (!flowId || flowState !== 'pending' || !page || opened.current === flowId) return;
+    opened.current = flowId;
+    openSignInPage(page);
+  }, [flowId, flowState, page]);
+  useEffect(() => () => {
+    attempt.current++;
+  }, []);
   useEffect(() => {
     if (!flowId || flowState !== 'pending') return undefined;
     const sections = window.mixdogDesktop?.sections;
@@ -211,33 +226,46 @@ export function useOAuthLoginFlow(options: OAuthLoginFlowOptions) {
     };
     void latest.current.refresh().then(finish, () => finish(latest.current.statusError));
   }, [flowId, flowState]);
+  const cancel = (id: string) => {
+    void options.run(options.cancelCapability, [id], `oauth-cancel-${keyId}`, false);
+  };
   const start = async (begin: (remote: boolean) => Promise<unknown>) => {
+    const current = ++attempt.current;
     setErrorCause('');
     setPasteErrorState('');
     setPastedKey(null);
     completedFlowRef.current = '';
+    if (options.deferredPage) setFlow({ state: 'pending' });
     try {
       const next = await begin(remote);
+      const started = record(next);
+      if (options.deferredPage) {
+        if (attempt.current !== current) {
+          if (started.flowId && started.state === 'pending') cancel(String(started.flowId));
+          return;
+        }
+        if (!started.flowId) throw new WordedError(t("Sign-in didn't finish."));
+      }
       if (next) {
-        const started = record(next);
         setFlow(mergeFlowStatus(null, started));
-        if (remote && started.state === 'pending') openSignInPage(started.manualUrl || started.url);
+        if (remote && !options.deferredPage && started.state === 'pending') openSignInPage(started.manualUrl || started.url);
       }
     } catch (reason) {
+      if (options.deferredPage) {
+        if (attempt.current !== current) return;
+        setFlow({ state: 'failed' });
+      }
       setErrorCause(reason);
     }
   };
   const close = () => {
-    const currentFlowId = String(flow?.flowId || '');
-    const currentState = String(flow?.state || '');
+    attempt.current++;
     completedFlowRef.current = '';
     setFlow(null);
     setErrorCause('');
     setPasteErrorState('');
     setPastedKey(null);
-    if (currentFlowId && currentState === 'pending') {
-      void options.run(options.cancelCapability, [currentFlowId], `oauth-cancel-${keyId}`, false);
-    }
+    if (flowId && flowState === 'pending') cancel(flowId);
   };
   const closeRef = useRef(close);
   closeRef.current = options.dialog?.close ?? close;
@@ -372,7 +400,7 @@ export function OAuthLoginDialog({
   const status = settingsStatus(String(flow.state || '') || 'pending');
   // Signed in, the core settles the sign-in: no page is left to open or paste from, and closing cancels nothing.
   const settling = flow.settling === true;
-  const url = settling ? '' : String(flow.manualUrl || flow.url || '');
+  const url = signInPageUrl(flow);
   const pending = !flow.state || flow.state === 'pending';
   const pasteKey = oauthPasteKey(flow);
   const pasted = pastedProp ?? (!paste?.error && localPastedKey === pasteKey);

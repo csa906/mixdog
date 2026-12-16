@@ -14,6 +14,7 @@ test('read diagnostics retain bounded correlation/timing evidence without user d
     stage: 'host-read-result',
     atMs: 1_800_000_000_000,
     durationMs: 23.456,
+    retryMs: 500,
     elapsedMs: Infinity,
     itemCount: 12,
     accepted: true,
@@ -30,6 +31,7 @@ test('read diagnostics retain bounded correlation/timing evidence without user d
     stage: 'host-read-result',
     atMs: 1_800_000_000_000,
     durationMs: 23.5,
+    retryMs: 500,
     itemCount: 12,
     accepted: true,
     hasLane: false,
@@ -42,6 +44,30 @@ test('read diagnostics retain bounded correlation/timing evidence without user d
     { atMs: NaN },
   ])
     assert.equal(normalizeTranscriptReadDiagnostic({ ...diagnostic, ...change }), null);
+});
+
+test('an entry still waiting names what it waits on from a fixed list, with counts and times only', () => {
+  const diagnostic = normalizeTranscriptReadDiagnostic({
+    kind: 'transcript-read',
+    sessionId: 'sess_A',
+    traceId: 'visit-1',
+    stage: 'entry-waiting',
+    atMs: 1_800_000_000_000,
+    elapsedMs: 5000.04,
+    itemCount: 12,
+    waits: ['reader', 'read-around', 'The reply the user is waiting for', 'reader', 7],
+    pendingBodies: 3,
+  });
+  assert.deepEqual(diagnostic, {
+    kind: 'transcript-read',
+    sessionId: 'sess_A',
+    traceId: 'visit-1',
+    stage: 'entry-waiting',
+    atMs: 1_800_000_000_000,
+    elapsedMs: 5000,
+    itemCount: 12,
+    waits: ['read-around', 'reader'],
+  });
 });
 
 test('untraced work is silent and diagnostic sink failure cannot escape', () => {

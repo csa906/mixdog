@@ -21,9 +21,11 @@ import { cachedAutoEffortCapable, useAutoEffortShown } from './auto-effort-store
 import { cachedModelCatalogRevision, cachedModelRow, subscribeCachedModelCatalog } from './model-catalog-cache';
 import { useAgentRoute } from './acp-agent-status';
 import { subscribeUiLanguage, t, uiFormatLocale } from './i18n';
+import { isPersistentEffort, PersistentGlyph } from './persistent-effort';
 import { modelDisplayName, modelRouteDisplayParts } from './provider-display';
 import { uiCurrency } from './ui-format';
 import { useClock } from './use-clock';
+import { loopWaitingOf, useLiveLoopStart, useTurnLoopEnd } from './turn-loop';
 import { lockDecorativeLoops } from './decorative-motion-sync';
 import { liveAgentRows } from './agent-activity-model';
 import { onSessionPreviewsDeleted } from './image-preview-store';
@@ -689,7 +691,7 @@ function thinkingPartsLabel(
   language: Parameters<typeof thinkingEffortLabel>[1]
 ): string {
   if (!parts) return '';
-  if (parts.kind === 'thought') return t('Thought for {{seconds}}s', { seconds: parts.seconds });
+  if (parts.kind === 'thought') return t('Thought for {{time}}', { time: formatElapsed(parts.seconds * 1_000) });
   // The effort word is an untranslated name, spelled like the model chip's.
   const effortWord = modelRouteDisplayParts('', parts.effort).effort;
   return thinkingEffortLabel(effortWord, language);
@@ -723,9 +725,7 @@ function approvalPausedMs(
  *  holds for the mount so a later frame never cuts a running entrance. */
 function useActivityEntrance(liveKey: string, startedAt: number): boolean {
   const mountedAt = useRef(Date.now());
-  useLayoutEffect(() => {
-    if (liveKey) liveActivityTurns.add(liveKey);
-  }, [liveKey]);
+  useLayoutEffect(() => (liveKey ? mountLiveActivityTurn(liveKey) : undefined), [liveKey]);
   const enterRef = useRef(false);
   if (
     !enterRef.current &&
@@ -941,6 +941,9 @@ export function LiveActivity({
     activityStartedAt,
     submitStartedAt,
   });
+  // A turn of a loop still open (an agent's report, a message while the work runs) counts from the loop's first turn.
+  const loopStartedAt = useLiveLoopStart();
+  const countedFrom = startedAt > 0 && loopStartedAt > 0 && loopStartedAt < startedAt ? loopStartedAt : startedAt;
   const liveKey = liveSessionId && turnKey ? liveTurnKey(liveSessionId, turnKey) : '';
   const animateEnter = useActivityEntrance(liveKey, startedAt);
   // The phase the activity names; '' when it publishes none (between two
@@ -956,6 +959,44 @@ export function LiveActivity({
   if (phase !== 'compacting') compactingUnder.current = null;
   else if (compactingUnder.current === null) compactingUnder.current = dividerAbove;
   const compacted = phase === 'compacting' ? dividerAbove !== compactingUnder.current : dividerAbove !== '';
+  const compactingClockRef = useRef({ session: liveSessionId, turn: turnKey, prevPhase: '', since: 0 });
+  if (
+    compactingClockRef.current.session !== liveSessionId ||
+    compactingClockRef.current.turn !== turnKey ||
+    clockReset
+  ) {
+    compactingClockRef.current = { session: liveSessionId, turn: turnKey, prevPhase: '', since: 0 };
+  }
+  const rawCompactingStartedAt = Number(asRecord(activity)?.compactingStartedAt || 0);
+  const publishedCompactingStartedAt =
+    Number.isFinite(rawCompactingStartedAt) && rawCompactingStartedAt > 0 ? rawCompactingStartedAt : 0;
+  if (phase === 'compacting' && !compacted) {
+    if (!spinner) {
+      // Standalone `/compact` owns its own fresh command `startedAt`; never inherit a prior command's timestamp.
+      compactingClockRef.current.since = publishedCompactingStartedAt || startedAt || nowMs;
+      if (liveKey) compactingActivityStarts.delete(liveKey);
+    } else if (publishedCompactingStartedAt > 0) {
+      compactingClockRef.current.since = publishedCompactingStartedAt;
+      if (liveKey) rememberCompactingStart(liveKey, publishedCompactingStartedAt, startedAt);
+    } else if (!compactingClockRef.current.since) {
+      const remembered = liveKey ? compactingActivityStarts.get(liveKey) : undefined;
+      if (remembered && remembered.since > 0 && remembered.turnStartedAt === startedAt) {
+        compactingClockRef.current.since = remembered.since;
+      } else {
+        const midTurn =
+          (compactingClockRef.current.prevPhase !== '' && compactingClockRef.current.prevPhase !== 'compacting') ||
+          hadLiveActivity(liveSessionId, turnKey);
+        compactingClockRef.current.since = midTurn ? nowMs : startedAt || nowMs;
+      }
+      if (liveKey && compactingClockRef.current.since > 0) {
+        rememberCompactingStart(liveKey, compactingClockRef.current.since, startedAt);
+      }
+    }
+  } else if (compacted || (phase !== 'compacting' && shownPhase !== 'compacting')) {
+    compactingClockRef.current.since = 0;
+    if (liveKey) compactingActivityStarts.delete(liveKey);
+  }
+  compactingClockRef.current.prevPhase = phase;
   const stopping = useLaneSpinnerStopping(liveSessionId, spinner?.stopping === true);
   // Keep the first timestamp for a turn so thinking/tool/response transitions
   // do not restart the phrase rotation.
@@ -1007,18 +1048,14 @@ export function LiveActivity({
   if (!anchorRef.current || (startedAt > 0 && Math.abs(startedAt - anchorRef.current) > 5_000)) {
     anchorRef.current = startedAt || nowMs;
   }
+  const retryInMs = activity?.retryInMs ?? activity?.waitMs;
   const verb = activityVerb({
     mode,
     runtimeVerb: String(activity?.verb || ''),
     // The band repaints once a second (useClock); the reconnect wait is
     // anchored to this clock on first sight and recounted on each repaint.
     retryKey: Number(activity?.retryAt) > 0 ? String(activity?.retryAt) : '',
-    retryInMs:
-      activity?.retryInMs != null
-        ? Number(activity.retryInMs)
-        : activity?.waitMs != null
-          ? Number(activity.waitMs)
-          : undefined,
+    retryInMs: retryInMs == null ? undefined : Number(retryInMs),
     // The retry stage's structured fields (`reasonClass`, `attempt`, `max`); an older core sends only its line.
     retry:
       activity?.attempt == null
@@ -1033,7 +1070,10 @@ export function LiveActivity({
     language,
   });
   const pausedMs = approvalPausedMs(pauseRef.current, startedAt, Boolean(snapshot.toolApproval), nowMs);
-  const elapsedMs = startedAt ? Math.max(0, nowMs - startedAt - pausedMs) : 0;
+  const compactingSince = mode === 'compacting' ? compactingClockRef.current.since : 0;
+  let elapsedMs = 0;
+  if (compactingSince > 0) elapsedMs = Math.max(0, nowMs - compactingSince);
+  else if (startedAt) elapsedMs = Math.max(0, nowMs - countedFrom - pausedMs);
   const { line: activityMeta, quietParts } = liveActivityMeta({
     activity,
     snapshot,
@@ -1044,15 +1084,23 @@ export function LiveActivity({
     language,
   });
   const reasoning = publicThinkingSummary(snapshot.thinking);
+  // The same effort the meta reads: Auto never resolves to Persistent, so a judged turn is not one.
+  const persistentTurn = isPersistentEffort(String(snapshot.turnEffort || (autoShown ? '' : snapshot.effort) || ''));
   return (
-    <div className="live-activity" data-mode={mode}>
+    <div className="live-activity" data-mode={mode} data-persistent={persistentTurn ? '' : undefined}>
       <div
         className="live-activity-status"
         role="status"
         aria-live="polite"
         data-animate={animateEnter ? 'true' : undefined}
       >
-        <LiveActivityIcon gradientId={logoGradientId} />
+        {persistentTurn ? (
+          <span className="live-activity-icon live-activity-persistent" aria-hidden="true" ref={lockDecorativeLoops}>
+            <PersistentGlyph />
+          </span>
+        ) : (
+          <LiveActivityIcon gradientId={logoGradientId} />
+        )}
         <TextShimmer text={verb} />
         {activityMeta ? <span className="live-activity-meta">{activityMeta}</span> : null}
         {quietParts ? <QuietCue parts={quietParts} sessionId={liveSessionId} className="live-activity-quiet" /> : null}
@@ -1112,29 +1160,57 @@ function translateStatusDetail(detail: unknown): string {
   return localizedTurnFailureReason(text);
 }
 
+/** Turns a live band was shown for, oldest first: the ENTERED_ACTIVITY_TURN_LIMIT most recent are kept, and every
+ *  turn whose band is mounted now. */
 const liveActivityTurns = new Set<string>();
-const completedActivityTurns = new Set<string>();
+const mountedLiveTurns = new Map<string, number>();
 /** Turns whose live band already played its entrance in this view, oldest
  *  first; the ENTERED_ACTIVITY_TURN_LIMIT most recently rendered are kept. */
 const enteredActivityTurns = new Set<string>();
+const compactingActivityStarts = new Map<string, { since: number; turnStartedAt: number }>();
 export const ENTERED_ACTIVITY_TURN_LIMIT = 128;
 
-function markActivityTurnEntered(key: string): void {
-  enteredActivityTurns.delete(key);
-  enteredActivityTurns.add(key);
-  for (const oldest of enteredActivityTurns) {
-    if (enteredActivityTurns.size <= ENTERED_ACTIVITY_TURN_LIMIT) break;
-    enteredActivityTurns.delete(oldest);
+function rememberActivityTurn(turns: Set<string>, key: string, kept?: (key: string) => boolean): void {
+  turns.delete(key);
+  turns.add(key);
+  for (const oldest of turns) {
+    if (turns.size <= ENTERED_ACTIVITY_TURN_LIMIT) break;
+    if (!kept?.(oldest)) turns.delete(oldest);
   }
+}
+
+function rememberCompactingStart(key: string, since: number, turnStartedAt: number): void {
+  compactingActivityStarts.delete(key);
+  compactingActivityStarts.set(key, { since, turnStartedAt });
+  for (const oldest of compactingActivityStarts.keys()) {
+    if (compactingActivityStarts.size <= ENTERED_ACTIVITY_TURN_LIMIT) break;
+    if (!mountedLiveTurns.has(oldest)) compactingActivityStarts.delete(oldest);
+  }
+}
+
+function markActivityTurnEntered(key: string): void {
+  rememberActivityTurn(enteredActivityTurns, key);
+}
+
+/** A mounted band's turn is live until its completion shows; returns the unmount. */
+function mountLiveActivityTurn(key: string): () => void {
+  mountedLiveTurns.set(key, (mountedLiveTurns.get(key) ?? 0) + 1);
+  rememberActivityTurn(liveActivityTurns, key, (turn) => mountedLiveTurns.has(turn));
+  return () => {
+    const count = (mountedLiveTurns.get(key) ?? 1) - 1;
+    if (count > 0) mountedLiveTurns.set(key, count);
+    else mountedLiveTurns.delete(key);
+  };
 }
 const liveTurnKey = (sessionId: string, turnKey: string) => `${sessionId}\0${turnKey}`;
 
 // A deleted session's turns never render again: drop its entries.
 onSessionPreviewsDeleted((sessionId) => {
   const prefix = `${sessionId}\0`;
-  for (const turns of [liveActivityTurns, completedActivityTurns, enteredActivityTurns]) {
+  for (const turns of [liveActivityTurns, enteredActivityTurns]) {
     for (const key of turns) if (key.startsWith(prefix)) turns.delete(key);
   }
+  for (const key of compactingActivityStarts.keys()) if (key.startsWith(prefix)) compactingActivityStarts.delete(key);
 });
 
 export function completionActivityKey(sessionId: string, turnKey: string): string {
@@ -1144,7 +1220,7 @@ export function completionActivityKey(sessionId: string, turnKey: string): strin
 /** Did this mounted view show a live activity for the session's turn? */
 export function hadLiveActivity(sessionId: string, turnKey: string): boolean {
   const key = completionActivityKey(sessionId, turnKey);
-  return Boolean(key) && liveActivityTurns.has(key) && !completedActivityTurns.has(key);
+  return Boolean(key) && liveActivityTurns.has(key);
 }
 
 export type BackgroundWorkCounts = { shell: number; agent: number };
@@ -1161,43 +1237,6 @@ function backgroundWaitingLabel({ shell, agent }: BackgroundWorkCounts): string 
   if (shell > 0 && agent > 0) return t('Waiting on {{shell}} shell jobs · {{agent}} agents', { shell, agent });
   if (shell > 0) return t('Waiting on {{shell}} shell jobs', { shell });
   return t('Waiting on {{agent}} agents', { agent });
-}
-
-function AnimatedCompletionMark() {
-  return (
-    <span className="turn-status-mark" aria-hidden="true">
-      {/* biome-ignore lint/a11y/noSvgWithoutTitle: decorative; the wrapping mark is aria-hidden. */}
-      <svg className="turn-status-logo" viewBox="0 0 24 24">
-        <g>
-          {[-120, 0, 120].map((rot) => (
-            <circle
-              key={rot}
-              className="arc"
-              cx="12"
-              cy="12"
-              r="8.5"
-              pathLength="360"
-              transform={`rotate(${rot} 12 12)`}
-            />
-          ))}
-        </g>
-        <path className="star" d="M12 8.4Q12.6 11.4 15.6 12 12.6 12.6 12 15.6 11.4 12.6 8.4 12 11.4 11.4 12 8.4Z" />
-      </svg>
-      {/* biome-ignore lint/a11y/noSvgWithoutTitle: decorative; the wrapping mark is aria-hidden. */}
-      <svg
-        className="turn-status-icon turn-status-check mx-icon lucide-check"
-        viewBox="0 0 24 24"
-        width="16"
-        height="16"
-        fill="none"
-        stroke="currentColor"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      >
-        <path d="M20 6 9 17l-5-5" pathLength="1" />
-      </svg>
-    </span>
-  );
 }
 
 export function ModelSwitchDivider({ label, detail }: { label: string; detail?: string }) {
@@ -1317,29 +1356,38 @@ function completedLabel(item: TranscriptItem, label: string): string {
 
 export function CompletionStatus({
   item,
-  animateComplete: animate = false,
   completionActivityKey: activityKey = '',
   backgroundWork,
 }: {
   item: TranscriptItem;
-  animateComplete?: boolean;
   completionActivityKey?: string;
   backgroundWork?: BackgroundWorkCounts;
 }) {
-  const [animateComplete] = useState(() => animate && !completedActivityTurns.has(activityKey));
   useLayoutEffect(() => {
     if (!activityKey) return;
-    completedActivityTurns.add(activityKey);
     liveActivityTurns.delete(activityKey);
   }, [activityKey]);
+  const loop = useTurnLoopEnd(item);
+  const waitingOn = loopWaitingOf(loop, backgroundWork);
+  const waiting = Boolean(waitingOn);
+  // A loop still waiting counts from its first turn's start, with no end yet; the clock only draws it again.
+  useClock(waiting && Boolean(loop));
   const tone = completionTone(item);
   const label = String(item.label || item.status || '');
   const divider = item.kind === 'statusdone' ? sessionChangeDivider(item) : null;
   if (divider) return divider;
   if (tone === 'failed' || tone === 'interrupted') return stoppedStatus(item, tone, label);
   if (tone === 'compaction') return compactionDivider(item, label);
-  const completionLabel = completedLabel(item, label);
-  if (backgroundWork && backgroundWork.shell + backgroundWork.agent > 0) {
+  // A later turn of the same loop goes on with its work: this end finished none of it.
+  if (loop?.continues) return null;
+  // The loop's end once its closing row is held: a loop that closed between turns settled after this end.
+  const endedAt = loop?.settledAt || Number(item.at) || 0;
+  const completionLabel =
+    loop && (loop.spans || endedAt > (Number(item.at) || 0)) && endedAt > loop.startedAt
+      ? t('Work complete in {{elapsed}}', { elapsed: formatElapsed(endedAt - loop.startedAt) })
+      : completedLabel(item, label);
+  if (waitingOn) {
+    const loopElapsed = loop ? formatElapsed(Date.now() - loop.startedAt) : '';
     return (
       <div className="turn-status complete waiting" role="status">
         <span className="turn-status-dots" aria-hidden="true">
@@ -1347,14 +1395,15 @@ export function CompletionStatus({
           <span />
           <span />
         </span>
-        <span>{backgroundWaitingLabel(backgroundWork)}</span>
+        <span>{backgroundWaitingLabel(waitingOn)}</span>
+        {loopElapsed && <small>{loopElapsed}</small>}
       </div>
     );
   }
   const displayDetail = translateStatusDetail(item.detail);
   return (
-    <div className="turn-status complete" role="status" data-animate={animateComplete ? 'true' : undefined}>
-      {animateComplete ? <AnimatedCompletionMark /> : <MxIcon name="check" className="turn-status-icon" size={16} />}
+    <div className="turn-status complete" role="status">
+      <MxIcon name="check" className="turn-status-icon" size={16} />
       <span>{completionLabel}</span>
       {item.kind === 'statusdone' && displayDetail && <small>· {displayDetail}</small>}
     </div>

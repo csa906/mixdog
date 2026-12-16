@@ -183,7 +183,7 @@ fn features_of(table: &Arc<Table>, config: Config, active: &'static [&'static st
 fn feature_table() -> Arc<Table> {
     Table::of(json!({
         "config/getToolModuleSettings": {
-            "git": { "enabled": true, "installed": true, "localGitAvailable": false, "localGitUnavailableCode": "notFound", "localGitUnavailableReason": "Git executable was not found on PATH; the local git tool is unavailable." },
+            "git": { "enabled": true, "installed": true, "localGitAvailable": false, "localGitUnavailableCode": "notFound", "localGitUnavailableReason": "Git executable was not found on PATH; local Git features are unavailable." },
             "memory": { "enabled": true, "installed": true, "secret": "x" },
             "autoEffort": { "enabled": true, "installed": true, "supported": true, "ready": false, "installing": true, "note": "n" },
             "instructionFiles": "agents",
@@ -198,7 +198,7 @@ async fn features_status_keeps_the_switches_the_bridges_the_heartbeat_reactions_
     let shown = read(&table, "features", |service, table, config| service.with_status(features_of(&table, config, &["browser", "terminal"]))).await;
     assert_eq!(
         shown["git"],
-        json!({ "enabled": true, "installed": true, "localGitAvailable": false, "localGitUnavailableCode": "notFound", "localGitUnavailableReason": "Git executable was not found on PATH; the local git tool is unavailable." })
+        json!({ "enabled": true, "installed": true, "localGitAvailable": false, "localGitUnavailableCode": "notFound", "localGitUnavailableReason": "Git executable was not found on PATH; local Git features are unavailable." })
     );
     assert_eq!(shown["memory"], json!({ "enabled": true, "installed": true }), "only the switches show");
     assert_eq!(shown["autoEffort"], json!({ "enabled": true, "installed": true, "supported": true, "ready": false, "installing": true }));
@@ -209,7 +209,10 @@ async fn features_status_keeps_the_switches_the_bridges_the_heartbeat_reactions_
     );
     assert_eq!(shown["heartbeat"], json!({ "enabled": false, "intervalMinutes": 60 }));
     assert_eq!(shown["reactions"], json!({ "enabled": true }), "reactions are on until switched off");
-    assert_eq!(shown["voice"], json!({ "enabled": true, "installed": false, "components": { "whisper": false }, "installing": true }));
+    assert_eq!(
+        shown["voice"],
+        json!({ "enabled": true, "installed": false, "components": { "whisper": false }, "installing": true, "vocabulary": { "terms": [], "used": [], "dropped": [] } })
+    );
 }
 
 fn live() -> Arc<Live> {

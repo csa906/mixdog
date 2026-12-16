@@ -2,8 +2,6 @@
 
 use super::*;
 
-// ---- the commit sink ---------------------------------------------------------------------------------
-
 /// Where a row stands among the run's shown reports ([`Shown::Row`]): answered by the forwarder once every report before the
 /// row has reached the port, with the sender it waits on until the row is handed over. Dropped unanswered when the forwarder
 /// stops (the run cancelled, its task ended or panicked, its channel gone).
@@ -60,6 +58,8 @@ pub(super) enum Shown {
     Section(mixdog_core_ports::ports::threads::Section),
     Started(ThreadItem),
     Delta(ItemId, String),
+    /// A started call's streaming subject, for its provisional card only.
+    ToolArgs(ItemId, serde_json::Value),
     ReasoningDelta(ItemId, String),
     ReasoningDone(ItemId, String),
     TextSettled(ItemId),
@@ -204,6 +204,7 @@ pub(super) async fn forward_report(port: &RunPort, shown: Shown) -> Result<(), R
         Shown::Section(section) => port.section(section).await,
         Shown::Started(item) => port.item_started(item).await,
         Shown::Delta(id, text) => port.delta(id, text).await,
+        Shown::ToolArgs(id, preview) => port.tool_args(id, preview).await,
         Shown::ReasoningDelta(id, text) => port.reasoning_delta(id, text).await,
         Shown::ReasoningDone(id, text) => port.reasoning_completed(id, text).await,
         Shown::TextSettled(id) => port.text_settled(id).await,

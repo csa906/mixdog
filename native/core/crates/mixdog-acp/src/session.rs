@@ -200,13 +200,74 @@ struct Routing {
     end_after_turn: bool,
     /// `detach` is finishing unread refusals; keeps `end_after_turn` deferred until refusals finish.
     detaching: bool,
+    /// Active turns or session RPCs holding this session; keeps idle reaping off until dropped.
+    active_uses: usize,
+    /// Claimed for idle reaping: no new turn or RPC may adopt this session while it closes.
+    closing_for_idle: bool,
+    /// The release of the process asked for while the session was busy: it is run each time the session may have become
+    /// idle, and ends it once it claims it ([`AgentSession::claim_idle_release`]), unless a new use of the session comes first.
+    idle_release: Option<IdleRelease>,
+}
+
+/// Ends a session that was let go of while busy, where it can claim it ([`AgentSession::claim_idle_release`]).
+pub(crate) type IdleRelease = Arc<dyn Fn() + Send + Sync>;
+
+/// Releases one [`Routing::active_uses`] claim when dropped.
+pub(crate) struct RoutingUse(Arc<Mutex<Routing>>);
+
+impl Drop for RoutingUse {
+    fn drop(&mut self) {
+        {
+            let mut routing = lock(&self.0);
+            routing.active_uses = routing.active_uses.saturating_sub(1);
+        }
+        settle_idle_release(&self.0);
+    }
+}
+
+/// Runs the session's waiting [`Routing::idle_release`] where the session is idle now. The release claims the session
+/// under the agents' lock, which whoever made the session idle may hold: it runs in a task of its own, and a use that
+/// comes first keeps the session.
+fn settle_idle_release(routing: &Mutex<Routing>) {
+    let release = {
+        let routing = lock(routing);
+        if !routing.idle() {
+            return;
+        }
+        routing.idle_release.clone()
+    };
+    if let Some(release) = release {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            drop(mixdog_rt::spawn("acp.idle_release", mixdog_rt::TaskClass::Work, async move { release() }));
+        } else {
+            release();
+        }
+    }
 }
 
 impl Routing {
+    fn idle(&self) -> bool {
+        !self.closing_for_idle
+            && self.active_uses == 0
+            && self.turn.is_none()
+            && !self.detaching
+            && !self.woken
+            && self.unanswered.is_none()
+            && !self.background.values().any(|call| !call.tool.ended())
+            && self.waiting.iter().all(|kept| is_update(kept) == Some("usage_update"))
+    }
+
     fn issue(&mut self, agent_id: &str, turn: &str, epoch: u64) -> String {
+        self.issue_avoiding(agent_id, turn, epoch, |_| false)
+    }
+
+    fn issue_avoiding(&mut self, agent_id: &str, turn: &str, epoch: u64, taken: impl FnMut(&str) -> bool) -> String {
         let base = format!("{turn}.{agent_id}");
-        let id =
-            (1..).map(|n| mixdog_protocol::tool_call_ids::distinct_id(&base, epoch, n)).find(|id| !self.issued.contains(id)).expect("an id not yet issued");
+        self.claim_avoiding(|n| mixdog_protocol::tool_call_ids::distinct_id(&base, epoch, n as u32), taken)
+    }
+
+    fn claim_avoiding(&mut self, mut candidate: impl FnMut(u64) -> String, mut taken: impl FnMut(&str) -> bool) -> String {
+        let id = (1..).map(&mut candidate).find(|id| !self.issued.contains(id) && !taken(id)).expect("an id not yet issued");
         self.issued.insert(id.clone());
         id
     }
@@ -319,7 +380,7 @@ pub struct AgentSession {
     open_tools_digest: Option<String>,
     told_unconnected: AtomicBool,
     models: Mutex<Models>,
-    routing: Mutex<Routing>,
+    routing: Arc<Mutex<Routing>>,
     /// Calls of Mixdog tools that went on past the agent's deadline for them, each as its tool, its arguments and its
     /// background task.
     kept: Mutex<Vec<(String, Value, String)>>,
@@ -362,11 +423,17 @@ pub fn digest(text: &str) -> String {
     format!("{hash:016x}")
 }
 
-/// Computes the expected prompt digest for `rules` on `preset` given whether tools are handed over.
-pub(crate) fn prompt_digest_for(preset: &AgentPreset, rules: Option<&str>, has_handed: bool) -> Option<String> {
+/// Mixdog's prompt for a session of `preset` and, with tools handed over, the word to prefer them where the preset appends
+/// it; `None` when there is neither.
+fn prompt_appendix(preset: &AgentPreset, rules: Option<&str>, has_handed: bool) -> Option<String> {
     let preference = (has_handed && preset.quirks.append_tool_guidance).then(crate::mcp::preference);
     let appendix: Vec<&str> = rules.into_iter().chain(preference.as_deref()).filter(|text| !text.trim().is_empty()).collect();
-    (!appendix.is_empty()).then(|| digest(&appendix.join("\n\n")))
+    (!appendix.is_empty()).then(|| appendix.join("\n\n"))
+}
+
+/// Computes the expected prompt digest for `rules` on `preset` given whether tools are handed over.
+pub(crate) fn prompt_digest_for(preset: &AgentPreset, rules: Option<&str>, has_handed: bool) -> Option<String> {
+    prompt_appendix(preset, rules, has_handed).as_deref().map(digest)
 }
 
 /// `initialize`: advertises `clientCapabilities.fs.readTextFile` per `read_text_file`, never writes or terminal.
@@ -376,7 +443,7 @@ pub async fn initialize_with(connection: &Connection, read_text_file: bool) -> R
         json!({
             "protocolVersion": PROTOCOL_VERSION,
             "clientCapabilities": { "fs": { "readTextFile": read_text_file, "writeTextFile": false }, "terminal": false },
-            "clientInfo": { "name": "mixdog", "title": "Mixdog", "version": env!("CARGO_PKG_VERSION") },
+            "clientInfo": { "name": "mixdog", "title": "Mixdog", "version": mixdog_rt::app_version() },
         }),
     );
     mixdog_rt::time::timeout(INITIALIZE_LIMIT, asked)
@@ -441,7 +508,7 @@ pub(crate) fn not_offered(method: &str) -> RpcError {
 /// The answer to a request of the agent's about no session this client holds open: a question is cancelled, a read refused.
 pub(crate) fn unheld(method: &str) -> Result<Value, RpcError> {
     match method {
-        "session/request_permission" => Ok(json!({ "outcome": { "outcome": "cancelled" } })),
+        "session/request_permission" => Ok(refusal()),
         "fs/read_text_file" => Err(RpcError { code: -32602, message: "the read names no session this client holds open".to_owned(), data: Value::Null }),
         _ => Err(not_offered(method)),
     }
@@ -691,7 +758,8 @@ impl AgentSession {
         let (session, answer) = Self::open_session(open, on, wake).await?;
         let (own, capabilities) = server.disarm();
         own.set_session_id(session.session_id.clone());
-        let owned = OwnedSession::new(session.clone());
+        let use_guard = session.try_enter_use().ok().flatten();
+        let owned = OwnedSession::with_use(session.clone(), use_guard);
         drop(mixdog_rt::spawn("acp.route.own", mixdog_rt::TaskClass::Work, route_own(session.clone(), incoming, tools, files, on_exit)));
         own.first_answered(&session.preset, &capabilities, &answer).await;
         Ok(owned)
@@ -718,7 +786,7 @@ impl AgentSession {
         // From the agent's answer on, nothing awaits before the session is registered: a session it opened is the open's.
         let (session, answer) = Self::open_session(open, on, wake).await?;
         let first = shared.register(&session);
-        let use_guard = shared.enter_use();
+        let use_guard = session.try_enter_use().ok().flatten();
         let owned = OwnedSession::with_use(session.clone(), use_guard);
         drop(lease);
         drop(mixdog_rt::spawn("acp.route.shared", mixdog_rt::TaskClass::Work, route_on_shared(session.clone(), tools, on_exit)));
@@ -743,11 +811,8 @@ impl AgentSession {
             None => None,
         };
         let digested = digesting.elapsed();
-        // Mixdog's prompt for the session, and, with the tools handed over, the word to prefer them where the preset
-        // appends it. It goes with every open of the agent's session, a reopen included, as do the agent's settings.
-        let preference = (handed.is_some() && quirks.append_tool_guidance).then(crate::mcp::preference);
-        let appendix: Vec<&str> = open.rules.as_deref().into_iter().chain(preference.as_deref()).filter(|text| !text.trim().is_empty()).collect();
-        let appendix = (!appendix.is_empty()).then(|| appendix.join("\n\n"));
+        // Mixdog's prompt goes with every open of the agent's session, a reopen included, as do the agent's settings.
+        let appendix = prompt_appendix(open.preset, open.rules.as_deref(), handed.is_some());
         let prompt = appendix.as_deref().map(digest);
         let appended =
             quirks.system_prompt_append.as_ref().filter(|path| offered(capabilities.pointer("/agentCapabilities/_meta").and_then(|meta| at(meta, path))));
@@ -870,7 +935,7 @@ impl AgentSession {
             open_tools_digest,
             told_unconnected: AtomicBool::new(false),
             models: Mutex::new(Models::of(&answer)),
-            routing: Mutex::default(),
+            routing: Arc::default(),
             kept: Mutex::default(),
             attached: Mutex::default(),
             closed_prompt: tokio::sync::Notify::new(),
@@ -904,7 +969,10 @@ impl AgentSession {
     /// tool server closes.
     pub fn end(&self) {
         match &self.host {
-            Host::Own => self.connection.kill(),
+            Host::Own => {
+                self.gone.cancel();
+                self.connection.kill();
+            }
             Host::OwnServer(server) => {
                 self.gone.cancel();
                 server.close();
@@ -976,25 +1044,79 @@ impl AgentSession {
         listed.is_ok_and(|listed| listed.as_ref().is_some_and(|names| names.iter().any(|listed| listed == name)))
     }
 
-    /// Whether this session has no turn running, no unanswered cancelled prompt, nothing that wakes a turn, and no
-    /// background tool call still running. What waits without waking a turn (a report, the last update of a background
-    /// call that ended) is shown by the next turn, and keeps no process alive until then.
+    /// Whether this session has no turn running, no active use guard, no unanswered cancelled prompt, nothing that
+    /// wakes a turn, no background tool call still running, and nothing kept for a turn to show but the agent's reports
+    /// of its context: what the agent said with no prompt open (the end of a background call, a reply it began) is the
+    /// conversation's until a turn shows it.
+    #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
-        let routing = lock(&self.routing);
-        routing.turn.is_none()
-            && !routing.detaching
-            && !routing.woken
-            && routing.unanswered.is_none()
-            && !routing.background.values().any(|call| !call.tool.ended())
+        lock(&self.routing).idle()
     }
 
-    /// Marks this session's shared server as actively in use by a turn or RPC; `Err(())` once the server is retiring or exited.
-    pub(crate) fn try_enter_use(&self) -> Result<Option<crate::shared::SessionUse>, ()> {
-        match &self.host {
-            Host::Own => Ok(None),
-            Host::OwnServer(server) => (!server.is_closing()).then_some(None).ok_or(()),
-            Host::Shared(shared) => shared.enter_use().map(Some).ok_or(()),
+    /// Atomically verifies [`Self::is_idle`] and closes this session to new [`Self::try_enter_use`] claims so an idle
+    /// reap cannot race a turn adopting the same session.
+    pub(crate) fn try_claim_idle(&self) -> bool {
+        let mut routing = lock(&self.routing);
+        let idle = routing.idle();
+        if idle {
+            routing.closing_for_idle = true;
         }
+        idle
+    }
+
+    /// The session, found busy, is to be let go of by `release` once it is idle: at the end of what keeps it busy (its
+    /// turn, a call left running, a cancelled prompt the agent has not closed, what it said for a turn to show), unless a
+    /// turn or RPC uses it first.
+    pub(crate) fn release_when_idle(&self, release: IdleRelease) {
+        lock(&self.routing).idle_release = Some(release);
+        self.settled();
+    }
+
+    /// Claims the session for its waiting [`Self::release_when_idle`] where it is idle and no use called that release off:
+    /// from here no turn or RPC adopts it.
+    pub(crate) fn claim_idle_release(&self) -> bool {
+        let mut routing = lock(&self.routing);
+        if routing.idle_release.is_none() || !routing.idle() {
+            return false;
+        }
+        routing.idle_release = None;
+        routing.closing_for_idle = true;
+        true
+    }
+
+    /// Fires once the session's own process tree has exited; `None` on a shared server, which goes on serving others.
+    pub(crate) fn tree_exited(&self) -> Option<CancellationToken> {
+        match &self.host {
+            Host::Own | Host::OwnServer(_) => Some(self.connection.exited().clone()),
+            Host::Shared(_) => None,
+        }
+    }
+
+    /// What keeps the session busy may have ended.
+    fn settled(&self) {
+        settle_idle_release(&self.routing);
+    }
+
+    /// Marks this session (and its shared server, when on one) as actively in use by a turn or RPC; `Err(())` once the
+    /// session is closing/ended or its host is retiring/exited.
+    pub(crate) fn try_enter_use(&self) -> Result<Option<crate::shared::SessionUse>, ()> {
+        let shared = match &self.host {
+            Host::Own => None,
+            Host::OwnServer(server) => {
+                if server.is_closing() {
+                    return Err(());
+                }
+                None
+            }
+            Host::Shared(shared) => Some(shared.enter_use().ok_or(())?),
+        };
+        let mut routing = lock(&self.routing);
+        if routing.closing_for_idle || routing.ended || self.gone.is_cancelled() {
+            return Err(());
+        }
+        routing.idle_release = None;
+        routing.active_uses += 1;
+        Ok(Some(crate::shared::SessionUse::with_session(shared, RoutingUse(self.routing.clone()))))
     }
 
     pub(crate) fn settle_shared(&self) {
@@ -1201,6 +1323,14 @@ impl AgentSession {
             routing.quiet = true;
             std::mem::take(&mut routing.waiting)
         };
+        self.refuse_waiting(dropped, why);
+        self.settle_shared();
+        self.settled();
+    }
+
+    /// Answers what waited for a turn and is dropped: a permission request, which the agent waits on, is cancelled, and a
+    /// call of a Mixdog tool refused with `why`.
+    fn refuse_waiting(&self, dropped: Vec<Incoming>, why: &str) {
         for incoming in dropped {
             match incoming {
                 Incoming::Request { id, .. } => self.refuse(id),
@@ -1208,7 +1338,6 @@ impl AgentSession {
                 _ => {}
             }
         }
-        self.settle_shared();
     }
 
     /// Puts the agent on `model`; a model it is already on asks nothing.
@@ -1285,17 +1414,7 @@ impl AgentSession {
         impl Drop for DetachingReset<'_> {
             fn drop(&mut self) {
                 if self.1 {
-                    let end = {
-                        let mut routing = lock(&self.0.routing);
-                        routing.detaching = false;
-                        routing.turn_ended();
-                        std::mem::take(&mut routing.end_after_turn)
-                    };
-                    if end {
-                        self.0.end();
-                    } else {
-                        self.0.settle_shared();
-                    }
+                    self.0.finish_detach();
                 }
             }
         }
@@ -1315,6 +1434,11 @@ impl AgentSession {
             self.act(routed).await;
         }
         reset.1 = false;
+        self.finish_detach()
+    }
+
+    /// Ends a detach: runs the end left to the turn's end, else lets the session settle. `true` if the end ran.
+    fn finish_detach(&self) -> bool {
         // Ids carry their turn, so none of this turn's is issued again by a later one; a call left running keeps its
         // id, which the later turn that shows its result must not issue again.
         let end = {
@@ -1327,6 +1451,7 @@ impl AgentSession {
             self.end();
         } else {
             self.settle_shared();
+            self.settled();
         }
         end
     }
@@ -1356,16 +1481,10 @@ impl AgentSession {
             routing.woken = false;
             std::mem::take(&mut routing.waiting)
         };
-        // A permission request among what waited for a turn is answered: the agent waits on it.
-        for incoming in dropped {
-            match incoming {
-                Incoming::Request { id, .. } => self.refuse(id),
-                Incoming::Tool(ask) => ask.refuse(NO_TURN),
-                _ => {}
-            }
-        }
+        self.refuse_waiting(dropped, NO_TURN);
         self.tell("session/cancel", json!({ "sessionId": self.session_id }));
         self.settle_shared();
+        self.settled();
     }
 
     /// Waits until the agent closes the prompt a turn cancelled, or the session is gone: the events after which the
@@ -1391,18 +1510,34 @@ impl AgentSession {
         lock(&self.routing).issue(agent_id, turn, epoch)
     }
 
+    /// Like [`Self::call_id`], while also skipping any id already issued by an earlier segment of the same logical turn.
+    pub(crate) fn call_id_avoiding(&self, agent_id: &str, turn: &str, epoch: u64, taken: impl FnMut(&str) -> bool) -> String {
+        lock(&self.routing).issue_avoiding(agent_id, turn, epoch, taken)
+    }
+
+    /// Claims the first candidate id absent from both this session's issued set and `taken`.
+    pub(crate) fn claim_call_id_avoiding(&self, candidate: impl FnMut(u64) -> String, taken: impl FnMut(&str) -> bool) -> String {
+        lock(&self.routing).claim_avoiding(candidate, taken)
+    }
+
     /// Folds `update` into the background call `agent_id` and tells whether that ended it; `None` for a call
     /// that is not one the agent kept running past its turn.
     pub fn background_update(&self, agent_id: &str, update: &Value) -> Option<bool> {
-        let mut routing = lock(&self.routing);
-        let call = routing.background.get_mut(agent_id)?;
-        call.tool.merge(update);
-        Some(call.tool.ended())
+        let ended = {
+            let mut routing = lock(&self.routing);
+            let call = routing.background.get_mut(agent_id)?;
+            call.tool.merge(update);
+            call.tool.ended()
+        };
+        self.settled();
+        Some(ended)
     }
 
     /// Takes the background call `agent_id` out: its result is being shown.
     pub fn background_shown(&self, agent_id: &str) -> Option<Background> {
-        lock(&self.routing).background.remove(agent_id)
+        let shown = lock(&self.routing).background.remove(agent_id);
+        self.settled();
+        shown
     }
 
     /// Whether a call the agent kept running past an earlier turn has not ended yet.
@@ -1484,7 +1619,7 @@ impl AgentSession {
 
     #[cfg(test)]
     fn test_session(connection: Arc<Connection>, host: Host, session_id: &str) -> Arc<Self> {
-        let mut preset = crate::preset::builtin().into_iter().find(|preset| preset.id == "antigravity").expect("antigravity preset");
+        let mut preset = crate::preset::test_presets().into_iter().find(|preset| preset.id == "antigravity").expect("antigravity preset");
         preset.quirks.replies_without_prompt = true;
         let cwd = AbsPath::new(std::env::current_dir().expect("cwd")).expect("abs cwd");
         // As an open finds it: what the server it runs on said of itself.
@@ -1523,7 +1658,7 @@ impl AgentSession {
             open_tools_digest: None,
             told_unconnected: AtomicBool::new(false),
             models: Mutex::default(),
-            routing: Mutex::default(),
+            routing: Arc::default(),
             kept: Mutex::default(),
             attached: Mutex::default(),
             closed_prompt: tokio::sync::Notify::new(),
@@ -1541,7 +1676,14 @@ impl AgentSession {
         Self::test_session(shared.connection.clone(), Host::Shared(shared), session_id)
     }
 
-    pub(crate) fn take(&self, mut incoming: Incoming) -> Routed {
+    pub(crate) fn take(&self, incoming: Incoming) -> Routed {
+        let routed = self.route_incoming(incoming);
+        // The answer to a cancelled prompt, or the end of a call left running, may be what kept the session busy.
+        self.settled();
+        routed
+    }
+
+    fn route_incoming(&self, mut incoming: Incoming) -> Routed {
         // What the agent reports of its context, and of the model it is on, is the session's, whichever turn it arrives
         // in or between.
         let mut reported = None;
@@ -1705,12 +1847,7 @@ async fn route_own(
         }
     }
     drop(server);
-    if let Some(mut calls) = calls {
-        calls.close();
-        while let Ok(ask) = calls.try_recv() {
-            ask.refuse(LEFT);
-        }
-    }
+    refuse_left(calls);
     session.gone.cancel();
     session.routing_ended();
     session.abandon_waiting(LEFT);
@@ -1759,15 +1896,20 @@ async fn route_on_shared(session: Arc<AgentSession>, tools: Option<Tools>, on_ex
         session.act(routed).await;
     }
     drop(server);
+    refuse_left(calls);
+    session.routing_ended();
+    session.abandon_waiting(LEFT);
+    on_exit();
+}
+
+/// Closes a session's tool calls once its tool server is gone, refusing those still queued.
+fn refuse_left(calls: Option<mpsc::UnboundedReceiver<ToolAsk>>) {
     if let Some(mut calls) = calls {
         calls.close();
         while let Ok(ask) = calls.try_recv() {
             ask.refuse(LEFT);
         }
     }
-    session.routing_ended();
-    session.abandon_waiting(LEFT);
-    on_exit();
 }
 
 #[cfg(test)]
@@ -1784,6 +1926,25 @@ mod tests {
         routing.turn_ended();
         assert!(routing.issued.is_empty());
         assert_ne!(routing.issue("call", "turn-2", 0), first, "ids carry their turn");
+    }
+
+    #[test]
+    fn routing_issue_avoiding_skips_turn_ids_and_preserves_background_ids_across_turn_ended() {
+        let mut routing = Routing::default();
+        let first = routing.issue_avoiding("call", "turn-1", 0, |_| false);
+        let bg_id = routing.issue_avoiding("bg", "turn-1", 0, |id| id == first);
+        routing.background.insert("bg".into(), Background { id: bg_id.clone(), tool: AgentTool::default() });
+        routing.turn_ended();
+        assert!(!routing.issued.contains(&first), "completed call id leaves session routing");
+        assert!(routing.issued.contains(&bg_id), "active background call id stays in session routing");
+
+        let mut logical_turn_taken = HashSet::from([first.clone(), bg_id.clone()]);
+        let second = routing.issue_avoiding("call", "turn-1", 0, |id| logical_turn_taken.contains(id));
+        logical_turn_taken.insert(second.clone());
+        assert_ne!(second, first, "same-turn continuation must avoid earlier segment ids after turn_ended");
+
+        let next_bg = routing.issue_avoiding("bg", "turn-1", 0, |_| false);
+        assert_ne!(next_bg, bg_id, "session routing must still protect active background call ids");
     }
 
     struct Writes(Mutex<Vec<(AbsPath, String)>>, bool);
@@ -1805,7 +1966,7 @@ mod tests {
     }
 
     fn antigravity() -> AgentPreset {
-        crate::preset::builtin().into_iter().find(|preset| preset.id == "antigravity-cli").expect("the preset")
+        crate::preset::test_presets().into_iter().find(|preset| preset.id == "antigravity-cli").expect("the preset")
     }
 
     fn agent_file(preset: &AgentPreset) -> &AgentFile {
@@ -1859,7 +2020,7 @@ mod tests {
     /// the preset's.
     #[test]
     fn a_program_starts_with_its_own_arguments_and_environment_beside_the_presets() {
-        let official = crate::preset::builtin().into_iter().find(|preset| preset.id == "antigravity").expect("the preset");
+        let official = crate::preset::test_presets().into_iter().find(|preset| preset.id == "antigravity").expect("the preset");
         let program = Program { path: "server".into(), args: vec!["--uid=".into()], env: vec![("GEMINI_HOME".into(), "home".into())] };
         let started = launch(&official, &program, here());
         assert_eq!((started.program.as_str(), started.args.as_slice()), ("server", ["--uid=".to_owned()].as_slice()));
@@ -1993,7 +2154,7 @@ mod tests {
             open_tools_digest: None,
             told_unconnected: AtomicBool::new(false),
             models: Mutex::default(),
-            routing: Mutex::default(),
+            routing: Arc::default(),
             kept: Mutex::default(),
             attached: Mutex::default(),
             closed_prompt: tokio::sync::Notify::new(),
@@ -2144,5 +2305,123 @@ mod tests {
         assert!(!supports_steering(&json!({ "_meta": { "steering": { "supported": null } } })));
         assert!(!supports_steering(&json!({ "_meta": { "steering": true } })));
         assert!(!supports_steering(&Value::Null));
+    }
+
+    #[tokio::test]
+    async fn try_enter_use_and_try_claim_idle_are_mutually_exclusive() {
+        let _ = mixdog_rt::testing::tokens();
+        let (connection, _rx) = Connection::start(
+            Arc::new(StalledProcesses { writes: Arc::default() }),
+            Launch { program: "fake".into(), args: Vec::new(), env: Vec::new(), env_remove: Vec::new(), cwd: here(), no_child_processes: false },
+        )
+        .await
+        .expect("connection");
+        let session = AgentSession::test_session_for(connection);
+
+        let guard = session.try_enter_use().expect("active use acquired");
+        assert!(guard.is_some(), "Host::Own acquires a SessionUse guard");
+        assert!(!session.is_idle(), "active use keeps session non-idle");
+        assert!(!session.try_claim_idle(), "idle reap cannot claim while active use is held");
+
+        drop(guard);
+        assert!(session.is_idle(), "dropping SessionUse restores idle state");
+        assert!(session.try_claim_idle(), "first idle claim succeeds");
+        assert!(!session.try_claim_idle(), "second idle claim fails");
+        assert!(session.try_enter_use().is_err(), "new turns cannot adopt a session claimed for idle reap");
+    }
+
+    /// A release asked for while the session is busy runs at the end of what kept it busy, not before; a use that comes
+    /// first calls it off.
+    #[tokio::test]
+    async fn a_release_asked_while_busy_runs_once_idle_unless_a_use_comes_first() {
+        let _ = mixdog_rt::testing::tokens();
+        let (connection, _rx) = Connection::start(
+            Arc::new(StalledProcesses { writes: Arc::default() }),
+            Launch { program: "fake".into(), args: Vec::new(), env: Vec::new(), env_remove: Vec::new(), cwd: here(), no_child_processes: false },
+        )
+        .await
+        .expect("connection");
+        let session = AgentSession::test_session_for(connection);
+        let (claimed, mut claims) = mpsc::unbounded_channel();
+        let turn = session.try_enter_use().expect("a turn uses the session");
+        session.release_when_idle(claiming(&session, claimed.clone()));
+        assert!(!session.is_idle(), "the turn keeps the session busy");
+        assert!(!session.try_claim_idle() && lock(&session.routing).idle_release.is_some(), "nothing is released while the turn runs");
+        drop(turn);
+        assert!(claims.recv().await.expect("the release runs once idle"), "the release claims the idle session");
+        assert!(session.try_enter_use().is_err(), "the session released once idle takes no new use");
+
+        let session = AgentSession::test_session_for(session.connection.clone());
+        let first = session.try_enter_use().expect("a turn uses the session");
+        session.release_when_idle(claiming(&session, claimed));
+        let second = session.try_enter_use().expect("a new turn uses it before it is idle");
+        drop(first);
+        drop(second);
+        assert!(session.try_claim_idle(), "the release was called off by the new use: the session is idle and unclaimed");
+    }
+
+    /// A release that claims `session` where it can, telling `claims` whether it did.
+    fn claiming(session: &Arc<AgentSession>, claims: mpsc::UnboundedSender<bool>) -> IdleRelease {
+        let session = Arc::downgrade(session);
+        Arc::new(move || {
+            let claimed = session.upgrade().is_some_and(|session| session.claim_idle_release());
+            let _ = claims.send(claimed);
+        })
+    }
+
+    fn update(kind: &str) -> Incoming {
+        Incoming::Notification {
+            method: "session/update".into(),
+            params: json!({ "sessionId": "sess-test", "update": { "sessionUpdate": kind, "content": { "type": "text", "text": "done" } } }),
+            report: None,
+        }
+    }
+
+    /// What the agent says with no prompt open (the end of a call it ran in the background, the reply it begins on it)
+    /// waits for the turn its next report wakes: a release asked meanwhile waits for that turn to show it, and the turn
+    /// that shows it calls the release off.
+    #[tokio::test]
+    async fn a_reply_kept_for_a_turn_to_show_keeps_the_agent_until_a_turn_shows_it() {
+        let _ = mixdog_rt::testing::tokens();
+        let (connection, _rx) = Connection::start(
+            Arc::new(StalledProcesses { writes: Arc::default() }),
+            Launch { program: "fake".into(), args: Vec::new(), env: Vec::new(), env_remove: Vec::new(), cwd: here(), no_child_processes: false },
+        )
+        .await
+        .expect("connection");
+        let session = AgentSession::test_session_for(connection);
+        assert!(matches!(session.take(update("agent_message_chunk")), Routed::Done));
+        let (claimed, _claims) = mpsc::unbounded_channel();
+        session.release_when_idle(claiming(&session, claimed));
+        assert!(!session.is_idle(), "the kept reply is the conversation's until a turn shows it");
+        assert!(!session.claim_idle_release(), "nothing ends the agent before the reply is shown");
+        assert!(matches!(session.take(update("usage_update")), Routed::Wake), "the agent's report wakes the turn that shows the reply");
+        let woken = session.try_enter_use().expect("the woken turn uses the session");
+        let (shown, _stream) = session.attach(false);
+        assert_eq!(shown.len(), 2, "the turn shows the kept reply: {shown:?}");
+        drop(woken);
+        assert!(!session.claim_idle_release(), "the turn that showed the reply called the release off");
+    }
+
+    /// A send that finds the session after it went idle, before its waiting release ran, adopts it; the release, run
+    /// after, finds it in use and leaves it.
+    #[tokio::test]
+    async fn a_send_racing_a_waiting_release_adopts_the_session_and_the_release_yields() {
+        let _ = mixdog_rt::testing::tokens();
+        let (connection, _rx) = Connection::start(
+            Arc::new(StalledProcesses { writes: Arc::default() }),
+            Launch { program: "fake".into(), args: Vec::new(), env: Vec::new(), env_remove: Vec::new(), cwd: here(), no_child_processes: false },
+        )
+        .await
+        .expect("connection");
+        let session = AgentSession::test_session_for(connection);
+        let (claimed, mut claims) = mpsc::unbounded_channel();
+        let turn = session.try_enter_use().expect("a turn uses the session");
+        session.release_when_idle(claiming(&session, claimed));
+        drop(turn);
+        let send = session.try_enter_use().expect("a send arriving before the release ran adopts the session");
+        assert!(!claims.recv().await.expect("the release ran"), "the release finds the session in use and leaves it");
+        drop(send);
+        assert!(session.try_enter_use().is_ok(), "the session goes on serving its thread");
     }
 }

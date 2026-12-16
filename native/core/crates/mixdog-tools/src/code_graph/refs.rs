@@ -11,8 +11,8 @@ use regex::Regex;
 
 use super::exports::exposing_files;
 use super::graph::{Graph, Node, Source};
-use super::hits::{Hit, callee_declaration, find_declaration_hits, find_hits, find_hits_in_file, occurrences_in};
-use super::outline::{parent_index, symbol_path};
+use super::hits::{Hit, callee_declaration, find_declaration_hits, find_hits, find_hits_in_file, leaf_of, occurrences_in};
+use super::outline::{ancestors, display_path, impl_members, matching_path, owner_type, parent_index};
 use super::symbols::{CompactCall, ENCLOSING_NONE, ENCLOSING_OVERFLOW};
 use super::util::{head_chars, identifier_occurrences, name_cmp};
 
@@ -52,7 +52,7 @@ pub(super) fn importer_reference_counts(graph: &Graph, rel: &str, symbol: &str) 
     let self_idx = graph.node_index(rel).map(|i| i as u32);
     let mut candidates: HashMap<u32, Vec<&str>> = HashMap::new();
     let mut token_ids: HashMap<&str, Option<u32>> = HashMap::new();
-    for (target_rel, exposed) in &targets {
+    for (target_rel, exposed) in targets.iter() {
         for name in exposed {
             token_ids.entry(name.as_str()).or_insert_with(|| graph.token_id(name));
         }
@@ -149,9 +149,9 @@ fn enclosing_symbol(node: &Node, line: u32, col: Option<u32>) -> Option<usize> {
     candidates.iter().copied().find(|i| FUNCTION_LIKE_KINDS.contains(&node.symbols.get(*i).kind.to_lowercase().as_str())).or(candidates.first().copied())
 }
 
-fn position_path(node: &Node, parents: &OnceCell<Vec<Option<usize>>>, line: u32, col: Option<u32>) -> String {
+fn position_path(graph: &Graph, node: &Node, parents: &OnceCell<Vec<Option<usize>>>, line: u32, col: Option<u32>) -> String {
     match enclosing_symbol(node, line, col) {
-        Some(i) => symbol_path(node, parents.get_or_init(|| parent_index(&node.symbols)), i),
+        Some(i) => display_path(graph, node, parents.get_or_init(|| parent_index(&node.symbols)), i),
         None => String::new(),
     }
 }
@@ -195,25 +195,29 @@ struct Entry {
     line_text: String,
 }
 
-fn call_caller_path(node: &Node, parents: &OnceCell<Vec<Option<usize>>>, call: &CallInfo) -> String {
-    if call.in_symbol.is_empty() {
-        return String::new();
-    }
-    let covering: Vec<usize> = node
-        .symbols
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.name == call.in_symbol && s.start_line <= call.line && s.end_line >= call.line)
-        .map(|(i, _)| i)
-        .collect();
+/// Declarations weighed as the possible encloser of a call or as a root of a queried type, across every query of the
+/// process.
+#[cfg(test)]
+pub(super) static CONTAINMENT_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The innermost of `candidates`, the declarations named by a call's `in_symbol` in declaration order, that covers `line`.
+fn innermost_covering(node: &Node, candidates: impl IntoIterator<Item = usize>, line: u32) -> Option<usize> {
     let mut innermost: Option<usize> = None;
-    for i in covering {
-        if innermost.is_none_or(|b| node.symbols.get(i).start_line > node.symbols.get(b).start_line) {
+    for i in candidates {
+        #[cfg(test)]
+        CONTAINMENT_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let s = node.symbols.get(i);
+        if s.start_line <= line && s.end_line >= line && innermost.is_none_or(|b| s.start_line > node.symbols.get(b).start_line) {
             innermost = Some(i);
         }
     }
-    match innermost {
-        Some(i) => symbol_path(node, parents.get_or_init(|| parent_index(&node.symbols)), i),
+    innermost
+}
+
+fn call_caller_path(graph: &Graph, node: &Node, parents: &OnceCell<Vec<Option<usize>>>, call: &CallInfo) -> String {
+    let named = node.symbols.iter().enumerate().filter(|(_, s)| s.name == call.in_symbol).map(|(i, _)| i);
+    match (!call.in_symbol.is_empty()).then(|| innermost_covering(node, named, call.line)).flatten() {
+        Some(i) => display_path(graph, node, parents.get_or_init(|| parent_index(&node.symbols)), i),
         None => call.in_symbol.clone(),
     }
 }
@@ -221,6 +225,7 @@ fn call_caller_path(node: &Node, parents: &OnceCell<Vec<Option<usize>>>, call: &
 /// Resolves the caller symbol path for a [`CompactCall`] in O(depth) from stored symbol indices;
 /// falls back to full call extraction only on `ENCLOSING_OVERFLOW` (>= 65,534 symbols in one file).
 fn compact_caller_path(
+    graph: &Graph,
     node: &Node,
     parents: &OnceCell<Vec<Option<usize>>>,
     call: CompactCall,
@@ -237,10 +242,10 @@ fn compact_caller_path(
             calls
                 .as_ref()
                 .and_then(|cs| cs.iter().find(|c| c.line == call.line && c.col == call.col))
-                .map(|c| call_caller_path(node, parents, c))
+                .map(|c| call_caller_path(graph, node, parents, c))
                 .unwrap_or_default()
         }
-        idx => symbol_path(node, parents.get_or_init(|| parent_index(&node.symbols)), usize::from(idx)),
+        idx => display_path(graph, node, parents.get_or_init(|| parent_index(&node.symbols)), usize::from(idx)),
     }
 }
 
@@ -345,6 +350,7 @@ impl RawRefHit {
 /// paths and line text) ONLY for hits in `skip..skip + take` (clamped to `max_count`), and
 /// returning `(materialized_entries, total_hits_up_to_max_count)`.
 fn scan_node_page(
+    graph: &Graph,
     node: &Node,
     symbol: &str,
     tok_id: Option<u32>,
@@ -420,7 +426,7 @@ fn scan_node_page(
     for &hit in &raw_hits[slice_start..slice_end] {
         match hit {
             RawRefHit::Call(call) => {
-                let caller = compact_caller_path(node, &parents, call, &mut overflow, Some(&source));
+                let caller = compact_caller_path(graph, node, &parents, call, &mut overflow, Some(&source));
                 let col = call.col + 1;
                 node_entries.push(Entry {
                     file: node.rel.clone(),
@@ -440,7 +446,7 @@ fn scan_node_page(
                     col,
                     kind: "reference",
                     caller: String::new(),
-                    owner: position_path(node, &parents, line, Some(to_byte_column(raw, col))),
+                    owner: position_path(graph, node, &parents, line, Some(to_byte_column(raw, col))),
                     line_text: raw.trim().to_string(),
                 });
             }
@@ -451,6 +457,15 @@ fn scan_node_page(
         c.entries_built.fetch_add(node_entries.len(), std::sync::atomic::Ordering::Relaxed);
     }
     (node_entries, total)
+}
+
+/// `scan` over a batch of candidates, in parallel when it holds more than one; a candidate whose bound is zero yields
+/// `T::default()` unread.
+fn map_batch<T: Default + Send>(batch: &[&Node], tok_id: Option<u32>, scan: impl Fn(&Node) -> T + Sync) -> Vec<T> {
+    if let [node] = batch {
+        return vec![scan(node)];
+    }
+    batch.par_iter().map(|&node| if max_possible_hits(node, tok_id) == Some(0) { T::default() } else { scan(node) }).collect()
 }
 
 /// Call sites and plain identifier usages of a symbol, one row each.
@@ -506,6 +521,47 @@ fn format_references_impl(
     let max_batch = rayon::current_num_threads().clamp(1, 16);
     let candidates_sorted = candidates.windows(2).all(|w| name_cmp(&w[0].rel, &w[1].rel) != std::cmp::Ordering::Greater);
 
+    let count = |node: &Node, max_count: usize| {
+        count_references_in_node(
+            node,
+            symbol,
+            tok_id,
+            max_count,
+            #[cfg(test)]
+            counters,
+        )
+    };
+    let scan = |node: &Node, skip: usize, take: usize, max_count: usize| {
+        scan_node_page(
+            graph,
+            node,
+            symbol,
+            tok_id,
+            skip,
+            take,
+            max_count,
+            #[cfg(test)]
+            counters,
+        )
+    };
+    let batch_end_from = |cursor: usize, first_ub: Option<usize>, remaining_to_cap: usize, room: Option<usize>| {
+        let mut batch_end = cursor + 1;
+        let Some(mut cum_ub) = first_ub.filter(|_| parallel_ok) else {
+            return batch_end;
+        };
+        while batch_end < candidates.len() && (batch_end - cursor) < max_batch && cum_ub < remaining_to_cap {
+            match max_possible_hits(candidates[batch_end], tok_id) {
+                Some(0) => batch_end += 1,
+                Some(ub) if room.is_none_or(|room| cum_ub.saturating_add(ub) <= room) => {
+                    cum_ub = cum_ub.saturating_add(ub);
+                    batch_end += 1;
+                }
+                _ => break,
+            }
+        }
+        batch_end
+    };
+
     let mut page_entries: Vec<Entry> = Vec::new();
     let mut total: usize = 0;
     let mut scan_capped = false;
@@ -523,49 +579,8 @@ fn format_references_impl(
             if total >= end {
                 // Already collected the requested page (or page starts past scan_cap): count only
                 // in adaptive batches that cannot overshoot `scan_cap`.
-                let mut batch_end = cursor + 1;
-                if parallel_ok && let Some(mut cum_ub) = max_possible_hits(candidates[cursor], tok_id) {
-                    while batch_end < candidates.len() && (batch_end - cursor) < max_batch && cum_ub < remaining_to_cap {
-                        match max_possible_hits(candidates[batch_end], tok_id) {
-                            Some(0) => batch_end += 1,
-                            Some(ub) => {
-                                cum_ub = cum_ub.saturating_add(ub);
-                                batch_end += 1;
-                            }
-                            None => break,
-                        }
-                    }
-                }
-                let batch = &candidates[cursor..batch_end];
-                let counts: Vec<usize> = if batch.len() > 1 {
-                    batch
-                        .par_iter()
-                        .map(|node| {
-                            if max_possible_hits(node, tok_id) == Some(0) {
-                                0
-                            } else {
-                                count_references_in_node(
-                                    node,
-                                    symbol,
-                                    tok_id,
-                                    need_for_cap,
-                                    #[cfg(test)]
-                                    counters,
-                                )
-                            }
-                        })
-                        .collect()
-                } else {
-                    vec![count_references_in_node(
-                        batch[0],
-                        symbol,
-                        tok_id,
-                        need_for_cap,
-                        #[cfg(test)]
-                        counters,
-                    )]
-                };
-                for c in counts {
+                let batch_end = batch_end_from(cursor, max_possible_hits(candidates[cursor], tok_id), remaining_to_cap, None);
+                for c in map_batch(&candidates[cursor..batch_end], tok_id, |node| count(node, need_for_cap)) {
                     if total + c > scan_cap {
                         total = scan_cap;
                         scan_capped = true;
@@ -582,49 +597,9 @@ fn format_references_impl(
                 && total.saturating_add(first_ub) <= start
             {
                 // Entire batch is guaranteed strictly before `start`: count only.
-                let mut batch_end = cursor + 1;
-                let mut cum_ub = first_ub;
-                if parallel_ok {
-                    while batch_end < candidates.len() && (batch_end - cursor) < max_batch && cum_ub < remaining_to_cap {
-                        match max_possible_hits(candidates[batch_end], tok_id) {
-                            Some(0) => batch_end += 1,
-                            Some(ub) if total.saturating_add(cum_ub).saturating_add(ub) <= start => {
-                                cum_ub = cum_ub.saturating_add(ub);
-                                batch_end += 1;
-                            }
-                            _ => break,
-                        }
-                    }
-                }
+                let batch_end = batch_end_from(cursor, Some(first_ub), remaining_to_cap, Some(start - total));
                 let batch = &candidates[cursor..batch_end];
-                let counts: Vec<usize> = if batch.len() > 1 {
-                    batch
-                        .par_iter()
-                        .map(|node| {
-                            if max_possible_hits(node, tok_id) == Some(0) {
-                                0
-                            } else {
-                                count_references_in_node(
-                                    node,
-                                    symbol,
-                                    tok_id,
-                                    need_for_cap,
-                                    #[cfg(test)]
-                                    counters,
-                                )
-                            }
-                        })
-                        .collect()
-                } else {
-                    vec![count_references_in_node(
-                        batch[0],
-                        symbol,
-                        tok_id,
-                        need_for_cap,
-                        #[cfg(test)]
-                        counters,
-                    )]
-                };
+                let counts = map_batch(batch, tok_id, |node| count(node, need_for_cap));
                 for (&node, c) in batch.iter().zip(counts) {
                     if total + c > start {
                         // Rare case where lexical `occurrences_in` exceeds AST `ident_count_by_id`:
@@ -632,16 +607,7 @@ fn format_references_impl(
                         let skip = start.saturating_sub(total);
                         let take = end.saturating_sub(total.max(start));
                         let remaining = scan_cap - total;
-                        let (got, exact_c) = scan_node_page(
-                            node,
-                            symbol,
-                            tok_id,
-                            skip,
-                            take,
-                            remaining + 1,
-                            #[cfg(test)]
-                            counters,
-                        );
+                        let (got, exact_c) = scan(node, skip, take, remaining + 1);
                         page_entries.extend(got);
                         if total + exact_c > scan_cap {
                             total = scan_cap;
@@ -667,54 +633,9 @@ fn format_references_impl(
                 && first_ub < remaining_to_cap
             {
                 // Entire batch falls inside `[start..end]` and strictly under `scan_cap`.
-                let mut batch_end = cursor + 1;
-                let mut cum_ub = first_ub;
-                if parallel_ok {
-                    while batch_end < candidates.len() && (batch_end - cursor) < max_batch && cum_ub < remaining_to_cap {
-                        match max_possible_hits(candidates[batch_end], tok_id) {
-                            Some(0) => batch_end += 1,
-                            Some(ub) if total.saturating_add(cum_ub).saturating_add(ub) <= end => {
-                                cum_ub = cum_ub.saturating_add(ub);
-                                batch_end += 1;
-                            }
-                            _ => break,
-                        }
-                    }
-                }
-                let batch = &candidates[cursor..batch_end];
-                let results: Vec<(Vec<Entry>, usize)> = if batch.len() > 1 {
-                    batch
-                        .par_iter()
-                        .map(|node| {
-                            if max_possible_hits(node, tok_id) == Some(0) {
-                                (Vec::new(), 0)
-                            } else {
-                                scan_node_page(
-                                    node,
-                                    symbol,
-                                    tok_id,
-                                    0,
-                                    end - total,
-                                    need_for_cap,
-                                    #[cfg(test)]
-                                    counters,
-                                )
-                            }
-                        })
-                        .collect()
-                } else {
-                    vec![scan_node_page(
-                        batch[0],
-                        symbol,
-                        tok_id,
-                        0,
-                        end - total,
-                        need_for_cap,
-                        #[cfg(test)]
-                        counters,
-                    )]
-                };
-                for (got, c) in results {
+                let batch_end = batch_end_from(cursor, Some(first_ub), remaining_to_cap, Some(end - total));
+                let take = end - total;
+                for (got, c) in map_batch(&candidates[cursor..batch_end], tok_id, |node| scan(node, 0, take, need_for_cap)) {
                     let room_page = end.saturating_sub(total);
                     let room_cap = scan_cap - total;
                     if room_page > 0 {
@@ -735,16 +656,7 @@ fn format_references_impl(
             // slice falling in `[start..end]` and stop scanning past `scan_cap + 1`.
             let skip = start.saturating_sub(total);
             let take = end.saturating_sub(total.max(start));
-            let (got, c) = scan_node_page(
-                candidates[cursor],
-                symbol,
-                tok_id,
-                skip,
-                take,
-                need_for_cap,
-                #[cfg(test)]
-                counters,
-            );
+            let (got, c) = scan(candidates[cursor], skip, take, need_for_cap);
             page_entries.extend(got);
             if total + c > scan_cap {
                 total = scan_cap;
@@ -765,81 +677,15 @@ fn format_references_impl(
             }
             let remaining_to_cap = scan_cap - total;
             let need_for_cap = remaining_to_cap + 1;
-            let mut batch_end = cursor + 1;
-            if parallel_ok && let Some(mut cum_ub) = max_possible_hits(candidates[cursor], tok_id) {
-                while batch_end < candidates.len() && (batch_end - cursor) < max_batch && cum_ub < remaining_to_cap {
-                    match max_possible_hits(candidates[batch_end], tok_id) {
-                        Some(0) => batch_end += 1,
-                        Some(ub) => {
-                            cum_ub = cum_ub.saturating_add(ub);
-                            batch_end += 1;
-                        }
-                        None => break,
-                    }
-                }
-            }
+            let batch_end = batch_end_from(cursor, max_possible_hits(candidates[cursor], tok_id), remaining_to_cap, None);
             let cutoff_file: Option<&str> = if page_entries.len() == end && end > 0 { page_entries.last().map(|e| e.file.as_str()) } else { None };
-            let batch = &candidates[cursor..batch_end];
-            let per_node: Vec<(Vec<Entry>, usize)> = if batch.len() > 1 {
-                batch
-                    .par_iter()
-                    .map(|node| {
-                        if max_possible_hits(node, tok_id) == Some(0) {
-                            return (Vec::new(), 0);
-                        }
-                        if end == 0 || cutoff_file.is_some_and(|cut| name_cmp(&node.rel, cut) == std::cmp::Ordering::Greater) {
-                            (
-                                Vec::new(),
-                                count_references_in_node(
-                                    node,
-                                    symbol,
-                                    tok_id,
-                                    need_for_cap,
-                                    #[cfg(test)]
-                                    counters,
-                                ),
-                            )
-                        } else {
-                            scan_node_page(
-                                node,
-                                symbol,
-                                tok_id,
-                                0,
-                                end.min(remaining_to_cap),
-                                need_for_cap,
-                                #[cfg(test)]
-                                counters,
-                            )
-                        }
-                    })
-                    .collect()
-            } else {
-                let node = batch[0];
+            let per_node = map_batch(&candidates[cursor..batch_end], tok_id, |node| {
                 if end == 0 || cutoff_file.is_some_and(|cut| name_cmp(&node.rel, cut) == std::cmp::Ordering::Greater) {
-                    vec![(
-                        Vec::new(),
-                        count_references_in_node(
-                            node,
-                            symbol,
-                            tok_id,
-                            need_for_cap,
-                            #[cfg(test)]
-                            counters,
-                        ),
-                    )]
+                    (Vec::new(), count(node, need_for_cap))
                 } else {
-                    vec![scan_node_page(
-                        node,
-                        symbol,
-                        tok_id,
-                        0,
-                        end.min(remaining_to_cap),
-                        need_for_cap,
-                        #[cfg(test)]
-                        counters,
-                    )]
+                    scan(node, 0, end.min(remaining_to_cap), need_for_cap)
                 }
-            };
+            });
             for (mut got, c) in per_node {
                 let room = scan_cap - total;
                 if c > room {
@@ -939,14 +785,59 @@ pub(super) fn caller_target_rels(graph: &Graph, symbol: &str, language: Option<&
     rels_from_pool(&hits)
 }
 
-fn caller_entries(graph: &Graph, symbol: &str, target_rels: &[String], language: Option<&str>, scope: Scope<'_>) -> Vec<Entry> {
+/// The files exposing the types that the `impl` members `query` names in `target_rels` belong to, each type resolved from
+/// its owner path, with their re-exports: a caller reaches such a method through the type, even when the `impl` sits in
+/// a file the caller never imports. A `Type/method` query counts only the members its path names.
+fn owner_type_files(graph: &Graph, target_rels: &[String], query: &str) -> HashSet<String> {
+    let leaf = leaf_of(query);
+    let name_path = query.trim().trim_matches('/');
+    let absolute = query.trim().starts_with('/');
+    let mut types: Vec<(String, &str)> = Vec::new();
+    for node in target_rels.iter().filter_map(|rel| graph.node(rel)) {
+        if !node.symbols.iter().any(|s| s.name == leaf && !s.owner.is_empty()) {
+            continue;
+        }
+        let parents = parent_index(&node.symbols);
+        for (i, s) in node.symbols.iter().enumerate() {
+            if s.name != leaf || (name_path != leaf && matching_path(graph, node, &parents, i, name_path, absolute).is_none()) {
+                continue;
+            }
+            if let Some(owner) = owner_type(graph, node, &parents, i) {
+                let declared = (owner.node.rel.clone(), owner.node.symbols.get(owner.idx).name);
+                if !types.contains(&declared) {
+                    types.push(declared);
+                }
+            }
+        }
+    }
+    let mut files = HashSet::new();
+    for (rel, name) in types {
+        let exposed = exposing_files(graph, &[rel], name);
+        files.extend(exposed.keys().cloned());
+    }
+    files
+}
+
+fn import_family(lang: &str) -> &str {
+    match lang {
+        "typescript" => "javascript",
+        "cpp" => "c",
+        "kotlin" => "java",
+        _ => lang,
+    }
+}
+
+fn caller_entries(graph: &Graph, query: &str, target_rels: &[String], language: Option<&str>, scope: Scope<'_>) -> Vec<Entry> {
+    // Call sites name the callee alone, so an owner-qualified name matches them by its last segment.
+    let symbol = leaf_of(query);
     if target_rels.is_empty() || symbol.is_empty() {
         return Vec::new();
     }
     let targets = exposing_files(graph, target_rels, symbol);
+    let owner_files = owner_type_files(graph, target_rels, query);
     let mut active_cids: Vec<(&str, u32)> = Vec::new();
     if let Some(id) = graph.token_id(symbol)
-        && !graph.calling_postings_by_id(id).is_empty()
+        && graph.calling_postings_by_id(id).len() != 0
     {
         active_cids.push((symbol, id));
     }
@@ -954,7 +845,7 @@ fn caller_entries(graph: &Graph, symbol: &str, target_rels: &[String], language:
         for name in exposed {
             if !active_cids.iter().any(|(n, _)| *n == name.as_str())
                 && let Some(id) = graph.token_id(name)
-                && !graph.calling_postings_by_id(id).is_empty()
+                && graph.calling_postings_by_id(id).len() != 0
             {
                 active_cids.push((name.as_str(), id));
             }
@@ -966,23 +857,18 @@ fn caller_entries(graph: &Graph, symbol: &str, target_rels: &[String], language:
 
     // Iterate ONLY nodes that actually contain a `CompactCall` targeting one of the exposed names
     // (via CSR `CallIndex`), avoiding scanning/hashing non-calling importers on every hop.
-    let merged_callers: Vec<u32>;
-    let calling_indices: &[u32] = if active_cids.len() == 1 {
-        graph.calling_postings_by_id(active_cids[0].1)
-    } else {
-        let mut all: Vec<u32> = Vec::new();
-        for &(_, cid) in &active_cids {
-            all.extend_from_slice(graph.calling_postings_by_id(cid));
-        }
-        all.sort_unstable();
-        all.dedup();
-        merged_callers = all;
-        &merged_callers
-    };
+    let mut callers = active_cids.iter().flat_map(|&(_, cid)| graph.calling_postings_by_id(cid));
+    let mut merged = Vec::new();
+    if active_cids.len() > 1 {
+        merged.extend(&mut callers);
+        merged.sort_unstable();
+        merged.dedup();
+    }
 
+    let target_families: HashSet<_> = target_rels.iter().filter_map(|rel| graph.node(rel)).map(|node| import_family(node.lang)).collect();
     let mut entries: Vec<Entry> = Vec::new();
     let mut matched_names: Vec<&str> = Vec::new();
-    for &idx in calling_indices {
+    for idx in merged.into_iter().chain(callers) {
         let node = &graph.nodes[idx as usize];
         if language.is_some_and(|l| node.lang != l) || !scope.contains(&node.rel) {
             continue;
@@ -997,13 +883,22 @@ fn caller_entries(graph: &Graph, symbol: &str, target_rels: &[String], language:
             declares_target = true;
             matched_names.extend(exposed.iter().map(String::as_str));
         }
-        for imp in &node.resolved_imports {
-            if let Some(exposed) = targets.get(imp) {
+        let node_imports = graph.import_indices_of(idx as usize);
+        for &imp_idx in node_imports {
+            if let Some(exposed) = targets.get(&graph.nodes[imp_idx as usize].rel) {
                 imports_target = true;
                 matched_names.extend(exposed.iter().map(String::as_str));
             }
         }
-        if node.resolved_imports.is_empty() && !node.raw_imports.is_empty() {
+        if owner_files.contains(&node.rel) || node_imports.iter().any(|&imp_idx| owner_files.contains(&graph.nodes[imp_idx as usize].rel)) {
+            imports_target = true;
+            matched_names.push(symbol);
+        }
+        if matched_names.is_empty()
+            && !node.raw_imports.is_empty()
+            && !graph.has_resolved_imports(idx as usize)
+            && target_families.contains(import_family(node.lang))
+        {
             matched_names.push(symbol);
         }
         if matched_names.is_empty() {
@@ -1023,13 +918,13 @@ fn caller_entries(graph: &Graph, symbol: &str, target_rels: &[String], language:
                 if call.is_method() && !call.is_self_recv() && !imports_target && !rust_self_qualified {
                     continue;
                 }
-                let caller = compact_caller_path(node, &parents, call, &mut overflow, None);
+                let caller = compact_caller_path(graph, node, &parents, call, &mut overflow, None);
                 entries.push(Entry {
                     file: node.rel.clone(),
                     line: call.line,
                     col: call.col + 1,
                     kind: "call",
-                    owner: caller.clone(),
+                    owner: String::new(),
                     caller,
                     line_text: String::new(),
                 });
@@ -1038,6 +933,15 @@ fn caller_entries(graph: &Graph, symbol: &str, target_rels: &[String], language:
     }
     sort_entries(&mut entries, true);
     entries
+}
+
+/// The trimmed text of `line` in `file`, each file read once into `sources`; empty for a file the graph does not hold.
+fn source_line<'m, 'k>(graph: &Graph, sources: &'m mut HashMap<&'k str, std::sync::Arc<Source>>, file: &'k str, line: u32) -> &'m str {
+    let Some(node) = graph.node(file) else {
+        return "";
+    };
+    let src = sources.entry(file).or_insert_with(|| node.read());
+    src.lines().get(line.saturating_sub(1) as usize).map_or("", |s| s.trim())
 }
 
 pub(super) fn format_callers(graph: &Graph, symbol: &str, language: Option<&str>, scope: Scope<'_>, limit: usize) -> String {
@@ -1053,12 +957,7 @@ pub(super) fn format_callers(graph: &Graph, symbol: &str, language: Option<&str>
     ];
     rows.extend(entries.iter().take(limit).map(|e| {
         let caller = if e.caller.is_empty() { String::new() } else { format!("\tcaller={}", e.caller) };
-        let line_text = if let Some(node) = graph.node(&e.file) {
-            let src = sources.entry(e.file.as_str()).or_insert_with(|| node.read());
-            src.lines().get(e.line.saturating_sub(1) as usize).map_or("", |s| s.trim())
-        } else {
-            ""
-        };
+        let line_text = source_line(graph, &mut sources, &e.file, e.line);
         format!("{}:{}:{}\t{}{caller}\t{}", e.file, e.line, e.col, e.kind, head_chars(line_text, 80))
     }));
     if entries.len() > limit {
@@ -1072,36 +971,33 @@ struct Level {
     label: String,
 }
 
-fn caller_names(graph: &Graph, symbol: &str, language: Option<&str>, scope: Scope<'_>) -> (Vec<(String, String, bool)>, usize) {
+struct Caller {
+    label: String,
+    target: Option<(String, String)>,
+}
+
+fn caller_names(graph: &Graph, symbol: &str, targets: &[String], language: Option<&str>, scope: Scope<'_>) -> (Vec<Caller>, usize) {
     const ANON_LEAF_MAX: usize = 6;
-    let targets = caller_target_rels(graph, symbol, language, scope);
-    let entries = caller_entries(graph, symbol, &targets, language, scope.for_callers());
-    let mut named: Vec<(String, String, bool)> = Vec::new();
-    let mut anon_leaves: Vec<(&str, u32, String)> = Vec::new();
-    for e in &entries {
-        let loc = format!("{}:{}", e.file, e.line);
-        if !e.caller.is_empty() && e.caller != symbol {
-            if !named.iter().any(|(n, _, _)| *n == e.caller) {
-                named.push((e.caller.clone(), loc, false));
-            }
-        } else if e.caller.is_empty() && !anon_leaves.iter().any(|(_, _, l)| *l == loc) {
-            anon_leaves.push((e.file.as_str(), e.line, loc));
+    let mut entries = caller_entries(graph, symbol, targets, language, scope.for_callers());
+    entries.dedup_by(|a, b| a.file == b.file && a.caller == b.caller && (!a.caller.is_empty() || a.line == b.line));
+    let mut named = Vec::new();
+    let mut anon_leaves = Vec::new();
+    for e in entries {
+        if e.caller.is_empty() {
+            anon_leaves.push(e);
+        } else if e.caller != symbol || !targets.contains(&e.file) {
+            named.push(Caller { label: format!("{}\t{}:{}", e.caller, e.file, e.line), target: Some((e.file, e.caller)) });
         }
     }
     // Anonymous call sites past the bound are counted, never silently dropped.
     let omitted = if anon_leaves.len() <= ANON_LEAF_MAX { 0 } else { anon_leaves.len() };
     if omitted == 0 && !anon_leaves.is_empty() {
         let mut sources: HashMap<&str, std::sync::Arc<Source>> = HashMap::new();
-        for (file, line, loc) in anon_leaves {
-            let line_text = if let Some(node) = graph.node(file) {
-                let src = sources.entry(file).or_insert_with(|| node.read());
-                src.lines().get(line.saturating_sub(1) as usize).map_or("", |s| s.trim())
-            } else {
-                ""
-            };
+        for e in &anon_leaves {
+            let line_text = source_line(graph, &mut sources, &e.file, e.line);
             let snippet: String = line_text.split_whitespace().collect::<Vec<_>>().join(" ");
             let snippet = if snippet.is_empty() { "call".to_string() } else { snippet };
-            named.push((format!("«{}»", head_chars(&snippet, 48)), loc, true));
+            named.push(Caller { label: format!("«{}»\t{}:{}", head_chars(&snippet, 48), e.file, e.line), target: None });
         }
     }
     (named, omitted)
@@ -1119,24 +1015,22 @@ pub(super) fn format_transitive_callers(graph: &Graph, root: &str, opts: Transit
     struct Walk<'g, 'o> {
         graph: &'g Graph,
         opts: &'o TransitiveOptions<'o>,
-        expanded: HashSet<String>,
+        expanded: HashSet<(String, String)>,
         collected: Vec<Level>,
     }
     impl Walk<'_, '_> {
-        fn walk(&mut self, symbol: &str, level: usize) {
-            if level >= self.opts.depth {
-                return;
-            }
-            if self.expanded.contains(symbol) {
-                self.collected.push(Level { indent: level + 1, label: format!("{symbol} … (callers expanded above)") });
-                return;
-            }
-            self.expanded.insert(symbol.to_string());
-            let (names, omitted) = caller_names(self.graph, symbol, self.opts.language, self.opts.scope);
-            for (name, loc, leaf) in names {
-                self.collected.push(Level { indent: level + 1, label: format!("{name}\t{loc}") });
-                if !leaf {
-                    self.walk(&name, level + 1);
+        fn walk(&mut self, symbol: &str, targets: &[String], level: usize) {
+            let (names, omitted) = caller_names(self.graph, symbol, targets, self.opts.language, self.opts.scope);
+            for Caller { label, target } in names {
+                self.collected.push(Level { indent: level + 1, label });
+                if level + 1 < self.opts.depth
+                    && let Some((file, name)) = target
+                {
+                    if self.expanded.insert((file.clone(), name.clone())) {
+                        self.walk(&name, std::slice::from_ref(&file), level + 1);
+                    } else {
+                        self.collected.push(Level { indent: level + 2, label: format!("{name} … (callers expanded above)") });
+                    }
                 }
             }
             if omitted > 0 {
@@ -1147,8 +1041,10 @@ pub(super) fn format_transitive_callers(graph: &Graph, root: &str, opts: Transit
             }
         }
     }
-    let mut walk = Walk { graph, opts: &opts, expanded: HashSet::new(), collected: Vec::new() };
-    walk.walk(root, 0);
+    let targets = caller_target_rels(graph, root, opts.language, opts.scope);
+    let expanded = targets.iter().map(|file| (file.clone(), root.to_owned())).collect();
+    let mut walk = Walk { graph, opts: &opts, expanded, collected: Vec::new() };
+    walk.walk(root, &targets, 0);
     let collected = walk.collected;
     if collected.is_empty() {
         return "(no callers)".to_string();
@@ -1166,7 +1062,7 @@ pub(super) fn format_transitive_callers(graph: &Graph, root: &str, opts: Transit
     let has_more = start + slice.len() < total;
     let mut lines = vec![
         format!(
-            "# transitive callers of {root} (depth={depth}) — page {page}, nodes {}-{} of {total}; INDENTED children are ITS callers",
+            "# transitive callers of {root} (depth={depth}) — page {page}, nodes {}-{} of {total}; INDENTED children are ITS caller-name matches (importer-restricted, not binding-resolved; verify with grep/read)",
             start + 1,
             start + slice.len()
         ),
@@ -1181,39 +1077,58 @@ pub(super) fn format_transitive_callers(graph: &Graph, root: &str, opts: Transit
     lines.join("\n")
 }
 
-/// Calls made inside `symbol` of `node` (and, for a container, inside its members).
-fn callee_sites(node: &Node, symbol: &str) -> Option<Vec<CallInfo>> {
+/// Calls made inside the declaration of `node` at `decl_line` named by `symbol` (the first so named when none starts
+/// there): a function's own body, not the functions declared in it; a container's members and all they enclose, with
+/// the `impl` members in the file whose owner resolves to that type. A call counts by the symbol that encloses it, never
+/// by a name it shares with another declaration.
+fn callee_sites(graph: &Graph, node: &Node, symbol: &str, decl_line: u32) -> Option<Vec<CallInfo>> {
     let calls = node.calls()?;
-    let mut owned: HashSet<&str> = HashSet::from([symbol]);
-    let containers: Vec<usize> =
-        node.symbols.iter().enumerate().filter(|(_, s)| s.name == symbol && CONTAINER_KINDS.contains(&s.kind)).map(|(i, _)| i).collect();
-    if !containers.is_empty() {
-        let parents = parent_index(&node.symbols);
-        for (i, s) in node.symbols.iter().enumerate() {
-            if s.name.is_empty() || owned.contains(s.name) {
-                continue;
-            }
-            if super::outline::ancestors(&parents, i).iter().any(|a| containers.contains(a)) {
-                owned.insert(s.name);
-            }
-        }
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, s) in node.symbols.iter().enumerate() {
+        by_name.entry(s.name).or_default().push(i);
     }
-    Some(calls.iter().filter(|c| owned.contains(c.in_symbol.as_str())).cloned().collect())
+    let named = by_name.get(symbol).map_or(&[][..], Vec::as_slice);
+    let Some(decl) = named.iter().copied().find(|&i| node.symbols.get(i).start_line == decl_line).or_else(|| named.first().copied()) else {
+        return Some(Vec::new());
+    };
+    let enclosing = |call: &CallInfo| match by_name.get(call.in_symbol.as_str()) {
+        Some(candidates) if !call.in_symbol.is_empty() => innermost_covering(node, candidates.iter().copied(), call.line),
+        _ => None,
+    };
+    if !CONTAINER_KINDS.contains(&node.symbols.get(decl).kind) {
+        return Some(calls.iter().filter(|c| c.in_symbol == symbol && enclosing(c) == Some(decl)).cloned().collect());
+    }
+    let parents = parent_index(&node.symbols);
+    let mut is_root = vec![false; node.symbols.len()];
+    for i in impl_members(graph, node, &parents, decl).into_iter().chain(std::iter::once(decl)) {
+        is_root[i] = true;
+    }
+    let root = |i: &usize| {
+        #[cfg(test)]
+        CONTAINMENT_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        is_root[*i]
+    };
+    let inside: Vec<bool> = (0..node.symbols.len()).map(|i| root(&i) || ancestors(&parents, i).iter().any(root)).collect();
+    let inside_names: HashSet<&str> = by_name.iter().filter(|(_, ids)| ids.iter().any(|&i| inside[i])).map(|(name, _)| *name).collect();
+    Some(calls.iter().filter(|c| inside_names.contains(c.in_symbol.as_str()) && enclosing(c).is_some_and(|i| inside[i])).cloned().collect())
 }
 
-pub(super) fn format_callees(graph: &Graph, decl_rel: &str, symbol: &str, language: Option<&str>) -> String {
+/// `decl_line` is where the declaration the query resolved to starts: a file may hold other declarations of the same name
+/// under other owners.
+pub(super) fn format_callees(graph: &Graph, decl_rel: &str, symbol: &str, language: Option<&str>, decl_line: u32) -> String {
     const CAP: usize = 200;
     const EXTERNAL_LIST_CAP: usize = 20;
     let Some(node) = graph.node(decl_rel) else {
         return "(no callees)".to_string();
     };
-    let sites = callee_sites(node, symbol).unwrap_or_default();
+    let sites = callee_sites(graph, node, leaf_of(symbol), decl_line).unwrap_or_default();
     let mut seen: HashSet<(&str, &str, &str)> = HashSet::new();
     let unique: Vec<&CallInfo> = sites.iter().filter(|c| seen.insert((c.kind, c.recv.as_str(), c.name.as_str()))).collect();
     if unique.is_empty() {
         return "(no callees)".to_string();
     }
     let effective_lang = language.or(Some(node.lang));
+    let caller_imports = graph.node_index(&node.rel).map_or(&[][..], |idx| graph.import_indices_of(idx));
     let mut decls: HashMap<&str, Option<super::hits::Hit>> = HashMap::new();
     let mut rows = vec![format!("# callees of {symbol} in {}", node.rel)];
     let mut externals: Vec<&str> = Vec::new();
@@ -1223,8 +1138,10 @@ pub(super) fn format_callees(graph: &Graph, decl_rel: &str, symbol: &str, langua
                 && (call.kind != "method"
                     || call.recv.is_empty()
                     || d.rel == node.rel
-                    || node.resolved_imports.contains(&d.rel)
-                    || node.resolved_imports.iter().any(|imp| graph.node(imp).is_some_and(|m| m.resolved_imports.contains(&d.rel))))
+                    || graph.node_index(&d.rel).is_some_and(|di| {
+                        let di = di as u32;
+                        caller_imports.contains(&di) || caller_imports.iter().any(|&imp| graph.import_indices_of(imp as usize).contains(&di))
+                    }))
         });
         match decl {
             Some(d) => {

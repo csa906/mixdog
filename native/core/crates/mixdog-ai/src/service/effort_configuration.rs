@@ -19,14 +19,7 @@ const ANTHROPIC_MIN_VERSION: [(&str, (u32, u32)); 5] = [("opus", (5, 0)), ("sonn
 /// GPT-6 and later, standard single-agent mode.
 const OPENAI_MIN_MAJOR: f64 = 6.0;
 
-fn js_truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null | Value::Bool(false)) => false,
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
-        Some(_) => true,
-    }
-}
+use mixdog_js::truthy_opt as js_truthy;
 
 /// `String(model || '')`.
 fn model_text(model: &Value) -> String {
@@ -152,6 +145,12 @@ pub fn custom_auto_effort_capable(provider: &str, protocol: Option<&Value>, mode
     is_custom_provider_name(provider)
         && protocol.is_some_and(|p| *p == "openai-chat" || *p == "openai-responses")
         && custom_levels(model).is_some_and(|levels| !levels.is_empty())
+}
+
+/// Native Antigravity CLI (`acp-antigravity`) takes per-request effort, so a route whose model
+/// exposes a non-empty Auto effort ladder supports Auto effort unless explicitly disabled.
+pub fn antigravity_cli_auto_effort_capable(provider: &str, opts: &Value) -> bool {
+    matches!(provider, "acp-antigravity" | "acp-antigravity-cli") && opts.get("effortConfigurationEnabled") != Some(&Value::Bool(false))
 }
 
 #[cfg(test)]

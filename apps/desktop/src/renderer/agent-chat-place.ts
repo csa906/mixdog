@@ -339,25 +339,22 @@ function walkHandoffs(places: readonly number[], placeRows: readonly TranscriptR
       const status = String(record.status);
       const line = status === 'working' ? progressLineOf(record) : '';
       if (line && sessionId && !progress.has(sessionId)) progress.set(sessionId, line);
-      if (status === 'blocked') {
-        if (!sessionId) {
+      if (status === 'blocked' && sessionId) {
+        const sendId = typeof record.sendId === 'string' ? record.sendId : '';
+        const ended = resolvedEnd(answered, after, sessionId, sendId);
+        const key = episodeKey(sessionId, ended);
+        if (episodeWaitSeen.has(key)) {
           hiddenReports.add(at);
         } else {
-          const sendId = typeof record.sendId === 'string' ? record.sendId : '';
-          const ended = resolvedEnd(answered, after, sessionId, sendId);
-          const key = episodeKey(sessionId, ended);
-          if (episodeWaitSeen.has(key)) {
-            hiddenReports.add(at);
-          } else {
-            episodeWaitSeen.add(key);
-            if (ended) waitEnded.set(at, ended.status);
-            if (!lineSessions.has(sessionId)) {
-              lineSessions.add(sessionId);
-              waitPrompts.add(at);
-            }
+          episodeWaitSeen.add(key);
+          if (ended) waitEnded.set(at, ended.status);
+          if (!lineSessions.has(sessionId)) {
+            lineSessions.add(sessionId);
+            waitPrompts.add(at);
           }
         }
       } else if (!TASK_REPORT_ENDED.has(status)) {
+        // A start, progress, or a wait that names no session.
         hiddenReports.add(at);
       }
       const ends = reportEnds(record);
@@ -620,6 +617,12 @@ export function taskWaitPromptAt(rows: readonly TranscriptRowModel[], index: num
 
 type Sender = { side: AgentChatSide; speaker: string; source?: string; bot?: boolean };
 
+/** A schedule's or webhook's result stored before results carried their routine marker: the agent's own Markdown bubble
+ *  in a chat (AgentRoutineBody), and a message the conversation find reads. */
+export function isLegacyRoutineResult(item: TranscriptItem | undefined): boolean {
+  return item?.kind === 'notice' && !item.room && !item.routine && /^(?:⏱|🔗)\s/u.test(String(item.text || ''));
+}
+
 /** null: a row that neither groups nor breaks a group (tool rounds, the live
  *  band, turn gaps). */
 function rowSender(rows: readonly TranscriptRowModel[], index: number, cardKey?: string): Sender | null {
@@ -649,9 +652,7 @@ function rowSender(rows: readonly TranscriptRowModel[], index: number, cardKey?:
     // an old result row without the marker stays a bubble.
     const routine = chatRoutineOf(item);
     if (routine) return { side: 'agent', speaker: '', source: `${routine.kind}:${routine.name}` };
-    if (item.kind === 'notice' && !item.room && !item.routine && /^(?:⏱|🔗)\s/u.test(String(item.text || ''))) {
-      return { side: 'agent', speaker: '' };
-    }
+    if (isLegacyRoutineResult(item)) return { side: 'agent', speaker: '' };
     if (item.kind === 'notice' && item.room?.kind === 'speech')
       return { side: 'agent', speaker: item.room.speaker || '' };
     // A member typing is the transient typing bubble (agentTypingLead).

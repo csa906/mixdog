@@ -11,7 +11,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
 use mixdog_core_api::domain::common::AbsPath;
@@ -40,6 +39,9 @@ use crate::connection::Fault;
 use crate::connection::Incoming;
 use crate::connection::RpcError;
 use crate::files::TextFiles;
+use crate::notice;
+use crate::notice::Held;
+use crate::notice::HeldEnd;
 use crate::preset::AgentPreset;
 use crate::preset::OwnToolsOff;
 use crate::preset::ProcessScope;
@@ -55,6 +57,9 @@ use crate::surface::TurnUsage;
 use crate::surface::input_excludes_cache;
 use crate::surface::provider_usage;
 use crate::turn::TurnEnd;
+use crate::turn::cost_of;
+use crate::turn::outcome;
+use crate::turn::rejection;
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const SEARCH_SANDBOX_DIR: &str = "search-sandbox";
@@ -65,9 +70,7 @@ You are running in a web-search-only session.
 - Do NOT inspect local files, run shell commands, fetch local paths, or call any other tool.
 - Base your answer on the search results and cite sources with markdown links `[Title](https://...)`.";
 
-fn now_ms() -> i64 {
-    mixdog_rt::wall_clock!().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
-}
+use mixdog_rt::time::wall_now_ms as now_ms;
 
 /// [`TextFiles`] wrapper for web-search-only sessions that blocks every local file read and
 /// exposes no readable roots while still allowing sandbox folder and agent-file lifecycle ops.
@@ -197,22 +200,25 @@ impl SearchSandbox {
         &self.path
     }
 
-    async fn cleanup(&mut self) {
-        let remove_now = {
-            let mut guard = lock(&self.state);
-            match *guard {
-                SandboxState::Creating { ref mut remove_after } => {
-                    *remove_after = true;
-                    false
-                }
-                SandboxState::Ready => {
-                    *guard = SandboxState::Cleaned;
-                    true
-                }
-                SandboxState::Cleaned => false,
+    /// Moves the sandbox towards its removal: one still being created is removed by its creation task, and a ready one
+    /// is the caller's to remove now (`true`).
+    fn take_removal(&self) -> bool {
+        let mut guard = lock(&self.state);
+        match *guard {
+            SandboxState::Creating { ref mut remove_after } => {
+                *remove_after = true;
+                false
             }
-        };
-        if remove_now {
+            SandboxState::Ready => {
+                *guard = SandboxState::Cleaned;
+                true
+            }
+            SandboxState::Cleaned => false,
+        }
+    }
+
+    async fn cleanup(&mut self) {
+        if self.take_removal() {
             crate::connection::remove_folder(self.files.as_ref(), self.path.clone(), SEARCH_SANDBOX_FOLDER).await;
         }
     }
@@ -220,21 +226,7 @@ impl SearchSandbox {
 
 impl Drop for SearchSandbox {
     fn drop(&mut self) {
-        let remove_now = {
-            let mut guard = lock(&self.state);
-            match *guard {
-                SandboxState::Creating { ref mut remove_after } => {
-                    *remove_after = true;
-                    false
-                }
-                SandboxState::Ready => {
-                    *guard = SandboxState::Cleaned;
-                    true
-                }
-                SandboxState::Cleaned => false,
-            }
-        };
-        if remove_now {
+        if self.take_removal() {
             let files = self.files.clone();
             let path = self.path.clone();
             if tokio::runtime::Handle::try_current().is_ok() {
@@ -372,37 +364,25 @@ impl AgentWebSearch {
         let no_read_files: Arc<dyn TextFiles> = Arc::new(SearchNoReadFiles(self.agents.parts.files.clone()));
         self.agents.ensure_shared_storage_lock(preset).await;
         let _open_guard = self.agents.begin_session_open();
+        let open = Open {
+            preset: search_preset,
+            program: &program,
+            cwd,
+            definitions: &self.agents.parts.definitions,
+            stored: None,
+            rules: Some(SEARCH_ONLY_RULES.to_owned()),
+            held: None,
+            grants: Arc::default(),
+            handed: None,
+            temp: None,
+        };
         let open_session = async {
             match preset.scope {
                 ProcessScope::PerSession => {
-                    let open = Open {
-                        preset: search_preset,
-                        program: &program,
-                        cwd,
-                        definitions: &self.agents.parts.definitions,
-                        stored: None,
-                        rules: Some(SEARCH_ONLY_RULES.to_owned()),
-                        held: None,
-                        grants: Arc::default(),
-                        handed: None,
-                        temp: None,
-                    };
                     AgentSession::open(self.agents.parts.processes.clone(), no_read_files, open, wake, Box::new(|| {})).await.map(OwnedSession::new)
                 }
                 ProcessScope::PerSessionServer => {
                     self.agents.await_ephemeral_stops(&preset.id).await;
-                    let open = Open {
-                        preset: search_preset,
-                        program: &program,
-                        cwd,
-                        definitions: &self.agents.parts.definitions,
-                        stored: None,
-                        rules: Some(SEARCH_ONLY_RULES.to_owned()),
-                        held: None,
-                        grants: Arc::default(),
-                        handed: None,
-                        temp: None,
-                    };
                     self.agents
                         .open_own_server(
                             preset,
@@ -418,21 +398,7 @@ impl AgentWebSearch {
                 }
                 // An open that fails says why, and leaves the server as it is: only the server's exit ends it.
                 ProcessScope::Shared => match self.agents.shared_server(preset, &program).await {
-                    Ok((lease, _)) => {
-                        let open = Open {
-                            preset: search_preset,
-                            program: &program,
-                            cwd,
-                            definitions: &self.agents.parts.definitions,
-                            stored: None,
-                            rules: Some(SEARCH_ONLY_RULES.to_owned()),
-                            held: None,
-                            grants: Arc::default(),
-                            handed: None,
-                            temp: None,
-                        };
-                        AgentSession::open_on_shared_owned(lease, open, wake, Box::new(|| {})).await
-                    }
+                    Ok((lease, _)) => AgentSession::open_on_shared_owned(lease, open, wake, Box::new(|| {})).await,
                     Err(fault) => Err(fault),
                 },
             }
@@ -510,14 +476,7 @@ impl AcpSearchBackend for AgentWebSearch {
         let session = registered.session.clone();
 
         if request.model != DEFAULT_MODEL {
-            let provider_effort = self.agents.provider_effort(&preset.provider);
-            let model = crate::tiers::agent_model_for(
-                &session.models(),
-                &preset.quirks.effort_tiers,
-                &request.model,
-                request.effort.as_deref(),
-                provider_effort.as_deref(),
-            );
+            let model = crate::runs::agent_model_id(&self.agents, preset, &session, &request.model, request.effort.as_deref());
             let selected = tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
@@ -545,55 +504,24 @@ impl AcpSearchBackend for AgentWebSearch {
         let served_model = current_model.clone().or_else(|| (request.model != DEFAULT_MODEL).then(|| request.model.clone()));
         let (usage, excludes_cache) = outcome.usage.as_ref().map(|u| (Some(provider_usage(u)), input_excludes_cache(u))).unwrap_or((None, false));
 
-        match outcome.end {
-            TurnEnd::Completed { text, stop_reason, tool_calls } => {
-                let mapped = map_turn_outcome(
-                    TurnEnd::Completed { text, stop_reason, tool_calls },
-                    &request.provider,
-                    served_model,
-                    outcome.citations,
-                    outcome.calls,
-                    usage,
-                    excludes_cache,
-                );
-                if mapped.is_ok() {
-                    self.agents.answered(preset).await;
+        match &outcome.end {
+            TurnEnd::Refused { message } => self.agents.refused(preset, message).await,
+            TurnEnd::Failed { message, code: Some(AUTH_REQUIRED), .. } => self.agents.signed_out(preset, message.clone()).await,
+            TurnEnd::Failed { message, code, reported: true, .. } => {
+                let check = QuotaCheck { model: &request.model, current: current_model.as_deref(), now_ms: now_ms(), stop: cancel };
+                let turn_error = self.agents.failure(preset, message.clone(), *code, Value::Null, Some(check)).await;
+                if turn_error.provider_error.as_ref().is_some_and(|detail| detail.kind == "quota_exhausted") {
+                    return Err(AcpSearchError::capacity(message.clone()).with_usage(usage, excludes_cache));
                 }
-                mapped
             }
-            TurnEnd::Interrupted => Err(AcpSearchError::cancelled("This operation was aborted").with_usage(usage, excludes_cache)),
-            TurnEnd::CompactNeeded { .. } | TurnEnd::CompactionWithdrawn { .. } => {
-                Err(AcpSearchError::failed("ACP web search unexpectedly requested mid-turn compaction").with_usage(usage, excludes_cache))
-            }
-            TurnEnd::ContextOverflow { message, .. } => Err(AcpSearchError::failed(message).with_usage(usage, excludes_cache)),
-            TurnEnd::Refused { message } => {
-                self.agents.refused(preset, &message).await;
-                Err(AcpSearchError::refusal(message).with_usage(usage, excludes_cache))
-            }
-            TurnEnd::Failed { message, code, reported, notice } => {
-                if code == Some(AUTH_REQUIRED) {
-                    self.agents.signed_out(preset, message.clone()).await;
-                    return Err(AcpSearchError::sign_in(message).with_usage(usage, excludes_cache));
-                }
-                if reported {
-                    let check = QuotaCheck { model: &request.model, current: current_model.as_deref(), now_ms: now_ms(), stop: cancel };
-                    let turn_error = self.agents.failure(preset, message.clone(), code, Value::Null, Some(check)).await;
-                    let is_quota = turn_error.provider_error.as_ref().is_some_and(|detail| detail.kind == "quota_exhausted");
-                    if is_quota || is_capacity_failure(&message, code) {
-                        return Err(AcpSearchError::capacity(message).with_usage(usage, excludes_cache));
-                    }
-                }
-                map_turn_outcome(
-                    TurnEnd::Failed { message, code, reported, notice },
-                    &request.provider,
-                    served_model,
-                    outcome.citations,
-                    outcome.calls,
-                    usage,
-                    excludes_cache,
-                )
-            }
+            _ => {}
         }
+        let completed = matches!(outcome.end, TurnEnd::Completed { .. });
+        let mapped = map_turn_outcome(outcome.end, &request.provider, served_model, outcome.citations, outcome.calls, usage, excludes_cache);
+        if completed && mapped.is_ok() {
+            self.agents.answered(preset).await;
+        }
+        mapped
     }
 }
 
@@ -658,6 +586,18 @@ struct SearchTurnOutcome {
     citations: Vec<NativeSource>,
     usage: Option<TurnUsage>,
     cancelled_prompt: Option<u64>,
+}
+
+impl SearchTurnOutcome {
+    /// The outcome of a search turn that ended before its prompt was sent.
+    fn unsent(end: TurnEnd) -> Self {
+        Self { end, calls: Vec::new(), citations: Vec::new(), usage: None, cancelled_prompt: None }
+    }
+}
+
+/// The end of a search turn whose session closed under it with `fault`.
+fn fault_end(fault: &Fault) -> TurnEnd {
+    TurnEnd::Failed { message: fault.to_string(), code: fault_code(fault), reported: false, notice: None }
 }
 
 /// What the agent asked the search that no turn reads any more is answered: a permission request is cancelled, any other
@@ -767,30 +707,18 @@ async fn run_search_turn(session: &Arc<AgentSession>, quirks: &Quirks, request: 
         biased;
         () = cancel.cancelled() => {
             guard.teardown().await;
-            return SearchTurnOutcome { end: TurnEnd::Interrupted, calls: Vec::new(), citations: Vec::new(), usage: None, cancelled_prompt: None };
+            return SearchTurnOutcome::unsent(TurnEnd::Interrupted);
         }
         () = session.gone().cancelled() => {
             let fault = session.closed();
             guard.teardown().await;
-            return SearchTurnOutcome {
-                end: TurnEnd::Failed { message: fault.to_string(), code: fault_code(&fault), reported: false, notice: None },
-                calls: Vec::new(),
-                citations: Vec::new(),
-                usage: None,
-                cancelled_prompt: None,
-            };
+            return SearchTurnOutcome::unsent(fault_end(&fault));
         }
         sent = session.prompt(prompt_blocks) => match sent {
             Ok(id) => id,
             Err(fault) => {
                 guard.teardown().await;
-                return SearchTurnOutcome {
-                    end: TurnEnd::Failed { message: fault.to_string(), code: fault_code(&fault), reported: false, notice: None },
-                    calls: Vec::new(),
-                    citations: Vec::new(),
-                    usage: None,
-                    cancelled_prompt: None,
-                };
+                return SearchTurnOutcome::unsent(fault_end(&fault));
             }
         },
     };
@@ -810,16 +738,12 @@ async fn run_search_turn(session: &Arc<AgentSession>, quirks: &Quirks, request: 
                     cancelled_prompt = Some(prompt_id);
                     break Err(TurnEnd::Interrupted);
                 }
-                () = session.gone().cancelled() => {
-                    let fault = session.closed();
-                    break Err(TurnEnd::Failed { message: fault.to_string(), code: fault_code(&fault), reported: false, notice: None });
-                }
+                () = session.gone().cancelled() => break Err(fault_end(&session.closed())),
                 item = stream.recv() => item,
             }
         };
         let Some(incoming) = next else {
-            let fault = session.closed();
-            break Err(TurnEnd::Failed { message: fault.to_string(), code: fault_code(&fault), reported: false, notice: None });
+            break Err(fault_end(&session.closed()));
         };
 
         match incoming {
@@ -836,20 +760,17 @@ async fn run_search_turn(session: &Arc<AgentSession>, quirks: &Quirks, request: 
                 }
                 if session.gone().is_cancelled() {
                     guard.state_mut().queue.push_front(Incoming::Request { id, method, params });
-                    let fault = session.closed();
-                    break Err(TurnEnd::Failed { message: fault.to_string(), code: fault_code(&fault), reported: false, notice: None });
+                    break Err(fault_end(&session.closed()));
                 }
                 // Granted or refused, the answer goes in behind what was written to the agent before it, cancelled where
                 // it still waits there when the search is stopped; an input that takes nothing any more fails the search.
                 if !session.answer_permission(id, answer, cancel) {
-                    let fault = session.closed();
-                    break Err(TurnEnd::Failed { message: fault.to_string(), code: fault_code(&fault), reported: false, notice: None });
+                    break Err(fault_end(&session.closed()));
                 }
             }
             Incoming::Request { id, method, .. } => {
                 if !session.answer(id, Err(not_offered(&method))) {
-                    let fault = session.closed();
-                    break Err(TurnEnd::Failed { message: fault.to_string(), code: fault_code(&fault), reported: false, notice: None });
+                    break Err(fault_end(&session.closed()));
                 }
             }
             Incoming::Tool(ask) => {
@@ -867,9 +788,8 @@ async fn run_search_turn(session: &Arc<AgentSession>, quirks: &Quirks, request: 
     };
 
     guard.teardown().await;
-    if let Some((count, context)) = state.seen_context {
+    if let Some((count, _)) = state.seen_context {
         session.mark_context_reported(count);
-        let _ = context;
     }
 
     let (calls, citations) = extract_calls_and_citations(&state, &request.query);
@@ -879,15 +799,16 @@ async fn run_search_turn(session: &Arc<AgentSession>, quirks: &Quirks, request: 
     match ended {
         Ok(answer) => {
             let usage = usage_of(&answer, state.seen_context.map(|(_, ctx)| ctx), state.cost, &request.model, started_at_ms, run_ms, calls.len() as u64);
-            // A trailing failure notice with no usage is the agent reporting a failure inside the reply.
-            if let Some(held) = state.held.take() {
-                if usage.is_none()
-                    && let Some(said) = quirks.failure_notice(&held)
-                {
+            // A trailing failure notice is the agent reporting a failure inside the reply.
+            // A cancelled prompt is a cancellation whatever it held.
+            let closed = Some(&answer).filter(|answer| !answer.get("stopReason").and_then(Value::as_str).is_some_and(notice::cancelled));
+            match notice::end(&mut state.held, quirks, closed, state.seen_context.is_some() || state.cost.is_some()) {
+                Some(HeldEnd::Notice(said)) => {
                     let end = classify_reported_failure(quirks, said, None, None);
                     return SearchTurnOutcome { end, calls, citations, usage, cancelled_prompt };
                 }
-                state.answer.push_str(&held);
+                Some(HeldEnd::Reply(text)) => state.answer.push_str(&text),
+                None => {}
             }
             let final_text = state.answer.trim().to_owned();
             if calls.is_empty() && !final_text.is_empty() && quirks.account_refusals.iter().any(|marker| final_text.contains(marker.as_str())) {
@@ -927,7 +848,7 @@ async fn run_search_turn(session: &Arc<AgentSession>, quirks: &Quirks, request: 
 #[derive(Default)]
 struct SearchTurnState {
     answer: String,
-    held: Option<String>,
+    held: Option<Held>,
     order: Vec<String>,
     tools: HashMap<String, AgentTool>,
     derived_search_tools: HashSet<String>,
@@ -940,12 +861,6 @@ struct SearchTurnState {
 }
 
 impl SearchTurnState {
-    fn flush_held(&mut self) {
-        if let Some(held) = self.held.take() {
-            self.answer.push_str(&held);
-        }
-    }
-
     fn merge_tool(&mut self, update: &Value) -> Option<String> {
         let id = update.get("toolCallId").and_then(Value::as_str).filter(|id| !id.trim().is_empty())?.to_owned();
         if is_mcp_tool_call(update) {
@@ -984,22 +899,13 @@ impl SearchTurnState {
     /// `report` is the reading of a report of its context as the session routed it.
     fn handle_update(&mut self, quirks: &Quirks, update: &Value, report: Option<(u64, ContextUse)>) {
         let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or_default();
-        if matches!(kind, "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update" | "plan") {
-            self.flush_held();
-        }
+        let tools = &self.tools;
+        notice::gather(&mut self.held, quirks, update, |id| tools.contains_key(id), &mut self.answer);
         match kind {
             "agent_message_chunk" => {
                 if let Some(content) = update.get("content") {
                     match content.get("type").and_then(Value::as_str) {
-                        Some("text") => {
-                            if let Some(text) = content.get("text").and_then(Value::as_str).filter(|t| !t.is_empty()) {
-                                if quirks.failure_notice(text).is_some() {
-                                    self.held = Some(text.to_owned());
-                                } else {
-                                    self.answer.push_str(text);
-                                }
-                            }
-                        }
+                        Some("text") => {}
                         Some("resource_link" | "resource") => {
                             collect_sources_from_content_block(content, &mut self.chunk_citations);
                         }
@@ -1060,7 +966,7 @@ fn decide_search_permission(params: &Value, state: &mut SearchTurnState) -> (Val
         let allow =
             options.iter().find(|(_, kind)| kind == "allow_once").or_else(|| options.iter().find(|(_, kind)| kind == "allow_always")).map(|(id, _)| id.clone());
         if allow.is_some() {
-            return (permission_outcome(allow), true);
+            return (outcome(allow), true);
         }
     }
 
@@ -1075,7 +981,7 @@ fn decide_search_permission(params: &Value, state: &mut SearchTurnState) -> (Val
         "unknown".to_owned()
     };
     state.refused_tools.push(label);
-    (permission_outcome(rejection_option(&options)), false)
+    (outcome(rejection(&options)), false)
 }
 
 fn is_mcp_tool_call(call: &Value) -> bool {
@@ -1167,27 +1073,6 @@ fn options_of(params: &Value) -> Vec<(String, String)> {
         .flatten()
         .filter_map(|option| Some((option.get("optionId")?.as_str()?.to_owned(), option.get("kind")?.as_str()?.to_owned())))
         .collect()
-}
-
-fn rejection_option(options: &[(String, String)]) -> Option<String> {
-    options.iter().find(|(_, kind)| kind == "reject_once").or_else(|| options.iter().find(|(_, kind)| kind == "reject_always")).map(|(id, _)| id.clone())
-}
-
-fn permission_outcome(option: Option<String>) -> Value {
-    match option {
-        Some(id) => json!({ "outcome": { "outcome": "selected", "optionId": id } }),
-        None => json!({ "outcome": { "outcome": "cancelled" } }),
-    }
-}
-
-fn cost_of(update: &Value) -> Option<UsdTicks> {
-    let cost = update.get("cost")?.as_object()?;
-    if let Some(currency) = cost.get("currency").and_then(Value::as_str)
-        && !currency.eq_ignore_ascii_case("usd")
-    {
-        return None;
-    }
-    UsdTicks::from_usd(cost.get("amount").and_then(Value::as_f64)?)
 }
 
 fn usage_of(
@@ -1513,14 +1398,7 @@ fn extract_sources_from_text(text: &str) -> Vec<NativeSource> {
 }
 
 fn find_http_scheme(text: &str) -> Option<usize> {
-    let https = text.find("https://");
-    let http = text.find("http://");
-    match (https, http) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
+    [text.find("https://"), text.find("http://")].into_iter().flatten().min()
 }
 
 fn rpc_error_to_turn_end(quirks: &Quirks, error: RpcError) -> TurnEnd {
@@ -1565,7 +1443,7 @@ pub(crate) fn map_turn_outcome(
         TurnEnd::Completed { text, stop_reason, .. } => {
             if let Some(reason) = stop_reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
                 let lower = reason.to_ascii_lowercase();
-                if matches!(lower.as_str(), "cancelled" | "canceled" | "aborted") {
+                if notice::cancelled(&lower) {
                     return Err(
                         AcpSearchError::cancelled(format!("ACP web search on \"{provider}\" was cancelled ({reason})")).with_usage(usage, input_excludes_cache)
                     );
@@ -1761,7 +1639,7 @@ mod tests {
 
     #[test]
     fn search_only_preset_enables_search_web_and_keeps_other_tools_disabled() {
-        let presets = crate::preset::builtin();
+        let presets = crate::preset::test_presets();
         let official = presets.iter().find(|p| p.id == "antigravity").expect("antigravity preset");
         let search = search_only_preset(official).expect("SessionMeta preset supports search-only isolation");
         let Some(OwnToolsOff::SessionMeta(meta)) = &search.own_tools_off else {
@@ -2342,7 +2220,7 @@ also (https://en.wikipedia.org/wiki/Actor_model_(computing)).";
         assert_eq!(err.usage.as_ref().unwrap().output_tokens, 5);
 
         // Readiness refusals map cleanly.
-        let preset = crate::preset::builtin().into_iter().find(|p| p.id == "antigravity").expect("preset");
+        let preset = crate::preset::test_presets().into_iter().find(|p| p.id == "antigravity").expect("preset");
         assert_eq!(refusal_to_error(&preset, &Refusal::Off).kind, AcpSearchErrorKind::NotInstalled);
         assert_eq!(refusal_to_error(&preset, &Refusal::NotReady(Readiness::NotInstalled)).kind, AcpSearchErrorKind::NotInstalled);
         assert_eq!(
@@ -2588,7 +2466,7 @@ also (https://en.wikipedia.org/wiki/Actor_model_(computing)).";
         customize: impl FnOnce(&mut [crate::preset::AgentPreset]),
     ) -> Arc<Agents> {
         let cwd = std::env::current_dir().expect("cwd");
-        let mut presets = crate::preset::builtin();
+        let mut presets = crate::preset::test_presets();
         customize(&mut presets);
         let agents = Agents::new(crate::agents::AgentsParts {
             presets: presets.clone(),
@@ -3533,7 +3411,7 @@ also (https://en.wikipedia.org/wiki/Actor_model_(computing)).";
         let agent = ScriptedAgent { events: Mutex::new(Some(event_rx)), written_tx, written_buf: Mutex::new(String::new()), killed: killed.clone() };
         let manager = Arc::new(InputClosing { agent, closed: AtomicBool::new(false) });
         let agents = test_shared_agents_for_search(Arc::new(TrackingFiles::new()), manager.clone());
-        let official = crate::preset::builtin().into_iter().find(|p| p.id == "antigravity").expect("official preset");
+        let official = crate::preset::test_presets().into_iter().find(|p| p.id == "antigravity").expect("official preset");
         let program = crate::session::Program::at("fake-agent");
         let mut seq = 0u64;
 
@@ -3578,7 +3456,7 @@ also (https://en.wikipedia.org/wiki/Actor_model_(computing)).";
         let manager =
             Arc::new(ScriptedAgent { events: Mutex::new(Some(event_rx)), written_tx, written_buf: Mutex::new(String::new()), killed: killed.clone() });
         let agents = test_shared_agents_for_search(Arc::new(TrackingFiles::new()), manager);
-        let official = crate::preset::builtin().into_iter().find(|p| p.id == "antigravity").expect("official preset");
+        let official = crate::preset::test_presets().into_iter().find(|p| p.id == "antigravity").expect("official preset");
         let program = crate::session::Program::at("fake-agent");
         let mut seq = 0u64;
 
@@ -3682,7 +3560,7 @@ also (https://en.wikipedia.org/wiki/Actor_model_(computing)).";
         let killed = Arc::new(AtomicBool::new(false));
         let agent = ScriptedAgent { events: Mutex::new(Some(event_rx)), written_tx, written_buf: Mutex::new(String::new()), killed: killed.clone() };
         let agents = test_shared_agents_for_search(Arc::new(TrackingFiles::new()), Arc::new(NoRoomFor { agent, refused: json!(95) }));
-        let official = crate::preset::builtin().into_iter().find(|p| p.id == "antigravity").expect("official preset");
+        let official = crate::preset::test_presets().into_iter().find(|p| p.id == "antigravity").expect("official preset");
         let program = crate::session::Program::at("fake-agent");
         let mut seq = 0u64;
 
@@ -3771,7 +3649,7 @@ also (https://en.wikipedia.org/wiki/Actor_model_(computing)).";
             Arc::new(ScriptedAgent { events: Mutex::new(Some(event_rx)), written_tx, written_buf: Mutex::new(String::new()), killed: killed.clone() });
         let files = Arc::new(TrackingFiles::new());
         let agents = test_agents_for_search(files.clone(), manager);
-        let official = crate::preset::builtin().into_iter().find(|p| p.id == "antigravity").expect("official preset");
+        let official = crate::preset::test_presets().into_iter().find(|p| p.id == "antigravity").expect("official preset");
         let search_preset = search_only_preset(&official).expect("search preset");
         let program = crate::session::Program::at("fake-agent");
 
@@ -4123,7 +4001,7 @@ also (https://en.wikipedia.org/wiki/Actor_model_(computing)).";
             Arc::new(ScriptedAgent { events: Mutex::new(Some(event_rx)), written_tx, written_buf: Mutex::new(String::new()), killed: killed.clone() });
         let files = Arc::new(TrackingFiles::new());
         let agents = test_agents_for_search(files, manager);
-        let mut load_preset = crate::preset::builtin().into_iter().find(|p| p.id == "antigravity").expect("official preset");
+        let mut load_preset = crate::preset::test_presets().into_iter().find(|p| p.id == "antigravity").expect("official preset");
         load_preset.quirks.reopen = crate::preset::Reopen::Load;
         let program = crate::session::Program::at("fake-agent");
 

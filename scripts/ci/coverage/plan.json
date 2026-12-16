@@ -71,10 +71,6 @@
         {
           "id": "root",
           "producer": "node"
-        },
-        {
-          "id": "desktop-fast-event-loop",
-          "producer": "node"
         }
       ]
     },
@@ -86,10 +82,6 @@
       "slots": [
         {
           "id": "root",
-          "producer": "node"
-        },
-        {
-          "id": "desktop-fast-event-loop",
           "producer": "node"
         }
       ]
@@ -135,7 +127,7 @@
       ]
     },
     {
-      "id": "linux/desktop-slow/1of3",
+      "id": "linux/desktop-slow/1of5",
       "os": "linux",
       "workflow": "release-gate.yml",
       "job": "desktop-slow",
@@ -156,7 +148,7 @@
       ]
     },
     {
-      "id": "linux/desktop-slow/2of3",
+      "id": "linux/desktop-slow/2of5",
       "os": "linux",
       "workflow": "release-gate.yml",
       "job": "desktop-slow",
@@ -168,7 +160,31 @@
       ]
     },
     {
-      "id": "linux/desktop-slow/3of3",
+      "id": "linux/desktop-slow/3of5",
+      "os": "linux",
+      "workflow": "release-gate.yml",
+      "job": "desktop-slow",
+      "slots": [
+        {
+          "id": "root",
+          "producer": "node"
+        }
+      ]
+    },
+    {
+      "id": "linux/desktop-slow/4of5",
+      "os": "linux",
+      "workflow": "release-gate.yml",
+      "job": "desktop-slow",
+      "slots": [
+        {
+          "id": "root",
+          "producer": "node"
+        }
+      ]
+    },
+    {
+      "id": "linux/desktop-slow/5of5",
       "os": "linux",
       "workflow": "release-gate.yml",
       "job": "desktop-slow",
@@ -512,7 +528,7 @@
       ]
     },
     {
-      "id": "macos/core-tests/1of3",
+      "id": "macos/core-tests/1of1",
       "os": "macos",
       "workflow": "release-gate.yml",
       "job": "core-tests-macos",
@@ -520,29 +536,17 @@
         {
           "id": "ci",
           "producer": "nextest"
-        }
-      ]
-    },
-    {
-      "id": "macos/core-tests/2of3",
-      "os": "macos",
-      "workflow": "release-gate.yml",
-      "job": "core-tests-macos",
-      "slots": [
+        },
         {
-          "id": "ci",
+          "id": "services-pg",
           "producer": "nextest"
-        }
-      ]
-    },
-    {
-      "id": "macos/core-tests/3of3",
-      "os": "macos",
-      "workflow": "release-gate.yml",
-      "job": "core-tests-macos",
-      "slots": [
+        },
         {
-          "id": "ci",
+          "id": "pg",
+          "producer": "nextest"
+        },
+        {
+          "id": "handoff",
           "producer": "nextest"
         }
       ]
@@ -618,26 +622,6 @@
           "producer": "nextest"
         }
       ]
-    },
-    {
-      "id": "macos/core-pg/1of1",
-      "os": "macos",
-      "workflow": "release-gate.yml",
-      "job": "core-pg-macos",
-      "slots": [
-        {
-          "id": "services-pg",
-          "producer": "nextest"
-        },
-        {
-          "id": "pg",
-          "producer": "nextest"
-        },
-        {
-          "id": "handoff",
-          "producer": "nextest"
-        }
-      ]
     }
   ],
   "listLegs": [
@@ -651,7 +635,7 @@
       "id": "macos/core-list/1of1",
       "os": "macos",
       "workflow": "release-gate.yml",
-      "job": "core-pg-macos"
+      "job": "core-tests-macos"
     },
     {
       "id": "windows/core-list/1of1",
@@ -710,6 +694,8 @@
         "packages/**/*-test.mjs",
         "benchmarks/terminal-bench-2.1/analysis/**/*.test.mjs",
         "benchmarks/terminal-bench-2.1/analysis/**/*-test.mjs",
+        "benchmarks/terminal-bench-2.1/harness/**/*.test.mjs",
+        "benchmarks/terminal-bench-2.1/harness/**/*-test.mjs",
         "packages/**/*.test.ts"
       ],
       "exclude": [
@@ -737,6 +723,11 @@
         "benchmarks/terminal-bench-2.1/analysis/**/*.slow.test.mjs",
         "benchmarks/terminal-bench-2.1/analysis/**/*.live.test.mjs",
         "benchmarks/terminal-bench-2.1/analysis/**/*.electron.test.mjs",
+        "benchmarks/terminal-bench-2.1/harness/**/*.slow.test.mjs",
+        "benchmarks/terminal-bench-2.1/harness/**/*.live.test.mjs",
+        "benchmarks/terminal-bench-2.1/harness/**/*.electron.test.mjs",
+        "benchmarks/terminal-bench-2.1/harness/anthropic_oauth_preflight_rust.test.mjs",
+        "benchmarks/terminal-bench-2.1/harness/prebake-rust.test.mjs",
         "scripts/ci/**",
         "scripts/rust-core/**",
         "packages/protocol-client/test/**"
@@ -792,7 +783,8 @@
         "deploy/**/*.slow.test.mjs",
         "apps/mixdogd-npm/**/*.slow.test.mjs",
         "packages/**/*.slow.test.mjs",
-        "benchmarks/terminal-bench-2.1/analysis/**/*.slow.test.mjs"
+        "benchmarks/terminal-bench-2.1/analysis/**/*.slow.test.mjs",
+        "benchmarks/terminal-bench-2.1/harness/**/*.slow.test.mjs"
       ],
       "exclude": ["scripts/rust-core/**"],
       "requires": [
@@ -848,11 +840,7 @@
       "include": ["apps/desktop/src/main/protocol/event-loop-lag.test.mjs"],
       "requires": [
         {
-          "anyOf": [
-            "linux/desktop-fast/1of3#desktop-fast-event-loop",
-            "linux/desktop-fast/2of3#desktop-fast-event-loop",
-            "linux/desktop-fast/3of3#desktop-fast-event-loop"
-          ]
+          "anyOf": ["linux/desktop-fast/1of3#desktop-fast-event-loop"]
         }
       ]
     },
@@ -886,7 +874,13 @@
       "exclude": ["apps/desktop/src/main/web-push-electron-runtime.slow.test.mjs"],
       "requires": [
         {
-          "anyOf": ["linux/desktop-slow/1of3#root", "linux/desktop-slow/2of3#root", "linux/desktop-slow/3of3#root"]
+          "anyOf": [
+            "linux/desktop-slow/1of5#root",
+            "linux/desktop-slow/2of5#root",
+            "linux/desktop-slow/3of5#root",
+            "linux/desktop-slow/4of5#root",
+            "linux/desktop-slow/5of5#root"
+          ]
         }
       ]
     },
@@ -897,7 +891,7 @@
       "include": ["apps/desktop/src/main/web-push-electron-runtime.slow.test.mjs"],
       "requires": [
         {
-          "anyOf": ["linux/desktop-slow/1of3#desktop-slow-web-push"]
+          "anyOf": ["linux/desktop-slow/1of5#desktop-slow-web-push"]
         }
       ]
     },
@@ -908,7 +902,7 @@
       "include": ["apps/relay/lib/web-push.test.mjs"],
       "requires": [
         {
-          "anyOf": ["linux/desktop-slow/1of3#child:apps/relay/lib/web-push.test.mjs"]
+          "anyOf": ["linux/desktop-slow/1of5#child:apps/relay/lib/web-push.test.mjs"]
         }
       ]
     },
@@ -1043,9 +1037,6 @@
       "requires": [
         {
           "anyOf": ["linux/packages/1of1"]
-        },
-        {
-          "anyOf": ["macos/root-fast/1of1"]
         }
       ]
     },
@@ -1133,7 +1124,7 @@
       "name": "windows-only",
       "family": "node",
       "owner": "release-engineering",
-      "include": ["apps/desktop/scripts/direct-e2e-isolation.test.mjs", "apps/desktop/src/main/secret-file.test.mjs"],
+      "include": ["apps/desktop/scripts/direct-e2e-isolation.test.mjs"],
       "requires": [
         {
           "anyOf": ["windows/desktop-computer/1of1#windows-only"]
@@ -1147,7 +1138,8 @@
       "include": [
         "apps/desktop/src/main/crash-handler-watch.slow.test.mjs",
         "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "apps/desktop/scripts/dev-fast-snapshot.slow.test.mjs"
+        "apps/desktop/scripts/dev-fast-snapshot.slow.test.mjs",
+        "apps/desktop/scripts/dev-isolated-lifecycle.slow.test.mjs"
       ],
       "requires": [
         {
@@ -1260,6 +1252,12 @@
     },
     {
       "glob": "native/core/vendor/rtc-turn/**",
+      "class": "vendor",
+      "reason": "third-party crate vendored for a [patch]; its upstream suite is not Mixdog's and no workspace member depends on running it",
+      "owner": "release-engineering"
+    },
+    {
+      "glob": "native/core/vendor/rtc-sctp/**",
       "class": "vendor",
       "reason": "third-party crate vendored for a [patch]; its upstream suite is not Mixdog's and no workspace member depends on running it",
       "owner": "release-engineering"
@@ -1436,15 +1434,11 @@
         "name": "macos",
         "os": "macos",
         "listLeg": "macos/core-list/1of1",
-        "testLegs": [
-          "macos/core-tests/1of3#ci",
-          "macos/core-tests/2of3#ci",
-          "macos/core-tests/3of3#ci"
-        ],
+        "testLegs": ["macos/core-tests/1of1#ci"],
         "profileLegs": {
-          "pg": ["macos/core-pg/1of1#pg"],
-          "services-pg": ["macos/core-pg/1of1#services-pg"],
-          "handoff": ["macos/core-pg/1of1#handoff"]
+          "pg": ["macos/core-tests/1of1#pg"],
+          "services-pg": ["macos/core-tests/1of1#services-pg"],
+          "handoff": ["macos/core-tests/1of1#handoff"]
         }
       },
       {
@@ -1574,10 +1568,8 @@
   "dynamicMatrixJobs": [
     "runtime",
     "core-tests-linux",
-    "core-tests-macos",
     "core-pg",
     "core-build-linux",
-    "core-build-macos",
     "mixdogd-linux",
     "mixdogd-windows",
     "core-lint",
@@ -1646,6 +1638,14 @@
       "kind": "staging",
       "gate": null,
       "reason": "creates a hidden draft; nothing is visible until publish finalizes it",
+      "owner": "release-engineering"
+    },
+    {
+      "workflow": "release.yml",
+      "job": "seal-release",
+      "kind": "staging",
+      "gate": "coverage-gate",
+      "reason": "adds the merged macOS feed and the runtime archives to the hidden draft and verifies its exact asset set; push-release-refs and publish need it",
       "owner": "release-engineering"
     },
     {
@@ -1767,7 +1767,7 @@
         "commands": [
           "node scripts/ci/coverage/cli.mjs reconcile --root . --manifest coverage/manifest.json --evidence evidence --rust-lists rust-lists --sha \"$EXPECTED_SHA\" --run-id \"$GITHUB_RUN_ID\" --attempt \"$GITHUB_RUN_ATTEMPT\" --repository \"$GITHUB_REPOSITORY\" --workflow \"$GITHUB_WORKFLOW_REF\""
         ],
-        "digest": "6fbe99644aaafc8b214aa8eabf7dedc36de503ef0ce1e4ea3b1ab928885f1b9c"
+        "digest": "a0bb4d968885163714cecf46460fc140bbd4e4de4d609d01825cb891533d8b81"
       },
       "release.yml#prepared-runtime-join": {
         "if": "",
@@ -1794,7 +1794,7 @@
       "deploy.yml#native-commit": "e543833393737460666d7178864c12ae951974660d5427920bf4a554ac63342e",
       "deploy.yml#prepare-app": "49793b896aa5e83dd7b41823365f214e9f22523938c5ba9b7a4e09b321ee15f6",
       "deploy.yml#candidate-cleanup": "202b50ceaf4963243e682c4642f6d5c64ead9e5dcb609cc649ff8629daff4b78",
-      "release.yml#push-release-refs": "316706dbaaed570a4c6fb9b8258af45c06f77d6274c9ee539b53ff8264dc6035",
+      "release.yml#push-release-refs": "c48503f18a3d5cf549f5db1891260938d31a73733e41d1bbf1933dc41ab40260",
       "refresh-runtime-manifest.yml#authorize": "96db9520b2513bbd5c55b2bbc8765896a728ea0a8cebcecbf7f88f8e9533ca94",
       "refresh-runtime-manifest.yml#refresh": "60679ef5d185e19e8aaaf912d5287f7d3b4456499eef525139cbf7eb61c05fd2"
     }
@@ -1838,7 +1838,8 @@
     "runs": {
       "deploy.yml#release": "calls release.yml with rehearsal set, whose jobs this check walks in turn",
       "release.yml#push-release-refs": "checks that the release commit descends from the deploy's; the push does not run and the checkout keeps no credential",
-      "release.yml#publish": "fills and verifies the rehearsal's own draft, writes the notes and runs npm's dry run without the npm token; publication, the public download check and the npm publish do not run",
+      "release.yml#seal-release": "fills and verifies the rehearsal's own draft",
+      "release.yml#publish": "writes the notes and runs npm's dry run without the npm token; publication, the public download check and the npm publish do not run",
       "release.yml#prepare-github-release": "creates the rehearsal's own draft (DRAFT_TAG)",
       "release.yml#server-bundle-assets": "uploads the server bundles to the rehearsal's own draft",
       "release.yml#desktop-windows": "signs and packages the installer and uploads it to the rehearsal's own draft",
@@ -1904,8 +1905,26 @@
     },
     {
       "workflow": "release.yml",
-      "job": "mixdogd",
-      "reason": "builds the daemon binaries into run artifacts",
+      "job": "mixdogd-linux-x64",
+      "reason": "builds the Linux x64 daemon and relay into run artifacts",
+      "owner": "release-engineering"
+    },
+    {
+      "workflow": "release.yml",
+      "job": "mixdogd-macos-arm64",
+      "reason": "builds the macOS arm64 daemon into run artifacts",
+      "owner": "release-engineering"
+    },
+    {
+      "workflow": "release.yml",
+      "job": "mixdogd-unix-extra",
+      "reason": "builds the Linux arm64 and macOS x64 daemon binaries into run artifacts",
+      "owner": "release-engineering"
+    },
+    {
+      "workflow": "release.yml",
+      "job": "mixdogd-windows",
+      "reason": "builds the Windows daemon binaries into run artifacts",
       "owner": "release-engineering"
     },
     {
@@ -1922,8 +1941,20 @@
     },
     {
       "workflow": "release.yml",
-      "job": "linux-native-tools",
-      "reason": "builds Linux tools into the cache and run artifacts",
+      "job": "linux-native-tools-x64",
+      "reason": "builds Linux x64 tools into the cache and run artifacts",
+      "owner": "release-engineering"
+    },
+    {
+      "workflow": "release.yml",
+      "job": "linux-native-tools-arm64",
+      "reason": "builds Linux arm64 tools into the cache and run artifacts",
+      "owner": "release-engineering"
+    },
+    {
+      "workflow": "release.yml",
+      "job": "linux-verify-tests",
+      "reason": "runs the Linux arm64 source tests; read-only",
       "owner": "release-engineering"
     },
     {

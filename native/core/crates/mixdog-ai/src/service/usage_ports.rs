@@ -53,6 +53,7 @@ use crate::providers::cursor::auth::{ApiKeyAccess, FileAccess as CursorAccess};
 use crate::providers::google::auth::antigravity::AntigravityAuth;
 use crate::providers::google::auth::antigravity::FileTokenStore;
 use crate::providers::google::auth::antigravity::VERSION_FALLBACK as ANTIGRAVITY_VERSION_FALLBACK;
+use crate::providers::google::auth::antigravity::user_agent as antigravity_user_agent;
 use crate::providers::grok::auth::GrokCredential;
 use crate::providers::openai::adapter::CredentialSource;
 use crate::providers::openai::oauth::OpenAiOAuth;
@@ -366,7 +367,7 @@ impl ProviderUsageSource {
         let headers = vec![
             ("Authorization".to_owned(), bearer.clone()),
             ("Content-Type".to_owned(), "application/json".to_owned()),
-            ("User-Agent".to_owned(), usage_antigravity::user_agent(&version)),
+            ("User-Agent".to_owned(), antigravity_user_agent(&version)),
         ];
         let body = if authorization.identity.is_empty() { json!({}) } else { json!({ "project": authorization.identity }) };
         let timeout = Duration::from_millis(usage_antigravity::REQUEST_TIMEOUT_MS);
@@ -572,6 +573,19 @@ impl ProviderUsageSource {
         Ok(Some(usage_opencode_go::snapshot(parsed, identity(tokens.email.as_deref()), identity(tokens.account_id.as_deref()), now_ms())))
     }
 
+    /// `getUsageSnapshot()` of acp-antigravity: refreshes and stages the account's credentials, then
+    /// runs `agy usage --json`.
+    async fn antigravity_cli_snapshot(&self, account_id: &str, sent: &mut Option<UsageAuth>) -> Result<Option<Value>, UsageError> {
+        let file = self.file(crate::providers::antigravity_cli::credentials::PROVIDER_ID, account_id)?;
+        let download_http = reqwest::Client::new();
+        let (snapshot, grant) =
+            crate::providers::antigravity_cli::quota::fetch_agy_usage(self.accounts.data_dir(), &download_http, &self.http, &file, now_ms())
+                .await
+                .map_err(UsageError::new)?;
+        *sent = stored_auth(&grant);
+        Ok(Some(snapshot))
+    }
+
     /// `getUsageSnapshot()` of command-code-oauth: the credits request with the account's key.
     async fn command_code_snapshot(&self, account_id: &str, sent: &mut Option<UsageAuth>) -> Result<Option<Value>, UsageError> {
         let file = self.file(usage_command_code::PROVIDER_ID, account_id)?;
@@ -665,7 +679,13 @@ impl UsageSource for ProviderUsageSource {
 
     /// The Antigravity and Cursor provider objects have no `ensureAuth()`, so a rejected token is not retried.
     fn can_refresh(&self, provider: &str) -> bool {
-        !matches!(provider, usage_antigravity::PROVIDER_ID | usage_cursor::PROVIDER_ID | usage_cursor::API_PROVIDER_ID)
+        !matches!(
+            provider,
+            usage_antigravity::PROVIDER_ID
+                | crate::providers::antigravity_cli::credentials::PROVIDER_ID
+                | usage_cursor::PROVIDER_ID
+                | usage_cursor::API_PROVIDER_ID
+        )
     }
 
     async fn provider_snapshot(&self, provider: &str, account_id: &str, sent: &mut Option<UsageAuth>) -> Result<Option<Value>, UsageError> {
@@ -674,6 +694,7 @@ impl UsageSource for ProviderUsageSource {
             usage_opencode_go::PROVIDER_ID => self.opencode_go_snapshot(account_id, sent).await,
             usage_muse_code::PROVIDER_ID => self.muse_code_snapshot(account_id, sent).await,
             usage_antigravity::PROVIDER_ID => self.antigravity_snapshot(account_id, sent).await,
+            crate::providers::antigravity_cli::credentials::PROVIDER_ID => self.antigravity_cli_snapshot(account_id, sent).await,
             usage_cursor::PROVIDER_ID | usage_cursor::API_PROVIDER_ID => self.cursor_snapshot(provider, account_id, sent).await,
             _ => Err(UsageError::new(format!("{provider} plan usage is not available from this build"))),
         }

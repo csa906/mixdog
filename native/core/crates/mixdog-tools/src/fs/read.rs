@@ -40,6 +40,17 @@ use super::read_state::*;
 use super::search::glob_files;
 use crate::orch::util::spec_from_def;
 
+mod document;
+mod window;
+
+use document::{Document, IMAGE_SIGNATURE_BYTES, document_kind, image_ext, image_inline_refusal, is_notebook, sniffed_image};
+use window::{
+    BufferedPrefix, CLIP_TAIL_BYTES, Collector, OwnedNonUtf16, ReadText, Utf16Scan, WindowFacts, binary_preview, buffered_utf16_window_with_prefix,
+    buffered_window, char_starts, cut_of, decode_for_read, decode_non_utf16_owned, hash_utf16_text, invalid_utf8_note, render_read_line, scan_utf16,
+    smart_stream_summary, stream_window, utf16_bom,
+};
+pub(super) use window::{clip_line, content_hash_of};
+
 const READ_SPEC: &str = include_str!("specs/read.json");
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 /// A notebook text output longer than this (UTF-16 units) is named by a `jq` hint instead (`IPYNB_OUTPUT_MAX_CHARS`).
@@ -65,7 +76,7 @@ const PDF_RENDER_BATCH: usize = 12;
 const PDF_PAGE_IMAGE_MAX_BYTES: usize = 48 * 1024 * 1024;
 /// A page has a text layer when its text holds this many characters besides white space (`PDF_TEXT_LAYER_MIN_CHARS`).
 const PDF_TEXT_LAYER_MIN_CHARS: usize = 16;
-const GUARD_DEFAULT_LIMIT: u64 = 500;
+const GUARD_DEFAULT_LIMIT: u64 = 2000;
 const MAX_WINDOW: i64 = 100_000;
 /// The most lines a from-the-end read of a file past the in-memory cap serves (`TAIL_MODE_LINES_MAX`).
 const TAIL_MODE_LINES_MAX: u64 = 2000;
@@ -88,6 +99,8 @@ const NEAR_SCAN_ENTRIES: usize = 1_000;
 
 pub struct ReadTool {
     spec: ToolSpec,
+    /// The definition while the line-edit setting is on.
+    line_spec: ToolSpec,
     ext: Option<Arc<dyn ExtPool>>,
     /// The image resizer; `None` reads as Node without `sharp`.
     images: Option<Arc<dyn ImageResizer>>,
@@ -104,7 +117,9 @@ impl ReadTool {
     }
 
     pub fn new(ext: Option<Arc<dyn ExtPool>>, images: Option<Arc<dyn ImageResizer>>) -> Self {
-        Self { spec: spec_from_def(READ_SPEC, true, &[]), ext, images, state: None }
+        let spec = spec_from_def(READ_SPEC, true, &[]);
+        let line_spec = super::edit_lines::read_line_spec(&spec);
+        Self { spec, line_spec, ext, images, state: None }
     }
 }
 
@@ -172,14 +187,28 @@ impl RetainBudget {
     }
 }
 
-/// Decoded text and metadata retained during one batch `pipeline` pass so over-budget trimming
-/// re-slices from memory without re-statting or re-reading the file from disk.
+/// Decoded UTF-8 text and metadata retained during one batch `pipeline` pass so over-budget
+/// trimming re-slices from memory without re-statting or re-reading the file from disk.
 struct DecodedRead {
     text: Arc<String>,
-    utf16: bool,
     invalid_bytes: usize,
     file_len: u64,
-    shown: String,
+    entry: Entry,
+    was_tail: bool,
+    version: Option<FileVersion>,
+    key_path: String,
+    cacheable: bool,
+    bytes_hash: Option<String>,
+    _alloc: RetainedAllocation,
+}
+
+/// Bounded rendered prefix retained from a UTF-16 buffered read during one batch `pipeline` pass
+/// so over-budget trimming re-cuts in memory without retaining raw file bytes or decoding whole.
+struct Utf16Read {
+    prefix: Arc<BufferedPrefix>,
+    invalid_bytes: usize,
+    full_content_hash: Option<String>,
+    file_len: u64,
     entry: Entry,
     was_tail: bool,
     version: Option<FileVersion>,
@@ -204,6 +233,7 @@ struct CachedBytesRead {
 
 enum RetainedRead {
     Decoded(Box<DecodedRead>),
+    Utf16(Box<Utf16Read>),
     CachedBytes(Box<CachedBytesRead>),
     /// Output does not depend on `max_output` (refusal, error, binary preview).
     Fixed,
@@ -211,7 +241,7 @@ enum RetainedRead {
 
 enum DecodedOutcome {
     Binary { out: String, meta: SnapshotMeta, bytes_hash: Option<String> },
-    Text { numbered: String, meta: SnapshotMeta, bytes_hash: Option<String>, retained: Option<Box<DecodedRead>> },
+    Text { numbered: String, meta: SnapshotMeta, bytes_hash: Option<String>, retained: Option<RetainedRead> },
 }
 
 /// One entry's result: text, or text plus media parts.
@@ -423,11 +453,23 @@ fn parse_public(args: &JsonValue, cwd: &AbsPath) -> Result<Public, ToolError> {
 #[async_trait]
 impl Tool for ReadTool {
     fn spec(&self) -> &ToolSpec {
-        &self.spec
+        if self.views().is_some() { &self.line_spec } else { &self.spec }
     }
 
     async fn call(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
-        super::search::with_broad_times(self.respond(ctx, args)).await
+        let run = super::search::with_broad_times(self.respond(ctx, args));
+        if self.views().is_none() {
+            return run.await;
+        }
+        let (out, pending) = PENDING_VIEWS
+            .scope(std::cell::RefCell::default(), async {
+                let out = run.await;
+                (out, PENDING_VIEWS.with(std::cell::RefCell::take))
+            })
+            .await;
+        let mut out = out?;
+        self.settle_views(ctx, &mut out, &pending);
+        Ok(out)
     }
 }
 impl ReadTool {
@@ -452,7 +494,9 @@ impl ReadTool {
             let e = public.entries.remove(0);
             return self.run_top(ctx, e, 1).await;
         }
-        let results = self.pipeline(ctx, public.entries, true, output_max_bytes(), true, 1).await?;
+        // One file has a single read's budget; several share twice that, none taking more than a single read's.
+        let files = public.entries.iter().map(|e| e.path.as_str()).collect::<std::collections::HashSet<_>>().len().clamp(1, 2);
+        let results = self.pipeline(ctx, public.entries, true, output_max_bytes().saturating_mul(files), true, 1).await?;
         let mut parts = batch_parts(&results);
         if !public.skipped.is_empty() {
             let note =
@@ -529,80 +573,6 @@ async fn legacy_batch_entry(ctx: &ToolContext, map: &read_legacy::Obj, item: &Js
     })
 }
 
-fn pdf_pages_body(header: String, pages: Vec<(u64, String, bool)>, mut bodies: HashMap<u64, Scanned>) -> Body {
-    let mut text = header;
-    let mut blocks: Vec<ToolPart> = Vec::new();
-    let mut text_bytes = 0usize;
-    let flush = |text: &mut String, blocks: &mut Vec<ToolPart>, text_bytes: &mut usize| {
-        if !text.is_empty() {
-            let remaining = output_max_bytes().saturating_sub(*text_bytes).max(1);
-            *text_bytes = text_bytes.saturating_add(text.len());
-            blocks.push(ToolPart::Text(cap_pdf_text(std::mem::take(text), remaining)));
-        }
-    };
-    for (page, page_text, _) in pages {
-        let gap = if text.is_empty() { "" } else { "\n\n" };
-        match bodies.remove(&page) {
-            Some(Scanned::Image(image)) => {
-                text.push_str(&format!("{gap}--- Page {page} (scanned; page image follows) ---"));
-                flush(&mut text, &mut blocks, &mut text_bytes);
-                blocks.push(image);
-            }
-            body => {
-                let (tag, body) = match body {
-                    Some(Scanned::Note(shown)) => ("", shown),
-                    Some(Scanned::Ocr(read)) => (" (OCR of a scanned page)", read),
-                    None => ("", page_text),
-                    Some(Scanned::Image(_)) => unreachable!(),
-                };
-                text.push_str(&format!("{gap}--- Page {page}{tag} ---\n"));
-                let max = output_max_bytes().saturating_sub(text_bytes).max(1);
-                text.push_str(byte_prefix(&body, max.saturating_add(4).saturating_sub(text.len())));
-            }
-        }
-    }
-    flush(&mut text, &mut blocks, &mut text_bytes);
-    if blocks.len() == 1 && matches!(blocks.first(), Some(ToolPart::Text(_))) {
-        let Some(ToolPart::Text(text)) = blocks.pop() else { unreachable!() };
-        return Body::text(text);
-    }
-    Body { parts: blocks, rich: true, ..Body::default() }
-}
-
-fn notebook_null_property(key: &str) -> String {
-    format!("Error: ipynb parse failed — Cannot read properties of null (reading '{key}')")
-}
-
-/// A notebook cell's output images, each as its media type and base64 data.
-type NotebookImages = Vec<(&'static str, String)>;
-
-fn notebook_code_cell(cell: &JsonValue, index: usize, full_path: &str) -> Result<(String, NotebookImages), String> {
-    let mut block = notebook_text(cell.get("source")).unwrap_or_default();
-    let mut images: NotebookImages = Vec::new();
-    for out in cell.get("outputs").and_then(JsonValue::as_array).map(Vec::as_slice).unwrap_or_default() {
-        if out.is_null() {
-            return Err(notebook_null_property("data"));
-        }
-        let data = out.get("data").filter(|d| js_truthy(d));
-        let field = |key: &str| data.and_then(|d| d.get(key)).filter(|v| js_truthy(v));
-        if let Some(raw) = field("text/plain").or_else(|| out.get("text").filter(|v| js_truthy(v))) {
-            let text = notebook_text(Some(raw)).unwrap_or_default();
-            let length = mixdog_js::utf16_len(&text);
-            if (raw.is_string() || raw.is_array()) && length > IPYNB_OUTPUT_MAX_CHARS {
-                block.push_str(&format!(
-                    "\n# Output: [large output omitted — {length} chars; inspect with: cat \"{full_path}\" | jq '.cells[{index}].outputs']"
-                ));
-                continue;
-            }
-            block.push_str(&format!("\n# Output:\n{text}"));
-        } else if let Some((mime, raw)) = field("image/png").map(|v| ("image/png", v)).or_else(|| field("image/jpeg").map(|v| ("image/jpeg", v))) {
-            images.push((mime, notebook_text(Some(raw)).unwrap_or_default()));
-            block.push_str(&format!("\n# Output: [image output — cell {index}]"));
-        }
-    }
-    Ok((block, images))
-}
-
 fn read_cache_key(key_path: &str, v: &FileVersion, e: &Entry, mode: Mode) -> String {
     let window_key = |n: u64| if e.ranged { n.to_string() } else { "d".to_owned() };
     format!(
@@ -618,23 +588,12 @@ fn read_cache_key(key_path: &str, v: &FileVersion, e: &Entry, mode: Mode) -> Str
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_text_window(
-    text: &str,
-    utf16: bool,
-    invalid_bytes: usize,
-    e: &Entry,
-    shown: &str,
-    file_len: u64,
-    mode: Mode,
-    output_max: usize,
-) -> (String, SnapshotMeta) {
+fn render_text_window(text: &str, invalid_bytes: usize, e: &Entry, file_len: u64, mode: Mode, output_max: usize) -> (String, SnapshotMeta) {
     let with_encoding_note = |body: String| {
         if invalid_bytes > 0 { format!("{}\n{body}", invalid_utf8_note(invalid_bytes)) } else { body }
     };
     // A call with no window over the output cap is answered by the smart elision of the file's head and tail.
-    if !utf16
-        && !e.ranged
+    if !e.ranged
         && !e.full
         && file_len >= output_max as u64
         && let Some((out, ranges, total)) = smart_stream_summary(text, file_len)
@@ -643,17 +602,67 @@ fn render_text_window(
         let meta = SnapshotMeta { ranges: Some(ranges), file_line_count: Some(total), ..SnapshotMeta::new("read_smart_stream") };
         return (out, meta);
     }
-    // A batch child streams its window, as does any file over 128 KiB; a UTF-16 body is always
-    // decoded whole and read buffered, with its total in the footer.
-    let stream = !utf16 && e.ranged && !e.full && (mode.force_stream() || file_len > READ_STREAM_RANGE_MIN_BYTES);
+    // A batch child streams its window, as does any file over 128 KiB.
+    let stream = e.ranged && !e.full && (mode.force_stream() || file_len > READ_STREAM_RANGE_MIN_BYTES);
     let (numbered, meta) = if stream {
         streamed_window(text, e, file_len, mode)
     } else {
-        let (out, facts) = buffered_window(text, e, shown, file_len, mode.max_output());
+        let (out, facts) = buffered_window(text, e, file_len, mode.max_output());
         let meta = buffered_snapshot(text, e, &facts);
         (out, meta)
     };
     (with_encoding_note(numbered), meta)
+}
+
+/// UTF-16 windows render directly from raw code-unit pairs with the total in the footer, avoiding a
+/// full-file UTF-8 decode.
+fn render_utf16_window(
+    bytes: &[u8],
+    little: bool,
+    scan: Utf16Scan,
+    e: &Entry,
+    file_len: u64,
+    mode: Mode,
+    capture_prefix: bool,
+) -> (String, SnapshotMeta, Option<BufferedPrefix>) {
+    let pairs = bytes[2..].as_chunks::<2>().0;
+    let (out, facts, prefix) = buffered_utf16_window_with_prefix(pairs, little, scan.total, e, file_len, mode.max_output(), capture_prefix);
+    let meta = buffered_snapshot_with_hash(|| hash_utf16_text(pairs, little), e, &facts);
+    let numbered = if scan.invalid_bytes > 0 { format!("{}\n{out}", invalid_utf8_note(scan.invalid_bytes)) } else { out };
+    (numbered, meta, prefix)
+}
+
+fn render_utf16_prefix(
+    prefix: &BufferedPrefix,
+    invalid_bytes: usize,
+    full_content_hash: Option<&str>,
+    e: &Entry,
+    file_len: u64,
+    mode: Mode,
+) -> (String, SnapshotMeta) {
+    let (out, facts) = prefix.render(e, file_len, mode.max_output());
+    let meta = buffered_snapshot_with_optional_hash(|| full_content_hash.map(str::to_owned), e, &facts);
+    let numbered = if invalid_bytes > 0 { format!("{}\n{out}", invalid_utf8_note(invalid_bytes)) } else { out };
+    (numbered, meta)
+}
+
+fn resolve_tail_entry(e: Entry, total_lines: u64) -> (Entry, bool) {
+    match e.tail {
+        Some(tail) => (
+            Entry {
+                path: String::new(),
+                tail: None,
+                offset: total_lines.saturating_sub(tail),
+                limit: tail,
+                ranged: true,
+                injected: e.injected,
+                full: e.full,
+                base: e.base,
+            },
+            true,
+        ),
+        None => (e, false),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -671,39 +680,19 @@ fn decode_and_render_bytes(
     retain: Option<RetainBudget>,
 ) -> DecodedOutcome {
     let bytes_hash = need_hash.then(|| hash_bytes(&bytes));
-    match decode_for_read(&bytes) {
-        ReadText::Binary => {
-            let start = (e.offset as usize).min(bytes.len());
-            let out = binary_preview(&shown, &bytes[start..], e.offset, bytes.len() as u64);
-            let meta = SnapshotMeta { ranges: Some(Vec::new()), ..SnapshotMeta::new("read_hex") };
-            DecodedOutcome::Binary { out, meta, bytes_hash }
-        }
-        ReadText::Text { text, utf16, invalid_bytes } => {
-            drop(bytes);
-            let was_tail = e.tail.is_some();
-            // Count the same decoded rows we render, using the very same read. An I/O failure cannot become a head window.
-            let resolved_entry = match e.tail {
-                Some(tail) => Entry {
-                    path: String::new(),
-                    tail: None,
-                    offset: (text.lines().count() as u64).saturating_sub(tail),
-                    limit: tail,
-                    ranged: true,
-                    injected: e.injected,
-                    full: e.full,
-                    base: e.base,
-                },
-                None => e,
-            };
-            let (numbered, meta) = render_text_window(&text, utf16, invalid_bytes, &resolved_entry, &shown, file_len, mode, output_max);
-            let text_len = text.len();
-            let retained = retain.and_then(|budget| budget.try_reserve(text_len)).map(|alloc| {
-                Box::new(DecodedRead {
-                    text: Arc::new(text),
-                    utf16,
-                    invalid_bytes,
+    if let Some(little) = utf16_bom(&bytes) {
+        let scan = scan_utf16(bytes[2..].as_chunks::<2>().0, little);
+        // Count the same decoded rows we render, using the very same read. An I/O failure cannot become a head window.
+        let (resolved_entry, was_tail) = resolve_tail_entry(e, scan.tail_lines);
+        let (numbered, meta, prefix) = render_utf16_window(&bytes, little, scan, &resolved_entry, file_len, mode, retain.is_some());
+        drop(bytes);
+        let retained = match (retain, prefix) {
+            (Some(budget), Some(prefix)) => budget.try_reserve(prefix.byte_len()).map(|alloc| {
+                RetainedRead::Utf16(Box::new(Utf16Read {
+                    prefix: Arc::new(prefix),
+                    invalid_bytes: scan.invalid_bytes,
+                    full_content_hash: meta.content_hash.clone(),
                     file_len,
-                    shown,
                     entry: resolved_entry,
                     was_tail,
                     version,
@@ -711,7 +700,40 @@ fn decode_and_render_bytes(
                     cacheable,
                     bytes_hash: bytes_hash.clone(),
                     _alloc: alloc,
-                })
+                }))
+            }),
+            // Empty, out-of-range, and elided UTF-16 outputs do not vary with a smaller output share.
+            (Some(_), None) => Some(RetainedRead::Fixed),
+            (None, _) => None,
+        };
+        return DecodedOutcome::Text { numbered, meta, bytes_hash, retained };
+    }
+    match decode_non_utf16_owned(bytes) {
+        OwnedNonUtf16::Binary(bytes) => {
+            let start = (e.offset as usize).min(bytes.len());
+            let out = binary_preview(&shown, &bytes[start..], e.offset, bytes.len() as u64);
+            let meta = SnapshotMeta { ranges: Some(Vec::new()), ..SnapshotMeta::new("read_hex") };
+            DecodedOutcome::Binary { out, meta, bytes_hash }
+        }
+        OwnedNonUtf16::Text { text, invalid_bytes } => {
+            // Count the same decoded rows we render, using the very same read. An I/O failure cannot become a head window.
+            let tail_lines = if e.tail.is_some() { text.lines().count() as u64 } else { 0 };
+            let (resolved_entry, was_tail) = resolve_tail_entry(e, tail_lines);
+            let (numbered, meta) = render_text_window(&text, invalid_bytes, &resolved_entry, file_len, mode, output_max);
+            let text_len = text.len();
+            let retained = retain.and_then(|budget| budget.try_reserve(text_len)).map(|alloc| {
+                RetainedRead::Decoded(Box::new(DecodedRead {
+                    text: Arc::new(text),
+                    invalid_bytes,
+                    file_len,
+                    entry: resolved_entry,
+                    was_tail,
+                    version,
+                    key_path,
+                    cacheable,
+                    bytes_hash: bytes_hash.clone(),
+                    _alloc: alloc,
+                }))
             });
             DecodedOutcome::Text { numbered, meta, bytes_hash, retained }
         }
@@ -729,6 +751,14 @@ fn streamed_window(text: &str, e: &Entry, size: u64, mode: Mode) -> (String, Sna
 }
 
 fn buffered_snapshot(text: &str, e: &Entry, facts: &WindowFacts) -> SnapshotMeta {
+    buffered_snapshot_with_hash(|| hash_text(text), e, facts)
+}
+
+fn buffered_snapshot_with_hash(hash: impl FnOnce() -> String, e: &Entry, facts: &WindowFacts) -> SnapshotMeta {
+    buffered_snapshot_with_optional_hash(|| Some(hash()), e, facts)
+}
+
+fn buffered_snapshot_with_optional_hash(hash: impl FnOnce() -> Option<String>, e: &Entry, facts: &WindowFacts) -> SnapshotMeta {
     let full_view = e.offset == 0 && e.offset.saturating_add(e.limit) >= facts.line_count && !facts.byte_capped && !facts.elided;
     let ranges = if full_view {
         vec![LineRange::WHOLE]
@@ -739,12 +769,7 @@ fn buffered_snapshot(text: &str, e: &Entry, facts: &WindowFacts) -> SnapshotMeta
     } else {
         Vec::new()
     };
-    SnapshotMeta {
-        ranges: Some(ranges),
-        content_hash: full_view.then(|| hash_text(text)),
-        file_line_count: Some(facts.line_count),
-        ..SnapshotMeta::new("read")
-    }
+    SnapshotMeta { ranges: Some(ranges), content_hash: full_view.then(hash).flatten(), file_line_count: Some(facts.line_count), ..SnapshotMeta::new("read") }
 }
 
 fn cut_caller_window(slot: &BEntry, body: CBody, object: bool, base: u64) -> CBody {
@@ -840,7 +865,7 @@ fn incomplete_text_output(text: String) -> ToolOutcome {
 /// Path normalization for `read`: trimmed, control characters dropped, `~` expanded, host
 /// spelling applied, preserving the caller's Unicode normalization form so NFD names match
 /// verbatim before any NFC/NFD fallback.
-fn normalize_read_path(p: &str) -> String {
+pub(super) fn normalize_read_path(p: &str) -> String {
     let mut out: String = mixdog_js::js_trim(p).chars().filter(|c| !matches!(*c, '\u{0}'..='\u{1f}' | '\u{7f}')).collect();
     if (out == "~" || out.starts_with("~/") || out.starts_with("~\\"))
         && let Some(home) = read_paths::home_dir()
@@ -1093,7 +1118,7 @@ impl ReadTool {
             Ok(b) => b.bytes,
             Err(err) => return Err(read_failure(&err, &abs, &shown)),
         };
-        let content = match glance_content(&bytes, stat.len, &named) {
+        let content = match glance_content(bytes, stat.len, &named) {
             Ok(content) => content,
             Err(refusal) => return Ok(refusal),
         };
@@ -1283,19 +1308,41 @@ impl ReadTool {
 
 /// The text a glance mode works over, or the refusal it answers with. A file of streaming size is decoded with U+FFFD
 /// for its invalid bytes, as Node's streaming decoder does, and is not refused.
-fn glance_content(bytes: &[u8], len: u64, named: &str) -> Result<String, String> {
-    match decode_for_read(bytes) {
-        ReadText::Binary => Err(format!("Error: file appears to be binary (contains null bytes): {named}")),
-        ReadText::Text { text, utf16: true, .. } => Ok(text),
-        ReadText::Text { utf16: false, .. } => {
-            let body = bytes.strip_prefix(&[0xef, 0xbb, 0xbf][..]).unwrap_or(bytes);
-            match std::str::from_utf8(body) {
-                Ok(text) => Ok(text.to_owned()),
-                Err(_) if len > READ_STREAM_RANGE_MIN_BYTES => Ok(String::from_utf8_lossy(body).into_owned()),
-                Err(_) => Err("Error: invalid UTF-8 in text file: The encoded data was not valid for encoding utf-8".to_owned()),
+fn glance_content(bytes: Vec<u8>, len: u64, named: &str) -> Result<String, String> {
+    if utf16_bom(&bytes).is_some() {
+        return match decode_for_read(&bytes) {
+            ReadText::Text { text, .. } => Ok(text),
+            ReadText::Binary => unreachable!("UTF-16 BOM is always text"),
+        };
+    }
+    match decode_non_utf16_owned(bytes) {
+        OwnedNonUtf16::Binary(_) => Err(format!("Error: file appears to be binary (contains null bytes): {named}")),
+        OwnedNonUtf16::Text { mut text, invalid_bytes } => {
+            if invalid_bytes > 0 && len <= READ_STREAM_RANGE_MIN_BYTES {
+                return Err("Error: invalid UTF-8 in text file: The encoded data was not valid for encoding utf-8".to_owned());
             }
+            if text.starts_with('\u{feff}') {
+                text.drain(..'\u{feff}'.len_utf8());
+            }
+            Ok(text)
         }
     }
+}
+
+/// A view line placed above a body while the answer is put together; the view is kept only if the answer delivers it.
+struct PendingView {
+    header: String,
+    /// The view line and the body under it, as rendered and as the model reads them.
+    texts: [String; 2],
+    key: String,
+    lines: Arc<super::view::Lines>,
+    raw: super::view::Hash,
+    rows: super::view::Shown,
+}
+
+tokio::task_local! {
+    /// The view lines a read call's answer may carry, settled once that answer is final.
+    static PENDING_VIEWS: std::cell::RefCell<Vec<PendingView>>;
 }
 
 /// A session's key in the read state: the call's thread id (Node's `sessionId`).
@@ -1468,13 +1515,56 @@ struct ChildResult {
     retained: RetainedChild,
 }
 
+/// The bytes a child's body takes in the batch budget; a rich body counts none.
+fn rendered_len(body: &CBody) -> f64 {
+    match body {
+        CBody::Str(s) | CBody::Nested { text: s, .. } => s.len() as f64,
+        CBody::Rich { .. } => 0.0,
+    }
+}
+
+/// What the reads in `order` saw, in that order, for recording once their budgets settle.
+fn unrecorded(order: &[usize], bodies: &[Option<ChildResult>]) -> Vec<Observed> {
+    let mut pending = Vec::new();
+    for child in order.iter().filter_map(|&at| bodies[at].as_ref()) {
+        pending.extend(child.seen.iter().cloned());
+        pending.extend(child.pending_records.iter().cloned());
+    }
+    pending
+}
+
+/// The reads whose rendering passed their share of `shares`, taken out of `bodies` with the smaller cap each is re-read
+/// under; `caps` records that cap.
+fn over_share(
+    order: &[usize],
+    rendered: &[f64],
+    shares: &[f64],
+    first_cap: usize,
+    caps: &mut [usize],
+    bodies: &mut [Option<ChildResult>],
+) -> Vec<(usize, usize, ChildResult)> {
+    let mut to_trim = Vec::new();
+    for &at in order {
+        if rendered[at] <= shares[at] {
+            continue;
+        }
+        let share = (shares[at].max(256.0) as usize).min(first_cap);
+        if share >= caps[at] {
+            continue;
+        }
+        caps[at] = share;
+        to_trim.push((at, share, bodies[at].take().expect("every read ran")));
+    }
+    to_trim
+}
+
 enum RetainedChild {
     /// Text or raw bytes already in memory; re-budgeting re-slices without touching disk.
     Read(RetainedRead),
     /// Output does not depend on `max_output` (error, glance mode, binary preview, empty path).
     Fixed,
     /// Nested single-file glob survey retained for in-memory re-budgeting.
-    SurveyOne { inner: Box<RetainedChild>, old_cap: usize, defer: bool },
+    SurveyOne { inner: Box<RetainedChild>, old_cap: usize, defer: bool, path: String },
     /// Nested multi-file glob survey retained for in-memory re-budgeting.
     SurveyMany(Box<SurveyBudgetState>),
     /// Fallback (huge >10 MiB file, PDF/OOXML/notebook/image): re-run `child` if trimmed.
@@ -1536,12 +1626,120 @@ impl ReadTool {
         }
         self.record(ctx, body.observed.as_ref());
         let meta = body.incomplete.then(|| serde_json::json!({ "complete": false }));
-        Ok(ToolOutput { parts: body.parts, meta, ..ToolOutput::default() })
+        let mut parts = body.parts;
+        if let (false, [ToolPart::Text(text)]) = (body.rich, parts.as_mut_slice())
+            && let Some(tagged) = self.tagged(ctx, &e.path, text).await
+        {
+            *text = tagged;
+        }
+        Ok(ToolOutput { parts, meta, ..ToolOutput::default() })
     }
 
     fn record(&self, ctx: &ToolContext, seen: Option<&Observed>) {
         if let (Some(state), Some(seen)) = (&self.state, seen) {
             state.record(Some(&scope_of(ctx)), &seen.path, Some(seen.version), seen.meta.clone());
+        }
+    }
+
+    /// The session's line views while the line-edit setting is on.
+    fn views(&self) -> Option<&super::view::ViewStore> {
+        self.state.as_deref().map(ReadState::views).filter(|views| views.enabled())
+    }
+
+    /// `body` under the `[path#TAG]` line of the view it shows of the file at `path`, in place of a view line it already
+    /// carries; `None` when it shows no numbered line of a text file. The rows are checked against the file as it is read
+    /// again here, so a file changed after the rendering gets no tag. The session keeps the view only once the call's
+    /// answer delivers these rows ([`Self::settle_views`]).
+    async fn tagged(&self, ctx: &ToolContext, path: &str, body: &str) -> Option<String> {
+        self.views()?;
+        PENDING_VIEWS.try_with(|_| ()).ok()?;
+        let body = body.split_once('\n').filter(|(first, _)| super::view::is_view_header(first)).map_or(body, |(_, rest)| rest);
+        if is_error_text(body) {
+            return None;
+        }
+        let (abs, stat) = resolve_stat(ctx, &normalize_read_path(path)).await.ok()?.ok()?;
+        if stat.ok()?.len > super::view::MAX_VIEW_FILE_BYTES {
+            return None;
+        }
+        let bytes = guarded(ctx, "read", ctx.files.read(ctx.io.interactive, abs.clone(), ReadRange::default())).await.ok()?.ok()?.bytes;
+        // `edit` refuses text that does not decode cleanly, so such a file gets no view.
+        let ReadText::Text { text, invalid_bytes: 0 } = decode_for_read(&bytes) else { return None };
+        // What the views this answer waits on hold together stays within what the store may keep: past it a file gets no
+        // view, before its lines are split.
+        let held: usize = PENDING_VIEWS.with(|views| views.borrow().iter().map(|view| view.lines.bytes()).sum());
+        let lines = Arc::new(super::view::Lines::within(text.into_boxed_str(), super::view::MAX_TOTAL_BYTES.saturating_sub(held))?);
+        let rows = super::view::shown_by_rows(body, &lines)?;
+        let header = super::view::header(&read_display_path(abs.as_path(), &ctx.cwd), &super::view::tag_of_lines(&lines));
+        let tagged = format!("{header}\n{body}");
+        let pending = PendingView {
+            header,
+            texts: [tagged.clone(), rows_for_model(&tagged)],
+            key: super::read_state::canonical_key(&fwd(abs.as_path())),
+            lines,
+            raw: super::view::digest_bytes(&bytes),
+            rows,
+        };
+        PENDING_VIEWS.with(|views| views.borrow_mut().push(pending));
+        Some(tagged)
+    }
+
+    /// Keeps the views whose line and rows `out` delivers as they were tagged, and drops every view line it keeps no view
+    /// for: rows trimmed after tagging, an answer refused whole, a view the store cannot keep.
+    fn settle_views(&self, ctx: &ToolContext, out: &mut ToolOutput, pending: &[PendingView]) {
+        let Some(views) = self.views() else { return };
+        let scope = scope_of(ctx);
+        let delivered = |view: &PendingView| {
+            out.parts.iter().any(|part| {
+                let ToolPart::Text(text) = part else { return false };
+                view.texts
+                    .iter()
+                    .any(|shown| text.match_indices(shown.as_str()).any(|(at, _)| matches!(text.as_bytes().get(at + shown.len()), None | Some(b'\n'))))
+            })
+        };
+        let mut kept = std::collections::HashSet::new();
+        for view in pending {
+            if delivered(view)
+                && let Some(tag) =
+                    views.record(&scope, &view.key, Arc::clone(&view.lines), view.raw, &view.rows, super::view::Source::Read(ctx.options.response))
+            {
+                if let Some(response) = ctx.options.response {
+                    views.note_delivery(&scope, &view.key, &tag, &view.rows, response, ctx.call_id.as_str());
+                }
+                kept.insert(view.header.as_str());
+            }
+        }
+        let dropped: std::collections::HashSet<&str> = pending.iter().map(|view| view.header.as_str()).filter(|header| !kept.contains(header)).collect();
+        for part in &mut out.parts {
+            if let ToolPart::Text(text) = part
+                && text.split('\n').any(|line| dropped.contains(line))
+            {
+                *text = text.split('\n').filter(|line| !dropped.contains(line)).collect::<Vec<_>>().join("\n");
+            }
+        }
+        if !kept.is_empty() {
+            compact_batch_views(&mut out.parts, &kept);
+        }
+    }
+
+    /// `body` of the file at `path`, under its view line when it shows one.
+    async fn tag_one(&self, ctx: &ToolContext, path: &str, body: CBody) -> CBody {
+        match &body {
+            CBody::Str(text) => self.tagged(ctx, path, text).await.map_or(body, CBody::Str),
+            _ => body,
+        }
+    }
+
+    /// The views of a batch's text entries, each over its own file.
+    async fn tag_batch(&self, ctx: &ToolContext, slots: &[BEntry], firsts: &[usize], object: bool, resolved: &mut [Resolved]) {
+        if self.views().is_none() {
+            return;
+        }
+        for (i, r) in resolved.iter_mut().enumerate() {
+            let CBody::Str(text) = &r.body else { continue };
+            let source = if object { &slots[firsts[r.producer]] } else { &slots[i] };
+            if let Some(tagged) = self.tagged(ctx, &source.path, text).await {
+                r.body = CBody::Str(tagged);
+            }
         }
     }
 
@@ -1619,13 +1817,16 @@ impl ReadTool {
     #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn run_plan(&self, ctx: &ToolContext, be: &BEntry, base: u64, mode: Mode) -> ToolOutcome {
         match self.plan(ctx, be).await? {
-            // A refused path (none, a URL) is an `Error:` answer, a failed call to Node's caller (classifyResultKind).
+            // A refused path (none, a URL) is an `Error:` answer, a failed call to Node's caller.
             Plan::Text(text) => Err(fail(ToolErrorCode::Failed { reason: text.clone() }, text)),
             Plan::Glance { path, mode, n, offset } => {
                 let mut seen = None;
                 let text = self.glance_text(ctx, &path, &mode, n.as_ref(), offset, &mut seen).await?;
                 self.record(ctx, seen.as_ref());
-                if text_incomplete(&text) { incomplete_text_output(rows_for_model(&text)) } else { text_output(rows_for_model(&text)) }
+                let incomplete = text_incomplete(&text);
+                let text = rows_for_model(&text);
+                let text = self.tagged(ctx, &path, &text).await.unwrap_or(text);
+                if incomplete { incomplete_text_output(text) } else { text_output(text) }
             }
             Plan::Window(mut e) => {
                 e.base = base;
@@ -1762,28 +1963,13 @@ impl ReadTool {
                     .buffered(BATCH_READ_CONCURRENCY);
                 while let Some(item) = stream.next().await {
                     let (at, child) = item?;
-                    rendered[at] = match &child.body {
-                        CBody::Str(s) | CBody::Nested { text: s, .. } => s.len() as f64,
-                        CBody::Rich { .. } => 0.0,
-                    };
+                    rendered[at] = rendered_len(&child.body);
                     bodies[at] = Some(child);
                 }
             }
             if rendered.iter().sum::<f64>() > total {
                 let shares = allocate_budgets(&rendered, total);
-                let mut to_trim: Vec<(usize, usize, ChildResult)> = Vec::new();
-                for &at in &order {
-                    if rendered[at] <= shares[at] {
-                        continue;
-                    }
-                    let share = (shares[at].max(256.0) as usize).min(first_cap);
-                    if share >= caps[at] {
-                        continue;
-                    }
-                    caps[at] = share;
-                    let prev = bodies[at].take().expect("every read ran");
-                    to_trim.push((at, share, prev));
-                }
+                let to_trim = over_share(&order, &rendered, &shares, first_cap, &mut caps, &mut bodies);
                 let mut stream = futures::stream::iter(to_trim)
                     .map(|(at, share, prev)| {
                         let slot = &slots[firsts[at]];
@@ -1811,19 +1997,16 @@ impl ReadTool {
                         }
                     }
                 } else {
-                    for &at in &order {
-                        if let Some(child) = &bodies[at] {
-                            if let Some(seen) = &child.seen {
-                                pending_records.push(seen.clone());
-                            }
-                            pending_records.extend(child.pending_records.iter().cloned());
-                        }
-                    }
+                    pending_records = unrecorded(&order, &bodies);
                 }
             }
-            let resolved = resolve_slots(ctx, &slots, &firsts, &map, &bodies, object, base);
+            let mut resolved = resolve_slots(ctx, &slots, &firsts, &map, &bodies, object, base);
             if object && record {
                 self.publish_batch(ctx, &resolved, &bodies);
+            }
+            // A survey nested in an object batch drops what its reads saw, so it shows no view either.
+            if !survey_defer {
+                self.tag_batch(ctx, &slots, &firsts, object, &mut resolved).await;
             }
             let rebudget = retain_budget.map(|retain_budget| SurveyBudgetState {
                 slots,
@@ -1863,27 +2046,28 @@ impl ReadTool {
                 let (body, seen, next_retained) = self.rerender_retained(ctx, retained, Mode::Child { max_output: share }, retain_budget).await?;
                 Ok(ChildResult { body, seen, pending_records: Vec::new(), retained: next_retained })
             }
-            RetainedChild::SurveyOne { inner, old_cap, defer } => {
+            RetainedChild::SurveyOne { inner, old_cap, defer, path } => {
                 let new_cap = share.min(SURVEY_BUDGET);
                 if new_cap >= old_cap {
-                    return Ok(ChildResult { body, seen, pending_records, retained: RetainedChild::SurveyOne { inner, old_cap, defer } });
+                    return Ok(ChildResult { body, seen, pending_records, retained: RetainedChild::SurveyOne { inner, old_cap, defer, path } });
                 }
                 match *inner {
                     RetainedChild::Fixed => Ok(ChildResult {
                         body,
                         seen,
                         pending_records,
-                        retained: RetainedChild::SurveyOne { inner: Box::new(RetainedChild::Fixed), old_cap: new_cap, defer },
+                        retained: RetainedChild::SurveyOne { inner: Box::new(RetainedChild::Fixed), old_cap: new_cap, defer, path },
                     }),
                     RetainedChild::Read(retained) => {
                         let mode = Mode::Single { max_output: new_cap, raw: true };
                         let (body, seen, next_inner) = self.rerender_retained(ctx, retained, mode, retain_budget).await?;
                         let pending_records = if defer { Vec::new() } else { seen.into_iter().collect() };
+                        let body = if defer { body } else { self.tag_one(ctx, &path, body).await };
                         Ok(ChildResult {
                             body,
                             seen: None,
                             pending_records,
-                            retained: RetainedChild::SurveyOne { inner: Box::new(next_inner), old_cap: new_cap, defer },
+                            retained: RetainedChild::SurveyOne { inner: Box::new(next_inner), old_cap: new_cap, defer, path },
                         })
                     }
                     _ => self.child(ctx, &slot.child(), base, share, object, false, retain_budget).await,
@@ -1913,19 +2097,7 @@ impl ReadTool {
             let first_cap = output_max_bytes().min(total as usize).max(256);
             if rendered.iter().sum::<f64>() > total {
                 let shares = allocate_budgets(rendered, total);
-                let mut to_trim: Vec<(usize, usize, ChildResult)> = Vec::new();
-                for &at in order.iter() {
-                    if rendered[at] <= shares[at] {
-                        continue;
-                    }
-                    let share = (shares[at].max(256.0) as usize).min(first_cap);
-                    if share >= caps[at] {
-                        continue;
-                    }
-                    caps[at] = share;
-                    let prev = bodies[at].take().expect("every read ran");
-                    to_trim.push((at, share, prev));
-                }
+                let to_trim = over_share(order, rendered, &shares, first_cap, caps, bodies);
                 let slots_ref: &[BEntry] = slots;
                 let firsts_ref: &[usize] = firsts;
                 let base_val = *base;
@@ -1941,25 +2113,15 @@ impl ReadTool {
                     .buffered(BATCH_READ_CONCURRENCY);
                 while let Some(item) = stream.next().await {
                     let (at, updated) = item?;
-                    rendered[at] = match &updated.body {
-                        CBody::Str(s) | CBody::Nested { text: s, .. } => s.len() as f64,
-                        CBody::Rich { .. } => 0.0,
-                    };
+                    rendered[at] = rendered_len(&updated.body);
                     bodies[at] = Some(updated);
                 }
             }
-            let mut pending_records = Vec::new();
+            let pending_records = if *defer { Vec::new() } else { unrecorded(order, bodies) };
+            let mut results = resolve_slots(ctx, slots, firsts, map, bodies, false, *base);
             if !*defer {
-                for &at in order.iter() {
-                    if let Some(child) = &bodies[at] {
-                        if let Some(seen) = &child.seen {
-                            pending_records.push(seen.clone());
-                        }
-                        pending_records.extend(child.pending_records.iter().cloned());
-                    }
-                }
+                self.tag_batch(ctx, slots, firsts, false, &mut results).await;
             }
-            let results = resolve_slots(ctx, slots, firsts, map, bodies, false, *base);
             let body = format_survey_many(&results, *capped, *partial);
             Ok((body, pending_records))
         })
@@ -1979,20 +2141,34 @@ impl ReadTool {
             RetainedRead::Decoded(d) => {
                 let text = Arc::clone(&d.text);
                 let entry = d.entry.clone();
-                let shown = d.shown.clone();
-                let (utf16, invalid_bytes, file_len) = (d.utf16, d.invalid_bytes, d.file_len);
-                let (numbered, meta) = guarded(
-                    ctx,
-                    "read",
-                    on_interactive(ctx, move || render_text_window(&text, utf16, invalid_bytes, &entry, &shown, file_len, mode, output_max)),
-                )
-                .await??;
+                let (invalid_bytes, file_len) = (d.invalid_bytes, d.file_len);
+                let (numbered, meta) =
+                    guarded(ctx, "read", on_interactive(ctx, move || render_text_window(&text, invalid_bytes, &entry, file_len, mode, output_max))).await??;
                 if let (Some(state), Some(v), Some(hash), true, false) = (&self.state, d.version, d.bytes_hash.as_ref(), d.cacheable, d.was_tail) {
                     let key = read_cache_key(&d.key_path, &v, &d.entry, mode);
                     state.cache_set(&key, numbered.clone(), &[d.key_path.as_str()], Some(meta.clone()), hash.clone());
                 }
                 let seen = d.version.map(|v| Observed { path: d.key_path.clone(), version: v, meta });
                 let next = if retain.is_some() { RetainedChild::Read(RetainedRead::Decoded(d)) } else { RetainedChild::Recompute };
+                Ok((CBody::Str(numbered), seen, next))
+            }
+            RetainedRead::Utf16(u) => {
+                let prefix = Arc::clone(&u.prefix);
+                let entry = u.entry.clone();
+                let full_content_hash = u.full_content_hash.clone();
+                let (invalid_bytes, file_len) = (u.invalid_bytes, u.file_len);
+                let (numbered, meta) = guarded(
+                    ctx,
+                    "read",
+                    on_interactive(ctx, move || render_utf16_prefix(&prefix, invalid_bytes, full_content_hash.as_deref(), &entry, file_len, mode)),
+                )
+                .await??;
+                if let (Some(state), Some(v), Some(hash), true, false) = (&self.state, u.version, u.bytes_hash.as_ref(), u.cacheable, u.was_tail) {
+                    let key = read_cache_key(&u.key_path, &v, &u.entry, mode);
+                    state.cache_set(&key, numbered.clone(), &[u.key_path.as_str()], Some(meta.clone()), hash.clone());
+                }
+                let seen = u.version.map(|v| Observed { path: u.key_path.clone(), version: v, meta });
+                let next = if retain.is_some() { RetainedChild::Read(RetainedRead::Utf16(u)) } else { RetainedChild::Recompute };
                 Ok((CBody::Str(numbered), seen, next))
             }
             RetainedRead::CachedBytes(cb) => {
@@ -2011,18 +2187,23 @@ impl ReadTool {
                 )
                 .await??;
                 let observe = |meta: SnapshotMeta| version.map(|v| Observed { path: key_path.clone(), version: v, meta });
+                let cache = |out: &str, meta: &SnapshotMeta, bytes_hash: Option<String>| {
+                    if let (Some(state), Some(key), Some(hash), true) = (&self.state, &cache_key, bytes_hash, cacheable) {
+                        state.cache_set(key, out.to_owned(), &[key_path.as_str()], Some(meta.clone()), hash);
+                    }
+                };
                 match decoded {
                     DecodedOutcome::Binary { out, meta, bytes_hash } => {
-                        if let (Some(state), Some(key), Some(hash), true) = (&self.state, &cache_key, bytes_hash, cacheable) {
-                            state.cache_set(key, out.clone(), &[key_path.as_str()], Some(meta.clone()), hash);
-                        }
+                        cache(&out, &meta, bytes_hash);
                         Ok((CBody::Str(out), observe(meta), RetainedChild::Fixed))
                     }
                     DecodedOutcome::Text { numbered, meta, bytes_hash, retained } => {
-                        if let (Some(state), Some(key), Some(hash), true) = (&self.state, &cache_key, bytes_hash, cacheable) {
-                            state.cache_set(key, numbered.clone(), &[key_path.as_str()], Some(meta.clone()), hash);
-                        }
-                        let next = retained.map_or(RetainedChild::Recompute, |d| RetainedChild::Read(RetainedRead::Decoded(d)));
+                        cache(&numbered, &meta, bytes_hash);
+                        let next = match retained {
+                            Some(RetainedRead::Fixed) => RetainedChild::Fixed,
+                            Some(other) => RetainedChild::Read(other),
+                            None => RetainedChild::Recompute,
+                        };
                         Ok((CBody::Str(numbered), observe(meta), next))
                     }
                 }
@@ -2102,19 +2283,20 @@ impl ReadTool {
                     let eff_cap = max_output.min(SURVEY_BUDGET);
                     let mode = Mode::Single { max_output: eff_cap, raw: true };
                     let child = self.child_plan(ctx, &one, base, mode, retain).await?;
-                    let pending_records = if record && !defer {
-                        self.record(ctx, child.seen.as_ref());
+                    let pending_records = if defer {
                         Vec::new()
-                    } else if defer {
+                    } else if record {
+                        self.record(ctx, child.seen.as_ref());
                         Vec::new()
                     } else {
                         child.seen.into_iter().collect()
                     };
+                    let body = if defer { child.body } else { self.tag_one(ctx, &one.path, child.body).await };
                     return Ok(ChildResult {
-                        body: child.body,
+                        body,
                         seen: None,
                         pending_records,
-                        retained: RetainedChild::SurveyOne { inner: Box::new(child.retained), old_cap: eff_cap, defer },
+                        retained: RetainedChild::SurveyOne { inner: Box::new(child.retained), old_cap: eff_cap, defer, path: one.path.clone() },
                     });
                 }
                 None => {}
@@ -2204,7 +2386,7 @@ impl ReadTool {
             Err(err) => return Err(fs_failure(&err, &shown)),
         };
         match stat.kind {
-            // Not a navigation miss to Node's caller (classifyResultKind): a failed call; in a batch its own `[error]`.
+            // Not a navigation miss to Node's caller: a failed call; in a batch its own `[error]`.
             EntryKind::Dir => return Ok(Body { error: true, retained: Some(RetainedRead::Fixed), ..Body::text(self.directory_error(ctx, &abs, raw).await) }),
             EntryKind::Special => {
                 return Ok(Body {
@@ -2308,7 +2490,7 @@ impl ReadTool {
             DecodedOutcome::Text { numbered, meta, bytes_hash, retained } => {
                 cache(&numbered, &meta, bytes_hash.as_deref());
                 let mut body = Body::numbered(numbered, observe(meta), mode);
-                body.retained = retained.map(RetainedRead::Decoded);
+                body.retained = retained;
                 Ok(body)
             }
         }
@@ -2459,6 +2641,8 @@ impl ReadTool {
     async fn collect_huge_window(ctx: &ToolContext, abs: &AbsPath, shown: &str, size: u64, e: &Entry, mode: Mode) -> Result<(String, WindowFacts), ToolError> {
         let mut c = Collector::new(size, e.offset, e.limit, mode.max_output(), e.base);
         let (mut pos, mut pending, mut pending_len) = (0_u64, Vec::<u8>::new(), 0_usize);
+        // A line past the cap keeps only its first bytes; its char count and its last bytes are kept as it is read.
+        let (mut pending_chars, mut tail) = (0_usize, Vec::<u8>::new());
         'file: while pos < size && !c.done() {
             let chunk = read_range(ctx, abs, shown, pos, HUGE_CHUNK).await?;
             if chunk.is_empty() {
@@ -2471,13 +2655,18 @@ impl ReadTool {
                 if !c.skipping() {
                     let room = output_max_bytes().saturating_sub(pending.len());
                     pending.extend_from_slice(&body[..body.len().min(room)]);
+                    pending_chars += char_starts(body);
+                    tail.extend_from_slice(&body[body.len().saturating_sub(CLIP_TAIL_BYTES)..]);
+                    tail.drain(..tail.len().saturating_sub(CLIP_TAIL_BYTES));
                 }
                 pending_len += body.len();
                 if ended {
                     let keep = if pending_len > output_max_bytes() { &pending[..] } else { pending.strip_suffix(b"\r").unwrap_or(&pending) };
-                    c.push(keep);
+                    c.push(keep, cut_of(pending_len, pending_chars, &tail));
                     pending.clear();
                     pending_len = 0;
+                    pending_chars = 0;
+                    tail.clear();
                     if c.done() {
                         break 'file;
                     }
@@ -2486,436 +2675,11 @@ impl ReadTool {
         }
         if pending_len > 0 && !c.done() {
             let keep = if pending_len > output_max_bytes() { &pending[..] } else { pending.strip_suffix(b"\r").unwrap_or(&pending) };
-            c.push(keep);
+            c.push(keep, cut_of(pending_len, pending_chars, &tail));
         }
         Ok(c.finish())
     }
 
-    /// One extension-pool call over `abs`, with access approved for only that path.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-    fn ext_stream(
-        &self,
-        ctx: &ToolContext,
-        method: &str,
-        params: JsonValue,
-        abs: &AbsPath,
-    ) -> Result<Result<Box<dyn mixdog_core_api::domain::common::EventSource<ExtFrame>>, ExtError>, ToolError> {
-        let Some(pool) = &self.ext else {
-            return Err(fail(
-                ToolErrorCode::Unavailable { capability: method.to_owned(), reason: "no extension host".to_owned() },
-                format!("Error: {method} is unavailable: no extension host"),
-            ));
-        };
-        let call = ExtCall { thread: ctx.thread_id.clone(), method: method.to_owned(), params, paths: vec![abs.clone()] };
-        Ok(pool.call(call))
-    }
-
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError contract")]
-    async fn ext_call(&self, ctx: &ToolContext, method: &str, params: JsonValue, abs: &AbsPath) -> Result<Result<JsonValue, ExtError>, ToolError> {
-        let mut stream = match self.ext_stream(ctx, method, params, abs)? {
-            Ok(s) => s,
-            Err(e) => return Ok(Err(e)),
-        };
-        loop {
-            match guarded(ctx, "read", stream.next()).await? {
-                Some(ExtFrame::Chunk(_)) => {}
-                Some(ExtFrame::Done(done)) => return Ok(done),
-                None => return Ok(Err(ExtError::UnknownWorker)),
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-    async fn document(
-        &self,
-        ctx: &ToolContext,
-        abs: &AbsPath,
-        stat: &mixdog_core_api::domain::fs::FileStat,
-        document: Document,
-        bytes: &[u8],
-        pages: Option<&JsonValue>,
-        mode: Mode,
-    ) -> Result<Body, ToolError> {
-        let mut body = match document {
-            // A PDF read records no snapshot (`readMediaFile` calls `_recordReadSnapshot` for OOXML and notebooks only).
-            Document::Pdf => return self.pdf(ctx, abs, bytes, stat.len, pages, matches!(mode, Mode::Child { .. })).await,
-            Document::Ooxml => self.ooxml_text(ctx, abs).await?,
-        };
-        if let Some(v) = FileVersion::of(stat)
-            && !body.failed()
-        {
-            body.observed = Some(Observed { path: fwd(abs.as_path()), version: v, meta: SnapshotMeta { replace_existing: true, ..SnapshotMeta::new("read") } });
-        }
-        Ok(body)
-    }
-
-    /// `extractOoxmlText` within the read's output budget (`READ_MAX_OUTPUT_BYTES`), run by the extension host: the
-    /// document's text, or its failure as `Error:` text.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-    async fn ooxml_text(&self, ctx: &ToolContext, abs: &AbsPath) -> Result<Body, ToolError> {
-        let params = serde_json::json!({ "path": fwd(abs.as_path()), "maxOutputBytes": output_max_bytes() });
-        Ok(Body::text(match self.ext_call(ctx, "ooxml.text", params, abs).await? {
-            Ok(mut value) => take_text(&mut value, "text").unwrap_or_default(),
-            Err(e) => ext_error_text(&e),
-        }))
-    }
-
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-    async fn pdf(&self, ctx: &ToolContext, abs: &AbsPath, bytes: &[u8], size: u64, pages: Option<&JsonValue>, text_only: bool) -> Result<Body, ToolError> {
-        let range = match parse_pages_arg(pages) {
-            Ok(range) => range,
-            Err(refusal) => return Ok(Body::text(refusal)),
-        };
-        let path = fwd(abs.as_path());
-        // A file without the %PDF- signature: pdf.js reports why it is not one (`extractPdfTextBody`).
-        if !bytes.starts_with(b"%PDF-") {
-            let page_range = range.map(|(from, to)| serde_json::json!({ "from": from, "to": to }));
-            let params = serde_json::json!({ "path": path, "extractText": true, "maxPages": "unlimited", "maxOutputBytes": output_max_bytes(), "pageRange": page_range });
-            return Ok(Body::text(match self.ext_call(ctx, "pdf.inspect", params, abs).await? {
-                Ok(mut value) => {
-                    take_text(&mut value, "text").filter(|text| !text.is_empty()).unwrap_or_else(|| "(no text content extracted from PDF)".to_owned())
-                }
-                Err(e) => pdf_extraction_failed(&e),
-            }));
-        }
-        let native = range.is_none() && !text_only && ctx.options.pdf_page_images && ctx.options.pdf_native_document && size <= MAX_PDF_BYTES;
-        let mut params = serde_json::json!({ "path": path, "maxPages": "unlimited" });
-        if native {
-            params["includeSha256"] = JsonValue::Bool(true);
-        }
-        let inspected = match self.ext_call(ctx, "pdf.inspect", params, abs).await? {
-            Ok(value) => value,
-            Err(e) => return Ok(Body::text(pdf_inspect_error(abs, &e))),
-        };
-        let page_count = inspected["pageCount"].as_u64().unwrap_or(0);
-        if let Some((from, to)) = range {
-            if from > page_count as f64 {
-                let given = pages.and_then(JsonValue::as_str).unwrap_or_default();
-                return Ok(Body::text(format!(
-                    "Error: pages \"{given}\" out of range — this PDF has {page_count} page{}",
-                    if page_count == 1 { "" } else { "s" }
-                )));
-            }
-            return self.pdf_page_range(ctx, abs, page_count, (from as u64, to.min(page_count as f64) as u64), None, false).await;
-        }
-        if page_count > PDF_WHOLE_READ_MAX_PAGES {
-            let note = format!(
-                "Showing the first {PDF_PREVIEW_PAGES} pages; pass pages (e.g. \"{}-{}\", up to {READ_PDF_MAX_PAGES_PER_CALL} per call) to read the pages the request needs",
-                PDF_PREVIEW_PAGES + 1,
-                page_count.min(PDF_PREVIEW_PAGES + 10)
-            );
-            return self.pdf_page_range(ctx, abs, page_count, (1, PDF_PREVIEW_PAGES), Some(note), text_only).await;
-        }
-        if native {
-            let data = read_range(ctx, abs, &display_path(abs.as_path(), &ctx.cwd), 0, MAX_PDF_BYTES + 1).await?;
-            // Metadata alone cannot prove that the reread is the same PDF the worker opened.
-            if data.len() as u64 > MAX_PDF_BYTES || inspected["sha256"].as_str() != Some(format!("{:x}", Sha256::digest(&data)).as_str()) {
-                let reason = format!("Error: PDF {} changed during inspection; read it again.", pdf_file_label(abs));
-                return Err(fail(ToolErrorCode::Failed { reason: reason.clone() }, reason));
-            }
-            return Ok(Body { parts: vec![ToolPart::Document { mime: "application/pdf".to_owned(), data }], rich: true, ..Body::default() });
-        }
-        self.pdf_page_range(ctx, abs, page_count, (1, page_count.max(1)), None, text_only).await
-    }
-
-    /// `readPdfPageRange`: the range's header, then each page in order, a page with a text layer as its text and one
-    /// without as `scannedPageBodies` gives it. The text is capped at the read's output budget; images pass uncounted.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-    async fn pdf_page_range(
-        &self,
-        ctx: &ToolContext,
-        abs: &AbsPath,
-        page_count: u64,
-        (from, to): (u64, u64),
-        note: Option<String>,
-        text_only: bool,
-    ) -> Result<Body, ToolError> {
-        let params = serde_json::json!({
-            "path": fwd(abs.as_path()),
-            "extractText": true,
-            "readPages": true,
-            "maxPages": "unlimited",
-            "maxOutputBytes": output_max_bytes(),
-            "pageRange": { "from": from, "to": to },
-        });
-        let mut extracted = match self.ext_call(ctx, "pdf.inspect", params, abs).await? {
-            Ok(value) => value,
-            Err(e) => return Ok(Body::text(pdf_extraction_failed(&e))),
-        };
-        let pages: Vec<_> = extracted
-            .get_mut("pages")
-            .and_then(JsonValue::as_array_mut)
-            .into_iter()
-            .flatten()
-            .map(|entry| {
-                let text = take_text(entry, "text").unwrap_or_default();
-                let layer = entry["hasTextLayer"].as_bool().unwrap_or_else(|| page_has_text_layer(&text));
-                (entry["page"].as_u64().unwrap_or(0), text, layer)
-            })
-            .collect();
-        drop(extracted);
-        let scanned: Vec<u64> = pages.iter().filter(|(_, _, layer)| !layer).map(|(page, _, _)| *page).collect();
-        let bodies = self.scanned_page_bodies(ctx, abs, &scanned, text_only).await?;
-        let layer = if scanned.is_empty() { "every page has a text layer".to_owned() } else { format!("scanned (no text layer): {}", page_list(&scanned)) };
-        let note = note.map(|note| format!(". {note}")).unwrap_or_default();
-        let header = format!("[PDF {}: pages {from}-{to} of {page_count}; {layer}{note}]", pdf_file_label(abs));
-        Ok(pdf_pages_body(header, pages, bodies))
-    }
-
-    /// `scannedPageBodies`: each page without a text layer as its page image for a model that reads images
-    /// (`pageMode: 'image'`), as the OCR engine's text for one that does not (`'ocr'`), or as a note in a batch
-    /// (`textOnly`); a render or a recognition that fails leaves every such page a note.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-    async fn scanned_page_bodies(&self, ctx: &ToolContext, abs: &AbsPath, scanned: &[u64], text_only: bool) -> Result<HashMap<u64, Scanned>, ToolError> {
-        let mut bodies = HashMap::new();
-        if scanned.is_empty() {
-            return Ok(bodies);
-        }
-        if text_only {
-            for &page in scanned {
-                let note = format!("(no text layer: a scanned page. Read this PDF on its own with pages=\"{page}\" to see it as an image or OCR text.)");
-                bodies.insert(page, Scanned::Note(note));
-            }
-            return Ok(bodies);
-        }
-        if ctx.options.pdf_page_ocr {
-            let params = serde_json::json!({ "path": fwd(abs.as_path()), "pages": scanned });
-            match self.ext_call(ctx, "pdf.ocr", params, abs).await? {
-                Ok(mut value) => {
-                    for entry in value.as_array_mut().into_iter().flatten() {
-                        let read = take_text(entry, "text").filter(|text| !text.is_empty()).unwrap_or_else(|| "(OCR found no text on this page)".to_owned());
-                        bodies.insert(entry["page"].as_u64().unwrap_or(0), Scanned::Ocr(read));
-                    }
-                }
-                Err(e) => {
-                    let note = format!(
-                        "(no text layer, and OCR is unavailable here: {}. OCR language data downloads on first use, so this needs a network connection once; after that it works offline. A model that accepts images can read these pages as page images instead.)",
-                        ext_error_message(&e)
-                    );
-                    bodies.extend(scanned.iter().map(|&page| (page, Scanned::Note(note.clone()))));
-                }
-            }
-            return Ok(bodies);
-        }
-        match self.render_pdf_pages(ctx, abs, scanned).await? {
-            Ok(images) => bodies.extend(images.into_iter().map(|(page, image)| (page, Scanned::Image(image)))),
-            Err(e) => {
-                let note = format!("(no text layer, and the page image could not be rendered: {})", ext_error_message(&e));
-                bodies.extend(scanned.iter().map(|&page| (page, Scanned::Note(note.clone()))));
-            }
-        }
-        Ok(bodies)
-    }
-
-    /// `renderPdfPageImages`: the pages' images, `PDF_RENDER_BATCH` pages a `pdf.render` call; each image is its byte
-    /// count's share of the call's chunks, in `images` order.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-    async fn render_pdf_pages(&self, ctx: &ToolContext, abs: &AbsPath, pages: &[u64]) -> Result<Result<Vec<(u64, ToolPart)>, ExtError>, ToolError> {
-        let mut out = Vec::new();
-        for batch in pages.chunks(PDF_RENDER_BATCH) {
-            let params = serde_json::json!({ "path": fwd(abs.as_path()), "pages": batch, "maxWidth": PDF_PAGE_IMAGE_WIDTH });
-            let mut stream = match self.ext_stream(ctx, "pdf.render", params, abs)? {
-                Ok(stream) => stream,
-                Err(e) => return Ok(Err(e)),
-            };
-            let mut chunks = VecDeque::new();
-            let mut received = 0usize;
-            let value = loop {
-                match guarded(ctx, "read", stream.next()).await? {
-                    Some(ExtFrame::Chunk(bytes)) => {
-                        received = received.saturating_add(bytes.len());
-                        if received > batch.len() * PDF_PAGE_IMAGE_MAX_BYTES {
-                            return Ok(Err(pdf_image_stream_error("page images exceed the attachment byte limit")));
-                        }
-                        if !bytes.is_empty() {
-                            chunks.push_back(bytes);
-                        }
-                    }
-                    Some(ExtFrame::Done(Ok(value))) => break value,
-                    Some(ExtFrame::Done(Err(error))) => return Ok(Err(error)),
-                    None => return Ok(Err(ExtError::UnknownWorker)),
-                }
-            };
-            let Some(images) = value["images"].as_array().filter(|images| images.len() == batch.len()) else {
-                return Ok(Err(pdf_image_stream_error("the renderer returned the wrong number of images")));
-            };
-            let mut offset = 0;
-            for (image, &page) in images.iter().zip(batch) {
-                let size = image["bytes"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
-                if image["page"].as_u64() != Some(page) || size == 0 || size > received || size > PDF_PAGE_IMAGE_MAX_BYTES {
-                    return Ok(Err(pdf_image_stream_error("invalid page image length or page number")));
-                }
-                let data = take_pdf_image(&mut chunks, &mut offset, size);
-                received -= size;
-                let pixels = |key: &str| image[key].as_u64().and_then(|n| u32::try_from(n).ok());
-                out.push((
-                    page,
-                    ToolPart::Image {
-                        mime: image["mimeType"].as_str().unwrap_or("image/png").to_owned(),
-                        data: ImageData::Bytes(data),
-                        width: pixels("width"),
-                        height: pixels("height"),
-                    },
-                ));
-            }
-            if received != 0 {
-                return Ok(Err(pdf_image_stream_error("extra bytes after the page images")));
-            }
-        }
-        Ok(Ok(out))
-    }
-
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-    async fn notebook(&self, ctx: &ToolContext, e: &Entry, abs: &AbsPath, size: u64, text_only: bool) -> Result<Body, ToolError> {
-        let failed = |text: String| Ok(Body { error: true, ..Body::text(text) });
-        if e.ranged && !e.injected {
-            return failed(IPYNB_RANGE_REFUSAL.to_owned());
-        }
-        if size > MAX_FILE_BYTES {
-            return failed(format!("Error: notebook too large (size: {size}B, cap: {MAX_FILE_BYTES}B) — use a cell range to narrow"));
-        }
-        let text = match ctx.files.read(ctx.io.interactive, abs.clone(), ReadRange::default()).await {
-            Ok(read) => String::from_utf8_lossy(&read.bytes).into_owned(),
-            Err(err) => return Err(fs_failure(&err, &display_path(abs.as_path(), &ctx.cwd))),
-        };
-        if let Some(message) = mixdog_js::v8_json_parse_error(&text) {
-            return failed(format!("Error: ipynb parse failed — {message}"));
-        }
-        let notebook: JsonValue = serde_json::from_str(&text).unwrap_or(JsonValue::Null);
-        let full_path = abs.as_path().to_string_lossy().into_owned();
-        if notebook.is_null() {
-            return failed(notebook_null_property("cells"));
-        }
-        let cells = notebook.get("cells").and_then(JsonValue::as_array).cloned().unwrap_or_default();
-        // Blocks in notebook order: runs of rendered cells as one text, each embedded image after its cell.
-        let mut blocks: Vec<ToolPart> = Vec::new();
-        let mut texts: Vec<String> = Vec::new();
-        let mut text_len = 0usize;
-        let flush = |texts: &mut Vec<String>, blocks: &mut Vec<ToolPart>| {
-            if !texts.is_empty() {
-                blocks.push(ToolPart::Text(texts.join("\n\n")));
-                texts.clear();
-            }
-        };
-        for (index, cell) in cells.iter().enumerate() {
-            if cell.is_null() {
-                return failed(notebook_null_property("cell_type"));
-            }
-            match cell.get("cell_type").and_then(JsonValue::as_str) {
-                Some("markdown") => {
-                    let source = notebook_text(cell.get("source")).unwrap_or_default();
-                    text_len += mixdog_js::utf16_len(&source);
-                    texts.push(source);
-                }
-                Some("code") => {
-                    let (block, images) = match notebook_code_cell(cell, index, &full_path) {
-                        Ok(rendered) => rendered,
-                        Err(message) => return failed(message),
-                    };
-                    let fenced = format!("```python\n{block}\n```");
-                    text_len += mixdog_js::utf16_len(&fenced);
-                    texts.push(fenced);
-                    if !text_only && !images.is_empty() {
-                        flush(&mut texts, &mut blocks);
-                        for (mime, b64) in images {
-                            blocks.extend(self.notebook_image(ctx, &format!("{full_path} [cell {index}]"), &b64, mime).await);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        flush(&mut texts, &mut blocks);
-        if text_len > output_max_bytes() {
-            blocks = cap_notebook_text(blocks, output_max_bytes());
-        }
-        if blocks.is_empty() {
-            return Ok(Body::text("(empty notebook)"));
-        }
-        if !blocks.iter().any(|b| matches!(b, ToolPart::Image { .. })) {
-            let joined = blocks.iter().map(|b| if let ToolPart::Text(t) = b { t.as_str() } else { "" }).collect::<Vec<_>>().join("\n\n");
-            return Ok(Body::text(if joined.is_empty() { "(empty notebook)".to_owned() } else { joined }));
-        }
-        Ok(Body { parts: blocks, rich: true, ..Body::default() })
-    }
-
-    /// `imageBlocksFromBuffer` (after Node's `Buffer.from(b64, 'base64')`) for a notebook image: its resize note and the resized image, or nothing when it
-    /// cannot be resized (the cell keeps its placeholder).
-    async fn notebook_image(&self, ctx: &ToolContext, source: &str, b64: &str, mime: &'static str) -> Vec<ToolPart> {
-        let bytes = node_base64(b64);
-        let Some(images) = &self.images else { return Vec::new() };
-        if bytes.is_empty() {
-            return Vec::new();
-        }
-        let format = mime.split('/').nth(1).unwrap_or("png");
-        match guarded(ctx, "read", images.resize(&ctx.thread_id, &bytes, format)).await {
-            Ok(Ok(Some(image))) => match base64::engine::general_purpose::STANDARD.decode(&image.data_base64) {
-                Ok(data) => vec![
-                    ToolPart::Text(image_metadata(&image, source)),
-                    ToolPart::Image { mime: image.mime, data: ImageData::Bytes(data), width: None, height: None },
-                ],
-                Err(_) => Vec::new(),
-            },
-            _ => Vec::new(),
-        }
-    }
-
-    /// `readImageAsContent`: the resized image behind its metadata line; without a resizer, the
-    /// original under the inline-view cap.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-    async fn image_body(&self, ctx: &ToolContext, display: &str, bytes: Vec<u8>, mime: &'static str) -> Result<Body, ToolError> {
-        let body = self.image_content(ctx, display, bytes, mime).await?;
-        // Every answer of an image read, its refusals too, is a structured result to a batch.
-        Ok(Body { rich: true, ..body })
-    }
-
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-    async fn image_content(&self, ctx: &ToolContext, display: &str, bytes: Vec<u8>, mime: &'static str) -> Result<Body, ToolError> {
-        if bytes.is_empty() {
-            return Ok(Body::text(format!("Error: image \"{display}\" is empty (0 bytes).")));
-        }
-        let format = mime.split('/').nth(1).unwrap_or("png");
-        let resized = match &self.images {
-            Some(images) => guarded(ctx, "read", images.resize(&ctx.thread_id, &bytes, format)).await?,
-            None => Ok(None),
-        };
-        match resized {
-            Err(ImageResizeError::Invalid) => Ok(Body::text(format!("Error: image \"{display}\" is invalid or corrupt and was not attached."))),
-            // The host failing is not sharp being absent: the image was never judged.
-            Err(ImageResizeError::Host(e)) => Err(fail(
-                ToolErrorCode::Unavailable { capability: "image resize".to_owned(), reason: format!("the extension host failed: {e:?}") },
-                format!("Error: image \"{display}\" could not be resized: the extension host failed ({e:?})"),
-            )),
-            Ok(Some(image)) => {
-                let Ok(data) = base64::engine::general_purpose::STANDARD.decode(&image.data_base64) else {
-                    return Err(fail(
-                        ToolErrorCode::Unavailable { capability: "image resize".to_owned(), reason: "the resizer returned invalid base64".to_owned() },
-                        format!("Error: image \"{display}\" could not be resized: the resizer returned invalid base64"),
-                    ));
-                };
-                Ok(Body {
-                    parts: vec![
-                        ToolPart::Text(image_metadata(&image, display)),
-                        ToolPart::Image { mime: image.mime, data: ImageData::Bytes(data), width: None, height: None },
-                    ],
-                    ..Body::default()
-                })
-            }
-            Ok(None) => {
-                if bytes.len() > IMAGE_MAX_BYTES {
-                    return Ok(Body::text(image_inline_refusal(display, bytes.len() as u64)));
-                }
-                let base64_len = bytes.len().div_ceil(3) * 4;
-                if base64_len > IMAGE_MAX_BASE64 {
-                    return Ok(Body::text(format!(
-                        "Error: image \"{display}\" base64 size {base64_len} exceeds the {IMAGE_MAX_BASE64}-byte API limit (image resizing unavailable). Resize before reading."
-                    )));
-                }
-                Ok(Body { parts: vec![ToolPart::Image { mime: mime.to_owned(), data: ImageData::Bytes(bytes), width: None, height: None }], ..Body::default() })
-            }
-        }
-    }
     async fn directory_error(&self, ctx: &ToolContext, abs: &AbsPath, raw: &str) -> String {
         let mut names: Vec<String> = match ctx.files.list_dir(ctx.io.interactive, abs.clone()).await {
             Ok(entries) => entries
@@ -3041,719 +2805,6 @@ pub(crate) fn in_noise_dir(path: &Path, root: &Path) -> bool {
     rel.components().any(|c| NOISE_DIRS.contains(&c.as_os_str().to_string_lossy().as_ref()))
 }
 
-fn ext_error_text(e: &ExtError) -> String {
-    format!("Error: {}", ext_error_message(e))
-}
-
-/// What a failed extension call says: the worker's own message, or what kept the call from it.
-fn ext_error_message(e: &ExtError) -> String {
-    match e {
-        ExtError::Failed { message, .. } => message.clone(),
-        ExtError::Unavailable { reason } => format!("document extraction unavailable: {reason}"),
-        ExtError::Cancelled => "document extraction cancelled".to_owned(),
-        ExtError::Overloaded => "document extraction is overloaded; retry shortly".to_owned(),
-        ExtError::HostExited { .. } | ExtError::UnknownWorker => "document extraction worker exited; retry".to_owned(),
-    }
-}
-
-/// `extractPdfText`'s answer to an extraction pdf.js failed; a call that never reached it keeps its own text.
-fn pdf_extraction_failed(e: &ExtError) -> String {
-    match e {
-        ExtError::Failed { message, .. } => format!("Error: PDF extraction failed — {message}"),
-        other => ext_error_text(other),
-    }
-}
-
-/// `pdfInspectError`: a PDF pdf.js would not open, password-protected or not valid.
-fn pdf_inspect_error(abs: &AbsPath, e: &ExtError) -> String {
-    let ExtError::Failed { message, .. } = e else { return ext_error_text(e) };
-    let label = pdf_file_label(abs);
-    if message.to_lowercase().contains("password") {
-        format!("Error: this PDF is password-protected and cannot be read ({label}).")
-    } else {
-        format!("Error: {label} is not a valid PDF ({message}).")
-    }
-}
-
-/// `pdfFileLabel`: the PDF's file name.
-fn pdf_file_label(abs: &AbsPath) -> String {
-    abs.as_path().file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
-}
-
-/// `parsePagesArg`: no pages (absent, null or empty) is `None`, else `"N"` or `"N-M"` (1-based, at most
-/// `READ_PDF_MAX_PAGES_PER_CALL` pages) as JavaScript numbers; a refusal is its `Error:` text.
-fn parse_pages_arg(pages: Option<&JsonValue>) -> Result<Option<(f64, f64)>, String> {
-    let given = match pages {
-        None | Some(JsonValue::Null) => return Ok(None),
-        Some(JsonValue::String(s)) if s.is_empty() => return Ok(None),
-        Some(JsonValue::String(s)) => s,
-        Some(other) => {
-            let kind = match other {
-                JsonValue::Number(_) => "number",
-                JsonValue::Bool(_) => "boolean",
-                _ => "object",
-            };
-            return Err(format!("Error: pages must be a string like \"1-5\"; got {kind}"));
-        }
-    };
-    static FORM: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let trimmed = mixdog_js::js_trim(given);
-    let Some(caps) = FORM.get_or_init(|| regex::Regex::new(r"^([0-9]+)(?:-([0-9]+))?$").expect("a fixed pattern")).captures(trimmed) else {
-        return Err(format!("Error: pages \"{trimmed}\" not in \"N\" or \"N-M\" form (1-based positive integers)"));
-    };
-    let from = mixdog_js::string_to_number(&caps[1]);
-    let to = caps.get(2).map_or(from, |m| mixdog_js::string_to_number(m.as_str()));
-    let n = mixdog_js::number_to_string;
-    if from < 1.0 || to < 1.0 {
-        return Err(format!("Error: pages \"{trimmed}\" out of range — page numbers are 1-based"));
-    }
-    if to < from {
-        return Err(format!("Error: pages \"{trimmed}\" inverted — end ({}) precedes start ({})", n(to), n(from)));
-    }
-    if to - from + 1.0 > READ_PDF_MAX_PAGES_PER_CALL as f64 {
-        return Err(format!("Error: pages \"{trimmed}\" spans {} pages; max {READ_PDF_MAX_PAGES_PER_CALL} per request — narrow the range", n(to - from + 1.0)));
-    }
-    Ok(Some((from, to)))
-}
-
-/// `pageHasTextLayer`: the page's text holds `PDF_TEXT_LAYER_MIN_CHARS` UTF-16 units besides white space.
-fn page_has_text_layer(text: &str) -> bool {
-    text.chars().filter(|c| !mixdog_js::is_js_space(*c)).map(char::len_utf16).sum::<usize>() >= PDF_TEXT_LAYER_MIN_CHARS
-}
-
-/// `pageList`: the pages, past six cut to the first six and an ellipsis.
-fn page_list(pages: &[u64]) -> String {
-    let shown = pages.iter().take(6).map(u64::to_string).collect::<Vec<_>>().join(", ");
-    if pages.len() > 6 { format!("{shown}, …") } else { shown }
-}
-
-/// `capPdfText`: the text cut to `max` bytes of UTF-8, the cut marked.
-fn cap_pdf_text(mut text: String, max: usize) -> String {
-    if text.len() > max {
-        text.truncate(byte_prefix(&text, max).len());
-        text.push_str("\n\n");
-        text.push_str(&cap_marker(&format_cap_size(max), "PDF text cut", None, "read a narrower pages range"));
-    }
-    text
-}
-
-fn take_text(value: &mut JsonValue, key: &str) -> Option<String> {
-    match value.get_mut(key)?.take() {
-        JsonValue::String(text) => Some(text),
-        _ => None,
-    }
-}
-
-fn image_inline_refusal(display: &str, size: u64) -> String {
-    format!(
-        "Error: image \"{display}\" is {size} bytes, over the {IMAGE_MAX_BYTES}-byte inline-view cap (image resizing unavailable: install the optional \"sharp\" dependency to auto-downsample). Convert/resize before reading."
-    )
-}
-
-fn pdf_image_stream_error(message: &str) -> ExtError {
-    ExtError::Failed { code: "failed".to_owned(), message: message.to_owned() }
-}
-
-/// Consume exactly one checked image length, reusing its chunk when already contiguous.
-fn take_pdf_image(chunks: &mut VecDeque<Vec<u8>>, offset: &mut usize, size: usize) -> Vec<u8> {
-    if *offset == 0 && chunks.front().is_some_and(|chunk| chunk.len() == size) {
-        return chunks.pop_front().expect("image chunk");
-    }
-    let mut image = Vec::with_capacity(size);
-    while image.len() < size {
-        let chunk = chunks.front().expect("checked image length");
-        let taken = (chunk.len() - *offset).min(size - image.len());
-        image.extend_from_slice(&chunk[*offset..*offset + taken]);
-        *offset += taken;
-        if *offset == chunk.len() {
-            chunks.pop_front();
-            *offset = 0;
-        }
-    }
-    image
-}
-
-/// What a page without a text layer shows (`scannedPageBodies`): its page image, or a note in place of its text.
-enum Scanned {
-    Image(ToolPart),
-    Note(String),
-    /// What the OCR engine read off the page.
-    Ocr(String),
-}
-
-/// The image type of a path by its extension (`imageMimeForPath`).
-fn image_ext(raw: &str) -> Option<&'static str> {
-    match Path::new(raw).extension()?.to_string_lossy().to_lowercase().as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
-        "webp" => Some("image/webp"),
-        _ => None,
-    }
-}
-
-/// The bytes [`sniffed_image`] reads: the longest signature it checks (WebP's `RIFF....WEBP`).
-const IMAGE_SIGNATURE_BYTES: u64 = 12;
-
-/// The image type of a path with no extension, by its signature (`SNIFFED_IMAGE_TYPES`).
-fn sniffed_image(head: &[u8]) -> Option<&'static str> {
-    // Every signature below lies within the first `IMAGE_SIGNATURE_BYTES`.
-    if head.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
-        Some("image/png")
-    } else if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some("image/jpeg")
-    } else if head.starts_with(b"GIF8") {
-        Some("image/gif")
-    } else if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
-}
-
-/// `imageMetadataText`: the line that precedes a resized image.
-fn image_metadata(image: &ResizedImage, source: &str) -> String {
-    let (ow, oh, dw, dh) = (image.original_w, image.original_h, image.display_w, image.display_h);
-    if ow == 0 || oh == 0 || dw == 0 || dh == 0 {
-        return format!("[Image source: {source}]");
-    }
-    let mut parts = vec![format!("source: {source}"), format!("{ow}x{oh}")];
-    if ow != dw || oh != dh {
-        let scale = mixdog_js::math::to_fixed(f64::from(ow) / f64::from(dw), 2);
-        parts.push(format!("displayed at {dw}x{dh}. Multiply coordinates by {scale} to map to the original image."));
-    } else {
-        parts.push(format!("displayed at {dw}x{dh}"));
-    }
-    format!("[Image: {}]", parts.join(", "))
-}
-/// `joinedNotebookText(value) || ''` as a template inserts it: an array joined with nothing (each element as
-/// `String` gives it, null as empty), anything else as `String(value)`; a falsy result is none.
-fn notebook_text(value: Option<&JsonValue>) -> Option<String> {
-    let value = value.filter(|v| js_truthy(v))?;
-    let text = match value {
-        JsonValue::Array(items) => items
-            .iter()
-            .map(|item| match item {
-                JsonValue::Null => String::new(),
-                JsonValue::String(s) => s.clone(),
-                other => mixdog_js::value_to_string(other),
-            })
-            .collect(),
-        JsonValue::String(s) => s.clone(),
-        other => mixdog_js::value_to_string(other),
-    };
-    (!text.is_empty()).then_some(text)
-}
-
-/// JavaScript truthiness of a parsed JSON value.
-fn js_truthy(value: &JsonValue) -> bool {
-    match value {
-        JsonValue::Null => false,
-        JsonValue::Bool(flag) => *flag,
-        JsonValue::Number(n) => n.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
-        JsonValue::String(s) => !s.is_empty(),
-        _ => true,
-    }
-}
-
-/// `capNotebookText`: text blocks kept until `max` UTF-16 units, the one that crosses it cut, then the cut marked;
-/// image blocks pass uncounted.
-fn cap_notebook_text(blocks: Vec<ToolPart>, max: usize) -> Vec<ToolPart> {
-    let mut running = 0usize;
-    let mut truncated = false;
-    let mut capped = Vec::new();
-    for block in blocks {
-        let ToolPart::Text(text) = &block else {
-            capped.push(block);
-            continue;
-        };
-        if running >= max {
-            truncated = true;
-            continue;
-        }
-        let length = mixdog_js::utf16_len(text);
-        if running + length > max {
-            capped.push(ToolPart::Text(mixdog_js::slice_utf16(text, max - running)));
-            running = max;
-            truncated = true;
-        } else {
-            running += length;
-            capped.push(block);
-        }
-    }
-    if truncated {
-        capped.push(ToolPart::Text(format!(
-            "\n\n{}",
-            cap_marker(&format_cap_size(max), "notebook cells cut", None, "grep the notebook for the cell text you need")
-        )));
-    }
-    capped
-}
-
-/// A regular file named `.ipynb` (any case, as Node lowercases `extname`).
-fn is_notebook(stat: &mixdog_core_api::domain::fs::FileStat, raw: &str) -> bool {
-    stat.kind == EntryKind::File && Path::new(raw.trim()).extension().is_some_and(|x| x.eq_ignore_ascii_case("ipynb"))
-}
-
-/// A document the extension host extracts.
-enum Document {
-    Pdf,
-    Ooxml,
-}
-
-/// The document a file is, as `readMediaFile` tells it by the name: a PDF by its `.pdf` extension, or by its signature
-/// on a path with no extension (`sniffedMediaType`); an OOXML file by its extension (`OOXML_EXTENSIONS`). Any other
-/// file is read as text or binary, whatever its bytes.
-fn document_kind(bytes: &[u8], raw: &str) -> Option<Document> {
-    match Path::new(raw).extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref() {
-        Some("pdf") => Some(Document::Pdf),
-        None if bytes.starts_with(b"%PDF-") => Some(Document::Pdf),
-        Some("docx" | "pptx" | "xlsx" | "xlsm") => Some(Document::Ooxml),
-        _ => None,
-    }
-}
-
-fn binary_preview(shown: &str, bytes: &[u8], offset: u64, size: u64) -> String {
-    let plural = if size == 1 { "" } else { "s" };
-    if offset == 0 {
-        let hex = bytes.iter().take(BINARY_PREVIEW_BYTES).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
-        let hex = if hex.is_empty() { "(empty)".to_owned() } else { hex };
-        return format!("{shown}\nbinary, {size} byte{plural}\n{hex}");
-    }
-    if offset >= size {
-        return format!("{shown}\nbinary, {size} byte{plural} (offset {offset} past end of file)");
-    }
-    let slice = &bytes[..bytes.len().min(BINARY_PREVIEW_BYTES)];
-    let hex = slice.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
-    format!("{shown}\nbinary, {size} byte{plural}, offset {offset} (showing {} bytes)\n{hex}", slice.len())
-}
-
-fn empty_file_notice(file_size: u64) -> String {
-    format!("(empty file, {file_size} byte{})", if file_size == 1 { "" } else { "s" })
-}
-
-fn invalid_utf8_note(invalid_bytes: usize) -> String {
-    format!("[note: non-UTF-8 text; {invalid_bytes} invalid byte{} replaced with U+FFFD]", if invalid_bytes == 1 { "" } else { "s" })
-}
-
-fn clip_line(line: &str) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    if chars.len() <= MAX_RENDERED_LINE_CHARS {
-        return line.to_owned();
-    }
-    let head: String = chars[..1_500].iter().collect();
-    let tail: String = chars[chars.len() - 300..].iter().collect();
-    format!("{head} ... [line truncated: {} chars total] ... {tail}", chars.len())
-}
-
-/// `renderReadLine`: the row number, then the line clipped as the read display clips it.
-fn render_read_line(number: u64, line: &str) -> String {
-    format!("{number}→{}", clip_line(line))
-}
-
-/// What a rendered window says about the lines it holds.
-struct WindowFacts {
-    /// Lines in the file (buffered reads only).
-    line_count: u64,
-    /// Complete rows shown (buffered reads only).
-    rendered: u64,
-    byte_capped: bool,
-    /// The middle of the file was elided (a call with no window over the smart cap).
-    elided: bool,
-    /// The rows an elided window kept, as line ranges.
-    visible: Vec<LineRange>,
-    /// First and last line number a streamed window emitted (1-based; 0 when none).
-    first_emitted: u64,
-    last_emitted: u64,
-}
-
-fn buffered_facts(line_count: u64, rendered: u64, byte_capped: bool) -> WindowFacts {
-    WindowFacts { line_count, rendered, byte_capped, elided: false, visible: Vec::new(), first_emitted: 0, last_emitted: 0 }
-}
-
-fn unranged_window(rendered: String, e: &Entry, (total, shown_all): (u64, u64), file_size: u64, max: usize) -> (String, WindowFacts) {
-    if !e.full
-        && let Some((elided, visible)) = smart_read_truncate(&rendered, total, file_size)
-    {
-        return (elided, WindowFacts { elided: true, visible, ..buffered_facts(total, 0, false) });
-    }
-    if rendered.len() <= max {
-        return (rendered, buffered_facts(total, shown_all, false));
-    }
-    let mut slice = byte_prefix(&rendered, max);
-    let shown_lines = slice.matches('\n').count() as u64;
-    // Node appends its marker to the exact byte slice; dropping digits cut from the last row's line number is a
-    // deliberate difference in the returned text only, the continuation offset is the same.
-    if let Some(at) = slice.rfind('\n')
-        && !slice[at + 1..].contains('→')
-    {
-        slice = &slice[..at];
-    }
-    let of_file = if file_size > 0 { format!("{} KB file", ((file_size as f64 / 1024.0).round() as u64).max(1)) } else { String::new() };
-    let note = if of_file.is_empty() { String::new() } else { format!("{shown_lines} of {total} lines shown ({of_file})") };
-    let marker = cap_marker(&format_cap_size(max), &note, Some(e.offset + shown_lines + e.base), "");
-    (format!("{slice}\n\n{marker}"), buffered_facts(total, shown_lines, true))
-}
-
-/// The buffered read of a window (`renderReadWindow`): numbered rows with the total in the footer,
-/// cut by bytes (mid-row, as Node cuts) when they pass the output cap.
-fn buffered_window(text: &str, e: &Entry, _shown: &str, file_size: u64, max: usize) -> (String, WindowFacts) {
-    let (offset, limit, base) = (e.offset, e.limit, e.base);
-    if text.is_empty() {
-        return (empty_file_notice(file_size), buffered_facts(0, 0, false));
-    }
-    let mut lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-    if let Some(first) = lines.first_mut() {
-        *first = first.strip_prefix('\u{feff}').unwrap_or(first);
-    }
-    if lines.last() == Some(&"") {
-        lines.pop();
-    }
-    let total = lines.len() as u64;
-    // A call with no window shows every line; a windowed one the `limit` lines from `offset`.
-    let end = if e.ranged { offset.saturating_add(limit).min(total) } else { total };
-    let sliced: &[&str] = if offset < end { &lines[offset as usize..end as usize] } else { &[] };
-    if e.ranged && sliced.is_empty() && offset >= total {
-        return (format!("(no lines in range; file has {total} lines)"), buffered_facts(total, 0, false));
-    }
-    let rendered = sliced
-        .iter()
-        .enumerate()
-        .map(|(i, l)| if e.full { format!("{}→{l}", offset + i as u64 + 1) } else { render_read_line(offset + i as u64 + 1, l) })
-        .collect::<Vec<_>>()
-        .join("\n");
-    if !e.ranged {
-        return unranged_window(rendered, e, (total, sliced.len() as u64), file_size, max);
-    }
-    let (out, footer, shown_lines, capped) = if rendered.len() > max {
-        // Only complete rows are delivered: the prefix ends at its last row break, so a row is never cut mid-line.
-        let cut = byte_prefix(&rendered, max);
-        let slice = cut.rfind('\n').map_or_else(String::new, |i| cut[..i].to_owned());
-        let shown_lines = if slice.is_empty() { 0 } else { slice.matches('\n').count() as u64 + 1 };
-        let emitted_end = offset + shown_lines;
-        let next = (emitted_end < total).then_some(emitted_end + base);
-        (slice, window_marker("lines", offset + 1, emitted_end, Some(total), next, Some(max)), shown_lines, true)
-    } else {
-        let emitted_end = offset + sliced.len() as u64;
-        let next = (emitted_end < total).then_some(emitted_end + base);
-        (rendered, window_marker("lines", offset + 1, emitted_end, Some(total), next, None), sliced.len() as u64, false)
-    };
-    (format!("{out}{}{footer}", if out.is_empty() { "" } else { "\n" }), buffered_facts(total, shown_lines, capped))
-}
-
-/// `streamSmartReadSummary` over a text held whole: the first 1200 and last 400 rows around a
-/// marker, shrunk by whole rows (a quarter at a time, the larger side first) until they fit the
-/// output cap. `None` when no row needs eliding. Also the line ranges shown and the line count.
-fn smart_stream_summary(text: &str, file_size: u64) -> Option<(String, Vec<LineRange>, u64)> {
-    const HEAD: usize = 1200;
-    const TAIL: usize = 400;
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if lines.last() == Some(&"") {
-        lines.pop();
-    }
-    let total = lines.len();
-    let head_count = HEAD.min(total);
-    let tail_start = head_count.max(total.saturating_sub(TAIL));
-    if tail_start == head_count {
-        return None;
-    }
-    let raw = |i: usize| {
-        let line = lines[i].strip_suffix('\r').unwrap_or(lines[i]);
-        if i == 0 { line.strip_prefix('\u{feff}').unwrap_or(line) } else { line }
-    };
-    let head_rows: Vec<String> = (0..head_count).map(|i| render_read_line(i as u64 + 1, raw(i))).collect();
-    let tail_rows: Vec<String> = (tail_start..total).map(|i| render_read_line(i as u64 + 1, raw(i))).collect();
-    let kb = ((file_size as f64 / 1024.0).round() as u64).max(1);
-    let limit = if file_size > output_max_bytes() as u64 { format_cap_size(output_max_bytes()) } else { "2000 lines".to_owned() };
-    let marker = cap_marker(&limit, &format!("{total} lines / {kb} KB"), None, "read located windows with {file_path, offset, limit}");
-    let (mut head_take, mut tail_take) = (head_rows.len(), tail_rows.len());
-    let out = loop {
-        let out = format!("{}\n{marker}\n{}", head_rows[..head_take].join("\n"), tail_rows[tail_rows.len() - tail_take..].join("\n"));
-        if out.len() <= output_max_bytes() || (head_take <= 1 && tail_take <= 1) {
-            break out;
-        }
-        if head_take >= tail_take && head_take > 1 {
-            head_take = ((head_take as f64 * 0.75).floor() as usize).max(1);
-        } else if tail_take > 1 {
-            tail_take = ((tail_take as f64 * 0.75).floor() as usize).max(1);
-        } else {
-            break out;
-        }
-    };
-    let mut shown = Vec::new();
-    if head_take > 0 {
-        shown.push(LineRange { start: 1, end: Some(head_take as u64) });
-    }
-    if tail_take > 0 {
-        shown.push(LineRange { start: (total - tail_take) as u64 + 1, end: Some(total as u64) });
-    }
-    Some((out, merge_ranges(&shown), total as u64))
-}
-/// `smartReadTruncate`: a window with no bounds over 2000 lines (or 50 KB) keeps its first 1200
-/// and last 400 rows around a marker naming the omitted ones.
-fn smart_read_truncate(rendered: &str, total_lines: u64, file_bytes: u64) -> Option<(String, Vec<LineRange>)> {
-    const MAX_LINES: u64 = 2000;
-    const HEAD_LINES: usize = 1200;
-    const TAIL_LINES: usize = 400;
-    let over_bytes = file_bytes > output_max_bytes() as u64;
-    if !over_bytes && total_lines <= MAX_LINES {
-        return None;
-    }
-    let rows: Vec<&str> = rendered.split('\n').collect();
-    let head = HEAD_LINES.min(rows.len());
-    let tail_start = head.max(rows.len().saturating_sub(TAIL_LINES));
-    if tail_start == head {
-        return None;
-    }
-    let kb = ((file_bytes as f64 / 1024.0).round() as u64).max(1);
-    let limit = if over_bytes { format_cap_size(output_max_bytes()) } else { format!("{MAX_LINES} lines") };
-    let shown = format!("lines {}-{tail_start} of {total_lines} omitted ({kb} KB file)", head + 1);
-    let marker = cap_marker(&limit, &shown, Some(head as u64 + 1), "");
-    let kept = [LineRange { start: 1, end: Some(head as u64) }, LineRange { start: tail_start as u64 + 1, end: Some(rows.len() as u64) }];
-    Some((format!("{}\n{marker}\n{}", rows[..head].join("\n"), rows[tail_start..].join("\n")), merge_ranges(&kept)))
-}
-
-/// The line collector of a streamed window (`createReadLineCollector`): rows until the limit or
-/// until the body budget, with a footer that knows no total. Fed one line at a time, so a file
-/// need not be held whole.
-struct Collector {
-    offset: u64,
-    limit: u64,
-    body_bytes: usize,
-    max_output: usize,
-    file_size: u64,
-    total_lines: Option<u64>,
-    line_idx: u64,
-    collected: Vec<String>,
-    bytes: usize,
-    first_emitted: u64,
-    last_emitted: u64,
-    truncated: bool,
-    stopped_at_limit: bool,
-    invalid_bytes: usize,
-    /// The coordinate base of the continuation offset the footer names.
-    base: u64,
-}
-
-impl Collector {
-    fn new(file_size: u64, offset: u64, limit: u64, max_output: usize, base: u64) -> Self {
-        Self {
-            base,
-            offset,
-            limit,
-            body_bytes: (max_output - (max_output / 3).min(384)).max(1),
-            max_output,
-            file_size,
-            total_lines: None,
-            line_idx: 0,
-            collected: Vec::new(),
-            bytes: 0,
-            first_emitted: 0,
-            last_emitted: 0,
-            truncated: false,
-            stopped_at_limit: false,
-            invalid_bytes: 0,
-        }
-    }
-
-    fn done(&self) -> bool {
-        self.truncated || self.stopped_at_limit
-    }
-
-    /// Whether the next line is before the window and need not be kept.
-    fn skipping(&self) -> bool {
-        !self.done() && self.line_idx < self.offset
-    }
-
-    /// One line, without its newline. A line is collected up to 50 KiB; the display clips it further.
-    fn push(&mut self, raw: &[u8]) {
-        if self.done() {
-            return;
-        }
-        if self.line_idx < self.offset {
-            self.line_idx += 1;
-            return;
-        }
-        let (mut line, invalid) = decode_utf8_counting(&raw[..raw.len().min(output_max_bytes())]);
-        self.invalid_bytes += invalid;
-        if self.line_idx == 0
-            && let Some(rest) = line.strip_prefix('\u{feff}')
-        {
-            line = rest.to_owned();
-        }
-        // A line past a full window is what makes the window continue; the window alone cannot say.
-        if self.collected.len() as u64 >= self.limit {
-            self.stopped_at_limit = true;
-            return;
-        }
-        let row = render_read_line(self.line_idx + 1, &line);
-        self.bytes += row.len() + 1;
-        if self.bytes > self.body_bytes {
-            self.truncated = true;
-            return;
-        }
-        self.collected.push(row);
-        if self.first_emitted == 0 {
-            self.first_emitted = self.line_idx + 1;
-        }
-        self.last_emitted = self.line_idx + 1;
-        self.line_idx += 1;
-    }
-
-    fn finish(self) -> (String, WindowFacts) {
-        let offset = self.offset;
-        let mut out = self.collected.join("\n");
-        if self.truncated {
-            let next = if self.last_emitted == 0 { offset } else { self.last_emitted } + self.base;
-            let kb = (self.file_size as f64 / 1024.0).round().max(1.0) as u64;
-            let of_file = match (self.total_lines, self.file_size > 0) {
-                (Some(total), true) => format!("{total} lines, {kb} KB file"),
-                (None, true) => format!("{kb} KB file"),
-                (Some(total), false) => format!("{total} lines"),
-                (None, false) => String::new(),
-            };
-            out.push_str(&format!("\n\n{}", cap_marker(&format_cap_size(self.max_output), &of_file, Some(next), "")));
-        } else if self.collected.len() as u64 >= self.limit && !self.collected.is_empty() {
-            let shown = self.collected.len() as u64;
-            let next = self.stopped_at_limit.then_some(offset + shown + self.base);
-            out.push_str(&format!(
-                "{}{}",
-                if out.is_empty() { "" } else { "\n" },
-                window_marker("lines", offset + 1, offset + shown, self.total_lines, next, None)
-            ));
-        } else if out.is_empty() && self.file_size == 0 {
-            out = empty_file_notice(0);
-        } else if out.is_empty() && offset >= self.line_idx {
-            out = format!("(no lines in range; file has {} lines)", self.total_lines.unwrap_or(self.line_idx));
-        }
-        if self.invalid_bytes > 0 && self.total_lines.is_none() && !out.is_empty() {
-            out = format!("{}\n{out}", invalid_utf8_note(self.invalid_bytes));
-        }
-        (
-            out,
-            WindowFacts {
-                line_count: self.total_lines.unwrap_or(0),
-                rendered: 0,
-                byte_capped: false,
-                elided: false,
-                visible: Vec::new(),
-                first_emitted: self.first_emitted,
-                last_emitted: self.last_emitted,
-            },
-        )
-    }
-}
-
-/// The streamed read of a window of text already in memory.
-fn stream_window(text: &str, file_size: u64, offset: u64, limit: u64, max_output: usize, base: u64) -> (String, WindowFacts) {
-    let mut lines = text.split('\n').collect::<Vec<_>>();
-    if lines.last() == Some(&"") {
-        lines.pop();
-    }
-    let total = lines.len() as u64;
-    let mut c = Collector::new(file_size, offset, limit, max_output, base);
-    c.total_lines = Some(total);
-    for line in lines {
-        c.push(line.strip_suffix('\r').unwrap_or(line).as_bytes());
-        if c.done() {
-            break;
-        }
-    }
-    c.finish()
-}
-
-/// The hash of a file's decoded text, as the read state keeps it (`None` for a binary file).
-pub(super) fn content_hash_of(bytes: &[u8]) -> Option<String> {
-    match decode_for_read(bytes) {
-        ReadText::Text { text, .. } => Some(hash_text(&text)),
-        ReadText::Binary => None,
-    }
-}
-
-/// What `read` makes of a file's bytes.
-enum ReadText {
-    Binary,
-    Text { text: String, utf16: bool, invalid_bytes: usize },
-}
-
-/// `detectReadEncodingFromBuffer`: a UTF-16 byte-order mark and whether it is little-endian.
-fn utf16_bom(bytes: &[u8]) -> Option<bool> {
-    match bytes {
-        [0xff, 0xfe, ..] => Some(true),
-        [0xfe, 0xff, ..] => Some(false),
-        _ => None,
-    }
-}
-
-/// Decode `bytes` as UTF-8, replacing invalid sequences with U+FFFD and returning the count of
-/// replaced bytes. Fast-paths valid UTF-8 with a single check.
-fn decode_utf8_counting(bytes: &[u8]) -> (String, usize) {
-    let mut out = String::new();
-    let mut invalid_bytes = 0usize;
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        match std::str::from_utf8(rest) {
-            Ok(valid) => {
-                if out.is_empty() {
-                    return (valid.to_owned(), 0);
-                }
-                out.push_str(valid);
-                break;
-            }
-            Err(err) => {
-                let valid_up_to = err.valid_up_to();
-                if out.is_empty() {
-                    out.reserve(bytes.len());
-                }
-                out.push_str(std::str::from_utf8(&rest[..valid_up_to]).expect("valid UTF-8 prefix"));
-                out.push('\u{fffd}');
-                let bad_len = err.error_len().unwrap_or(rest.len() - valid_up_to);
-                invalid_bytes += bad_len;
-                rest = &rest[valid_up_to + bad_len..];
-            }
-        }
-    }
-    (out, invalid_bytes)
-}
-
-/// The binary test and the decode of a read (`isBinaryBuffer`, `decodeReadBuffer`): a UTF-16 BOM
-/// is text; otherwise a NUL in the first 64 KiB (or in the last 4 KiB of a longer file), or a
-/// high density of non-text control bytes (alone or combined with high invalid UTF-8), is binary;
-/// text decodes as UTF-8 while counting replaced bytes.
-fn decode_for_read(bytes: &[u8]) -> ReadText {
-    if let Some(little) = utf16_bom(bytes) {
-        let body = &bytes[2..];
-        let units: Vec<u16> =
-            body.as_chunks::<2>().0.iter().map(|p| if little { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) }).collect();
-        let mut text = String::with_capacity(units.len());
-        let mut invalid_bytes = 0usize;
-        for r in char::decode_utf16(units) {
-            match r {
-                Ok(c) => text.push(c),
-                Err(_) => {
-                    text.push('\u{fffd}');
-                    invalid_bytes += 2;
-                }
-            }
-        }
-        return ReadText::Text { text, utf16: true, invalid_bytes };
-    }
-    let head = bytes.len().min(64 * 1024);
-    let head_slice = &bytes[..head];
-    let has_nul = head_slice.contains(&0) || (bytes.len() > head && bytes.len() > 4096 && bytes[bytes.len() - 4096..].contains(&0));
-    if has_nul {
-        return ReadText::Binary;
-    }
-    let suspicious_ctrl = head_slice.iter().filter(|&&b| matches!(b, 0x01..=0x08 | 0x0e..=0x1a | 0x1c..=0x1f)).count();
-    if head >= 16 && suspicious_ctrl * 10 > head {
-        return ReadText::Binary;
-    }
-    let (text, invalid_bytes) = decode_utf8_counting(bytes);
-    if head >= 16 && invalid_bytes * 10 > bytes.len() * 3 && suspicious_ctrl * 100 >= head * 2 {
-        return ReadText::Binary;
-    }
-    ReadText::Text { text, utf16: false, invalid_bytes }
-}
 /// Splits a glob path into its literal directory prefix and the pattern.
 fn split_glob(raw: &str) -> (String, String) {
     let norm = raw.replace('\\', "/");
@@ -3776,36 +2827,6 @@ fn split_glob(raw: &str) -> (String, String) {
 fn a_root_glob_keeps_its_absolute_base() {
     assert_eq!(split_glob("/*.txt"), ("/".to_owned(), "*.txt".to_owned()));
     assert_eq!(split_glob("*.txt"), (".".to_owned(), "*.txt".to_owned()));
-}
-
-/// Node's `Buffer.from(text, 'base64')`: the standard and URL-safe alphabets, every other character (line breaks
-/// included) skipped, decoding ended by the first `=`; a trailing lone sextet carries no byte. Node reads the string's
-/// UTF-16 code units through their low byte (nbytes `Base64Decode` over `uint16_t`), so `Ł` (U+0141) counts as `A` and
-/// `丽` (U+4E3D) as `=`; an astral character is a surrogate pair, whose high half (0xD8xx-0xDBxx) has a low byte of its
-/// own, `=` for U+1F600's 0xD83D.
-fn node_base64(text: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let (mut acc, mut bits) = (0u32, 0u32);
-    for unit in text.encode_utf16() {
-        let b = unit as u8;
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' => break,
-            _ => continue,
-        };
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    out
 }
 
 /// A `.docx` and an `.xlsx` read as text: the read tool asks the extension host's `ooxml.text` and shows its answer, and
@@ -3984,6 +3005,138 @@ mod office_text_tests {
         drop(first);
         assert!(budget.try_reserve(500).is_some(), "dropping a retained allocation frees its budget");
         drop(second);
+        assert_eq!(budget.used.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn utf16_batch_retention_stays_bounded_under_tight_budget_and_rerenders_identically() {
+        let encode_utf16 = |s: &str, little: bool| -> Vec<u8> {
+            let mut out = if little { vec![0xff, 0xfe] } else { vec![0xfe, 0xff] };
+            for u in s.encode_utf16() {
+                out.extend_from_slice(&if little { u.to_le_bytes() } else { u.to_be_bytes() });
+            }
+            out
+        };
+
+        // Four ASCII-heavy UTF-16 files: ~1.05 MiB raw (~537 KiB decoded) under a 300 KiB cap,
+        // mirroring four 9 MiB raw (36 MiB) / ~18 MiB decoded UTF-16 files under the 32 MiB cap.
+        let body: String = (1..=2500).map(|i| format!("row{i:04}-{}\r\n", "a".repeat(45))).collect();
+        let files = [encode_utf16(&body, true), encode_utf16(&body, true), encode_utf16(&body, false), encode_utf16(&body, false)];
+        let total_raw: usize = files.iter().map(Vec::len).sum();
+        let total_decoded = body.len() * files.len();
+        let cap = 300 * 1024;
+        assert!(total_raw > cap && total_decoded > cap);
+
+        let budget = RetainBudget::with_cap(cap);
+        let first_cap = 50 * 1024;
+        let ranged = Entry { path: String::new(), offset: 0, tail: None, limit: 2000, ranged: true, injected: false, full: false, base: 1 };
+        let mut retained = Vec::new();
+        for (i, raw) in files.iter().enumerate() {
+            let len = raw.len() as u64;
+            let outcome = decode_and_render_bytes(
+                raw.clone(),
+                ranged.clone(),
+                format!("u{i}.txt"),
+                len,
+                None,
+                format!("u{i}.txt"),
+                false,
+                Mode::Child { max_output: first_cap },
+                output_max_bytes(),
+                false,
+                Some(budget.clone()),
+            );
+            let DecodedOutcome::Text { retained: Some(RetainedRead::Utf16(u)), .. } = outcome else {
+                panic!("UTF-16 entry {i} must stay retained within tight budget");
+            };
+            retained.push((raw, u));
+        }
+        let used = budget.used.load(std::sync::atomic::Ordering::Acquire);
+        assert!(used > 0 && used <= files.len() * first_cap, "retained {used} bytes across 4 UTF-16 files");
+
+        for (raw, u) in &retained {
+            for share in [12 * 1024, 1024, 256] {
+                let mode = Mode::Child { max_output: share };
+                let (re_out, re_meta) = render_utf16_prefix(&u.prefix, u.invalid_bytes, u.full_content_hash.as_deref(), &u.entry, u.file_len, mode);
+                let DecodedOutcome::Text { numbered, meta, .. } = decode_and_render_bytes(
+                    (*raw).clone(),
+                    u.entry.clone(),
+                    "u.txt".into(),
+                    u.file_len,
+                    None,
+                    "u.txt".into(),
+                    false,
+                    mode,
+                    output_max_bytes(),
+                    false,
+                    None,
+                ) else {
+                    unreachable!("UTF-16 is always text");
+                };
+                assert_eq!(re_out, numbered, "share={share}");
+                assert_eq!(re_meta, meta, "share={share}");
+            }
+        }
+
+        // Elided and out-of-range UTF-16 outputs stay Fixed with zero budget charge.
+        let elided_entry = Entry { ranged: false, ..ranged.clone() };
+        let oob_entry = Entry { offset: 5000, limit: 10, ..ranged.clone() };
+        for entry in [elided_entry, oob_entry] {
+            let outcome = decode_and_render_bytes(
+                files[0].clone(),
+                entry,
+                "u0.txt".into(),
+                files[0].len() as u64,
+                None,
+                "u0.txt".into(),
+                false,
+                Mode::Child { max_output: first_cap },
+                output_max_bytes(),
+                false,
+                Some(budget.clone()),
+            );
+            assert!(matches!(outcome, DecodedOutcome::Text { retained: Some(RetainedRead::Fixed), .. }));
+        }
+        assert_eq!(budget.used.load(std::sync::atomic::Ordering::Acquire), used);
+
+        // Full-view UTF-16 retains content_hash when still uncapped and drops it once a smaller share caps.
+        let small = encode_utf16("one\r\ntwo\r\nthree\r\n", true);
+        let DecodedOutcome::Text { retained: Some(RetainedRead::Utf16(small_u)), .. } = decode_and_render_bytes(
+            small.clone(),
+            ranged,
+            "small.txt".into(),
+            small.len() as u64,
+            None,
+            "small.txt".into(),
+            false,
+            Mode::Child { max_output: first_cap },
+            output_max_bytes(),
+            false,
+            Some(budget.clone()),
+        ) else {
+            panic!("small UTF-16 must retain prefix");
+        };
+        let (_, still_full) = render_utf16_prefix(
+            &small_u.prefix,
+            small_u.invalid_bytes,
+            small_u.full_content_hash.as_deref(),
+            &small_u.entry,
+            small_u.file_len,
+            Mode::Child { max_output: 256 },
+        );
+        assert_eq!(still_full.content_hash, content_hash_of(&small));
+        let (_, now_capped) = render_utf16_prefix(
+            &small_u.prefix,
+            small_u.invalid_bytes,
+            small_u.full_content_hash.as_deref(),
+            &small_u.entry,
+            small_u.file_len,
+            Mode::Child { max_output: 10 },
+        );
+        assert!(now_capped.content_hash.is_none());
+
+        drop(small_u);
+        drop(retained);
         assert_eq!(budget.used.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 }

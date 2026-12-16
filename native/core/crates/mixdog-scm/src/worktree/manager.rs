@@ -27,6 +27,7 @@ use crate::worktree::errors;
 use crate::worktree::include;
 use crate::worktree::merge::MergeResult;
 use crate::worktree::names;
+use crate::worktree::now_ms;
 use crate::worktree::ownership::Owner;
 use crate::worktree::registry::Registry;
 use crate::worktree::registry::WorktreeRecord;
@@ -255,6 +256,18 @@ pub(crate) fn is_snapshot(record: &WorktreeRecord) -> bool {
     record.extra.get("kind").and_then(Value::as_str) == Some("snapshot")
 }
 
+/// The snapshot `holder` made in transaction `tx`.
+fn is_snapshot_of(record: &WorktreeRecord, holder: &str, tx: &str) -> bool {
+    is_snapshot(record)
+        && record.extra.get("txId").and_then(Value::as_str) == Some(tx)
+        && record.extra.get("holderSessionId").and_then(Value::as_str) == Some(holder)
+}
+
+/// The owner lease of the session a creation is for.
+fn request_owner(request: &CreateRequest) -> Owner {
+    Owner { session_id: request.session_id.clone(), runtime_token: request.runtime_token.clone(), pid: Some(std::process::id()) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,9 +317,7 @@ fn process_runtime_token() -> &'static str {
         format!("worker-snapshots-{}", digest.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>())
     })
 }
-fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
-}
+
 impl Worktrees {
     pub fn new(scm: Arc<Scm>, data_dir: PathBuf) -> Self {
         Self {
@@ -367,16 +378,7 @@ impl Worktrees {
 
     /// The id of the snapshot `holder` made in transaction `tx`.
     pub async fn snapshot_of(&self, holder: &str, tx: &str, cancel: &CancellationToken) -> Result<Option<String>, ScmFailure> {
-        Ok(self
-            .all(cancel)
-            .await?
-            .into_iter()
-            .find(|r| {
-                is_snapshot(r)
-                    && r.extra.get("txId").and_then(Value::as_str) == Some(tx)
-                    && r.extra.get("holderSessionId").and_then(Value::as_str) == Some(holder)
-            })
-            .map(|r| r.id))
+        Ok(self.all(cancel).await?.into_iter().find(|r| is_snapshot_of(r, holder, tx)).map(|r| r.id))
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -421,15 +423,19 @@ impl Worktrees {
         self.with_registry(cancel, |r| Ok(r.read()?.into_values().collect())).await
     }
 
-    /// Repository facts of `project`: `WORKTREE_PROJECT_UNKNOWN` when the folder is gone,
-    /// `WORKTREE_UNSUPPORTED_REPO` for a non-repository, a bare one or one without a commit.
-    pub async fn inspect_repo(&self, project: &Path, cancel: &CancellationToken) -> Result<RepoFacts, ScmFailure> {
-        let project = &self.canonical_paths(vec![project.to_path_buf()], cancel).await?[0];
-        let project_text = path_text(project);
+    /// Opens and canonicalizes the checkout at `project` without spawning git subprocesses,
+    /// returning `(project_path, top_level, common_dir, repo)`.
+    pub(crate) async fn open_checkout_repo(
+        &self,
+        project: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<(PathBuf, PathBuf, PathBuf, crate::engine::Repo), ScmFailure> {
+        let project = self.canonical_paths(vec![project.to_path_buf()], cancel).await?.into_iter().next().expect("one path in, one out");
+        let project_text = path_text(&project);
         if !project.is_dir() {
             return Err(errors::project_unknown_text(project_text, "missing", "The project folder no longer exists."));
         }
-        let repo = match self.scm.open(project, cancel).await {
+        let repo = match self.scm.open(&project, cancel).await {
             Ok(repo) => repo,
             Err(ScmFailure::NotARepository) => return Err(errors::unsupported_repo_text(project_text, "The project folder is not a git repository.")),
             Err(other) => return Err(other),
@@ -437,19 +443,20 @@ impl Worktrees {
         let Ok(top_level) = repo.root().map(Path::to_path_buf) else {
             return Err(errors::unsupported_repo_text(project_text, "Bare repositories cannot host managed worktrees."));
         };
-        let head = self.scm.git.outcome(cancel, &top_level, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], &RunOptions::default()).await?;
-        if !head.success() {
-            return Err(errors::unsupported_repo_text(project_text, "The repository has no commits yet; commit once first."));
-        }
         let [top_level, common_dir]: [PathBuf; 2] =
             self.canonical_paths(vec![top_level, repo.identity.common_dir.clone()], cancel).await?.try_into().expect("two paths in, two out");
-        Ok(RepoFacts {
-            project_path: project.clone(),
-            current_branch: self.scm.checked_out_branch(cancel, &top_level).await?,
-            top_level,
-            common_dir,
-            head: head.stdout_text().trim().to_owned(),
-        })
+        Ok((project, top_level, common_dir, repo))
+    }
+
+    /// Repository facts of `project`: `WORKTREE_PROJECT_UNKNOWN` when the folder is gone,
+    /// `WORKTREE_UNSUPPORTED_REPO` for a non-repository, a bare one or one without a commit.
+    pub async fn inspect_repo(&self, project: &Path, cancel: &CancellationToken) -> Result<RepoFacts, ScmFailure> {
+        let (project, top_level, common_dir, _repo) = self.open_checkout_repo(project, cancel).await?;
+        let Some((head, _head_tree)) = self.scm.head_commit_and_tree(cancel, &top_level).await? else {
+            return Err(errors::unsupported_repo_text(path_text(&project), "The repository has no commits yet; commit once first."));
+        };
+        let current_branch = self.scm.checked_out_branch(cancel, &top_level).await?;
+        Ok(RepoFacts { project_path: project, current_branch, top_level, common_dir, head })
     }
 
     /// Node's `canonicalPath` for each path (git reports `C:/…`, short names and links; callers
@@ -648,8 +655,7 @@ impl Worktrees {
     /// An earlier attempt's ready worktree, its owner lease written again.
     async fn settled(&self, record: WorktreeRecord, request: &CreateRequest, cancel: &CancellationToken) -> Result<Created, ScmFailure> {
         if !request.runtime_token.trim().is_empty() {
-            let owner = Owner { session_id: request.session_id.clone(), runtime_token: request.runtime_token.clone(), pid: Some(std::process::id()) };
-            self.write_owner_lease(&record, &owner, cancel).await?;
+            self.write_owner_lease(&record, &request_owner(request), cancel).await?;
         }
         let prepared = record.extra.get("setup").and_then(|s| s.get("prepared")).cloned().unwrap_or(Value::Null);
         Ok(Created { record, prepared, changes: None })
@@ -793,9 +799,8 @@ impl Worktrees {
         self.scm.git.run(cancel, &facts.project_path, &["worktree", "lock", "--reason", &reason, &target]).await?;
         self.set_resource(record, "lock", "created", cancel).await?;
         if !request.runtime_token.trim().is_empty() {
-            let owner = Owner { session_id: request.session_id.clone(), runtime_token: request.runtime_token.clone(), pid: Some(std::process::id()) };
             self.set_resource(record, "owner", "pending", cancel).await?;
-            self.write_owner_lease(record, &owner, cancel).await?;
+            self.write_owner_lease(record, &request_owner(request), cancel).await?;
             self.set_resource(record, "owner", "created", cancel).await?;
         }
         Ok(())
@@ -835,12 +840,7 @@ impl Worktrees {
         let repo = self.scm.open(&facts.top_level, cancel).await?;
         let _lock = repo.lock_repository().await?;
         let common = path_text(&facts.common_dir);
-        if let Some(found) = self.all(cancel).await?.into_iter().find(|r| {
-            r.repo_common_dir == common
-                && is_snapshot(r)
-                && r.extra.get("txId").and_then(Value::as_str) == Some(tx_id)
-                && r.extra.get("holderSessionId").and_then(Value::as_str) == Some(holder_id)
-        }) {
+        if let Some(found) = self.all(cancel).await?.into_iter().find(|r| r.repo_common_dir == common && is_snapshot_of(r, holder_id, tx_id)) {
             return Ok(found);
         }
         let ids: HashSet<String> = self.all(cancel).await?.into_iter().map(|r| r.id.to_lowercase()).collect();

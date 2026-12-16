@@ -386,6 +386,7 @@ impl SummarySender for Scripted {
             stop: self.stop.clone(),
             usage: Some(Usage { input_tokens: 10, output_tokens: 5, cache_read_tokens: 1, cache_write_tokens: 2, ..Usage::default() }),
             input_excludes_cache: false,
+            model: None,
         })
     }
 }
@@ -477,7 +478,14 @@ async fn an_isolated_summary_request_disables_the_prompt_cache() {
     impl SummarySender for CacheRecorder {
         async fn send(&self, _: &str, _: &str, call: &SummaryCall) -> Result<SummaryResponse, SummaryFailure> {
             self.caches.lock().unwrap().push(call.shape.prompt_cache);
-            Ok(SummaryResponse { text: valid_summary("ok"), tool_call: false, stop: Some(StopReason::EndTurn), usage: None, input_excludes_cache: false })
+            Ok(SummaryResponse {
+                text: valid_summary("ok"),
+                tool_call: false,
+                stop: Some(StopReason::EndTurn),
+                usage: None,
+                input_excludes_cache: false,
+                model: None,
+            })
         }
     }
 
@@ -530,6 +538,7 @@ impl SummarySender for ChatWire {
             stop: response.stop,
             usage: None,
             input_excludes_cache: false,
+            model: None,
         })
     }
 }
@@ -567,7 +576,7 @@ impl summary_run::ForkSource for WarmFork {
         true
     }
     fn request(&self) -> Option<summary_run::ForkRequest> {
-        Some(summary_run::ForkRequest { provider_name: "p".into(), model: "m".into(), prompt_tokens: 10, shared_prefix_messages: 1 })
+        Some(summary_run::ForkRequest { provider_name: "p".into(), model: "m".into(), prompt_tokens: 10, shared_prefix_messages: 1, cache_strategy: None })
     }
     async fn send(&self, _: &summary_run::SummaryRoute) -> Result<SummaryResponse, SummaryFailure> {
         Ok(SummaryResponse {
@@ -576,6 +585,7 @@ impl summary_run::ForkSource for WarmFork {
             stop: Some(self.stop.clone()),
             usage: Some(Usage { input_tokens: 100, output_tokens: 7, ..Usage::default() }),
             input_excludes_cache: false,
+            model: None,
         })
     }
 }
@@ -613,6 +623,7 @@ async fn plan_with_fork(fork: WarmFork, isolated: Arc<Scripted>) -> Result<(summ
         conversation_input: &messages,
         active_request: None,
         timeout_ms: None,
+        spent: None,
     };
     let plan = summary_run::plan(summary_run::SummaryMode::Session, true);
     summary_run::summarize_on_plan(&cx, &plan).await
@@ -666,6 +677,7 @@ async fn a_smart_summary_whose_warm_fork_wrote_nothing_is_written_by_the_maintai
         conversation_input: &messages,
         active_request: None,
         timeout_ms: None,
+        spent: None,
     };
     let (step, got) = summary_run::summarize_on_plan(&cx, &summary_run::plan(SummaryMode::Smart, true)).await.expect("written");
     assert_eq!((step, got.model.as_str(), got.summary), (RouteStep::Maintainer, "light", valid_summary("light")));
@@ -684,6 +696,87 @@ async fn a_smart_summary_whose_warm_fork_wrote_nothing_is_written_by_the_maintai
     assert_eq!((routes.maintainer.prompts().len(), routes.own.prompts().len()), (0, 0));
 }
 
+/// A warm fork of a request sent under a one-hour message cache, answered with a tool call on an adapter whose input
+/// leaves the cache out: billed, with no summary.
+struct ToolCallingFork;
+
+#[async_trait]
+impl summary_run::ForkSource for ToolCallingFork {
+    fn warm(&self) -> bool {
+        true
+    }
+    fn request(&self) -> Option<summary_run::ForkRequest> {
+        Some(summary_run::ForkRequest {
+            provider_name: "p".into(),
+            model: "m".into(),
+            prompt_tokens: 10,
+            shared_prefix_messages: 1,
+            cache_strategy: Some(json!({ "messages": "1h" })),
+        })
+    }
+    async fn send(&self, _: &summary_run::SummaryRoute) -> Result<SummaryResponse, SummaryFailure> {
+        Ok(SummaryResponse {
+            text: String::new(),
+            tool_call: true,
+            stop: Some(StopReason::EndTurn),
+            usage: Some(Usage { input_tokens: 3, output_tokens: 20, cache_read_tokens: 900, ..Usage::default() }),
+            input_excludes_cache: true,
+            model: Some("m-0401".into()),
+        })
+    }
+}
+
+/// Each billed request of a summary is entered as its own spend, under the route, kind and cache policy it was sent
+/// with, whether or not a later route wrote the summary.
+#[tokio::test]
+async fn each_billed_summary_request_is_entered_under_its_own_route_whether_or_not_the_summary_was_written() {
+    use mixdog_agent::compact::summary_run::SummaryMode;
+    use mixdog_agent::env::SummarySpend;
+    use mixdog_agent::env::SummarySpendLog;
+    fresh!(_meter, ctx, &NoAttachments);
+    let messages = dialogue();
+    let shape = |spend: &SummarySpend| {
+        let route = spend.route.clone().expect("the route it was sent on");
+        let usage = (spend.usage.input_tokens, spend.usage.output_tokens, spend.usage.cache_read_tokens);
+        (route.model, route.forked, usage, spend.input_excludes_cache, spend.cache_strategy.clone(), spend.response_model.clone())
+    };
+    let fork_spend = ("m".to_owned(), true, (3, 20, 900), true, Some(json!({ "messages": "1h" })), Some("m-0401".to_owned()));
+    let isolated_spend = ("light".to_owned(), false, (10, 5, 1), false, Some(mixdog_agent::one_shot::no_prompt_cache_strategy()), None);
+
+    // The fork's tool call falls back to the Maintainer, which writes the summary.
+    let routes =
+        TwoRoutes { own: Arc::new(Scripted::answering(vec![valid_summary("own")])), maintainer: Arc::new(Scripted::answering(vec![valid_summary("light")])) };
+    let spent = SummarySpendLog::default();
+    let cx = summary_run::SummarizeContext {
+        fresh: &ctx,
+        fork: &ToolCallingFork,
+        resolver: &routes,
+        reserve_tokens: 0,
+        compact_budget_tokens: 100_000,
+        hard_budget_tokens: 100_000,
+        context_window: 200_000,
+        conversation_input: &messages,
+        active_request: None,
+        timeout_ms: None,
+        spent: Some(&spent),
+    };
+    let (_, got) = summary_run::summarize_on_plan(&cx, &summary_run::plan(SummaryMode::Smart, true)).await.expect("written");
+    assert_eq!(spent.take().iter().map(shape).collect::<Vec<_>>(), [fork_spend.clone(), isolated_spend.clone()]);
+    let usage = got.usage.expect("usage");
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.cache_read_tokens),
+        (3 + 900 + 10, 20 + 5, 900 + 1),
+        "the pass's aggregate is both requests', in the writing route's convention"
+    );
+
+    // No route writes it: what each billed request spent is still entered.
+    let refusing = Scripted { responses: vec![valid_summary("light")], sent: Mutex::new(Vec::new()), stop: Some(StopReason::EndTurn), tool_call: true };
+    let routes = TwoRoutes { own: Arc::new(Scripted::answering(vec![valid_summary("own")])), maintainer: Arc::new(refusing) };
+    let cx = summary_run::SummarizeContext { resolver: &routes, ..cx };
+    summary_run::summarize_on_plan(&cx, &summary_run::plan(SummaryMode::Smart, true)).await.expect_err("every route refused");
+    assert_eq!(spent.take().iter().map(shape).collect::<Vec<_>>(), [fork_spend, isolated_spend]);
+}
+
 /// A warm fork on an adapter whose input leaves the cache out; it reads 900 cached tokens and writes no summary.
 struct CacheExcludingFork;
 
@@ -693,7 +786,7 @@ impl summary_run::ForkSource for CacheExcludingFork {
         true
     }
     fn request(&self) -> Option<summary_run::ForkRequest> {
-        Some(summary_run::ForkRequest { provider_name: "p".into(), model: "m".into(), prompt_tokens: 10, shared_prefix_messages: 1 })
+        Some(summary_run::ForkRequest { provider_name: "p".into(), model: "m".into(), prompt_tokens: 10, shared_prefix_messages: 1, cache_strategy: None })
     }
     async fn send(&self, _: &summary_run::SummaryRoute) -> Result<SummaryResponse, SummaryFailure> {
         Ok(SummaryResponse {
@@ -702,6 +795,7 @@ impl summary_run::ForkSource for CacheExcludingFork {
             stop: Some(StopReason::EndTurn),
             usage: Some(Usage { input_tokens: 100, output_tokens: 7, cache_read_tokens: 900, ..Usage::default() }),
             input_excludes_cache: true,
+            model: None,
         })
     }
 }
@@ -725,6 +819,7 @@ async fn a_forks_usage_joins_the_writing_routes_in_that_routes_cache_convention(
         conversation_input: &messages,
         active_request: None,
         timeout_ms: None,
+        spent: None,
     };
     let (_, got) = summary_run::summarize_on_plan(&cx, &summary_run::plan(SummaryMode::Smart, true)).await.expect("written");
     let usage = got.usage.expect("usage");
@@ -813,7 +908,7 @@ impl HandoffSource for Writes {
     async fn triggered(&self, _: &[AgentMessage]) -> bool {
         !self.text.is_empty()
     }
-    async fn handoff(&self, _: &[AgentMessage], _: u64) -> Result<Handoff, CompactError> {
+    async fn handoff(&self, _: &[AgentMessage], _: u64, _: Option<&mixdog_agent::env::SummarySpendLog>) -> Result<Handoff, CompactError> {
         mixdog_rt::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
         let usage = Usage { input_tokens: 10, output_tokens: 5, ..Usage::default() };
         Ok(Handoff { text: self.text.clone(), usage: Some(usage), input_excludes_cache: false, summary_ms: 33.0, route: None })
@@ -848,6 +943,7 @@ fn request(messages: &[AgentMessage], require_reduction: bool) -> CompactRequest
         reference_latest_attachments: false,
         active_turn: false,
         latest_user_prefix: "",
+        spent: None,
     }
 }
 
@@ -1490,6 +1586,7 @@ impl SummarySender for OutcomeSender {
                     stop: Some(StopReason::EndTurn),
                     usage: None,
                     input_excludes_cache: false,
+                    model: None,
                 }),
             }
         }
@@ -1580,6 +1677,7 @@ async fn empty_assistant_text_delivers_decisive_outcome_past_300_and_tail_failur
             reference_latest_attachments: false,
             active_turn: true,
             latest_user_prefix: "",
+            spent: None,
         })
         .await
         .expect("compacts");
@@ -1775,9 +1873,7 @@ async fn tool_projection_redacts_secrets_across_cuts_pairs_parallel_calls_distin
 
 #[tokio::test]
 async fn isolated_summary_respects_each_input_bound_alone_and_uses_summary_routes_smaller_window() {
-    use mixdog_agent::compact::summary_run::ISOLATED_SUMMARY_MAX_OUTPUT_TOKENS;
     use mixdog_agent::compact::summary_run::RouteStep;
-    use mixdog_agent::compact::summary_run::SUMMARY_OUTPUT_TOKENS;
     use mixdog_agent::compact::summary_run::SummaryMode;
     use mixdog_js::utf16_len;
 
@@ -1821,16 +1917,15 @@ async fn isolated_summary_respects_each_input_bound_alone_and_uses_summary_route
 
     // B. Calibrated route token bound alone: the only route (12,000 window, cal 1.25) is MUCH smaller than the
     // source (200,000), so its one request carries the newest records that fit and leaves the oldest out.
+    // Worked by hand: the output reserve is 15% of 12,000 = 1,800, the input budget (12,000 - 1,800) / 1.25 = 8,160, and the
+    // one call is sized at 85% of that: 6,936 tokens.
     {
         fresh!(meter, _ctx, &NoAttachments);
         let sender = Arc::new(Scripted::answering(vec![valid_summary("newest")]));
         let route_window = 12_000u64;
         let compact_budget = 100_000u64;
         let calibration = 1.25f64;
-        let output_reserve =
-            ISOLATED_SUMMARY_MAX_OUTPUT_TOKENS.min(256.max((route_window as f64 * 0.15).floor() as u64)).min(compact_budget.max(SUMMARY_OUTPUT_TOKENS));
-        let input_budget = ((route_window - output_reserve) as f64 / calibration).floor() as u64;
-        let expected_call_budget = ((input_budget as f64) * 0.85).floor() as u64;
+        let expected_call_budget = 6_936u64;
 
         let resolver = Arc::new(MapResolver(vec![RouteSpec {
             step: RouteStep::Maintainer,
@@ -2176,6 +2271,7 @@ impl SummarySender for DelayedSender {
             stop: Some(StopReason::EndTurn),
             usage: Some(Usage { input_tokens: 20, output_tokens: 5, ..Usage::default() }),
             input_excludes_cache: false,
+            model: None,
         }))
     }
 }
@@ -2202,6 +2298,7 @@ async fn a_request_past_its_deadline_fails_that_route_and_the_next_route_summari
             stop: Some(StopReason::EndTurn),
             usage: Some(Usage { input_tokens: 40, output_tokens: 9, ..Usage::default() }),
             input_excludes_cache: false,
+            model: None,
         }],
     ));
     let resolver = Arc::new(MapResolver(vec![
@@ -2243,6 +2340,7 @@ async fn usage_from_rejected_routes_and_fallen_back_forks_is_accumulated_into_ge
             stop: Some(StopReason::Refusal),
             usage: Some(Usage { input_tokens: 60, output_tokens: 20, ..Usage::default() }),
             input_excludes_cache: false,
+            model: None,
         })]));
         // The fork was the session route's request: nothing isolated follows on it.
         let own = Arc::new(Scripted::answering(vec![valid_summary("never")]));
@@ -2252,6 +2350,7 @@ async fn usage_from_rejected_routes_and_fallen_back_forks_is_accumulated_into_ge
             stop: Some(StopReason::EndTurn),
             usage: Some(Usage { input_tokens: 80, output_tokens: 15, cache_read_tokens: 2, ..Usage::default() }),
             input_excludes_cache: false,
+            model: None,
         })]));
         let resolver = MapResolver(vec![
             RouteSpec { step: RouteStep::Maintainer, provider: "p", model: "m-maint", context_window: 200_000, calibration: 1.0, sender: maint },
@@ -2269,6 +2368,7 @@ async fn usage_from_rejected_routes_and_fallen_back_forks_is_accumulated_into_ge
             conversation_input: &messages,
             active_request: None,
             timeout_ms: None,
+            spent: None,
         };
         let (step, got) = summary_run::summarize_on_plan(&cx, &summary_run::plan(SummaryMode::Smart, true)).await.expect("lighter succeeds");
         assert_eq!(step, RouteStep::Lighter);
@@ -2291,6 +2391,7 @@ async fn usage_from_rejected_routes_and_fallen_back_forks_is_accumulated_into_ge
             stop: Some(StopReason::Refusal),
             usage: Some(Usage { input_tokens: 45, output_tokens: 8, ..Usage::default() }),
             input_excludes_cache: false,
+            model: None,
         })]));
         let session = Arc::new(Scripted::answering(vec![valid_summary("unused-isolated")]));
         let resolver = MapResolver(vec![
@@ -2309,6 +2410,7 @@ async fn usage_from_rejected_routes_and_fallen_back_forks_is_accumulated_into_ge
             conversation_input: &messages,
             active_request: None,
             timeout_ms: None,
+            spent: None,
         };
         let (step, got) = summary_run::summarize_on_plan(&cx, &summary_run::plan(SummaryMode::Maintainer, true)).await.expect("warm fork recovers");
         assert_eq!((step, got.mode), (RouteStep::Session, "shared-prefix"));
@@ -2440,6 +2542,7 @@ async fn isolated_summary_keeps_typical_file_reads_whole_for_handoff() {
     assert!(!prompt.contains("chars omitted"), "typical ~18 KB file read must not be cropped: {prompt}");
 }
 
+/// Compares the sent output cap against the remaining-room formula on the metered prompt because the exact room depends on the meter's token count.
 #[tokio::test]
 async fn isolated_summary_narrows_provider_limit_to_remaining_window_room() {
     use mixdog_agent::compact::summary_run::ISOLATED_SUMMARY_MAX_OUTPUT_TOKENS;
@@ -2482,7 +2585,7 @@ async fn isolated_summary_narrows_provider_limit_to_remaining_window_room() {
             let wire_limit = body.get("max_tokens").and_then(Value::as_u64);
             let stop = if wire_limit.is_some_and(|limit| self.reply_tokens > limit) { StopReason::MaxTokens } else { StopReason::EndTurn };
             self.calls.lock().unwrap().push((call.max_output_tokens, call.max_output_tokens_at_most, body, system.to_owned(), prompt.to_owned()));
-            Ok(SummaryResponse { text: self.reply.clone(), tool_call: false, stop: Some(stop), usage: None, input_excludes_cache: false })
+            Ok(SummaryResponse { text: self.reply.clone(), tool_call: false, stop: Some(stop), usage: None, input_excludes_cache: false, model: None })
         }
     }
 
@@ -2538,7 +2641,7 @@ async fn isolated_summary_narrows_provider_limit_to_remaining_window_room() {
         let sent_limit = body["max_tokens"].as_u64().expect("max_tokens sent");
         assert_eq!(sent_limit, expected_room);
         assert!(prompt_tokens + sent_limit < 20_000, "prompt + max_tokens fits 20k window with room for the estimate to run low");
-        assert!(sent_limit > isolated_summary_output_tokens(20_000, 100_000), "must not cut to HEAD's reserve ({sent_limit})");
+        assert!(sent_limit > 3_000, "must not cut to HEAD's reserve, 15% of the 20,000 window ({sent_limit})");
         assert!(sent_limit < 16_384, "must narrow below custom default ({sent_limit})");
     }
 

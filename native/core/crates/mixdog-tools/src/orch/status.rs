@@ -15,16 +15,17 @@ use mixdog_core_api::Reply;
 use mixdog_core_api::ids::ConnectionId;
 use mixdog_core_api::ids::Method;
 use mixdog_core_api::service::Admit;
+use mixdog_js::locale_compare;
 use mixdog_protocol::ThreadId;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 
 /// Canonical route order: the single surface order wherever tools serialize.
-const ROUTE_TOOL_ORDER: [&str; 13] = ["explore", "find", "glob", "list", "grep", "code_graph", "read", "edit", "apply_patch", "git", "github", "shell", "task"];
+const ROUTE_TOOL_ORDER: [&str; 11] = ["explore", "find", "glob", "list", "grep", "code_graph", "read", "edit", "apply_patch", "shell", "task"];
 
 /// Measured call counts (`MEASURED_TOOL_USAGE`); orders the unrouted tail.
-const MEASURED_TOOL_USAGE: [(&str, u64); 15] = [
+const MEASURED_TOOL_USAGE: [(&str, u64); 14] = [
     ("read", 710),
     ("code_graph", 520),
     ("grep", 500),
@@ -33,7 +34,6 @@ const MEASURED_TOOL_USAGE: [(&str, u64); 15] = [
     ("list", 430),
     ("edit", 400),
     ("apply_patch", 400),
-    ("git", 0),
     ("agent", 330),
     ("shell", 81),
     ("cwd", 2),
@@ -191,8 +191,6 @@ fn compact_description(value: &str) -> String {
     let text = mixdog_js::js_words(value).collect::<Vec<_>>().join(" ");
     if mixdog_js::utf16_len(&text) > DESCRIPTION_MAX { format!("{}…", mixdog_js::slice_utf16(&text, DESCRIPTION_MAX - 1)) } else { text }
 }
-
-use mixdog_js::locale_compare;
 
 /// `sortedNamesByMeasuredUsage`.
 fn sorted_names<'a>(names: impl IntoIterator<Item = &'a String>) -> Vec<String> {

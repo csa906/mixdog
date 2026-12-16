@@ -18,8 +18,8 @@ import { useAttachmentContextMenu } from './attachment-context-menu';
 import { MarkdownOpenFileContext, MarkdownSessionContext, MarkdownTranscriptItemContext } from './MarkdownLink';
 import type { TranscriptItem } from './desktop-types';
 import { isOtherDevice } from '../shared/session-devices';
-import { t, uiFormatLocale } from './i18n';
-import { timeFormatOptions } from './time-format-preference';
+import { t } from './i18n';
+import { MessageTime, TranscriptDayDivider } from './transcript-message-time';
 import { useRoomContacts } from './agent-room-parts';
 import { stripAgentMessageEnvelope } from '../shared/core-src/runtime/shared/agent-message-envelope.mjs';
 import { NoticeDetailDisclosure } from './ErrorNotice';
@@ -32,6 +32,7 @@ import {
   holdFadesWhileSelected,
   type StreamFadeTimeline,
   streamFadeTimeline,
+  watchStreamFadeTimeline,
 } from './markdown-stream-fade';
 import {
   canSyncParseMarkdown,
@@ -45,6 +46,7 @@ import {
 import { CopyControl } from './transcript-primitives';
 import { REVEAL_JOIN_CHARS, useTranscriptTextReveal } from './use-transcript-text-reveal';
 import { type BackgroundWorkCounts, CompletionStatus, ModelSwitchDivider } from './transcript-status';
+import { loopWaitingOf, replyEndedAt, useTurnLoopEnd } from './turn-loop';
 import { ToolCard } from './transcript-tool-ui';
 import { SteerStatus } from './transcript-steer-status';
 import { AppliedSkills, SkillMentionText, appliedSkillsOf } from './composer-skill-mentions';
@@ -56,11 +58,15 @@ import { stripInjectedDisplayText, stripSessionEnvelope } from '../shared/sessio
 import { routineNoticeText } from './routine-notice';
 import { RoomAddressChip, RoomTranscriptRow } from './agent-room-transcript';
 import { HeldRequestCard } from './ApprovalCard';
+import { HeightSeat } from './transcript-height-motion';
+import { useKeepReadingPoint } from './transcript-reading-point';
 import { AgentTaskLine } from './agent-task-line';
 import { MessageReactions, messageReactionsOf } from './message-reactions';
 import { asRecord } from './text-format';
 import { draftWithReplyQuotes, splitLeadingQuotes } from './reply-quotes';
 import { isUndoTarget, useMessageUndo } from './message-undo';
+import { workerOpenOf } from './visualize-card-model';
+import { FoldedFindHint } from './conversation-find-hint';
 
 export { routineNoticeText };
 export { loadAttachmentThumbnail, ReturnedAttachments } from './transcript-attachments';
@@ -82,16 +88,19 @@ import {
 // holding the first transcript behind React's fallback reveal throttle.
 export { MarkdownBody };
 
-const SENT_PASTE_PREVIEW_LINES = 20;
+export const SENT_PASTE_PREVIEW_LINES = 20;
 
 /** A sent paste inline; past 20 lines only the first 20 are rendered until expanded. */
-function SentPasteBlock({ text }: { text?: string }) {
+export function SentPasteBlock({ text }: { text?: string }) {
   const id = useId();
   const [expanded, setExpanded] = useState(false);
+  const keepReadingPoint = useKeepReadingPoint();
+  const control = useRef<HTMLButtonElement>(null);
   const full = text ?? '';
   const lines = full.split('\n');
   const long = lines.length > SENT_PASTE_PREVIEW_LINES;
   const collapsed = long && !expanded;
+  const toggle = (point: Element) => keepReadingPoint(point, () => setExpanded((value) => !value));
   return (
     <>
       <p id={id} className={collapsed ? 'message-pasted-text message-pasted-text-collapsed' : 'message-pasted-text'}>
@@ -99,16 +108,23 @@ function SentPasteBlock({ text }: { text?: string }) {
       </p>
       {long && (
         <button
+          ref={control}
           type="button"
           className="message-pasted-toggle"
           aria-expanded={expanded}
           aria-controls={id}
-          onClick={() => setExpanded((value) => !value)}
+          onClick={(event) => toggle(event.currentTarget)}
         >
           {t(expanded ? 'Show less' : 'Show more')}
           <ChevronDown size={12} aria-hidden="true" />
         </button>
       )}
+      {/* The hint goes as the paste opens: the toggle, which stays, holds the reader's place. */}
+      <FoldedFindHint
+        folded={collapsed}
+        text={() => lines.slice(SENT_PASTE_PREVIEW_LINES).join('\n')}
+        onOpen={() => control.current && toggle(control.current)}
+      />
     </>
   );
 }
@@ -118,21 +134,25 @@ function useStreamFade(
   text: string,
   streaming: boolean,
   revision: number,
+  resumed: boolean,
   row: RefObject<HTMLElement | null>
 ): { timeline: StreamFadeTimeline | null; live: boolean } {
-  // A first text past REVEAL_JOIN_CHARS showed at once: it opens unfaded.
-  const joinedText = text.length > REVEAL_JOIN_CHARS ? text : undefined;
+  // A first text past REVEAL_JOIN_CHARS showed at once, and a row mounting again shows what showed before: it opens
+  // unfaded.
+  const joinedText = text.length > REVEAL_JOIN_CHARS || resumed ? text : undefined;
   const timeline = key ? streamFadeTimeline(key, streaming, joinedText) : null;
-  const subscribe = useCallback(
-    (listener: () => void) => (timeline ? timeline.subscribe(listener) : () => {}),
-    [timeline]
-  );
-  const version = useCallback(() => timeline?.version ?? 0, [timeline]);
-  useSyncExternalStore(subscribe, version, version);
   const now = performance.now();
-  const pass = timeline ? timeline.read(text, now, revision, !streaming) : null;
   const live =
     streaming || (timeline ? timeline.held || timeline.owes(text.length) || timeline.visibleUntil(now) > 0 : false);
+  // The row follows the timeline only while it is live: once its fades ended nothing holds it.
+  const followed = live ? timeline : null;
+  const subscribe = useCallback(
+    (listener: () => void) => (followed ? watchStreamFadeTimeline(key, followed, listener) : () => {}),
+    [key, followed]
+  );
+  const version = useCallback(() => followed?.version ?? 0, [followed]);
+  useSyncExternalStore(subscribe, version, version);
+  const pass = timeline ? timeline.read(text, now, revision, !streaming) : null;
   const [fadeTick, fadeEnded] = useState(0);
   const visibleUntil = timeline && !streaming && live ? timeline.visibleUntil(now) : 0;
   useLayoutEffect(() => {
@@ -160,18 +180,6 @@ export function transcriptItemsEqual(previous: TranscriptItem | undefined, next:
   return previous === next;
 }
 
-// toLocaleTimeString builds a new Intl formatter on every call; footers mount
-// on every range change of a fling, so one formatter per locale + options.
-let shortTimeFormat: { key: string; format: Intl.DateTimeFormat } | null = null;
-
-function shortTimeText(at: number): string {
-  const locale = uiFormatLocale();
-  const options: Intl.DateTimeFormatOptions = { timeStyle: 'short', ...timeFormatOptions() };
-  const key = `${locale}|${JSON.stringify(options)}`;
-  if (shortTimeFormat?.key !== key) shortTimeFormat = { key, format: new Intl.DateTimeFormat(locale, options) };
-  return shortTimeFormat.format.format(at);
-}
-
 /** The note under a sent message that lost the full-size original of some images (`originalImagesMissing`, the count the core
  *  recorded on the message itself): the same sentence on every reload and device, in the reader's language. Null when the
  *  message lost none. */
@@ -190,12 +198,6 @@ function gitRequestIcon(action: string) {
   return GitCommitHorizontal;
 }
 
-function messageMetadata(item: TranscriptItem) {
-  const shortTime =
-    typeof item.at === 'number' && Number.isFinite(item.at) && item.at > 0 ? shortTimeText(item.at) : '';
-  return { shortTime };
-}
-
 const WEBHOOK_FENCE_RE =
   /(?:The block between the WEBHOOK_UNTRUSTED_DATA markers[^\n]*\n+)?<<<WEBHOOK_UNTRUSTED_DATA_BEGIN>>>\n?([\s\S]*?)\n?<<<WEBHOOK_UNTRUSTED_DATA_END>>>/;
 
@@ -208,7 +210,7 @@ function extractWebhookPayload(text: string): { text: string; payload: string } 
   return { text: stripped, payload: (match[1] || '').trim() };
 }
 
-function userTranscriptDisplayText(item: TranscriptItem): string {
+export function userTranscriptDisplayText(item: TranscriptItem): string {
   // A bot's message shows what it said, not the envelope it travelled in.
   const said = item.fromAgent ? stripAgentMessageEnvelope(item.text) : String(item.text || '');
   return stripInjectedDisplayText(stripSessionEnvelope(said))
@@ -232,7 +234,8 @@ const visibleItems = new WeakMap<TranscriptItem, boolean>();
 
 function readsVisible(item: TranscriptItem): boolean {
   if (item.kind === 'tool') {
-    const hiddenTool = (entry: TranscriptItem) => entry.provisional === true || isTranscriptHiddenToolRow(entry);
+    // Another session's open shows as a card of the turn that launched its work (`withWorkerOpens`), not where it arrived.
+    const hiddenTool = (entry: TranscriptItem) => isTranscriptHiddenToolRow(entry) || workerOpenOf(entry) !== null;
     const members = Array.isArray(item.toolMembers) ? item.toolMembers : [];
     const hiddenAggregate = item.aggregate === true && members.length > 0 && members.every(hiddenTool);
     return !hiddenTool(item) && !hiddenAggregate;
@@ -305,29 +308,33 @@ export function isRowVisuallyStreaming(key: string): boolean {
   return Boolean(key && (streamingRowCounts.get(key) ?? 0) > 0);
 }
 
+const stampedAt = (value: unknown): number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+
 /** Whether a settled reply carries a response footer (status line + copy). */
 export function showsResponseFooter(item: TranscriptItem, completion?: TranscriptItem): boolean {
   return item.kind === 'assistant' && !item.streaming && Boolean(completion) && isVisibleTranscriptItem(item);
 }
 
-/** The response footer: the turn's status line, time and copy control. One
+/** The response footer: the turn's status line and copy control. One
  *  element for waiting and complete alike, so the swap never remounts it. */
 export function TranscriptResponseFooter({
   item,
   completion,
-  animateComplete,
   completionActivityKey,
   backgroundWork,
   trailing = false,
   revealKey = '',
   trailingAction,
   copyText,
+  showTime = true,
 }: {
   item: TranscriptItem;
   completion: TranscriptItem;
+  /** Shows when the turn ended (a chat times its bubbles itself). */
+  showTime?: boolean;
   /** What Copy response writes: the whole turn's replies (default: this item's text). */
   copyText?: string;
-  animateComplete?: boolean;
   completionActivityKey?: string;
   backgroundWork?: BackgroundWorkCounts;
   /** Rendered after the turn's cards rather than inside the message. */
@@ -347,11 +354,12 @@ export function TranscriptResponseFooter({
     [trailing, revealKey]
   );
   const rowStreaming = useSyncExternalStore(subscribe, getStreaming, () => false);
+  const loop = useTurnLoopEnd(completion);
   if (rowStreaming) return null;
-  // Only the footer shows the time. Formatting it per render cost the live
-  // row a locale lookup on every streamed commit.
-  const metadata = messageMetadata(item);
   const text = copyText ?? String(item.text || '');
+  // A loop still waiting has not ended.
+  const loopWaiting = Boolean(loop && loopWaitingOf(loop, backgroundWork));
+  const endedAt = showTime && !loopWaiting ? replyEndedAt(item, completion, loop) : 0;
   return (
     // biome-ignore lint/a11y/useSemanticElements: the footer names a group of response details; a <fieldset> would restyle it.
     <footer
@@ -359,14 +367,9 @@ export function TranscriptResponseFooter({
       role="group"
       aria-label={t('Response details')}
     >
-      <CompletionStatus
-        item={completion}
-        animateComplete={animateComplete}
-        completionActivityKey={completionActivityKey}
-        backgroundWork={backgroundWork}
-      />
-      {metadata?.shortTime && <time className="message-time">{metadata.shortTime}</time>}
+      <CompletionStatus item={completion} completionActivityKey={completionActivityKey} backgroundWork={backgroundWork} />
       {trailingAction}
+      {endedAt ? <MessageTime at={endedAt} className="response-time" /> : null}
       {text && <CopyControl value={text} label="Copy response" className="message-actions response-copy" />}
     </footer>
   );
@@ -382,9 +385,20 @@ function NoticeRow({ item, sessionId }: { item: TranscriptItem; sessionId: strin
       </>
     );
   }
-  // A held request of an unattended run waits as an approval card.
+  // A held request of an unattended run waits as an approval card; decided, the row eases to the notice recording it.
   const held = asRecord(item.heldRequest);
-  if (held?.status === 'pending') return <HeldRequestCard held={held} sessionId={sessionId} />;
+  if (held) {
+    const waiting = held.status === 'pending';
+    return (
+      <HeightSeat motionKey={waiting}>
+        {waiting ? <HeldRequestCard held={held} sessionId={sessionId} /> : noticeBody(item)}
+      </HeightSeat>
+    );
+  }
+  return noticeBody(item);
+}
+
+function noticeBody(item: TranscriptItem): ReactNode {
   const task = asRecord(item.routine);
   // A task report's files stay in its session: the card says how many.
   if (task?.kind === 'task') return <AgentTaskLine routine={task} />;
@@ -410,11 +424,9 @@ function useRowStreaming(item: TranscriptItem, revealKey: string, paced: boolean
   const assistant = item.kind === 'assistant';
   const rawText = assistant ? String(item.text || '') : '';
   const streamedHere = useRef(false);
-  const lastStreamingText = useRef('');
   const cachedFinal = useRef<{ text: string; root: MarkdownAstRoot } | null>(null);
   if (assistant && item.streaming) {
     streamedHere.current = true;
-    lastStreamingText.current = rawText;
     cachedFinal.current = null;
   }
   const parserLoad = useSyncExternalStore(subscribeSyncMarkdownParser, syncMarkdownParserLoad, syncMarkdownParserLoad);
@@ -428,16 +440,15 @@ function useRowStreaming(item: TranscriptItem, revealKey: string, paced: boolean
     else if (cachedFinal.current?.text === rawText) knownFinalRoot = cachedFinal.current.root;
     else knownFinalRoot = readCachedStreamingMarkdownAst(rawText);
   }
-  // Long or math-bearing endings parse off-thread before leaving streaming so
-  // the tail, its fade, and settlement commit together.
+  // Long or math-bearing endings parse off-thread: the row stays live, its whole text revealing from the completion on,
+  // until the parse lands and it settles.
   const waitingForFinalParse =
     ending &&
     parserLoad === 'ready' &&
     Boolean(rawText) &&
     !knownFinalRoot &&
     (rawText.length > SYNC_MARKDOWN_PARSE_MAX_UTF16_UNITS || !canSyncParseMarkdown(rawText));
-  const holdPreEndText = waitingForParser || waitingForFinalParse;
-  const revealStreaming = Boolean(item.streaming) || holdPreEndText;
+  const awaitingFinal = waitingForParser || waitingForFinalParse;
   useEffect(() => {
     if (waitingForParser) void preloadSyncMarkdownParser();
   }, [waitingForParser]);
@@ -451,21 +462,25 @@ function useRowStreaming(item: TranscriptItem, revealKey: string, paced: boolean
       active = false;
     };
   }, [waitingForFinalParse, rawText]);
+  // The reply's end times the reveal of what still waits (REVEAL_END_MS), whatever its parse takes.
   const revealed = useTranscriptTextReveal({
     key: assistant ? revealKey : '',
-    text: holdPreEndText ? lastStreamingText.current : rawText,
-    streaming: revealStreaming,
+    text: rawText,
+    streaming: Boolean(item.streaming),
     paced,
+    // The live text's source tells a rewrite from growth (protocol-client's `textEpoch`).
+    source: item.textEpoch,
   });
-  const streaming = revealStreaming || revealed.draining;
-  // Once settled, end the streaming-to-settled handoff so later AST cache
-  // reclaim + rerender cannot revert the row to stale `lastStreamingText`.
+  const streaming = Boolean(item.streaming) || awaitingFinal || revealed.draining;
+  // Once settled, end the streaming-to-settled handoff so a later AST cache reclaim and rerender cannot take the row
+  // back to waiting for its parse.
   useLayoutEffect(() => {
     if (!assistant) return;
     if (!streaming) {
       streamedHere.current = false;
-      lastStreamingText.current = '';
       cachedFinal.current = null;
+      // The settled body keeps what it built from it.
+      setResolvedFinal(null);
     } else if (ending && knownFinalRoot) {
       cachedFinal.current = { text: rawText, root: knownFinalRoot };
     }
@@ -487,7 +502,14 @@ function useRowStreaming(item: TranscriptItem, revealKey: string, paced: boolean
     };
   }, [visualStreaming, revealKey]);
   const finalRoot = !streaming && knownFinalRoot && revealed.text === rawText ? knownFinalRoot : null;
-  const fade = useStreamFade(assistant && paced ? revealKey : '', revealed.text, streaming, revealed.revision, row);
+  const fade = useStreamFade(
+    assistant && paced ? revealKey : '',
+    revealed.text,
+    streaming,
+    revealed.revision,
+    revealed.resumed,
+    row
+  );
   const live = assistant && fade.live;
   const previousStreaming = useRef(streaming);
   const announceSettled = previousStreaming.current && !streaming;
@@ -562,7 +584,6 @@ export const TranscriptRow = memo(
   function TranscriptRow({
     item,
     completion,
-    animateComplete = false,
     completionActivityKey = '',
     backgroundWork,
     attachedUser = false,
@@ -571,7 +592,14 @@ export const TranscriptRow = memo(
     paced = false,
     footerAfterCards = false,
     responseCopyText,
+    dayDividerAt,
+    showTime = false,
   }: {
+    /** The message opens a local day: its date shown above it (transcriptDayDividerAt). */
+    dayDividerAt?: number;
+    /** A prompt shows when it was sent in its foot line, a reply when its turn ended in its footer (the coding
+     *  transcript; a chat times its bubbles itself). */
+    showTime?: boolean;
     /** What the response footer copies: the turn's replies (TranscriptResponseFooter `copyText`). */
     responseCopyText?: string;
     /** The turn's cards follow this row: its response footer is rendered by the
@@ -586,7 +614,6 @@ export const TranscriptRow = memo(
     paced?: boolean;
     item: TranscriptItem;
     completion?: TranscriptItem;
-    animateComplete?: boolean;
     completionActivityKey?: string;
     attachedUser?: boolean;
     disclosureScope?: string;
@@ -603,10 +630,7 @@ export const TranscriptRow = memo(
       rowRef
     );
     const { menuProps, menuElement } = useAttachmentContextMenu(useContext(MarkdownOpenFileContext));
-    if (item.kind === 'tool') {
-      if (item.provisional === true) return null;
-      return <ToolCard item={item} disclosureScope={disclosureScope} />;
-    }
+    if (item.kind === 'tool') return <ToolCard item={item} disclosureScope={disclosureScope} />;
     if (item.kind === 'statusdone' || item.kind === 'turndone') {
       return <CompletionStatus item={item} backgroundWork={backgroundWork} />;
     }
@@ -623,19 +647,26 @@ export const TranscriptRow = memo(
     }
     if (!isVisibleTranscriptItem(item)) return null;
     const gitRequest = user ? parseIslandGitRequestText(text) : null;
+    // A message still waiting to be sent, or not sent, is not in the conversation yet: it has no time.
+    const sentAt = user && showTime && !item.steer ? stampedAt(item.at) : 0;
+    const sentTime = sentAt ? <MessageTime at={sentAt} className="message-time" /> : null;
     if (gitRequest) {
       const RequestIcon = gitRequestIcon(gitRequest.action);
       return (
-        <article className={`message user ${item.pending ? 'pending' : ''}`}>
-          <div className="message-body island-git-request">
-            <RequestIcon size={15} aria-hidden="true" />
-            <b>{gitRequest.label}</b>
-            {gitRequest.meta ? <span className="island-git-request-meta">{gitRequest.meta}</span> : null}
-          </div>
-          <div className="message-user-foot">
-            <UserMessageActions copyText={gitRequest.label} />
-          </div>
-        </article>
+        <>
+          {dayDividerAt ? <TranscriptDayDivider at={dayDividerAt} /> : null}
+          <article className={`message user ${item.pending ? 'pending' : ''}`}>
+            <div className="message-body island-git-request">
+              <RequestIcon size={15} aria-hidden="true" />
+              <b>{gitRequest.label}</b>
+              {gitRequest.meta ? <span className="island-git-request-meta">{gitRequest.meta}</span> : null}
+            </div>
+            <div className="message-user-foot">
+              <UserMessageActions copyText={gitRequest.label} />
+              {sentTime}
+            </div>
+          </article>
+        </>
       );
     }
     const showFooter = !user && !streaming && Boolean(completion);
@@ -649,6 +680,7 @@ export const TranscriptRow = memo(
     const originalMissingNote = user ? originalImagesMissingText(item.originalImagesMissing) : null;
     return (
       <>
+        {dayDividerAt ? <TranscriptDayDivider at={dayDividerAt} /> : null}
         <article
           ref={rowRef}
           className={`message ${user ? 'user' : 'assistant'} ${sourceLabel || (user && item.fromAgent) ? 'sourced-message' : ''} ${streaming || live ? 'streaming' : 'settled'} ${item.pending ? 'pending' : ''} ${user && attachedUser ? 'attached-user' : ''}`}
@@ -708,6 +740,8 @@ export const TranscriptRow = memo(
                 <MarkdownTranscriptItemContext.Provider value={streaming ? '' : String(item.id ?? '')}>
                   <MarkdownResponse
                     text={revealed.text}
+                    rewrites={revealed.rewrites}
+                    publishKey={revealKey}
                     // Ended, its text parses as final even while the row
                     // stays live for a parse to land or a fade to run.
                     streaming={streaming}
@@ -731,6 +765,7 @@ export const TranscriptRow = memo(
           {user && (
             <div className="message-user-foot">
               <UserMessageActions item={item} copyText={userCopyText(sent, tweaksFold.lines, pastedTexts)} />
+              {sentTime}
               <SteerStatus item={item} />
             </div>
           )}
@@ -738,10 +773,10 @@ export const TranscriptRow = memo(
             <TranscriptResponseFooter
               item={item}
               completion={completion}
-              animateComplete={animateComplete}
               completionActivityKey={completionActivityKey}
               backgroundWork={backgroundWork}
               copyText={responseCopyText}
+              showTime={showTime}
             />
           )}
         </article>
@@ -756,13 +791,14 @@ export const TranscriptRow = memo(
   (previous, next) =>
     transcriptItemsEqual(previous.item, next.item) &&
     transcriptItemsEqual(previous.completion, next.completion) &&
-    previous.animateComplete === next.animateComplete &&
     previous.completionActivityKey === next.completionActivityKey &&
     previous.backgroundWork?.shell === next.backgroundWork?.shell &&
     previous.backgroundWork?.agent === next.backgroundWork?.agent &&
     previous.attachedUser === next.attachedUser &&
     previous.footerAfterCards === next.footerAfterCards &&
     previous.responseCopyText === next.responseCopyText &&
+    previous.dayDividerAt === next.dayDividerAt &&
+    previous.showTime === next.showTime &&
     previous.revealKey === next.revealKey &&
     previous.paced === next.paced &&
     previous.disclosureScope === next.disclosureScope

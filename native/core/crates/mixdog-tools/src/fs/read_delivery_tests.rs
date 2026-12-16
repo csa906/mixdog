@@ -13,8 +13,13 @@ async fn run(tool: &ReadTool, ctx: &ToolContext, input: JsonValue) -> String {
     text_of(tool.call(ctx, input).await).1
 }
 
+/// A delivered row's text without its `n\t` line number.
+fn row_text(line: &str) -> &str {
+    line.split_once('\t').filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map_or(line, |(_, text)| text)
+}
+
 fn has_row(out: &str, row: &str) -> bool {
-    out.lines().any(|l| l == row)
+    out.lines().any(|l| row_text(l) == row)
 }
 
 fn lines(count: u64, row: impl Fn(u64) -> String) -> Vec<u8> {
@@ -58,7 +63,7 @@ async fn follow_to_completion(ctx: &ToolContext, requests: Vec<JsonValue>, row: 
                 file = c[1].to_owned();
                 continue;
             }
-            if let Some(c) = row.captures(line) {
+            if let Some(c) = row.captures(row_text(line)) {
                 delivered.entry(file.clone()).or_default().insert(c[1].parse().unwrap());
             }
             if let Some(c) = note.captures(line) {
@@ -97,7 +102,7 @@ async fn batch_windows_that_overlap_repeat_or_arrive_unsorted_are_all_delivered(
         assert!(has_row(&out, &format!("s{n}")), "row {n} missing:\n{out}");
     }
     assert!(!out.contains("NOT returned"), "{out}");
-    let at = |row: &str| out.lines().position(|l| l == row).unwrap();
+    let at = |row: &str| out.lines().position(|l| row_text(l) == row).unwrap();
     assert!(at("s20") < at("s3"), "the entries keep the order they were requested in:\n{out}");
 }
 
@@ -213,6 +218,20 @@ async fn batch_windows_whose_shared_read_emitted_no_row_are_not_delivered_or_rec
     assert!(has_row(&alone, &wide(1)) && has_row(&alone, &wide(2)), "the separate read delivers the range");
 }
 
+/// Files listed in one call share twice a single read's budget: three that together pass a single read's are delivered
+/// whole.
+#[tokio::test]
+async fn files_listed_together_share_twice_a_single_reads_budget() {
+    let row = |i: u64| format!("r{i:04}-{}", "y".repeat(65));
+    let (_dir, ctx) = workspace(vec![("a.txt", lines(400, row)), ("b.txt", lines(400, row)), ("c.txt", lines(400, row))]).await;
+    let out = ReadTool::new(None, None).call(&ctx, serde_json::json!({ "file_path": ["a.txt", "b.txt", "c.txt"] })).await.unwrap();
+    assert!(out.meta.is_none(), "every file was delivered whole");
+    let text = text_of(Ok(out)).1;
+    assert!(text.len() > super::super::common::output_max_bytes(), "the files together pass one read's budget");
+    assert_eq!(text.matches("r0400-").count(), 3, "the last row of each file");
+    assert!(!text.contains("NOT returned"), "nothing is left for another call");
+}
+
 /// A glob in a string batch (the executor's `path` spelling, which has no file cap) is rendered again inside a smaller share
 /// when the batch overflows; what the session records for the files it matched comes from the rendering that is delivered,
 /// which here holds no row.
@@ -269,8 +288,8 @@ async fn a_byte_capped_text_window_marks_only_the_partial_answers_incomplete() {
 async fn a_glob_tail_selects_the_end_of_each_file() {
     let (_dir, ctx) = workspace(vec![("a.log", b"a1\na2\na3\n".to_vec()), ("b.log", b"b1\nb2\nb3\nb4".to_vec())]).await;
     let out = run(&ReadTool::new(None, None), &ctx, serde_json::json!({ "file_path": "*.log", "tail": 2, "limit": 1 })).await;
-    assert!(out.contains("a.log [ok]\n[lines 2-3]\na2\na3"), "{out}");
-    assert!(out.contains("b.log [ok]\n[lines 3-4]\nb3\nb4"), "{out}");
+    assert!(out.contains("a.log [ok]\n2\ta2\n3\ta3"), "{out}");
+    assert!(out.contains("b.log [ok]\n3\tb3\n4\tb4"), "{out}");
     assert!(!has_row(&out, "a1") && !has_row(&out, "b2") && !out.contains("for more"), "{out}");
 }
 
@@ -301,14 +320,14 @@ async fn public_large_tails_mark_omitted_rows_without_marking_a_complete_suffix(
 async fn a_tail_on_a_coordinate_path_uses_the_end_of_the_resolved_file() {
     let (_dir, ctx) = workspace(vec![("a.log", b"first\nsecond\nthird\nlast\n".to_vec())]).await;
     let out = run(&ReadTool::new(None, None), &ctx, serde_json::json!({ "file_path": "a.log:2", "tail": 2 })).await;
-    assert_eq!(out, "[lines 3-4]\nthird\nlast");
+    assert_eq!(out, "3\tthird\n4\tlast");
 }
 
 #[tokio::test]
 async fn a_utf16_tail_counts_decoded_lines_not_lf_bytes_or_bom() {
     let (_dir, ctx) = workspace(vec![("notes.txt", utf16("first\u{010a}\nsecond\nthird\n".as_bytes()))]).await;
     let text = run(&ReadTool::new(None, None), &ctx, serde_json::json!({ "file_path": "notes.txt", "tail": 2 })).await;
-    assert_eq!(text, "[lines 2-3]\nsecond\nthird");
+    assert_eq!(text, "2\tsecond\n3\tthird");
 }
 
 #[tokio::test]
@@ -324,7 +343,7 @@ async fn a_read_glob_keeps_the_ten_newest_matches_and_reports_the_omission() {
     let out = ReadTool::new(None, None).call(&ctx, serde_json::json!({ "file_path": "*.txt" })).await.unwrap();
     assert_eq!(out.meta.as_ref().unwrap()["complete"], false);
     let text = text_of(Ok(out)).1;
-    let delivered: Vec<_> = text.lines().filter_map(|line| line.strip_prefix("row for ")).collect();
+    let delivered: Vec<_> = text.lines().filter_map(|line| row_text(line).strip_prefix("row for ")).collect();
     assert_eq!(delivered, ["z.txt", "j.txt", "i.txt", "h.txt", "g.txt", "f.txt", "e.txt", "d.txt", "c.txt", "a.txt"]);
     assert!(text.contains("glob expansion capped at 10 files"), "{text}");
 }
@@ -336,19 +355,20 @@ async fn a_batch_with_a_missing_target_keeps_the_successful_window_and_is_incomp
     let out = ReadTool::new(None, None).call(&ctx, input).await.unwrap();
     assert_eq!(out.meta.as_ref().unwrap()["complete"], false);
     let text = text_of(Ok(out)).1;
-    assert!(text.contains("good.txt [ok]\n[lines 1-1]\ndelivered row"), "{text}");
+    assert!(text.contains("good.txt [ok]\n1\tdelivered row"), "{text}");
     assert!(text.lines().any(|line| line.starts_with("missing.txt [absent]") || line.starts_with("missing.txt [error]")), "{text}");
 }
 
+/// The windows of one file share that file's budget: two that together pass it are cut, and the answer is incomplete.
 #[tokio::test]
-async fn a_batch_shares_one_50_kib_budget_and_caps_when_exceeded() {
+async fn the_windows_of_one_file_share_its_50_kib_budget_and_cap_when_exceeded() {
     let tool = ReadTool::new(None, None);
-    let seeds = vec![("p1.txt", lines(180, |i| format!("a{i:04}-{}", "x".repeat(190)))), ("p2.txt", lines(180, |i| format!("b{i:04}-{}", "y".repeat(190))))];
+    let seeds = vec![("p1.txt", lines(400, |i| format!("a{i:04}-{}", "x".repeat(190))))];
     let (_dir, ctx) = workspace(seeds).await;
-    let out = tool.call(&ctx, serde_json::json!({ "file_path": [win("p1.txt", 1, 180), win("p2.txt", 1, 180)] })).await.unwrap();
-    assert_eq!(out.meta.as_ref().unwrap()["complete"], false, "batch exceeding 50 KiB shared budget must be incomplete");
+    let out = tool.call(&ctx, serde_json::json!({ "file_path": [win("p1.txt", 1, 180), win("p1.txt", 201, 180)] })).await.unwrap();
+    assert_eq!(out.meta.as_ref().unwrap()["complete"], false, "windows exceeding their file's 50 KiB budget must be incomplete");
     let text = text_of(Ok(out)).1;
-    assert!(text.len() <= 50 * 1024 + 2048, "batch exceeded shared 50 KiB budget: {} bytes", text.len());
+    assert!(text.len() <= 50 * 1024 + 2048, "the windows exceeded their file's 50 KiB budget: {} bytes", text.len());
     assert!(text.contains("NOT returned") || text.contains("output capped"), "{text}");
 }
 
@@ -564,7 +584,7 @@ async fn output_shape_drops_redundant_closing_marker_includes_batch_totals_and_u
     let (_dir, ctx) = workspace(vec![("short.txt", lines(4, |i| format!("s{i}"))), ("ten.txt", lines(10, |i| format!("t{i}")))]).await;
     let tool = ReadTool::new(None, None);
     let whole = run(&tool, &ctx, serde_json::json!({ "file_path": "short.txt" })).await;
-    assert_eq!(whole, "[lines 1-4]\ns1\ns2\ns3\ns4");
+    assert_eq!(whole, "1\ts1\n2\ts2\n3\ts3\n4\ts4");
     let singleton = run(&tool, &ctx, serde_json::json!({ "file_path": ["short.txt"] })).await;
     assert_eq!(singleton, whole, "a 1-element array must not add a `read 1` batch wrapper");
     let batch = run(&tool, &ctx, serde_json::json!({ "file_path": [win("short.txt", 1, 2), win("ten.txt", 1, 2)] })).await;
@@ -678,7 +698,8 @@ async fn batch_read_runs_concurrently_and_does_not_reread_over_budget_files() {
     let seeds = (1..=4).map(|i| (format!("f{i}.txt"), body.clone())).collect();
     let ctx = context_seeded_local(&root, files, seeds);
     let tool = ReadTool::new(None, None);
-    let out = run(&tool, &ctx, serde_json::json!({ "file_path": ["f1.txt", "f2.txt", "f3.txt", "f4.txt"] })).await;
+    // The executor's `path` list shares one read's budget over its files.
+    let out = run(&tool, &ctx, serde_json::json!({ "path": ["f1.txt", "f2.txt", "f3.txt", "f4.txt"] })).await;
     let p1 = out.find("f1.txt [ok]").expect("f1");
     let p2 = out.find("f2.txt [ok]").expect("f2");
     let p3 = out.find("f3.txt [ok]").expect("f3");
@@ -717,16 +738,143 @@ async fn read_one_windowed_output_matches_exact_lines_and_metadata() {
     let tool = ReadTool::new(None, None);
 
     let window = run(&tool, &ctx, serde_json::json!({ "file_path": "small.txt", "offset": 5, "limit": 3 })).await;
-    assert!(window.starts_with("[lines 5-7]\nr5\nr6\nr7\n"), "{window}");
+    assert!(window.starts_with("5\tr5\n6\tr6\n7\tr7\n"), "{window}");
     assert!(window.contains("of 20; offset:8 for more"), "{window}");
     assert!(!has_row(&window, "r4") && !has_row(&window, "r8"), "{window}");
 
     let tail = run(&tool, &ctx, serde_json::json!({ "file_path": "small.txt", "tail": 3 })).await;
-    assert_eq!(tail, "[lines 18-20]\nr18\nr19\nr20");
+    assert_eq!(tail, "18\tr18\n19\tr19\n20\tr20");
+
+    let batch = run(&tool, &ctx, serde_json::json!({ "file_path": [win("small.txt", 5, 2), win("small.txt", 12, 2)] })).await;
+    assert!(batch.contains("5\tr5\n6\tr6\n") && batch.contains("12\tr12\n13\tr13"), "{batch}");
+    assert!(!batch.lines().any(|l| l.starts_with("[lines ") && l.ends_with(']') && !l.contains(';')), "{batch}");
+    assert!(!has_row(&batch, "r7") && !has_row(&batch, "r11"), "{batch}");
 
     let streamed = run(&tool, &ctx, serde_json::json!({ "file_path": "large.txt", "offset": 1000, "limit": 3 })).await;
     assert!(streamed.contains(&format!("big1000-{}", "a".repeat(70))), "{streamed}");
     assert!(streamed.contains(&format!("big1001-{}", "a".repeat(70))), "{streamed}");
     assert!(streamed.contains(&format!("big1002-{}", "a".repeat(70))), "{streamed}");
     assert!(!streamed.contains("big999-") && !streamed.contains("big1003-"), "{streamed}");
+}
+
+fn utf16_be(text: &str) -> Vec<u8> {
+    let mut out = vec![0xFE, 0xFF];
+    for unit in text.encode_utf16() {
+        out.extend(unit.to_be_bytes());
+    }
+    out
+}
+
+#[tokio::test]
+async fn utf16_le_and_be_windows_preserve_bom_crlf_tail_snapshot_and_omitted_ranges() {
+    use crate::fs::read_state::LineRange;
+
+    let big_le_src: String = (1..=2100).map(|i| format!("r{i:04}\r\n")).collect();
+    let big_le_bytes = utf16(big_le_src.as_bytes());
+
+    let bom_be_bytes = utf16_be("\u{feff}first\u{010a}\r\nsecond\r\nthird\r\n");
+
+    let mut surrogate_bytes = vec![0xFF, 0xFE];
+    for unit in "one\r\ntwo\r\nthree\r\n".encode_utf16() {
+        surrogate_bytes.extend(unit.to_le_bytes());
+    }
+    surrogate_bytes.extend(0xD800_u16.to_le_bytes());
+
+    let long_src = format!("{}{}{}\r\n", "A".repeat(1_500), "M".repeat(300), "Z".repeat(300));
+    let long_bytes = utf16(long_src.as_bytes());
+
+    let (_dir, mut ctx) = workspace(vec![
+        ("big_le.txt", big_le_bytes),
+        ("bom_be.txt", bom_be_bytes.clone()),
+        ("surrogate.txt", surrogate_bytes),
+        ("long_u16.txt", long_bytes.clone()),
+    ])
+    .await;
+    ctx.thread_id = ThreadId::from("u16win");
+    let state = Arc::new(ReadState::new(None));
+    let tool = ReadTool::new(None, None).with_state(Arc::clone(&state));
+
+    let ranged = run(&tool, &ctx, serde_json::json!({ "file_path": "big_le.txt", "offset": 1500, "limit": 3 })).await;
+    assert!(ranged.starts_with("1500\tr1500\n1501\tr1501\n1502\tr1502\n"), "{ranged}");
+    assert!(ranged.contains("of 2100; offset:1503 for more"), "{ranged}");
+    assert!(!ranged.contains('\r'), "{ranged}");
+    let big_key = read_state_key(&ctx.cwd.as_path().join("big_le.txt"));
+    let snap = state.snapshot(Some("u16win"), &big_key).expect("ranged snapshot");
+    assert_eq!(snap.ranges, vec![LineRange { start: 1500, end: Some(1502) }]);
+    assert_eq!(snap.file_line_count, Some(2100));
+    assert!(snap.content_hash.is_none());
+
+    // Unranged UTF-16 over 2000 lines elides the middle and records only the visible head/tail ranges.
+    state.forget_snapshots("u16win");
+    let elided = run(&tool, &ctx, serde_json::json!({ "path": "big_le.txt", "mode": "full" })).await;
+    assert!(elided.contains("lines 1201-1700 of 2100 omitted"), "{elided}");
+    assert!(has_row(&elided, "r0001") && has_row(&elided, "r1200") && has_row(&elided, "r1701") && has_row(&elided, "r2100"), "{elided}");
+    assert!(!has_row(&elided, "r1500"), "{elided}");
+    let elided_snap = state.snapshot(Some("u16win"), &big_key).expect("elided snapshot");
+    assert_eq!(elided_snap.ranges, vec![LineRange { start: 1, end: Some(1200) }, LineRange { start: 1701, end: Some(2100) }]);
+    assert_eq!(elided_snap.file_line_count, Some(2100));
+    assert!(elided_snap.content_hash.is_none());
+
+    // UTF-16BE: strips leading BOM + inner line-1 BOM + CRLF, preserves U+010A, records full-view hash.
+    let full_be = run(&tool, &ctx, serde_json::json!({ "file_path": "bom_be.txt" })).await;
+    assert_eq!(full_be, "1\tfirst\u{010a}\n2\tsecond\n3\tthird");
+    let be_key = read_state_key(&ctx.cwd.as_path().join("bom_be.txt"));
+    let be_snap = state.snapshot(Some("u16win"), &be_key).expect("full BE snapshot");
+    assert_eq!(be_snap.ranges, vec![LineRange::WHOLE]);
+    assert_eq!(be_snap.file_line_count, Some(3));
+    assert_eq!(be_snap.content_hash, crate::fs::read::content_hash_of(&bom_be_bytes));
+
+    let tail_be = run(&tool, &ctx, serde_json::json!({ "file_path": "bom_be.txt", "tail": 2 })).await;
+    assert_eq!(tail_be, "2\tsecond\n3\tthird");
+
+    // Unpaired surrogate outside the requested window still produces the file-wide replacement note.
+    let sur = run(&tool, &ctx, serde_json::json!({ "file_path": "surrogate.txt", "offset": 1, "limit": 2 })).await;
+    assert!(sur.starts_with("[note: non-UTF-8 text; 2 invalid bytes replaced with U+FFFD]\n"), "{sur}");
+    assert!(has_row(&sur, "one") && has_row(&sur, "two") && !has_row(&sur, "three"), "{sur}");
+    assert!(sur.contains("of 4; offset:3 for more"), "{sur}");
+
+    // Streaming UTF-16 line clipping preserves exact head/tail/char count and full-view content_hash.
+    let clipped = run(&tool, &ctx, serde_json::json!({ "file_path": "long_u16.txt" })).await;
+    assert!(clipped.contains("[line truncated: 2100 chars total]"), "{clipped}");
+    assert!(clipped.ends_with(&"Z".repeat(300)), "{clipped}");
+    let long_key = read_state_key(&ctx.cwd.as_path().join("long_u16.txt"));
+    let long_snap = state.snapshot(Some("u16win"), &long_key).expect("clipped full-view snapshot");
+    assert_eq!(long_snap.ranges, vec![LineRange::WHOLE]);
+    assert_eq!(long_snap.content_hash, crate::fs::read::content_hash_of(&long_bytes));
+}
+
+#[tokio::test]
+async fn utf16_over_budget_batch_rebudgets_from_retained_bytes_without_rereading_disk() {
+    let (_dir, root) = small_dir();
+    let control = Arc::new(StatControl { reads: Some(std::sync::Mutex::default()), ..StatControl::default() });
+    let files = Arc::new(StatFails(local_ctx_files(), &[], &[], control.clone()));
+    let body_src: String = (1..=400).map(|i| format!("row{i:03}-{}\r\n", "x".repeat(50))).collect();
+    let le = utf16(body_src.as_bytes());
+    let be = utf16_be(&body_src);
+    let seeds = vec![("u1.txt".into(), le.clone()), ("u2.txt".into(), le), ("u3.txt".into(), be.clone()), ("u4.txt".into(), be)];
+    let mut ctx = context_seeded_local(&root, files, seeds);
+    ctx.thread_id = ThreadId::from("u16batch");
+    let state = Arc::new(ReadState::new(None));
+    let tool = ReadTool::new(None, None).with_state(Arc::clone(&state));
+
+    let out = run(&tool, &ctx, serde_json::json!({ "path": ["u1.txt", "u2.txt", "u3.txt", "u4.txt"] })).await;
+    let p1 = out.find("u1.txt [ok]").expect("u1");
+    let p2 = out.find("u2.txt [ok]").expect("u2");
+    let p3 = out.find("u3.txt [ok]").expect("u3");
+    let p4 = out.find("u4.txt [ok]").expect("u4");
+    assert!(p1 < p2 && p2 < p3 && p3 < p4, "UTF-16 batch must keep deterministic order:\n{out}");
+    assert!(out.contains("output capped"), "UTF-16 batch over 50 KiB must re-budget:\n{out}");
+    assert!(!out.contains('\r'), "CRLF must be stripped in UTF-16 batch output");
+
+    let reads: Vec<_> =
+        control.reads.as_ref().unwrap().lock().unwrap().iter().filter(|p| p.as_path() != std::path::Path::new("/proc/version")).cloned().collect();
+    assert_eq!(reads.len(), 4, "over-budget UTF-16 batch must read each file once and re-slice from RetainedRead::Utf16: {reads:?}");
+
+    let u1_key = read_state_key(&ctx.cwd.as_path().join("u1.txt"));
+    let snap = state.snapshot(Some("u16batch"), &u1_key).expect("u1 snapshot");
+    assert_eq!(snap.file_line_count, Some(400));
+    assert!(snap.content_hash.is_none(), "capped UTF-16 batch child must not record full content_hash");
+    assert_eq!(snap.ranges.len(), 1);
+    assert_eq!(snap.ranges[0].start, 1);
+    assert!(snap.ranges[0].end.is_some_and(|end| end > 0 && end < 400), "unexpected trimmed range: {:?}", snap.ranges);
 }

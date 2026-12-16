@@ -119,21 +119,58 @@ pub fn changed_files(paths: &[String]) -> wire::Changed {
 
 /// The modes the schema offers (`CODE_GRAPH_MODES`) and the file modes among them (`CODE_GRAPH_FILE_MODES`); `prewarm` is the
 /// hidden one a call may also name.
-const SCHEMA_MODES: [&str; 12] =
-    ["overview", "imports", "dependents", "related", "impact", "symbols", "find_symbol", "symbol_search", "search", "references", "callers", "callees"];
-const FILE_MODES: [&str; 5] = ["overview", "imports", "dependents", "related", "impact"];
+const SCHEMA_MODES: [&str; 10] = ["outline", "definition", "name_search", "callers", "callees", "references", "imports", "importers", "impact", "overview"];
+const FILE_MODES: [&str; 4] = ["overview", "imports", "importers", "impact"];
 
 pub struct CodeGraphTool {
     spec: ToolSpec,
     trust: Arc<dyn TrustedRoots>,
     host: Arc<dyn CodeGraphHost>,
+    state: Option<Arc<crate::fs::ReadState>>,
 }
 
 impl CodeGraphTool {
     /// `trust` is where a call finds the registered and selected project roots it may federate over; `host` answers it (the
     /// helper owns the graph cache, whose manifest also supplies the cached roots).
     pub fn new(trust: Arc<dyn TrustedRoots>, host: Arc<dyn CodeGraphHost>) -> Self {
-        Self { spec: crate::orch::util::spec_from_def(SPEC, true, &[]), trust, host }
+        Self { spec: crate::orch::util::spec_from_def(SPEC, true, &[]), trust, host, state: None }
+    }
+
+    #[must_use]
+    pub fn with_state(mut self, state: Arc<crate::fs::ReadState>) -> Self {
+        self.state = Some(state);
+        self
+    }
+
+    async fn note_rows(&self, ctx: &ToolContext, answer: &mut wire::Answer) {
+        let Some(views) = self.state.as_deref().map(crate::fs::ReadState::views).filter(|views| views.enabled()) else { return };
+        if answer.sources.is_empty() || (ctx.options.response.is_none() && !ctx.options.outside_context) {
+            return;
+        }
+        if answer.text.encode_utf16().count() > crate::fs::RESULT_INLINE_MAX {
+            return;
+        }
+        let lines: Vec<_> = answer.text.lines().collect();
+        let mut files = std::collections::BTreeMap::new();
+        for span in &answer.sources {
+            let Some(path) = span.path.to_str() else { continue };
+            let Some(body) = lines.get(span.rows.clone()) else { continue };
+            for row in body {
+                if let Some((number, text)) = row.split_once('\t')
+                    && let Ok(n) = number.parse()
+                {
+                    files.entry((path, span.raw)).or_insert_with(std::collections::BTreeMap::new).insert(n, text.to_owned());
+                }
+            }
+        }
+        if let Some(response) = ctx.options.response {
+            for ((path, _), rows) in files {
+                views.note_search_rows(ctx, path, rows.into_iter().collect(), response).await;
+            }
+        } else {
+            let bodies = files.into_iter().map(|((path, raw), rows)| (path, raw, rows.into_keys().collect()));
+            views.tag_graph_bodies(ctx, &mut answer.text, bodies, output::max_bytes());
+        }
     }
 }
 
@@ -357,7 +394,8 @@ impl Tool for CodeGraphTool {
             return Ok(text_output(text));
         }
         match self.answer(cwd, &args, &ctx.cancel).await {
-            Ok(answer) => {
+            Ok(mut answer) => {
+                self.note_rows(ctx, &mut answer).await;
                 let mut output = text_output(answer.text);
                 let complete = answer.complete;
                 output.meta = answer.dependency_roots.map(|roots| {

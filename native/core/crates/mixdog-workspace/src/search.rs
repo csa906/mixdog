@@ -99,6 +99,16 @@ pub fn index_watch_id(session: &str, root: usize) -> String {
     format!("idx:{session}:{root}")
 }
 
+fn remove_sessions(sessions: &mut HashMap<String, Arc<Session>>, matches: impl Fn(&Session) -> bool) -> Vec<Arc<Session>> {
+    let ids: Vec<String> = sessions.values().filter(|s| matches(s)).map(|s| s.id.clone()).collect();
+    let removed: Vec<Arc<Session>> = ids.into_iter().filter_map(|id| sessions.remove(&id)).collect();
+    for session in &removed {
+        session.generation.fetch_add(1, Ordering::SeqCst);
+        session.cancel.cancel();
+    }
+    removed
+}
+
 impl SearchSessions {
     pub fn new(lanes: Lanes, feeds: Arc<dyn ScopedFeeds>, watcher: Arc<FolderWatcher>) -> Arc<Self> {
         Arc::new(Self { lanes, feeds, watcher, next_instance: AtomicU64::new(1), sessions: Mutex::default(), indexes: Mutex::default() })
@@ -115,24 +125,17 @@ impl SearchSessions {
                 return Err(WsError::invalid("Search session id is already in use."));
             }
             for (i, root) in config.roots.iter().enumerate() {
-                if let Err(error) = self.watcher.watch(&index_watch_id(session_id, i), root, true) {
+                if let Err(error) = self.watcher.watch_coverage(&index_watch_id(session_id, i), root) {
                     for prior in 0..i {
                         self.watcher.unwatch(&index_watch_id(session_id, prior));
                     }
                     return Err(error);
                 }
             }
-            let superseded: Vec<Arc<Session>> = match &config.consumer {
-                Some(consumer) => {
-                    let ids: Vec<String> = sessions.values().filter(|s| s.config.consumer.as_ref() == Some(consumer)).map(|s| s.id.clone()).collect();
-                    ids.into_iter().filter_map(|id| sessions.remove(&id)).collect()
-                }
+            let superseded = match &config.consumer {
+                Some(consumer) => remove_sessions(&mut sessions, |s| s.config.consumer.as_ref() == Some(consumer)),
                 None => Vec::new(),
             };
-            for other in &superseded {
-                other.generation.fetch_add(1, Ordering::SeqCst);
-                other.cancel.cancel();
-            }
             let instance = self.next_instance.fetch_add(1, Ordering::Relaxed);
             let weak = Arc::downgrade(self);
             let owned_id = session_id.to_owned();
@@ -219,16 +222,11 @@ impl SearchSessions {
     }
 
     pub fn stop_owned_by(&self, owner: &str) {
-        let owned: Vec<Arc<Session>> = {
+        let owned = {
             let mut sessions = self.sessions.lock().expect("search sessions");
-            let ids: Vec<String> = sessions.values().filter(|s| s.owner.as_deref() == Some(owner)).map(|s| s.id.clone()).collect();
-            if ids.is_empty() {
+            let owned = remove_sessions(&mut sessions, |s| s.owner.as_deref() == Some(owner));
+            if owned.is_empty() {
                 return;
-            }
-            let owned: Vec<Arc<Session>> = ids.into_iter().filter_map(|id| sessions.remove(&id)).collect();
-            for session in &owned {
-                session.generation.fetch_add(1, Ordering::SeqCst);
-                session.cancel.cancel();
             }
             self.prune_unused_indexes(&sessions);
             owned
@@ -244,20 +242,13 @@ impl SearchSessions {
                 roots.iter().any(|root| crate::pathguard::is_within(root, &real))
             }
         };
-        let stopped: Vec<Arc<Session>> = {
+        let stopped = {
             let mut sessions = self.sessions.lock().expect("search sessions");
-            let ids: Vec<String> = sessions
-                .values()
-                .filter(|s| s.config.roots.iter().enumerate().any(|(i, root)| watched_ids.contains(&index_watch_id(&s.id, i)) || matches_root(root)))
-                .map(|s| s.id.clone())
-                .collect();
-            if ids.is_empty() {
+            let stopped = remove_sessions(&mut sessions, |s| {
+                s.config.roots.iter().enumerate().any(|(i, root)| watched_ids.contains(&index_watch_id(&s.id, i)) || matches_root(root))
+            });
+            if stopped.is_empty() {
                 return;
-            }
-            let stopped: Vec<Arc<Session>> = ids.into_iter().filter_map(|id| sessions.remove(&id)).collect();
-            for session in &stopped {
-                session.generation.fetch_add(1, Ordering::SeqCst);
-                session.cancel.cancel();
             }
             self.prune_unused_indexes(&sessions);
             stopped
@@ -364,7 +355,7 @@ impl SearchSessions {
                 Vec::new()
             } else {
                 let found = self.beyond(session, generation, root, &index, &query).await?;
-                let indexed: std::collections::HashSet<&String> = index.files.iter().collect();
+                let indexed: HashSet<&String> = index.files.iter().collect();
                 found.into_iter().filter(|p| !indexed.contains(p)).collect()
             };
             scored_roots.push((root.clone(), index, extra));
@@ -869,6 +860,90 @@ mod tests {
 
         sessions.stop("normal");
         sessions.stop("all");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn search_sessions_use_coverage_only_watches_without_delivering_sink_batches() {
+        #[derive(Default)]
+        struct RecordingSink(Mutex<Vec<(String, Vec<String>, ChangeKind)>>);
+        impl ChangeSink for RecordingSink {
+            fn changed(&self, watch_id: &str, paths: Vec<String>, kind: ChangeKind) {
+                self.0.lock().unwrap().push((watch_id.to_owned(), paths, kind));
+            }
+        }
+
+        let tokens = mixdog_rt::testing::tokens();
+        let lanes =
+            Lanes { interactive: tokens.interactive_io, durability: tokens.durability_io, maintenance: tokens.maintenance_io, cpu_bulk: tokens.cpu_bulk };
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(root.join("before.txt"), "").unwrap();
+
+        let sink = Arc::new(RecordingSink::default());
+        let watcher = Arc::new(FolderWatcher::without_backend(sink.clone()));
+        watcher.watch("fs:1", &root, true).unwrap();
+        let feeds = Arc::new(MockScopedFeeds::new(MockLimits::default()));
+        let sessions = SearchSessions::new(lanes, feeds, watcher.clone());
+
+        let base_cfg = SessionConfig {
+            roots: vec![root.clone()],
+            limit: None,
+            include_ignored: false,
+            include_directories: false,
+            consumer: Some("picker".into()),
+            scan_cap: None,
+            beyond_budget: None,
+        };
+        let mut all_cfg = base_cfg.clone();
+        all_cfg.include_ignored = true;
+        all_cfg.consumer = None;
+
+        let pub_normal = sessions.start("normal", base_cfg.clone()).unwrap();
+        let _pub_all = sessions.start("all", all_cfg).unwrap();
+        assert_eq!(watcher.open_watches(), 1, "ordinary and search watches share one OS watch");
+
+        let normal = session_of(&sessions, "normal");
+        let all = session_of(&sessions, "all");
+        let normal_before = sessions.index_for(&normal, 0, 0, &root).await.unwrap().unwrap();
+        let all_before = sessions.index_for(&all, 0, 0, &root).await.unwrap().unwrap();
+
+        let noise_batch = crate::watcher::test_route_change(&watcher, root.join("target/debug/foo.o"));
+        assert_eq!(noise_batch.iter().map(|(id, ..)| id.as_str()).collect::<Vec<_>>(), ["fs:1"]);
+        assert!(Arc::ptr_eq(&normal_before, &sessions.index_for(&normal, 0, 0, &root).await.unwrap().unwrap()));
+        assert!(!Arc::ptr_eq(&all_before, &sessions.index_for(&all, 0, 0, &root).await.unwrap().unwrap()));
+
+        std::fs::rename(root.join("before.txt"), root.join("added.txt")).unwrap();
+        let real_batch = crate::watcher::test_route_change(&watcher, root.join("added.txt"));
+        assert_eq!(real_batch.iter().map(|(id, ..)| id.as_str()).collect::<Vec<_>>(), ["fs:1"]);
+        sessions.search(&normal, 0, "added".into(), false).await.unwrap();
+        assert!(pub_normal.state()["files"].to_string().contains("added.txt"));
+
+        let hold = crate::watcher::hold_root(&root).unwrap();
+        drop(hold);
+        let delivered: Vec<_> = sink.0.lock().unwrap().drain(..).collect();
+        assert_eq!(delivered, [("fs:1".to_owned(), Vec::new(), ChangeKind::Overflow)]);
+
+        // Failed multi-root consumer replacement rolls back its prior coverage watch without touching `normal`.
+        let mut bad_cfg = base_cfg;
+        bad_cfg.roots = vec![root.clone(), root.join(".").join("missing")];
+        assert!(sessions.start("bad", bad_cfg).is_err());
+        assert!(sessions.sessions.lock().unwrap().contains_key("normal"));
+        assert!(!normal.cancel.is_cancelled());
+        assert_eq!(watcher.open_watches(), 1);
+        assert!(!watcher.subs_under(std::slice::from_ref(&root)).contains(&index_watch_id("bad", 0)));
+
+        let sub_ids: HashSet<String> = watcher.subs_under(std::slice::from_ref(&root)).into_iter().collect();
+        assert!(sub_ids.contains("fs:1"));
+        assert!(sub_ids.contains(&index_watch_id("normal", 0)));
+        assert!(sub_ids.contains(&index_watch_id("all", 0)));
+
+        sessions.stop_under(std::slice::from_ref(&root), &sub_ids);
+        assert!(sessions.sessions.lock().unwrap().is_empty());
+        assert_eq!(sessions.index_count(), 0);
+        assert_eq!(watcher.open_watches(), 1, "ordinary fs watch stays open after search sessions stop");
+        watcher.unwatch("fs:1");
+        assert_eq!(watcher.open_watches(), 0);
     }
 }
 

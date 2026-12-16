@@ -17,13 +17,13 @@ use mixdog_core_api::domain::provider::MessageSource;
 use mixdog_core_api::domain::provider::Role;
 use regex::Regex;
 
+use crate::interrupt::PROCESS_RESTART_INTERRUPT_MESSAGE as PROCESS_RESTART_MARKER;
 use crate::message::AgentMessage;
 use crate::message::Source;
 
 pub const SUMMARY_PREFIX_ANCHOR: &str = "A previous model worked on this task and produced the compacted handoff summary below.";
 pub const ACTIVE_TURN_CONTINUATION_ANCHOR: &str = "<active-turn-continuation>";
 const TAG: &str = "mixdog-runtime";
-const PROCESS_RESTART_MARKER: &str = "[Request interrupted by process restart]";
 const PROCESS_RESTART_WIRE_TEXT: &str = "[mixdog-runtime] The app restarted mid-turn. Continue from where you left off. \
     For an unconfirmed tool result, check the current state. Skip work already applied. \
     Retry only if you can confirm the action was not applied and is no longer running. If you cannot tell, ask the user.";
@@ -73,8 +73,6 @@ fn string_content(message: &AgentMessage) -> Option<&str> {
 fn is_imported(message: &AgentMessage) -> bool {
     message.source == Some(Source::Import)
 }
-
-// --- task notification envelopes ---
 
 fn decode_field(value: &str) -> String {
     value.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
@@ -195,8 +193,6 @@ pub fn is_model_visible_tool_completion_wrapper(text: &str) -> bool {
 pub fn is_control_marker(text: &str) -> bool {
     CONTROL_MARKER.is_match(mixdog_js::js_trim(text))
 }
-
-// --- user message kinds ---
 
 /// Node distinguishes boundary removal from turn retention: only matching producer provenance
 /// permits slicing a request, while `is_protected_context_user` also recognizes legacy envelope-only
@@ -472,6 +468,22 @@ mod tests {
         assert!(is_protected_context_user(&only_reminders));
         let with_prompt = AgentMessage::user("<system-reminder>İ</system-reminder>é prompt");
         assert!(!is_protected_context_user(&with_prompt));
+    }
+
+    /// A stored summary is a cached request prefix: its projected bytes are the stored text in its envelope, never reworded.
+    #[test]
+    fn a_session_holding_a_stored_summary_projects_the_stored_bytes_unchanged() {
+        let stored = "A previous model worked on this task and produced the compacted handoff summary below. Build on the work already done and avoid duplicating it. The summary covers the session; retained requests and execution records follow it. Actual tool outcomes take precedence over plans or older claims in the summary.\nmessages=6 sha256=0123456789abcdef roles=user:1, assistant:2, tool:2\n\n## Goal\n- ship it";
+        let session = [AgentMessage::sourced(Source::CompactSummary, stored), AgentMessage::user(stored), AgentMessage::user("continue")];
+        let sent: Vec<String> = project_for_wire(&session)
+            .into_iter()
+            .map(|m| match m.content {
+                Content::Text(t) => t.to_string(),
+                Content::Parts(_) => String::new(),
+            })
+            .collect();
+        let enveloped = format!("<mixdog-runtime kind=\"compact-state\">\n{stored}\n</mixdog-runtime>");
+        assert_eq!(sent, [enveloped.as_str(), enveloped.as_str(), "continue"]);
     }
 
     #[test]

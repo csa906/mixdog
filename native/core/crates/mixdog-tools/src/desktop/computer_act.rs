@@ -18,6 +18,7 @@ use super::computer_command::DEFAULT_DELIVERY;
 use super::computer_command::text;
 use super::computer_delta;
 use super::computer_frames;
+use super::computer_frames::canonical_window_id;
 use super::computer_internal_windows;
 use super::computer_pixels::read_displays;
 use super::computer_pointer::prepare_cursor;
@@ -230,9 +231,7 @@ fn caught_verdict(row: &mut Value) {
 /// A takeover code a step ended with, as the error that reaches the global takeover.
 fn takeover(row: &Value) -> Option<ComputerError> {
     let code = TAKEOVER_CODES.iter().copied().find(|code| row["code"] == *code)?;
-    let message = row["message"].as_str().unwrap_or_default();
-    let message = if message.starts_with(code) { message.to_owned() } else { format!("{code}: {message}") };
-    Some(ComputerError::Failed { code: code.into(), message })
+    Some(coded(code, row["message"].as_str().unwrap_or_default().to_owned()))
 }
 
 /// `windowTransitionRetargets`.
@@ -243,9 +242,13 @@ fn retargets(transition: &Value) -> bool {
 
 /// `input_cleanup_unconfirmed`, once: a hold failure that already leads with the code is not prefixed again.
 fn cleanup_unconfirmed(detail: String) -> ComputerError {
-    const CODE: &str = "input_cleanup_unconfirmed";
-    let message = if detail.starts_with(CODE) { detail } else { format!("{CODE}: {detail}") };
-    ComputerError::Failed { code: CODE.into(), message }
+    coded("input_cleanup_unconfirmed", detail)
+}
+
+/// The failure `code` with `detail` led by it, prefixed only when it does not already lead with it.
+fn coded(code: &str, detail: String) -> ComputerError {
+    let message = if detail.starts_with(code) { detail } else { format!("{code}: {detail}") };
+    ComputerError::Failed { code: code.into(), message }
 }
 
 /// `preflightRefusedReply`: no step ran, and the reply says so step by step so the caller can pick another delivery.
@@ -409,6 +412,47 @@ mod tests {
         let result = computer_settle::sequence_step_result(&backend(&manager), "hwnd:0x2", reply.as_object().unwrap(), &internal);
         assert_eq!(result["window_transition"]["opened_windows"], json!([]));
         assert!(result["window_transition"].get("next_target").is_none_or(Value::is_null), "{result:?}");
+    }
+
+    /// A window of the step's process that the step closed is reported closed and takes its covered warning with it; a window of
+    /// another process that vanished meanwhile is no close of the step's, and its warning waits for the window to be found gone.
+    #[tokio::test]
+    async fn a_window_a_step_closed_takes_its_warning_with_it() {
+        let main = json!({ "id": "hwnd:0x2", "pid": 5, "title": "Main" });
+        let (page, other) = (json!({ "id": "hwnd:0x7", "pid": 5, "title": "Page" }), json!({ "id": "hwnd:0x8", "pid": 6, "title": "Other" }));
+        let reply = json!({ "step_result": { "text": "ok", "action": "key" }, "windows_before": [main, page, other], "windows_after": [main] });
+        let backend = backend(&helper(|_| None));
+        let parked = json!({ "content_parked": true });
+        for window in ["hwnd:0x7", "hwnd:0x8"] {
+            backend.frames.judge_covered(window, &[parked.as_object().unwrap()]);
+        }
+        let result = computer_settle::sequence_step_result(&backend, "hwnd:0x2", reply.as_object().unwrap(), &Default::default());
+        let closed: Vec<&str> =
+            result["window_transition"]["closed_windows"].as_array().map(|rows| rows.iter().filter_map(|row| row["id"].as_str()).collect()).unwrap_or_default();
+        assert_eq!(closed, ["hwnd:0x7"], "{result:?}");
+        assert!(!backend.frames.is_warned("hwnd:0x7"));
+        assert!(backend.frames.is_warned("hwnd:0x8"));
+    }
+
+    /// A step on a window whose covered warning stands is refused before it is sent, unless the helper finds the window gone or
+    /// no browser frame (its id taken by a window of another kind): then the warning ends and the step goes.
+    #[tokio::test]
+    async fn a_warning_holds_only_while_its_window_is_still_a_browser_frame() {
+        let parked = json!({ "content_parked": true });
+        for (found, ends) in [(json!({ "exists": true }), false), (json!({ "exists": false }), true), (json!({ "exists": true, "browser_frame": false }), true)]
+        {
+            let manager = helper(move |request| (request["action"] == "window_predicates").then(|| Ok(found.clone())));
+            let backend = backend(&manager);
+            backend.frames.judge_covered("hwnd:0x2", &[parked.as_object().unwrap()]);
+            let parts = backend.run(act(json!([{ "type": "key", "keys": "a" }])), CancellationToken::new()).await.unwrap();
+            let reply = payload(&parts);
+            assert_eq!(sent(&manager, "window_predicates").len(), 1, "{reply}");
+            assert_eq!(sent(&manager, "sequence_step").len(), usize::from(ends), "{reply}");
+            assert_eq!(backend.frames.is_warned("hwnd:0x2"), !ends, "{reply}");
+            if !ends {
+                assert_eq!(reply["stopped_reason"], "covered_content", "{reply}");
+            }
+        }
     }
 
     /// More than 10 s of waits is refused before the helper is asked anything about the steps.
@@ -926,7 +970,7 @@ impl ProcessComputerBackend {
             Some(Value::Array(steps)) => steps,
             _ => Vec::new(),
         };
-        let window_id = text(&command, "window_id").to_owned();
+        let window_id = canonical_window_id(text(&command, "window_id"));
         if window_id.is_empty() {
             return Err(refusal("sequence requires exact window_id"));
         }
@@ -937,11 +981,9 @@ impl ProcessComputerBackend {
         let planned = plan(&steps, &window_id, &delivery, &self.config.session_id)?;
         if delivery != "foreground" {
             self.refresh_app_windows(cancel).await;
-        }
-        if delivery != "foreground"
-            && let Some(refused) = self.preflight(&planned, &window_id, cancel).await?
-        {
-            return Ok(vec![ToolPart::Text(preflight_refused(&window_id, &planned, &refused).to_string())]);
+            if let Some(refused) = self.preflight(&planned, &window_id, cancel).await? {
+                return Ok(vec![ToolPart::Text(preflight_refused(&window_id, &planned, &refused).to_string())]);
+            }
         }
         let ran = self.run_steps(&planned, &window_id, &delivery, space, cancel).await;
         // A sequence that stopped early (failed step, target transition, abort) never sends the last step that would end its hold,
@@ -1099,6 +1141,7 @@ impl ProcessComputerBackend {
         // mid-sequence refuses the step in the host's words, a failed row that stops the steps left.
         computer_policy::admit(&step, self.observe_only(), &self.frames)?;
         self.assert_display_unchanged(&step, cancel).await?;
+        self.confirm_warning(text(&step, "window_id"), cancel).await?;
         computer_frames::map_step_in_space(&self.frames, &mut step, space)?;
         let action = text(&step, "action").to_owned();
         if POINTER_ACTIONS.contains(&action.as_str()) {
@@ -1110,7 +1153,6 @@ impl ProcessComputerBackend {
             return Ok(result);
         }
         if delivery != "background" {
-            let action = text(&step, "action").to_owned();
             let before = computer_settle::before(self, &action, &step, cancel).await?;
             let mut result = self.call(step, cancel).await?;
             computer_settle::after(self, &action, before, &mut result, cancel).await?;
@@ -1129,6 +1171,23 @@ impl ProcessComputerBackend {
         let internal =
             if reply.get("windows_before") == reply.get("windows_after") { Default::default() } else { computer_internal_windows::ids_now(self, cancel).await };
         Ok(computer_settle::sequence_step_result(self, window_id, &reply, &internal))
+    }
+
+    /// A warning standing for a step's window holds only while the window is still a browser frame: one the helper finds gone,
+    /// or no browser frame (its id taken by a window of another kind), loses it, and the step goes on to be judged as any other.
+    async fn confirm_warning(&self, window_id: &str, cancel: &CancellationToken) -> Result<(), ComputerError> {
+        if !self.frames.is_warned(window_id) {
+            return Ok(());
+        }
+        let reads = vec![("window_id", json!(window_id)), ("include_elements", json!(false))];
+        match self.host_read("window_predicates", reads, Some(self.config.session_id.as_str()), cancel).await {
+            Ok(reply) if reply.get("exists") == Some(&json!(false)) || reply.get("browser_frame") == Some(&json!(false)) => {
+                self.frames.forget_warning(window_id);
+            }
+            Err(ComputerError::Cancelled) => return Err(ComputerError::Cancelled),
+            _ => {}
+        }
+        Ok(())
     }
 
     /// `assertDisplayUnchanged` (`frame-validity.ts`): a step that names a display's frame is refused when the layout the frame was

@@ -39,6 +39,9 @@ pub fn draft_pick(route: &ModelSelection) -> Map<String, Value> {
     if let Some(tokens) = route.context_tokens {
         pick.insert("contextTokens".into(), Value::from(tokens));
     }
+    if let Some(account) = &route.account {
+        pick.insert("account".into(), account.clone().map_or(Value::Null, Value::String));
+    }
     pick
 }
 
@@ -57,6 +60,24 @@ pub(super) fn record_route(header: &Map<String, Value>, legacy_switch_on: bool) 
     mixdog_ai::effort::EffortAuto::resolve(header, legacy_switch_on).write_to(&mut request);
     let parameters = header.get("modelParameters").filter(|parameters| truthy(Some(parameters))).cloned();
     request.insert("modelParameters".into(), parameters.unwrap_or_else(|| Value::Object(Map::new())));
+    if let Some(account) = header.get("account").filter(|account| truthy(Some(account))) {
+        request.insert("account".into(), account.clone());
+    }
+    // The window the session recorded, or none: a resumed session does not take the one its model saved since.
+    let acp = header.get("provider").and_then(Value::as_str).is_some_and(|p| p.starts_with("acp-"));
+    if !acp || !mixdog_ai::service::admin_route::acp_context_is_default(header) {
+        for key in ["contextPercent", "contextTokens"] {
+            if let Some(window) = header.get(key).filter(|window| truthy(Some(window))) {
+                request.insert(key.into(), window.clone());
+            }
+        }
+        if acp && request.contains_key("contextPercent") {
+            request.insert("contextDefaultPercent".into(), header.get("contextDefaultPercent").cloned().unwrap_or(Value::Null));
+        }
+    }
+    if !request.contains_key("contextPercent") && !request.contains_key("contextTokens") {
+        request.insert("contextTokens".into(), Value::Null);
+    }
     Some(request)
 }
 
@@ -123,26 +144,29 @@ mod tests {
     fn a_records_route_asks_for_what_the_record_holds() {
         let header = |value: Value| value.as_object().cloned().expect("header");
         let bare = record_route(&header(json!({ "provider": "p", "model": "m", "effort": null })), false).expect("a route");
-        assert_eq!(Value::Object(bare), json!({ "provider": "p", "model": "m", "fast": false, "effortAuto": false, "modelParameters": {} }));
+        assert_eq!(
+            Value::Object(bare),
+            json!({ "provider": "p", "model": "m", "fast": false, "effortAuto": false, "modelParameters": {}, "contextTokens": null })
+        );
         let pre_update_off = record_route(&header(json!({ "provider": "p", "model": "m", "effort": "high", "autoEffort": true })), false).expect("a route");
         assert_eq!(
             Value::Object(pre_update_off),
-            json!({ "provider": "p", "model": "m", "effort": "high", "fast": false, "effortAuto": false, "modelParameters": {} })
+            json!({ "provider": "p", "model": "m", "effort": "high", "fast": false, "effortAuto": false, "modelParameters": {}, "contextTokens": null })
         );
         let unflagged_on = record_route(&header(json!({ "provider": "p", "model": "m", "effort": "high" })), true).expect("a route");
         assert_eq!(
             Value::Object(unflagged_on),
-            json!({ "provider": "p", "model": "m", "effort": "high", "fast": false, "effortAuto": true, "modelParameters": {} })
+            json!({ "provider": "p", "model": "m", "effort": "high", "fast": false, "effortAuto": true, "modelParameters": {}, "contextTokens": null })
         );
         let pre_update_on = record_route(&header(json!({ "provider": "p", "model": "m", "effort": "high", "autoEffort": true })), true).expect("a route");
         assert_eq!(
             Value::Object(pre_update_on),
-            json!({ "provider": "p", "model": "m", "effort": "high", "fast": false, "effortAuto": true, "modelParameters": {} })
+            json!({ "provider": "p", "model": "m", "effort": "high", "fast": false, "effortAuto": true, "modelParameters": {}, "contextTokens": null })
         );
         let explicit_auto = record_route(&header(json!({ "provider": "p", "model": "m", "effort": "high", "effortAuto": true })), false).expect("a route");
         assert_eq!(
             Value::Object(explicit_auto),
-            json!({ "provider": "p", "model": "m", "effort": "high", "fast": false, "effortAuto": true, "modelParameters": {} })
+            json!({ "provider": "p", "model": "m", "effort": "high", "fast": false, "effortAuto": true, "modelParameters": {}, "contextTokens": null })
         );
         let held = header(json!({
             "provider": "p", "model": "m", "effort": "high", "fast": true, "effortAuto": false,
@@ -150,9 +174,45 @@ mod tests {
         }));
         assert_eq!(
             Value::Object(record_route(&held, true).expect("a route")),
-            json!({ "provider": "p", "model": "m", "effort": "high", "fast": true, "effortAuto": false, "modelParameters": { "context": "1m" } })
+            json!({ "provider": "p", "model": "m", "effort": "high", "fast": true, "effortAuto": false, "modelParameters": { "context": "1m" }, "contextPercent": 30 })
         );
         assert_eq!(record_route(&header(json!({ "provider": "p", "model": "" })), true), None);
+    }
+
+    /// A draft or fork selection that names an account pin carries it to the route the thread is seated on, a `null`
+    /// clears it, and a resumed record that holds a pin boots with it.
+    #[test]
+    fn a_selections_account_pin_reaches_the_seated_route() {
+        let pinned: ModelSelection = serde_json::from_value(json!({ "provider": "p", "model": "m", "account": "acct-b" })).expect("selection");
+        assert_eq!(draft_pick(&pinned).get("account"), Some(&json!("acct-b")));
+        let cleared: ModelSelection = serde_json::from_value(json!({ "provider": "p", "model": "m", "account": null })).expect("selection");
+        assert_eq!(draft_pick(&cleared).get("account"), Some(&Value::Null));
+        let unsaid: ModelSelection = serde_json::from_value(json!({ "provider": "p", "model": "m" })).expect("selection");
+        assert_eq!(draft_pick(&unsaid).get("account"), None);
+        let header = json!({ "provider": "p", "model": "m", "account": "acct-b" }).as_object().cloned().expect("header");
+        assert_eq!(record_route(&header, false).expect("a route").get("account"), Some(&json!("acct-b")));
+    }
+
+    #[test]
+    fn reopening_acp_distinguishes_an_old_default_from_a_selected_full_window() {
+        let mut header = json!({ "provider": "acp-antigravity", "model": "gemini-4-neon", "contextPercent": 100, "selectedContextWindow": 1_048_576 });
+        let reopen = |header: &Value| record_route(header.as_object().unwrap(), false).unwrap();
+        let automatic = reopen(&header);
+        assert!(!automatic.contains_key("contextPercent"));
+        assert_eq!(automatic.get("contextTokens"), Some(&Value::Null));
+        let window = |header: &Value| {
+            let request = reopen(header);
+            let route = mixdog_ai::service::admin_route::resolve_route(&Map::new(), &request, &|_, _| true).unwrap();
+            mixdog_ai::service::admin_route::resolve_route_context_state(&route, Some(&json!({ "contextWindow": 1_048_576 })))
+        };
+        assert_eq!(window(&header).selected_context_window, Some(500_000.0));
+        let old_half = json!({ "provider": "acp-antigravity", "model": "gemini-4-neon", "contextPercent": 50, "selectedContextWindow": 524_288 });
+        assert_eq!(window(&old_half).context_tokens, Some(524_288.0));
+        header["contextDefaultPercent"] = json!(50);
+        assert_eq!(window(&header).selected_context_window, Some(1_048_576.0));
+        header["contextPercent"] = json!(50);
+        header["contextTokens"] = json!(524_288);
+        assert_eq!(reopen(&header)["contextTokens"], json!(524_288));
     }
 
     #[test]
@@ -170,6 +230,10 @@ mod tests {
         assert!(pick.get("effortAuto").is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "new_route_resume_tests.rs"]
+mod resume_tests;
 
 /// The route keys `buildSessionRecord` / `createSession` write at creation and a route change does
 /// not (`session-record.mjs:121`, `session-lifecycle.mjs:227`), made from the route the session is
@@ -192,6 +256,11 @@ pub fn create_keys(route: &Map<String, Value>) -> Result<Map<String, Value>, Str
     keys.insert("codexWireSessionId".into(), wire);
     let percent = mixdog_ai::service::admin_route::clean_context_percent(route.get("contextPercent"));
     keys.insert("contextPercent".into(), percent.map_or(Value::Null, mixdog_js::json_number));
+    if text("provider").starts_with("acp-")
+        && let Some(default) = route.get("contextDefaultPercent")
+    {
+        keys.insert("contextDefaultPercent".into(), default.clone());
+    }
     if let Some(tokens) = mixdog_ai::service::admin_route::normalize_context_tokens(route.get("contextTokens")) {
         keys.insert("contextTokens".into(), mixdog_js::json_number(tokens));
     }

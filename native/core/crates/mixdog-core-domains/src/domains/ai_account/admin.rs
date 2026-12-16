@@ -166,8 +166,9 @@ pub struct ProviderAdmin {
     credential_io: CredentialIo,
     /// `accountUsageSweeps`: the providers whose roster a background usage sweep is measuring now.
     usage_sweeps: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    /// What says a provider's account pool is one an outside agent starts its CLI from now ([`Self::bind_agent_pools`]).
-    agent_pools: std::sync::OnceLock<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    acp_upgrade: std::sync::Mutex<Option<Arc<dyn mixdog_ai::transport::HttpSend>>>,
+    acp_upgrade_gate: tokio::sync::Semaphore,
+    acp_claimed: CancellationToken,
 }
 
 /// Five minutes: the age other clients keep a per-account reading for (oh-my-pi `USAGE_REPORT_TTL_MS`).
@@ -191,18 +192,20 @@ fn sweep_due(rows: &[Account], selected: Option<&str>, now: i64) -> Vec<String> 
 
 /// `if (openBrowser) await openLoginUrl(url)` of every provider's `beginOAuthLogin` (`openBrowser` defaults to true):
 /// the authorize page of a browser sign-in, the verification page of a device-code one. The loopback callback or the
-/// pasted code then completes it. The page is the one the start produced (`started`), whatever the flow has moved on to. A
-/// request from another machine never opens it, and a local client that signs in elsewhere sends `openBrowser: false`.
-pub(super) fn open_sign_in_page(browser: &dyn LoginBrowser, local: bool, options: &Value, started: &LoginState) {
+/// pasted code then completes it. Synchronous logins can receive the page after startup. A request from another
+/// machine never opens it, and a local client that signs in elsewhere sends `openBrowser: false`.
+pub(super) fn open_sign_in_page(browser: &dyn LoginBrowser, local: bool, options: &Value, started: &LoginState) -> bool {
     // The browser is this machine's: a request from an SSH or relay client never opens it, whatever it sends.
     if !local || options.get("openBrowser") == Some(&Value::Bool(false)) {
-        return;
+        return false;
     }
-    match started {
-        LoginState::Authorize { url, .. } => browser.open(url),
-        LoginState::DeviceCode { verification_uri, .. } => browser.open(verification_uri),
-        _ => {}
-    }
+    let url = match started {
+        LoginState::Authorize { url, .. } => url,
+        LoginState::DeviceCode { verification_uri, .. } => verification_uri,
+        _ => return false,
+    };
+    browser.open(url);
+    true
 }
 
 /// The selected account of a roster read: "default" when none is selected, or when the roster could
@@ -215,21 +218,32 @@ pub(crate) fn selected_of(pool: Result<mixdog_ai::accounts::Pool, AccountError>)
     }
 }
 
-/// One roster row of `listProviderAccounts`.
-async fn account_row(oauth: &Arc<dyn OAuthProvider>, row: &Account, now: i64, use_credits: bool) -> Value {
-    let auth = oauth.describe(&row.id).await;
-    let field = |key: &str| auth.get(key).and_then(Value::as_str).map(mixdog_js::js_trim).unwrap_or("").to_owned();
-    let (email, account_id, org) = (field("email"), field("accountId"), field("orgName"));
-    let mut identity = if !email.is_empty() {
-        Some(email.clone())
-    } else if !account_id.is_empty() {
-        Some(account_id)
-    } else {
-        None
-    };
-    if !org.is_empty() {
-        identity = Some(identity.map_or(org.clone(), |i| format!("{i} · {org}")));
+async fn antigravity_plan(usage: &OAuthUsage, account_id: &str, auth: &Value) -> Option<String> {
+    let plan = clean(auth.get("plan"));
+    if !plan.is_empty() {
+        return Some(plan);
     }
+    let owner = ["identityId", "email"].into_iter().map(|key| clean(auth.get(key))).find(|value| !value.is_empty())?;
+    let provider = mixdog_ai::providers::antigravity_cli::PROVIDER_ID;
+    let route = RouteInfo { provider: provider.to_owned(), model: String::new(), account_id: account_id.to_owned() };
+    let reading = usage.read_cached(&route, true).await?;
+    let stamp = mixdog_ai::catalog::account_fingerprint(&[provider, &owner]);
+    if !mixdog_ai::service::oauth_usage::reading_belongs(provider, &reading, Some(&stamp)) {
+        return None;
+    }
+    let plan = clean(reading.get("plan"));
+    (!plan.is_empty()).then_some(plan)
+}
+
+/// One roster row of `listProviderAccounts`.
+async fn account_row(oauth: &Arc<dyn OAuthProvider>, usage: &OAuthUsage, row: &Account, now: i64, use_credits: bool) -> Value {
+    let auth = oauth.describe(&row.id).await;
+    let field = |key: &str| auth.get(key).and_then(Value::as_str).map(mixdog_js::js_trim).filter(|s| !s.is_empty());
+    let email = field("email");
+    let identity = match (email.or_else(|| field("accountId")), field("orgName")) {
+        (Some(id), Some(org)) => Some(format!("{id} · {org}")),
+        (id, org) => id.or(org).map(str::to_owned),
+    };
     let limit = account_limit(row, now, use_credits).map_or(Value::Null, |limit| match limit {
         Limit::Account => json!({ "scope": "account" }),
         Limit::Model(families) => json!({ "scope": "model", "families": families }),
@@ -239,13 +253,29 @@ async fn account_row(oauth: &Arc<dyn OAuthProvider>, row: &Account, now: i64, us
     out.insert("label".into(), json!(row.label));
     out.insert("authenticated".into(), json!(auth.get("authenticated") == Some(&Value::Bool(true))));
     out.insert("reauthRequired".into(), json!(auth.get("reauthRequired") == Some(&Value::Bool(true))));
+    if oauth.id() == mixdog_ai::providers::antigravity_cli::PROVIDER_ID
+        && let Some(plan) = antigravity_plan(usage, &row.id, &auth).await
+    {
+        out.insert("plan".into(), json!(plan));
+    }
     out.insert("usage".into(), row.usage.as_ref().map_or(Value::Null, |u| serde_json::to_value(u).unwrap_or(Value::Null)));
     out.insert("blockedUntil".into(), account_blocked_until(row, "").filter(|t| *t != 0).map_or(Value::Null, |t| json!(t)));
     out.insert("limit".into(), limit);
+    out.insert("usageCap".into(), row.usage_cap.map_or(Value::Null, |cap| json!(cap)));
+    // The account stops at the cap the user set before any limit of the provider's own.
+    let uncapped = Account { usage_cap: None, ..row.clone() };
+    let cap_reached = mixdog_ai::accounts::policy::account_cap_reached(row, now) && account_limit(&uncapped, now, use_credits).is_none();
+    out.insert("capReached".into(), json!(cap_reached));
+    // What holds the account, model by model: a route reads which of these cover its own model.
+    let holds: Vec<Value> = mixdog_ai::accounts::policy::account_holds(row, now, use_credits)
+        .into_iter()
+        .map(|hold| json!({ "scope": hold.scope, "cap": hold.cap, "resetAt": hold.until }))
+        .collect();
+    out.insert("holds".into(), Value::Array(holds));
     if let Some(identity) = identity {
         out.insert("identity".into(), json!(identity));
     }
-    if !email.is_empty() {
+    if let Some(email) = email {
         out.insert("email".into(), json!(email));
     }
     Value::Object(out)
@@ -271,10 +301,23 @@ pub(crate) fn assert_login_options(options: &Value) -> Result<(), Failure> {
 pub(crate) fn parse_account_change(change: &Value) -> Result<AccountChange, Failure> {
     let type_error = |m: &str| Failure::type_error(m);
     let Some(map) = change.as_object() else { return Err(type_error("Invalid provider account change.")) };
-    if map.keys().any(|k| !["selectedId", "order", "auto", "policy", "useCredits", "rename"].contains(&k.as_str())) {
+    if map.keys().any(|k| !["selectedId", "order", "auto", "policy", "useCredits", "rename", "usageCap"].contains(&k.as_str())) {
         return Err(type_error("Invalid provider account change."));
     }
     let mut out = AccountChange::default();
+    if let Some(cap) = map.get("usageCap") {
+        let id = cap.get("id").and_then(Value::as_str);
+        // 100 (the far end of the handle) or null is no cap; anything else must be a 10-point step below it.
+        let percent = match cap.get("percent") {
+            Some(Value::Null) => Some(None),
+            Some(value) => value.as_f64().filter(|p| *p == 100.0).map(|_| None).or_else(|| value.as_f64().and_then(mixdog_ai::accounts::usage_cap).map(Some)),
+            None => None,
+        };
+        let (Some(id), Some(percent)) = (id, percent) else {
+            return Err(type_error("The usage cap must be 10 to 100 in steps of 10, or null."));
+        };
+        out.usage_cap = Some((id.to_owned(), percent));
+    }
     if let Some(rename) = map.get("rename") {
         let label = rename.get("label").and_then(Value::as_str);
         let Some(label) = label.filter(|l| !mixdog_js::js_trim(l).is_empty() && mixdog_js::utf16_len(l) <= 80) else {
@@ -377,6 +420,17 @@ mod vertex_tests {
     }
 }
 
+/// Measures each account's quota now (four at a time, errors ignored).
+async fn measure_accounts(usage: &Arc<OAuthUsage>, provider: &str, ids: &[String], force: bool) {
+    for chunk in ids.chunks(4) {
+        futures::future::join_all(chunk.iter().map(|id| {
+            let route = RouteInfo { provider: provider.to_owned(), model: String::new(), account_id: id.clone() };
+            async move { usage.fetch_snapshot(&route, force).await }
+        }))
+        .await;
+    }
+}
+
 fn vault_failure(error: mixdog_ai::registry::keys::VaultError) -> Failure {
     Failure::error(error.message)
 }
@@ -425,21 +479,44 @@ impl ProviderAdmin {
             oauth_usage,
             credential_io,
             usage_sweeps: Arc::default(),
-            agent_pools: std::sync::OnceLock::new(),
+            acp_upgrade: Default::default(),
+            acp_upgrade_gate: tokio::sync::Semaphore::new(1),
+            acp_claimed: CancellationToken::new(),
         })
     }
 
-    /// Binds what says a provider's account pool is one an outside agent starts its CLI from now. Such a pool's accounts
-    /// are in use whatever the provider's Developer option says, so its roster is read and changed all the same; the
-    /// provider itself stays off (no sign-in, no request to it).
-    pub fn bind_agent_pools(&self, started_from: Arc<dyn Fn(&str) -> bool + Send + Sync>) {
-        let _ = self.agent_pools.set(started_from);
+    pub async fn start_acp_upgrade(self: &Arc<Self>, http: Arc<dyn mixdog_ai::transport::HttpSend>, cancel: CancellationToken) {
+        {
+            let _permit = self.acp_upgrade_gate.acquire().await.expect("the upgrade gate is never closed");
+            *self.acp_upgrade.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(http);
+        }
+        let admin = self.clone();
+        drop(mixdog_rt::spawn("acp.adopt-login", mixdog_rt::TaskClass::Work, async move {
+            cancel.run_until_cancelled(admin.check_acp_upgrade()).await;
+        }));
     }
 
-    /// The provider whose roster `id` names: an available one, or one whose pool an outside agent starts from.
-    fn roster_provider(&self, id: &str) -> Option<&Arc<dyn OAuthProvider>> {
-        let started_from = || self.agent_pools.get().is_some_and(|started_from| started_from(id));
-        self.providers.iter().find(|p| p.id() == id && (self.builder.available(id) || started_from()))
+    pub(super) async fn check_acp_upgrade(&self) {
+        let Ok(_permit) = self.acp_upgrade_gate.try_acquire() else { return };
+        let Some(http) = self.acp_upgrade.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() else { return };
+        match self.accounts.adopt_antigravity_login(http.as_ref(), &self.acp_claimed).await {
+            Ok(adopted) => {
+                *self.acp_upgrade.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                if adopted {
+                    self.refresh.after_credential_change();
+                }
+            }
+            Err(_) => tracing::warn!("[acp] Previous sign-in unavailable; check again on provider refresh"),
+        }
+    }
+
+    async fn claim_sign_in(&self, id: &str) {
+        if id == mixdog_ai::providers::antigravity_cli::PROVIDER_ID {
+            // Interrupt discovery, but let an already-started write finish before reading the default account.
+            self.acp_claimed.cancel();
+            let _permit = self.acp_upgrade_gate.acquire().await.expect("the upgrade gate is never closed");
+            *self.acp_upgrade.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
     }
 
     fn sweep_account_usage(&self, provider: &str, rows: &[Account], selected: Option<&str>) {
@@ -449,15 +526,8 @@ impl ProviderAdmin {
         }
         let (usage, sweeps, provider) = (self.oauth_usage.clone(), self.usage_sweeps.clone(), provider.to_owned());
         drop(mixdog_rt::spawn("account-usage-sweep", mixdog_rt::TaskClass::Work, async move {
-            for chunk in due.chunks(4) {
-                futures::future::join_all(chunk.iter().map(|id| {
-                    let route = RouteInfo { provider: provider.clone(), model: String::new(), account_id: id.clone() };
-                    let usage = usage.clone();
-                    // Not forced: a measurement that just failed is not repeated before its backoff ends.
-                    async move { usage.fetch_snapshot(&route, false).await }
-                }))
-                .await;
-            }
+            // Not forced: a measurement that just failed is not repeated before its backoff ends.
+            measure_accounts(&usage, &provider, &due, false).await;
             sweeps.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&provider);
         }));
     }
@@ -517,6 +587,10 @@ impl ProviderAdmin {
         truthy(auth.get("authenticated"))
     }
 
+    fn connected(provider: &str, auth: &Value) -> bool {
+        Self::authenticated(auth) || (provider == mixdog_ai::providers::antigravity_cli::PROVIDER_ID && truthy(auth.get("reauthRequired")))
+    }
+
     fn status_of(auth: &Value) -> Value {
         auth.get("status").filter(|s| truthy(Some(s))).cloned().unwrap_or(Value::Null)
     }
@@ -543,20 +617,22 @@ impl ProviderAdmin {
         Self::require_local()?;
         let id = mixdog_js::js_trim(provider);
         let oauth = self.oauth(id).ok_or_else(|| Failure::error(format!("unknown OAuth provider \"{id}\"")))?;
+        self.claim_sign_in(id).await;
         let account = self.current_account_id(id).await?;
         let name = provider_display_name(id);
         let flow = oauth.login_flow(&account).ok_or_else(|| Failure::error(format!("{name} login did not complete")))?;
         let session = flow.start().await.map_err(|e| Failure::error(e.to_string()))?;
-        open_sign_in_page(&*self.browser, local, &json!({}), &session.started());
-        let done = loop {
+        let no_options = Value::Object(Map::new());
+        let mut page_opened = open_sign_in_page(&*self.browser, local, &no_options, &session.started());
+        loop {
             match session.next().await {
-                Some(LoginState::Done { .. }) => break true,
-                Some(LoginState::Failed(_) | LoginState::Cancelled) | None => break false,
+                Some(LoginState::Done { .. }) => break,
+                Some(LoginState::Failed(_) | LoginState::Cancelled) | None => {
+                    return Err(Failure::error(format!("{name} login did not complete")));
+                }
+                Some(state) if !page_opened => page_opened = open_sign_in_page(&*self.browser, local, &no_options, &state),
                 Some(_) => {}
             }
-        };
-        if !done {
-            return Err(Failure::error(format!("{name} login did not complete")));
         }
         let auth = oauth.describe(&self.current_account_id(id).await?).await;
         // Only a SUCCESSFUL login states `enabled`: a failed one is not a decision to turn the
@@ -595,8 +671,9 @@ impl ProviderAdmin {
         }
         assert_login_options(options)?;
         let add_account = options.get("addAccount") == Some(&Value::Bool(true));
+        self.claim_sign_in(&id).await;
         let account = self.login_account(&id, options, add_account).await?;
-        let include_default = Self::authenticated(&oauth.describe("default").await);
+        let include_default = Self::connected(&id, &oauth.describe("default").await);
         if add_account && self.accounts.pool(&id).await.map_err(acct)?.accounts.len() >= MAX_ACCOUNTS {
             return Err(Failure::error("At most 20 accounts can be connected."));
         }
@@ -704,10 +781,10 @@ impl ProviderAdmin {
         if Self::model_proxy_client_mode() {
             return Ok(json!({ "provider": provider, "auto": true, "useCredits": false, "selectedId": null, "accounts": [] }));
         }
-        let oauth = self.roster_provider(provider).ok_or_else(|| Failure::type_error("Unknown OAuth provider."))?;
+        let oauth = self.oauth(provider).ok_or_else(|| Failure::type_error("Unknown OAuth provider."))?;
         let pool = self.accounts.pool(provider).await.map_err(acct)?;
         let rows: Vec<Account> = if pool.accounts.is_empty() {
-            if Self::authenticated(&oauth.describe("default").await) {
+            if Self::connected(provider, &oauth.describe("default").await) {
                 let mut row = Account::new("default");
                 row.label = Some("Account 1".into());
                 row.usage = self.accounts.implicit_usage(provider, &pool).await;
@@ -718,19 +795,16 @@ impl ProviderAdmin {
         } else {
             pool.accounts.clone()
         };
-        // A provider its Developer option gates off is asked nothing: the agent started from its pool reports the quota.
-        if self.builder.available(provider) {
-            self.sweep_account_usage(
-                provider,
-                &pool.accounts,
-                pool.selected_id.as_deref().filter(|id| !id.is_empty()).or_else(|| pool.accounts.first().map(|row| row.id.as_str())),
-            );
-        }
+        self.sweep_account_usage(
+            provider,
+            &pool.accounts,
+            pool.selected_id.as_deref().filter(|id| !id.is_empty()).or_else(|| pool.accounts.first().map(|row| row.id.as_str())),
+        );
         let now = chrono::Utc::now().timestamp_millis();
         let use_credits = pool.uses_credits();
         let mut accounts: Vec<Value> = Vec::with_capacity(rows.len());
         for row in &rows {
-            accounts.push(account_row(oauth, row, now, use_credits).await);
+            accounts.push(account_row(oauth, &self.oauth_usage, row, now, use_credits).await);
         }
         let selected = pool.selected_id.clone().filter(|s| !s.is_empty()).or_else(|| rows.first().map(|r| r.id.clone()));
         let mut out = Map::new();
@@ -758,17 +832,6 @@ impl ProviderAdmin {
         self.list_provider_accounts(provider).await
     }
 
-    /// Measures each account's quota now (four at a time, errors ignored).
-    async fn measure_accounts(&self, provider: &str, ids: &[String], force: bool) {
-        for chunk in ids.chunks(4) {
-            futures::future::join_all(chunk.iter().map(|id| {
-                let route = RouteInfo { provider: provider.to_owned(), model: String::new(), account_id: id.clone() };
-                async move { self.oauth_usage.fetch_snapshot(&route, force).await }
-            }))
-            .await;
-        }
-    }
-
     pub async fn update_provider_accounts(&self, provider: &str, change: &Value) -> Result<Value, Failure> {
         // `{ refreshUsage: true }` re-measures every account now and changes nothing else.
         if change.get("refreshUsage") == Some(&Value::Bool(true)) && change.as_object().is_some_and(|c| c.len() == 1) {
@@ -778,7 +841,7 @@ impl ProviderAdmin {
                     .as_array()
                     .map(|rows| rows.iter().filter_map(|r| r["id"].as_str().map(str::to_owned)).collect())
                     .unwrap_or_default();
-                self.measure_accounts(provider, &ids, true).await;
+                measure_accounts(&self.oauth_usage, provider, &ids, true).await;
             }
             return self.list_provider_accounts(provider).await;
         }
@@ -796,10 +859,8 @@ impl ProviderAdmin {
         if selected.is_some() {
             self.refresh.release_admission_cooldowns();
             // The switch makes every later request use another credential: its quota is fetched
-            // right away, not when the surface next asks. Not of a provider its Developer option gates off, which may
-            // still be registered from before the option was turned off.
+            // right away, not when the surface next asks.
             if let Some(id) = result["selectedId"].as_str().filter(|s| !s.is_empty())
-                && self.builder.available(provider)
                 && self.registry.registered(provider).is_some()
             {
                 let oauth = self.oauth_usage.clone();
@@ -898,6 +959,7 @@ impl ProviderAdmin {
         Self::require_local()?;
         let id = mixdog_js::js_trim(provider).to_owned();
         if let Some(oauth) = self.oauth(&id) {
+            self.claim_sign_in(&id).await;
             let account = match requested {
                 Some(requested) => requested.to_owned(),
                 None => self.current_account_id(&id).await?,

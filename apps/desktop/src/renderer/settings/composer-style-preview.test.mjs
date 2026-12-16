@@ -73,8 +73,6 @@ test('model picker: the list is the default, and a press saves the slider on thi
   await act(async () => root.unmount());
 });
 
-// Hovering Simple used to shrink the preview, moving the style control out from
-// under the pointer: hover cleared, the preview grew back, and it looped.
 test('composer style: the room the preview takes does not depend on the previewed style', async () => {
   setComposerStyle('basic');
   const host = document.createElement('div');

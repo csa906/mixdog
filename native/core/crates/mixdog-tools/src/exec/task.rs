@@ -27,8 +27,7 @@ use super::jobs::label_of;
 use super::wake::WakeReason;
 use crate::orch::util::spec_from_def;
 
-const WAIT_DEFAULT_MS: u64 = 300_000;
-const WAIT_DEFAULT_AGENT_MS: u64 = 240_000;
+const WAIT_DEFAULT_MS: u64 = 240_000;
 const WAIT_MIN_MS: u64 = 10_000;
 const WAIT_MAX_MS: u64 = 3_600_000;
 
@@ -57,6 +56,7 @@ pub struct AgentTaskView {
 pub enum AgentTaskCancellation {
     Cancelled { operation: String },
     AlreadySettled { status: String },
+    Refused { reason: String },
 }
 
 /// The agent tool's background tasks (Node's `surface: 'agent'` rows of `background-tasks.mjs`), which the `task` tool lists,
@@ -233,7 +233,7 @@ fn ceiling_note(surface: SurfaceKind) -> &'static str {
     if surface == SurfaceKind::Agent {
         "\n\nWait ceiling reached; task still running and its result is delivered automatically. Continue independent work, or wait again if nothing else is left."
     } else {
-        "\n\nWait ceiling reached; task still running and its result is delivered automatically. If periodic reports were requested, write the user-facing report now; otherwise continue independent work or end the turn."
+        "\n\nWait ceiling reached; task still running. Give any requested progress update. Continue independent work or wait again if the result is required."
     }
 }
 
@@ -245,11 +245,10 @@ async fn hold_wait(
     settled: impl std::future::Future,
     timeout: Option<f64>,
 ) -> Result<WaitEnd, ToolOutcome> {
-    let default = if ctx.surface == SurfaceKind::Agent { WAIT_DEFAULT_AGENT_MS } else { WAIT_DEFAULT_MS };
-    let ceiling = Duration::from_millis(wait_ceiling_ms(timeout, default));
+    let ceiling = Duration::from_millis(wait_ceiling_ms(timeout, WAIT_DEFAULT_MS));
     // A caller that must have the answer sooner gets it when the ceiling would come then.
     let ceiling = ctx.options.answer_by.map_or(ceiling, |by| ceiling.min(by.saturating_duration_since(std::time::Instant::now())));
-    let wait = runtime.config.wake.begin_for_task(&ctx.thread_id, Some(task_id));
+    let wait = runtime.config.wake.begin_with_options(&ctx.thread_id, Some(task_id), !ctx.options.ignore_user_input_wake);
     let mut end = WaitEnd::default();
     tokio::select! {
         biased;
@@ -302,7 +301,7 @@ async fn read_or_wait(runtime: &ExecRuntime, ctx: &ToolContext, job: Arc<Job>, w
         } else {
             let hits = job.wait_hits.fetch_add(1, Ordering::Relaxed) + 1;
             rendered.push_str(&if hits > 1 {
-                format!("\n\nWait ceiling reached again ({hits} times); task still running. Check whether it is progressing (task read output:tail, or the log file) and cancel it if it is stuck; otherwise continue other work — its result is delivered automatically.")
+                format!("\n\nWait ceiling reached again ({hits} times); task still running. Check progress (task read output:tail or the log file). If stuck, cancel it; otherwise continue independent work or wait again if the result is required.")
             } else {
                 ceiling_note(ctx.surface).to_owned()
             });
@@ -332,6 +331,7 @@ async fn agent_task(
         return match tasks.cancel(&ctx.thread_id, id, "cancelled by task control") {
             Some(AgentTaskCancellation::Cancelled { operation }) => ok(format!("status: completed\ntask_id: {id}\ncancelled: {}/{operation}", tasks.surface())),
             Some(AgentTaskCancellation::AlreadySettled { status }) => unavailable(format!("Error: task already {status}: {id}")),
+            Some(AgentTaskCancellation::Refused { reason }) => unavailable(reason),
             None => not_found(id),
         };
     }
@@ -599,7 +599,7 @@ impl TaskTool {
             let got = serde_json::to_string(&args["action"]).unwrap_or_default();
             return invalid("action", format!("Error: task action must be one of list|read|wait|cancel (got {got})"));
         }
-        if action == "wait" && self.runtime.config.wake.user_pending(&ctx.thread_id) {
+        if action == "wait" && !ctx.options.ignore_user_input_wake && self.runtime.config.wake.user_pending(&ctx.thread_id) {
             return ok("Not waiting: a user message is waiting and must be answered first. It is delivered to you right after this result; reply to it, then wait only if nothing else is left.".to_owned());
         }
         let tail = args.get("output").and_then(JsonValue::as_str) == Some("tail");

@@ -25,16 +25,7 @@ pub(super) fn js_number(value: Option<&Value>) -> f64 {
     }
 }
 
-/// JavaScript truthiness of a credential field.
-pub(super) fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(flag)) => *flag,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(_) => true,
-    }
-}
+pub(super) use mixdog_js::truthy_opt as truthy;
 
 /// The field when it is a non-empty string.
 pub(super) fn text(value: Option<&Value>) -> Option<&str> {
@@ -225,33 +216,39 @@ fn describe_mimo(tokens: &Value) -> Value {
     with_fields(valid_key("Mixdog token store; API key"), identity_fields(tokens.get("uid"), None))
 }
 
-fn describe_antigravity(tokens: &Value, now: f64) -> Value {
+fn describe_antigravity(provider: &str, tokens: &Value, now: f64) -> Value {
     if !truthy(tokens.get("access_token")) {
         return not_set("Mixdog token store");
     }
-    let has_refresh = truthy(tokens.get("refresh_token"));
+    let cli = provider == "acp-antigravity";
+    let revoked = cli && tokens.get("reauth_required") == Some(&Value::Bool(true));
+    let has_refresh = !revoked && truthy(tokens.get("refresh_token"));
     let expires_at = js_number(tokens.get("expires_at"));
     let expired = expires_at > 0.0 && expires_at <= now;
-    // An expired access token is not a dead credential while a refresh token remains.
-    let usable = !expired || has_refresh;
+    let usable = !revoked && (!expired || has_refresh);
     let email = text(tokens.get("email"));
-    let project = text(tokens.get("project_id"));
-    let detail = [Some(email.unwrap_or("Mixdog token store").to_owned()), project.map(|project| format!("project {project}"))]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
+    let mut detail = email.unwrap_or("Mixdog token store").to_owned();
+    let mut fields = identity_fields(tokens.get(if cli { "account_id" } else { "user_id" }), tokens.get("email"));
+    fields.push(("email", json!(email.unwrap_or_default())));
     let mut out = Map::new();
-    out.insert("authenticated".into(), json!(true));
+    out.insert("authenticated".into(), json!(!revoked));
+    if cli {
+        if let Some(plan) = text(tokens.get("plan")) {
+            out.insert("plan".into(), json!(plan));
+        }
+    } else {
+        let project = text(tokens.get("project_id"));
+        if let Some(project) = project {
+            detail = format!("{detail} · project {project}");
+        }
+        fields.push(("projectId", json!(project.unwrap_or_default())));
+        fields.push(("plan", json!(text(tokens.get("tier_id")))));
+    }
     out.insert("usable".into(), json!(usable));
     out.insert("refreshable".into(), json!(has_refresh));
     out.insert("reauthRequired".into(), json!(!usable));
     out.insert("status".into(), json!(if usable { "Signed In" } else { "Reauth Required" }));
     out.insert("detail".into(), json!(detail));
-    let mut fields = identity_fields(tokens.get("user_id"), tokens.get("email"));
-    fields.push(("email", json!(email.unwrap_or_default())));
-    fields.push(("projectId", json!(project.unwrap_or_default())));
-    fields.push(("plan", text(tokens.get("tier_id")).map_or(Value::Null, |tier| json!(tier))));
     with_fields(out, fields)
 }
 
@@ -348,8 +345,8 @@ fn not_set_detail(provider: &str) -> &'static str {
     }
 }
 
-/// The ten OAuth providers, in the order the setup lists them.
-pub const PROVIDERS: [&str; 10] = [
+/// The eleven OAuth providers, in the order the setup lists them.
+pub const PROVIDERS: [&str; 11] = [
     "openai-oauth",
     "anthropic-oauth",
     "grok-oauth",
@@ -360,11 +357,12 @@ pub const PROVIDERS: [&str; 10] = [
     "cursor-oauth",
     "devin-oauth",
     "antigravity-oauth",
+    "acp-antigravity",
 ];
 
 /// `describe<Provider>OAuthCredentials()` over the document the provider's loader returned
 /// (`oauth_credentials::load_oauth_credentials`; `None` when it returned nothing) and the clock
-/// (`Date.now()` in epoch milliseconds). `None` for a provider that is not one of the ten.
+/// (`Date.now()` in epoch milliseconds). `None` for an unknown provider.
 pub fn describe_oauth(provider: &str, loaded: Option<&Value>, now_ms: i64) -> Option<Value> {
     let now = now_ms as f64;
     if !PROVIDERS.contains(&provider) {
@@ -381,7 +379,7 @@ pub fn describe_oauth(provider: &str, loaded: Option<&Value>, now_ms: i64) -> Op
         "mimo-oauth" => describe_mimo(tokens),
         "cursor-oauth" => describe_cursor(tokens, now),
         "devin-oauth" => describe_devin(tokens, now),
-        _ => describe_antigravity(tokens, now),
+        _ => describe_antigravity(provider, tokens, now),
     })
 }
 

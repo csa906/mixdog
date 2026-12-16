@@ -53,6 +53,9 @@ const resetPage = (): void => {
   doc.visibilityState = 'visible';
   doc.documentElement.dataset = {};
   delete page.navigator;
+  delete page.location;
+  delete page.history;
+  delete (page.window as Record<string, unknown>).mixdogNative;
 };
 
 const doc = {
@@ -120,15 +123,18 @@ function makeCtx(identity: Identity): RemoteShimContext {
     waitForCredential: async () => undefined,
     ensureClientRegistration: async () => undefined,
     wsUrl: () => 'wss://relay.invalid/d/dev',
+    deviceKey: async () => null,
+    deviceKeysOffered: async () => false,
   } as unknown as RemoteShimContext;
 }
 
 /** A plain-relay socket whose far end answers E2EE, `initialize`, and `app/subscribe`, and counts cleartext pings. Its core
  *  can fall silent (`holdCore`) while the relay still answers pings, and its desktop leg can go and come back on the same socket
  *  (`park`, `rechallenge`). */
-function readyRelaySocket(identity: Identity, options: { autoPong?: boolean; refuseVersion?: boolean } = {}) {
+function readyRelaySocket(identity: Identity, options: { autoPong?: boolean; refuseVersion?: boolean; media?: boolean } = {}) {
+  const challengeFor = () => ({ ...createRelayE2EEChallenge(), ...(options.media ? { mediaE2ee: 1 as const } : {}) });
   let server: RelayE2EEChannel | undefined;
-  let challenge = createRelayE2EEChallenge();
+  let challenge = challengeFor();
   let pings = 0;
   const closes: Array<[number, string]> = [];
   let inbound: Promise<void> = Promise.resolve();
@@ -244,7 +250,7 @@ function readyRelaySocket(identity: Identity, options: { autoPong?: boolean; ref
     park: () => ws.onmessage!({ data: '{"resync":"desktop-gone"}' }),
     rechallenge: () => {
       server = undefined;
-      challenge = createRelayE2EEChallenge();
+      challenge = challengeFor();
       ws.onmessage!({ data: JSON.stringify(challenge) });
     },
   };
@@ -500,6 +506,46 @@ test('going to background or screen lock suspends cleanly at once without a 30 s
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(ctx.backgroundSuspended, true);
     assert.deepEqual(sockets[2].closes, [[1000, 'background']]);
+  } finally {
+    boot.resetPairing();
+    resetPage();
+  }
+});
+
+test('a media session that replaces another tells mounted previews to resolve their lane URLs again', async () => {
+  resetPage();
+  const { bootPhone } = await import('./phone-boot.ts');
+  const { getMediaSessionEpoch } = await import('../../desktop/src/renderer/remote-media-session-state.ts');
+  const identity = await generateRelayE2EEServerIdentity();
+  const sockets: Array<ReturnType<typeof readyRelaySocket>> = [];
+  const ctx = makeCtx(identity);
+  const boot = bootPhone(ctx, {
+    version: conformanceOptions.clientInfo.version,
+    createSocket: () => {
+      const far = readyRelaySocket(identity, { media: true });
+      sockets.push(far);
+      far.start();
+      return far.ws;
+    },
+    suspendApplies: () => true,
+    visualizePanels: () => [],
+    random: () => 0.5,
+    updateRequired() {},
+  });
+  const before = getMediaSessionEpoch();
+  await boot.synced();
+  try {
+    const first = ctx.mediaSid;
+    assert.ok(first, 'the first session published its media key');
+    assert.equal(getMediaSessionEpoch(), before, 'nothing was resolved on an earlier session');
+    emit(windowListeners, NATIVE_BACKGROUND_EVENT);
+    await new Promise((r) => setTimeout(r, 15));
+    emit(windowListeners, NATIVE_FOREGROUND_EVENT);
+    while (sockets.length < 2) await new Promise((r) => setTimeout(r, 5));
+    await boot.synced();
+    while (!ctx.mediaSid) await new Promise((r) => setTimeout(r, 5));
+    assert.notEqual(ctx.mediaSid, first);
+    assert.equal(getMediaSessionEpoch(), before + 1, 'the replacement session re-resolves mounted previews once');
   } finally {
     boot.resetPairing();
     resetPage();
@@ -880,6 +926,174 @@ test('new phone dialing with hold=1 against an old relay that ignores it still m
   } finally {
     boot.resetPairing();
     await starting;
+    resetPage();
+  }
+});
+
+/** The relay page in the app's WebView: the address the app opened (with the launch's offline-list mark unless `mark` is false),
+ *  and the native shell's bridge, which records every call and accepts `openHostPicker`. */
+function appPage(mark = true) {
+  const calls: string[] = [];
+  const replaced: string[] = [];
+  const address = { hash: mark ? '#mxOfflineList' : '', pathname: '/d/dev/', search: '' };
+  page.location = address;
+  page.history = {
+    state: null,
+    replaceState: (_state: unknown, _title: string, url: string) => {
+      replaced.push(url);
+      address.hash = '';
+    },
+  };
+  (page.window as Record<string, unknown>).mixdogNative = {
+    platform: 'android',
+    call: async (method: string) => {
+      calls.push(method);
+      return method === 'openHostPicker' ? true : null;
+    },
+  };
+  return { pickerAsks: () => calls.filter((method) => method === 'openHostPicker').length, replaced };
+}
+
+/** A dial the relay answers with the given cleartext words once the socket opens; whatever the phone sends goes nowhere. */
+function answeringSocket(dials: RelaySocket[], words: unknown[]) {
+  return (): RelaySocket => {
+    const ws: RelaySocket = {
+      binaryType: '',
+      bufferedAmount: 0,
+      onopen: null,
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+      send: () => {},
+      close: () => {},
+    };
+    dials.push(ws);
+    queueMicrotask(() => {
+      ws.onopen?.();
+      for (const word of words) ws.onmessage?.({ data: JSON.stringify(word) });
+    });
+    return ws;
+  };
+}
+
+const settleTurns = async (turns = 20): Promise<void> => {
+  for (let i = 0; i < turns; i += 1) await new Promise((r) => setImmediate(r));
+};
+
+test('a PC the app opened at launch that the relay says is not connected brings back the app’s PC list at once', async () => {
+  resetPage();
+  const { bootPhone } = await import('./phone-boot.ts');
+  const identity = await generateRelayE2EEServerIdentity();
+  const app = appPage();
+  const dials: RelaySocket[] = [];
+  const boot = bootPhone(makeCtx(identity), {
+    version: conformanceOptions.clientInfo.version,
+    createSocket: answeringSocket(dials, [{ resync: 'desktop-gone' }]),
+    suspendApplies: () => false,
+    visualizePanels: () => [],
+    random: () => 0.5,
+    updateRequired() {},
+  });
+  assert.deepEqual(app.replaced, ['/d/dev/'], 'the mark leaves the address, so a reload is a plain open');
+  const starting = boot.start().catch(() => undefined);
+  try {
+    await settleTurns();
+    assert.equal(app.pickerAsks(), 1, 'the app is asked for its PC list');
+    assert.equal(doc.documentElement.dataset.mixdogRemoteDesktop, 'offline');
+    dials[0].onmessage?.({ data: '{"resync":"desktop-gone"}' });
+    await settleTurns();
+    assert.equal(app.pickerAsks(), 1, 'asked once');
+    assert.equal(dials.length, 1, 'no further dial');
+  } finally {
+    boot.resetPairing();
+    await starting;
+    resetPage();
+  }
+});
+
+test('without the launch mark (one saved PC, or a PC picked from the list) a PC that is not connected keeps the wait', async () => {
+  resetPage();
+  const { bootPhone } = await import('./phone-boot.ts');
+  const identity = await generateRelayE2EEServerIdentity();
+  const app = appPage(false);
+  const dials: RelaySocket[] = [];
+  const boot = bootPhone(makeCtx(identity), {
+    version: conformanceOptions.clientInfo.version,
+    createSocket: answeringSocket(dials, [{ resync: 'desktop-gone' }]),
+    suspendApplies: () => false,
+    visualizePanels: () => [],
+    random: () => 0.5,
+    updateRequired() {},
+  });
+  const starting = boot.start().catch(() => undefined);
+  try {
+    await settleTurns();
+    assert.equal(doc.documentElement.dataset.mixdogRemoteDesktop, 'offline', 'the PC shows offline as before');
+    assert.equal(app.pickerAsks(), 0);
+    assert.deepEqual(app.replaced, []);
+  } finally {
+    boot.resetPairing();
+    await starting;
+    resetPage();
+  }
+});
+
+test('a PC the app opened at launch that is there but slow keeps its handshake wait', async () => {
+  resetPage();
+  const { bootPhone } = await import('./phone-boot.ts');
+  const identity = await generateRelayE2EEServerIdentity();
+  const app = appPage();
+  const dials: RelaySocket[] = [];
+  const boot = bootPhone(makeCtx(identity), {
+    version: conformanceOptions.clientInfo.version,
+    // The relay hands over the PC's challenge; the PC has not answered the phone's hello yet.
+    createSocket: answeringSocket(dials, [createRelayE2EEChallenge()]),
+    suspendApplies: () => false,
+    visualizePanels: () => [],
+    random: () => 0.5,
+    updateRequired() {},
+  });
+  const starting = boot.start().catch(() => undefined);
+  try {
+    await settleTurns();
+    assert.equal(app.pickerAsks(), 0);
+    assert.equal(doc.documentElement.dataset.mixdogRemoteDesktop, undefined);
+    assert.equal(dials.length, 1, 'still on its first dial');
+  } finally {
+    boot.resetPairing();
+    await starting;
+    resetPage();
+  }
+});
+
+test('a PC the app opened at launch that connected and then went away is waited for in place', async () => {
+  resetPage();
+  const { bootPhone } = await import('./phone-boot.ts');
+  const identity = await generateRelayE2EEServerIdentity();
+  const app = appPage();
+  const sockets: Array<ReturnType<typeof readyRelaySocket>> = [];
+  const boot = bootPhone(makeCtx(identity), {
+    version: conformanceOptions.clientInfo.version,
+    createSocket: () => {
+      const far = readyRelaySocket(identity);
+      sockets.push(far);
+      far.start();
+      return far.ws;
+    },
+    suspendApplies: () => false,
+    visualizePanels: () => [],
+    random: () => 0.5,
+    updateRequired() {},
+  });
+  try {
+    await boot.synced();
+    sockets[0].park();
+    await settleTurns();
+    assert.equal(doc.documentElement.dataset.mixdogRemoteDesktop, 'offline');
+    assert.equal(app.pickerAsks(), 0);
+    assert.equal(sockets.length, 1, 'the socket waits parked for the PC’s return');
+  } finally {
+    boot.resetPairing();
     resetPage();
   }
 });

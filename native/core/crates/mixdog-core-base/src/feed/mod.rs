@@ -261,6 +261,8 @@ impl CoreFeed {
             state.closed = Some(reason);
             state.detached.clear();
             state.snapshots.clear();
+            let seq = state.seq;
+            state.ring.rest(seq);
             std::mem::take(&mut state.subs)
         };
         for subscriber in subs.into_values() {
@@ -305,7 +307,7 @@ impl Shared {
 
     /// Replays missed positioned frames `(resume.seq, S]` and unit deliveries `[resume.seq, S]`
     /// into `lane`, continuing the prior subscription's grant when it and the ring still cover the gap.
-    fn replay_positioned(&self, state: &State, lane: &dyn Lane, resume: &ResumeFrom, window: &Window) -> Option<PositionedGrant> {
+    fn replay_positioned(&self, state: &State, lane: &dyn Lane, resume: &ResumeFrom, window: &Window) -> Option<(PositionedGrant, usize)> {
         if resume.position.epoch != self.epoch || resume.window != *window || !matches!(window, Window::Positioned(_)) {
             return None;
         }
@@ -323,13 +325,12 @@ impl Shared {
         let mut grant = retained.grant_before(after);
         let mut new_history = VecDeque::new();
         let mut frames = Vec::new();
-        let mut total_bytes = 0usize;
+        let mut tail = 0;
         for entry in entries {
             match entry {
                 PositionedEntry::Frame(frame) => {
-                    let bytes = frame.for_grant(Some(&grant)).clone();
-                    total_bytes += bytes.len();
-                    frames.push(bytes);
+                    frames.push(frame.for_grant(Some(&grant)).clone());
+                    tail = 0;
                 }
                 PositionedEntry::Deliver(delivered) if delivered.id >= retained.floor_deliver_id => {
                     let Some(held) = grant.held(delivered.lineage, delivered.ordinal) else { continue };
@@ -344,20 +345,16 @@ impl Shared {
                         }
                         Held::Range => delivered.replace.as_ref()?.clone(),
                     };
-                    total_bytes += bytes.len();
                     frames.push(bytes);
+                    tail += 1;
                 }
                 PositionedEntry::Deliver(_) => {}
             }
         }
-        let Ok(mut reservation) = lane.try_reserve(total_bytes) else {
+        if !push_all(lane, frames) {
             return None;
-        };
-        for bytes in frames {
-            let part = reservation.split(bytes.len()).expect("the reservation holds the replay's byte sum");
-            lane.push(part, bytes);
         }
-        Some(PositionedGrant { grant, floor_deliver_id: retained.floor_deliver_id, history: new_history })
+        Some((PositionedGrant { grant, floor_deliver_id: retained.floor_deliver_id, history: new_history }, tail))
     }
 
     /// Submits the leader's encode to cpu-interactive. The job owns the flight's [`Lead`]:
@@ -398,7 +395,7 @@ impl FeedSource for CoreFeed {
         let shared = &self.shared;
         let mut state = shared.lock();
         let seq = state.seq;
-        let mut decision = AttachDecision { mode: AttachMode::Snapshot, epoch: shared.epoch.clone(), start_seq: seq + 1, live_seq: seq + 1 };
+        let mut decision = AttachDecision { mode: AttachMode::Snapshot, epoch: shared.epoch.clone(), start_seq: seq + 1, live_seq: seq + 1, replay_tail: None };
         let mut replayed_positioned = None;
         let (lane, window, reservation) = match req.start {
             AttachStart::Open { lane, window, resume_from } => {
@@ -407,9 +404,10 @@ impl FeedSource for CoreFeed {
                 }
                 if let Some(resume) = &resume_from {
                     if matches!(window, Window::Positioned(_)) {
-                        if let Some(positioned) = shared.replay_positioned(&state, lane.as_ref(), resume, &window) {
+                        if let Some((positioned, tail)) = shared.replay_positioned(&state, lane.as_ref(), resume, &window) {
                             decision.mode = AttachMode::Replay;
                             decision.start_seq = resume.position.seq + 1;
+                            decision.replay_tail = Some(tail);
                             replayed_positioned = Some(positioned);
                         }
                     } else if shared.replay(&state, lane.as_ref(), resume, &window) {
@@ -445,6 +443,7 @@ impl FeedSource for CoreFeed {
         };
         let version = positioned.as_ref().map(|p| p.grant.version);
         if decision.mode == AttachMode::Snapshot {
+            decision.replay_tail = version.map(|_| 0);
             // The view may lag the frames (`publish_deferred`): the snapshot is the view's, at its seq, and the frames after it
             // follow from the ring. A ring that no longer holds them cannot serve the attach now; the lane lags and recovers once
             // the producer swaps a current view in.
@@ -458,17 +457,8 @@ impl FeedSource for CoreFeed {
                     let slot = SnapshotSlot::new(Box::new(Delivered { slot: lane.push_slot(reservation), view: state.view.clone(), version }));
                     if let Some(frames) = catch_up {
                         let grant = positioned.as_ref().map(|p| &p.grant);
-                        let frames: Vec<Bytes> = frames.map(|frame| frame.for_grant(grant).clone()).collect();
-                        match lane.try_reserve(frames.iter().map(Bytes::len).sum()) {
-                            Ok(mut reserved) => {
-                                for frame in frames {
-                                    let part = reserved.split(frame.len()).expect("the reservation holds the catch-up's byte sum");
-                                    lane.push(part, frame);
-                                }
-                            }
-                            Err(_) => {
-                                lane.lag();
-                            }
+                        if !push_all(lane.as_ref(), frames.map(|frame| frame.for_grant(grant).clone()).collect()) {
+                            lane.lag();
                         }
                     }
                     let (flight, leads) = state.snapshots.flight(at, &window);
@@ -634,17 +624,7 @@ impl Feed for CoreFeed {
             let version = (positioned.grant.version + 1).max(at.seq);
             let Some((ask, frame)) = rebase(sub, &positioned.grant, version, &at) else { continue };
             positioned.reset(ask.granted(version), floor);
-            let lane = &subscriber.lane;
-            // A lagged lane is told by its recovery's snapshot.
-            if lane.is_lagged() {
-                continue;
-            }
-            match lane.try_reserve(frame.len()) {
-                Ok(reservation) => lane.push(reservation, frame),
-                Err(_) => {
-                    lane.lag();
-                }
-            }
+            offer(subscriber.lane.as_ref(), frame);
         }
     }
 
@@ -675,16 +655,7 @@ impl Feed for CoreFeed {
                 positioned.grant.extend_tail(ordinal, position, after);
             }
             let bytes = forms[usize::from(held == Held::Tail)].get_or_insert_with(|| frame(held, &at)).clone();
-            let lane = &subscriber.lane;
-            if lane.is_lagged() {
-                continue;
-            }
-            match lane.try_reserve(bytes.len()) {
-                Ok(reservation) => lane.push(reservation, bytes),
-                Err(_) => {
-                    lane.lag();
-                }
-            }
+            offer(subscriber.lane.as_ref(), bytes);
         }
         for (_, positioned) in &mut state.detached {
             let Some(held) = positioned.grant.held(lineage, ordinal) else { continue };
@@ -745,19 +716,34 @@ impl Shared {
             state.ring.push(frame.clone());
             state.seq = frame.seq;
             for subscriber in state.subs.values() {
-                let lane = &subscriber.lane;
-                if lane.is_lagged() {
-                    continue;
-                }
-                let bytes = frame.for_grant(subscriber.positioned.as_ref().map(|p| &p.grant));
-                match lane.try_reserve(bytes.len()) {
-                    Ok(reservation) => lane.push(reservation, bytes.clone()),
-                    Err(_) => {
-                        lane.lag();
-                    }
-                }
+                offer(subscriber.lane.as_ref(), frame.for_grant(subscriber.positioned.as_ref().map(|p| &p.grant)).clone());
             }
         }
         Ok(())
     }
+}
+
+/// Pushes `bytes` to `lane`; a lagged lane is told by its recovery's snapshot, and one whose budget lacks them lags.
+fn offer(lane: &dyn Lane, bytes: Bytes) {
+    if lane.is_lagged() {
+        return;
+    }
+    match lane.try_reserve(bytes.len()) {
+        Ok(reservation) => lane.push(reservation, bytes),
+        Err(_) => {
+            lane.lag();
+        }
+    }
+}
+
+/// Pushes `frames` to `lane` under one reservation of their byte sum; `false`, pushing nothing, when the budget lacks it.
+fn push_all(lane: &dyn Lane, frames: Vec<Bytes>) -> bool {
+    let Ok(mut reservation) = lane.try_reserve(frames.iter().map(Bytes::len).sum()) else {
+        return false;
+    };
+    for frame in frames {
+        let part = reservation.split(frame.len()).expect("the reservation holds the frames' byte sum");
+        lane.push(part, frame);
+    }
+    true
 }

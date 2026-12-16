@@ -57,14 +57,34 @@
 .model-route-label-effort[data-effort-level="ultra"] {
   color: var(--mx-merged);
 }
-.model-route-label-effort[data-effort-level="persistent"] {
-  color: color-mix(in srgb, var(--mx-merged) 50%, var(--mx-danger));
+/* Persistent's own pink, on the ramp and on its label alike: its fitted tone warmed by the danger tone, the fitted
+   share kept large enough for the shipped looks' hovered rows to hold 4.5:1. */
+.model-route-label-effort[data-effort-level="persistent"],
+.persistent-label {
+  color: color-mix(in srgb, var(--mx-persistent) 60%, var(--mx-danger));
 }
 .model-route-label-fast {
   color: var(--mx-text-accent);
 }
+/* A colour theme's guard may fit the mixed word as its own token (appearance/reading-surfaces.ts). */
 .model-route-label-ultra {
-  color: color-mix(in srgb, var(--mx-danger) 50%, var(--mx-warning));
+  color: var(--mx-route-ultra-ink, color-mix(in srgb, var(--mx-danger) 50%, var(--mx-warning)));
+}
+.persistent-label {
+  display: inline-block;
+  vertical-align: bottom;
+}
+.route-sheet-option > .persistent-label {
+  flex: 0 1 auto;
+}
+.persistent-option > .route-selection-check {
+  margin-left: auto;
+}
+/* The effort row naming Persistent keeps the whole name at the sheet's narrowest (224px): the tighter gap leaves
+   its title whole there too, and the title gives way first when a longer translation needs it. */
+.route-sheet-row:has(> .route-sheet-value > .persistent-label) {
+  grid-template-columns: minmax(0, max-content) max-content 14px;
+  column-gap: 6px;
 }
 .route-editor > .model-trigger > svg {
   flex: 0 0 auto;
@@ -82,7 +102,6 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
-  overflow: hidden;
   padding: 4px;
   border: var(--mx-popup-border);
   border-radius: var(--mx-popup-radius);
@@ -123,7 +142,7 @@
   pointer-events: none;
   animation: route-popover-out var(--mx-motion-base) var(--mx-ease-exit) both;
 }
-/* Codex-style pill morph: the sheet grows OUT of the trigger pill, expanding
+/* Pill morph: the sheet grows OUT of the trigger pill, expanding
    in both axes from the pill's size (vars set inline per open), and shrinks
    back into it on close. Content fades in slightly after the surface. */
 .route-sheet {
@@ -248,7 +267,7 @@
   min-height: 36px;
   flex: 0 0 36px;
   display: grid;
-  /* Codex-style: short labels take only their own width so the value
+  /* Short labels take only their own width so the value
      (model name) gets the remaining room instead of truncating early. */
   grid-template-columns: max-content minmax(0, 1fr) 14px;
   column-gap: 8px;
@@ -323,7 +342,6 @@
 .route-sheet-row.route-sheet-toggle + .route-sheet-toggle {
   border-top: 0;
 }
-/* Codex-style submenu header + two-line speed options. */
 .route-sheet-flyout-title {
   flex: 0 0 auto;
   padding: 6px 10px 4px;
@@ -352,6 +370,23 @@
 .route-sheet-option-copy > small {
   color: var(--mx-text-muted);
   font-size: var(--mx-font-minor);
+}
+.route-sheet-option-copy > small.route-sheet-option-warning {
+  color: var(--mx-warning);
+}
+.route-sheet-account {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+}
+/* A pinned account that cannot serve the route (route sheet, agent rows). */
+.route-account-dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 50%;
+  background: var(--mx-warning);
 }
 /* Studio duration slider pane (continuous ranges have no discrete options). */
 .route-sheet-slider {
@@ -703,7 +738,7 @@ html[data-mixdog-mobile-tabs] [data-phone-sheet] .route-slider {
   overflow: auto;
   padding: 0;
 }
-/* Codex-style embedded catalog: flat single-line rows — no cards, no
+/* Embedded catalog: flat single-line rows — no cards, no
    descriptions; the check mark alone marks the active route. */
 .model-catalog-panel .model-list {
   gap: 6px;
@@ -1231,6 +1266,16 @@ html[data-mixdog-mobile-tabs] [data-phone-sheet] .route-slider {
 .doctor-surface-counts > [data-level="fail"] {
   color: var(--mx-danger);
 }
+.doctor-surface [data-level="absent"] > svg,
+.doctor-surface-counts > [data-level="absent"] {
+  color: var(--mx-warning);
+}
+.doctor-surface [data-level="notChecked"] > svg,
+.doctor-surface [data-level="notApplicable"] > svg,
+.doctor-surface-counts > [data-level="notChecked"],
+.doctor-surface-counts > [data-level="notApplicable"] {
+  color: var(--mx-text-muted);
+}
 .doctor-surface-note:not(.mx-empty-state) {
   margin: 0;
   padding: 18px 20px;
@@ -1286,7 +1331,8 @@ html[data-mixdog-mobile-tabs] [data-phone-sheet] .route-slider {
   padding: 8px 12px;
   border-radius: var(--mx-radius-md);
 }
-.doctor-check[data-level="warn"] {
+.doctor-check[data-level="warn"],
+.doctor-check[data-level="absent"] {
   background: color-mix(in srgb, var(--mx-warning-bg) 55%, transparent);
 }
 .doctor-check[data-level="fail"] {
@@ -1306,7 +1352,8 @@ html[data-mixdog-mobile-tabs] [data-phone-sheet] .route-slider {
   font-weight: var(--mx-weight-semibold);
 }
 .doctor-check-detail,
-.doctor-check-hint {
+.doctor-check-hint,
+.doctor-check-evidence {
   color: var(--mx-text-muted);
   font-size: var(--mx-font-minor);
   line-height: var(--mx-line-minor);

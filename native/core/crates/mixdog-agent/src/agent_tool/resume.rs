@@ -26,8 +26,8 @@ use super::scope::clean_str;
 use super::scope::normalize_agent_name;
 use super::scope::resolve_path;
 
-/// `resolvePrompt`: `prompt`/`message` text, or the text of `file`.
-pub async fn resolve_prompt(args: &Value, cwd: &str, env: &dyn Environment) -> Result<String, String> {
+/// `resolvePrompt`: `prompt`/`message` text, or the text of `file` as the session `caller` names it from `cwd`.
+pub async fn resolve_prompt(args: &Value, caller: &str, cwd: &str, env: &dyn Environment) -> Result<String, String> {
     let prompt_value = args.get("prompt").or_else(|| args.get("message"));
     if let Some(v) = prompt_value
         && !v.is_string()
@@ -50,7 +50,9 @@ pub async fn resolve_prompt(args: &Value, cwd: &str, env: &dyn Environment) -> R
     }
     if !file.is_empty() {
         let base = if cwd.is_empty() { env.current_dir() } else { cwd.to_owned() };
-        return env.read_text(&resolve_path(&base, &file)).await;
+        // A home-relative name is the reader's to resolve: joined to the folder first it would name another file.
+        let named = if file.starts_with('~') { file.clone() } else { resolve_path(&base, &file) };
+        return env.read_text(caller, &base, &named).await;
     }
     Err("agent: prompt/message/file is required".into())
 }
@@ -123,6 +125,10 @@ impl TagResume {
         result
     }
 
+    fn cwd_or_default<'a>(&'a self, cwd: &'a str) -> &'a str {
+        if cwd.is_empty() { self.default_cwd.as_str() } else { cwd }
+    }
+
     /// A request naming another agent or directory asks for different work than the saved
     /// session did; that gets a fresh session instead.
     pub(crate) fn request_fits(&self, session_agent: &str, session_cwd: &str, args: &Value, caller_cwd: &str) -> bool {
@@ -134,17 +140,15 @@ impl TagResume {
         if cwd.is_empty() {
             return true;
         }
-        let base = if caller_cwd.is_empty() { self.default_cwd.as_str() } else { caller_cwd };
         let saved = clean_str(session_cwd);
-        !saved.is_empty() && resolve_path(base, &cwd) == resolve_path("", &saved)
+        !saved.is_empty() && resolve_path(self.cwd_or_default(caller_cwd), &cwd) == resolve_path("", &saved)
     }
 
     /// The saved working directory is gone: a fresh session may start only in a directory the
     /// caller names that exists, never in the missing one.
     async fn refuse_missing_cwd(&self, operation: &str, tag: &str, missing_cwd: Option<&str>, args: &Value, caller_cwd: &str) -> Result<(), String> {
         let cwd = clean(args.get("cwd"));
-        let base = if caller_cwd.is_empty() { self.default_cwd.as_str() } else { caller_cwd };
-        let named = if cwd.is_empty() { String::new() } else { resolve_path(base, &cwd) };
+        let named = if cwd.is_empty() { String::new() } else { resolve_path(self.cwd_or_default(caller_cwd), &cwd) };
         if !named.is_empty() && self.env.is_directory(&named).await {
             return Ok(());
         }
@@ -190,8 +194,8 @@ impl TagResume {
         if !self.request_fits(&session.agent, &session.cwd, request.args, request.caller_cwd) {
             return Ok(None);
         }
-        let prompt_cwd = if session.cwd.is_empty() { self.default_cwd.as_str() } else { session.cwd.as_str() };
-        let prompt = resolve_prompt(request.args, prompt_cwd, self.env.as_ref()).await?;
+        let caller = request.caller.scope.caller_session_id.as_deref().unwrap_or_default();
+        let prompt = resolve_prompt(request.args, caller, self.cwd_or_default(&session.cwd), self.env.as_ref()).await?;
         let mut args = request.args.clone();
         args["tag"] = Value::String(tag.to_owned());
         let prepared = Prepared { args, session_id: session.id.clone(), session, prompt: Some(prompt), route: request.route };

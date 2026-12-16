@@ -5,12 +5,14 @@ import { relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beginReceipt, childrenOf, finishReceipt } from './ci/receipt.mjs';
 import { DEFAULT_TEST_TIMEOUT_MS, LONG_TEST_TIMEOUT_MS, runNodeTests } from './lib/run-node-tests.mjs';
+import { extractShardOption, loadShardWeights, selectWeightedShard, weightForFile } from './lib/weighted-shard.mjs';
 
 const FILE_LANES = ['fast', 'slow', 'live', 'electron'];
 const LANES = [...FILE_LANES, 'all'];
 
 export const USAGE = `Usage: node scripts/test.mjs [--lane ${LANES.join('|')}] [--exclude-lane <lane>]...
                              [--exclude-path <path>]...
+                             [--shard-weights <file>]
                              [--rerun-failed <n>] [--list] [--coverage]
                              [--changed | --changed-since <ref> | --changed-paths <path[,path...]|@file> | --changed-paths-file <file>]
                              [--import <spec>]... [--test-*]... [filter...]
@@ -41,10 +43,9 @@ export const USAGE = `Usage: node scripts/test.mjs [--lane ${LANES.join('|')}] [
   --exclude-path  omit one file or directory relative to the invoking package,
                   repeatable.
   --rerun-failed <n>  re-run the failed files up to n times to classify flaky
-                  tests. Default 0: every failure fails the run;
-                  MIXDOG_TEST_RERUN_FAILED overrides the default. A test that
-                  passes on a re-run is reported as flaky and does NOT fail the
-                  run; a test that fails every re-run still exits 1.
+                  tests. Default 0: no re-run; MIXDOG_TEST_RERUN_FAILED
+                  overrides the default. A test that passes on a re-run is
+                  reported as flaky; every failure still fails the run.
   Per-file timeout: --test-timeout (default 120000 ms for the fast lane, 600000
                   ms otherwise); MIXDOG_TEST_TIMEOUT_MS overrides, 0 disables.
   --import        forwarded to node (desktop passes its test-env and tsx loaders).
@@ -66,7 +67,7 @@ output, naming each failed and flaky test by file and test name; every line of
 it carries that tag, so it survives line filtering.`;
 
 // Not all of `benchmarks`: its job directories hold thousands of run artifacts
-// (some unreadable), so only the analysis tooling that has tests is searched.
+// (some unreadable), so only the analysis and harness tooling that has tests is searched.
 const ROOTS = [
   '.',
   'src',
@@ -74,6 +75,7 @@ const ROOTS = [
   'lib',
   'deploy',
   'benchmarks/terminal-bench-2.1/analysis',
+  'benchmarks/terminal-bench-2.1/harness',
   'apps/mixdogd-npm',
   'packages',
 ];
@@ -94,7 +96,12 @@ const inExcludedDir = (path) =>
   String(path)
     .split(/[\\/]/)
     .some((segment) => EXCLUDED_DIRS.has(segment));
-const PATHS_NEEDING_BUILT_CORE = ['scripts/rust-core'];
+// core-real runs these with the built core (release-gate.yml).
+const PATHS_NEEDING_BUILT_CORE = [
+  'scripts/rust-core',
+  'benchmarks/terminal-bench-2.1/harness/anthropic_oauth_preflight_rust.test.mjs',
+  'benchmarks/terminal-bench-2.1/harness/prebake-rust.test.mjs',
+];
 const matchesPath = (file, paths) => paths.some((path) => file === path || file.startsWith(`${path}/`));
 const underExcludedPath = (file) => matchesPath(file, PATHS_NEEDING_BUILT_CORE);
 const inPackageRoots = (file) =>
@@ -153,6 +160,18 @@ function appendChangedPaths(options, value) {
   options.changedPaths = [...(options.changedPaths ?? []), ...entries];
 }
 
+function changedSinceRef(ref) {
+  if (!ref || ref.startsWith('-')) throw new Error('--changed-since requires a git ref');
+  return ref;
+}
+
+function appendChangedPathsFile(options, file) {
+  if (!file || (file !== '-' && file.startsWith('--'))) {
+    throw new Error('--changed-paths-file requires a file path');
+  }
+  options.changedPathsFiles = [...(options.changedPathsFiles ?? []), file];
+}
+
 export function parseArgs(argv) {
   const options = { lane: 'fast', list: false, nodeArgs: [], filters: [] };
   for (let index = 0; index < argv.length; index++) {
@@ -160,36 +179,19 @@ export function parseArgs(argv) {
     if (arg === '--lane') options.lane = argv[++index];
     else if (arg.startsWith('--lane=')) options.lane = arg.slice('--lane='.length);
     else if (arg === '--list') options.list = true;
-    // Opt-in only: an absent flag leaves the parsed options exactly as they
-    // were, so nothing downstream can branch on coverage, lane exclusion or
-    // re-runs by accident.
     else if (arg === '--coverage') options.coverage = true;
     // Two session-lane suites measure retention with `globalThis.gc` and skip without it; a lane that must run them passes this.
     else if (arg === '--expose-gc') options.nodeArgs.push(arg);
     else if (arg === '--changed') options.changed = true;
-    else if (arg === '--changed-since') {
-      const ref = argv[++index];
-      if (!ref || ref.startsWith('-')) throw new Error('--changed-since requires a git ref');
-      options.changedSince = ref;
-    } else if (arg.startsWith('--changed-since=')) {
-      const ref = arg.slice('--changed-since='.length);
-      if (!ref || ref.startsWith('-')) throw new Error('--changed-since requires a git ref');
-      options.changedSince = ref;
-    } else if (arg === '--changed-paths') appendChangedPaths(options, argv[++index]);
+    else if (arg === '--changed-since') options.changedSince = changedSinceRef(argv[++index]);
+    else if (arg.startsWith('--changed-since='))
+      options.changedSince = changedSinceRef(arg.slice('--changed-since='.length));
+    else if (arg === '--changed-paths') appendChangedPaths(options, argv[++index]);
     else if (arg.startsWith('--changed-paths=')) appendChangedPaths(options, arg.slice('--changed-paths='.length));
-    else if (arg === '--changed-paths-file') {
-      const file = argv[++index];
-      if (!file || (file !== '-' && file.startsWith('--'))) {
-        throw new Error('--changed-paths-file requires a file path');
-      }
-      options.changedPathsFiles = [...(options.changedPathsFiles ?? []), file];
-    } else if (arg.startsWith('--changed-paths-file=')) {
-      const file = arg.slice('--changed-paths-file='.length);
-      if (!file || (file !== '-' && file.startsWith('--'))) {
-        throw new Error('--changed-paths-file requires a file path');
-      }
-      options.changedPathsFiles = [...(options.changedPathsFiles ?? []), file];
-    } else if (arg === '--help' || arg === '-h') options.help = true;
+    else if (arg === '--changed-paths-file') appendChangedPathsFile(options, argv[++index]);
+    else if (arg.startsWith('--changed-paths-file='))
+      appendChangedPathsFile(options, arg.slice('--changed-paths-file='.length));
+    else if (arg === '--help' || arg === '-h') options.help = true;
     else if (arg === '--exclude-lane') options.excludeLanes = [...(options.excludeLanes ?? []), argv[++index]];
     else if (arg.startsWith('--exclude-lane='))
       options.excludeLanes = [...(options.excludeLanes ?? []), arg.slice('--exclude-lane='.length)];
@@ -200,6 +202,14 @@ export function parseArgs(argv) {
         ...(options.excludePaths ?? []),
         path.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, ''),
       ];
+    } else if (arg === '--shard-weights') {
+      const file = argv[++index];
+      if (!file || file.startsWith('--')) throw new Error('--shard-weights requires a file path');
+      options.shardWeights = file;
+    } else if (arg.startsWith('--shard-weights=')) {
+      const file = arg.slice('--shard-weights='.length);
+      if (!file) throw new Error('--shard-weights requires a file path');
+      options.shardWeights = file;
     } else if (arg === '--rerun-failed') options.rerunFailed = rerunCount(argv[++index]);
     else if (arg.startsWith('--rerun-failed=')) options.rerunFailed = rerunCount(arg.slice('--rerun-failed='.length));
     else if (arg === '--import') {
@@ -315,20 +325,15 @@ export function skipReportArgs(env = process.env) {
 
 async function main() {
   const options = parseArgs(process.argv.slice(2));
+  const leavesEvidence = Boolean(process.env.MIXDOG_RECEIPT) && !options.help && !options.list;
   // A run that leaves evidence for the release proof is one execution of each test: a re-run that turns a failure green would hide it.
-  if (
-    process.env.MIXDOG_RECEIPT &&
-    !options.help &&
-    !options.list &&
-    (options.rerunFailed ?? defaultRerunFailed()) > 0
-  ) {
+  if (leavesEvidence && (options.rerunFailed ?? defaultRerunFailed()) > 0) {
     throw new Error(
       '--rerun-failed and MIXDOG_TEST_RERUN_FAILED are not allowed in a run that leaves release evidence (MIXDOG_RECEIPT)'
     );
   }
-  const receipt =
-    process.env.MIXDOG_RECEIPT && !options.help && !options.list ? resolve(process.env.MIXDOG_RECEIPT) : null;
-  options.nodeArgs.push(...(options.help || options.list ? [] : skipReportArgs()));
+  const receipt = leavesEvidence ? resolve(process.env.MIXDOG_RECEIPT) : null;
+  options.nodeArgs.push(...(leavesEvidence ? skipReportArgs() : []));
   let threw = true;
   try {
     await run(options);
@@ -372,7 +377,7 @@ function explainUnaccounted(file, reachingOtherTests, options) {
     return 'only reached by tests outside filters';
   }
   if (!inPackageRoots(file)) return 'outside this package';
-  if (underExcludedPath(file)) return 'excluded path (scripts/rust-core)';
+  if (underExcludedPath(file)) return 'excluded path (needs the built core)';
   if (matchesPath(file, options.excludePaths ?? [])) return 'excluded by --exclude-path';
   if (inExcludedDir(file)) return 'excluded directory';
   return 'no test reaches it';
@@ -435,6 +440,18 @@ async function run(options) {
     files = narrowToChanged(changes, changed, discovered, files, options, preloads);
     if (!files) return;
   }
+  let nodeArgs = options.nodeArgs;
+  let durationHints;
+  if (options.shardWeights) {
+    const { shard, rest } = extractShardOption(nodeArgs);
+    if (!shard) throw new Error('--shard-weights requires --test-shard=<index>/<count>');
+    const laneWeights = loadShardWeights(options.shardWeights, options.lane);
+    files = selectWeightedShard(files, { ...shard, ...laneWeights });
+    if (options.lane === 'slow') {
+      durationHints = Object.fromEntries(files.map((file) => [file, weightForFile(file, laneWeights)]));
+    }
+    nodeArgs = rest;
+  }
   if (options.list) {
     for (const file of files) console.log(`${laneOf(file).padEnd(5)} ${file}`);
     return;
@@ -447,7 +464,7 @@ async function run(options) {
   await runNodeTests(
     [
       ...rootLoader,
-      ...options.nodeArgs,
+      ...nodeArgs,
       // node:test `mock.module` (module-boundary stubs such as the pinned fetch
       // in the browser-document live suite) is still flag-gated on 22/24.
       '--experimental-test-module-mocks',
@@ -461,6 +478,8 @@ async function run(options) {
       coverage: options.coverage === true,
       rerunFailed: options.rerunFailed ?? defaultRerunFailed(),
       testTimeoutMs: options.lane === 'fast' ? DEFAULT_TEST_TIMEOUT_MS : LONG_TEST_TIMEOUT_MS,
+      orderByDuration: options.lane !== 'fast',
+      durationHints,
     }
   );
 }

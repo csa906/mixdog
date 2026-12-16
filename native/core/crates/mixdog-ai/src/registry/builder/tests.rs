@@ -26,6 +26,33 @@ async fn id_of(b: &DefaultProviderBuilder, name: &str, cfg: Value) -> String {
     b.build(name, &cfg).await.unwrap_or_else(|e| panic!("{name}: {e}")).id().to_string()
 }
 
+struct NoResize;
+
+#[async_trait::async_trait]
+impl mixdog_core_api::domain::ext::ProfiledImageResizer for NoResize {
+    async fn resize_profiled(
+        &self,
+        _: &mixdog_protocol::ThreadId,
+        _: &[u8],
+        _: &str,
+        _: mixdog_core_api::domain::ext::ImageProfile,
+    ) -> Result<Option<mixdog_core_api::domain::ext::ResizedImage>, mixdog_core_api::domain::ext::ProfiledResizeError> {
+        Ok(None)
+    }
+}
+
+/// Every Messages engine of a builder, and of the per-key and per-account builders it spawns, fits images through one
+/// refit cache: the cache key holds the limits, which are the same for all of them.
+#[tokio::test]
+async fn messages_engines_share_one_image_refit_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = builder(&dir).with_images(Arc::new(NoResize));
+    let first = b.fitter().unwrap();
+    assert!(first.shares_cache_with(&b.fitter().unwrap()));
+    let mut child = DefaultProviderBuilder::new(b.env.clone());
+    child.images = b.images.clone();
+    assert!(first.shares_cache_with(&child.fitter().unwrap()));
+}
 #[test]
 fn account_plan_meters_ignore_endpoint_settings_that_do_not_change_transport() {
     let upper = json!({"baseURL":"https://gateway.example.invalid"});
@@ -1174,19 +1201,6 @@ async fn a_custom_requests_own_fields_sit_where_node_puts_them() {
     let (_, body) = custom_request(&config("openai-responses"), custom_turn("smoke", options)).await;
     assert_eq!(last(&body, 4), ["reasoning", "prompt_cache_key", "top_k", "top_p"], "{body}");
 }
-/// A custom Responses request's `reasoning` is the row's (`resolveReasoning`), placed where `buildCompatResponsesParams` puts it:
-/// ahead of the session's cache key.
-#[tokio::test]
-async fn a_custom_responses_requests_reasoning_is_the_rows_ahead_of_the_cache_key() {
-    use mixdog_core_api::domain::provider::RequestOptions;
-    let overrides = json!({"smoke": {"manual": true, "reasoning": {"levels": ["none", "low", "medium", "high"]}}});
-    let config = custom_config("openai-responses", overrides);
-    let keyed = RequestOptions { effort: Some("high".to_owned()), session_id: Some("s".to_owned()), ..RequestOptions::default() };
-    let (_, body) = custom_request(&config, custom_turn("smoke", keyed)).await;
-    let keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
-    let at = |name: &str| keys.iter().position(|k| *k == name).unwrap();
-    assert!(at("reasoning") < at("prompt_cache_key"), "{body}");
-}
 /// On the Messages wire the request's own `anthropic-beta` (here the effort beta) is a per-request header over the
 /// provider's default headers and the model's; a request that names no beta sends the model's, else the provider's
 /// (`requestHeadersFor`, `customRequestHeaders`, the SDK's `defaultHeaders` under a request's headers).
@@ -1850,6 +1864,36 @@ mod engine_recoveries {
         let attempt = body_of(&http.streamed.lock().unwrap()[0]);
         assert!(!attempt["messages"].to_string().contains("sig-1"), "the attempt lowered the earlier turn: {}", attempt["messages"]);
         assert_eq!(reissued.lock().unwrap()[0]["messages"], attempt["messages"]);
+    }
+
+    /// The registry's DeepSeek provider sends a documented model's chosen effort on its Messages wire, and any other
+    /// model's body exactly as the gateway's untuned engine encodes it.
+    #[tokio::test]
+    async fn the_deepseek_provider_sends_its_models_effort_on_messages_and_leaves_other_models_alone() {
+        use mixdog_core_api::domain::provider::RequestOptions;
+        let dir = tempfile::tempdir().unwrap();
+        let sent_to = |http: &Replay| -> Vec<u8> {
+            let sent = http.requests.lock().unwrap();
+            sent.iter().rev().find(|request| request.url.ends_with("/anthropic/v1/messages")).expect("a Messages request").body.to_vec()
+        };
+        let turn_at = |model: &str, effort: &str| Arc::new(custom_turn(model, RequestOptions { effort: Some(effort.into()), ..RequestOptions::default() }));
+        let http = Arc::new(Replay::new(|_| (200, TURN.as_bytes().to_vec())));
+        let b = builder_over(&dir, Arc::new(ProcessEnv), Some(http.clone() as Arc<dyn HttpSend>), Arc::new(SessionContext::new()));
+        let cfg = json!({ "enabled": true, "apiKey": "k", "modelWires": { "deepseek-v4-pro": "messages", "claude-sonnet-4-6": "messages" } });
+        let gateway = b.build("deepseek", &cfg).await.unwrap();
+        for (effort, thinking, level) in
+            [("none", "disabled", None), ("low", "enabled", Some("low")), ("high", "enabled", Some("high")), ("max", "enabled", Some("max"))]
+        {
+            text_of(gateway.attempt(turn_at("deepseek-v4-pro", effort)).await.expect("the turn answers")).await;
+            let body: Value = serde_json::from_slice(&sent_to(&http)).expect("a JSON body");
+            assert_eq!(body["thinking"], json!({ "type": thinking }), "{effort}");
+            assert_eq!(body.get("output_config"), level.map(|l| json!({ "effort": l })).as_ref(), "{effort}");
+        }
+        text_of(gateway.attempt(turn_at("claude-sonnet-4-6", "high")).await.expect("the turn answers")).await;
+        let untuned_http = endpoint(vec![(200, TURN)]);
+        let untuned = gateway_engine(&dir, "deepseek", untuned_http.clone());
+        text_of(untuned.attempt(turn_at("claude-sonnet-4-6", "high")).await.expect("the turn answers")).await;
+        assert_eq!(String::from_utf8(sent_to(&http)).unwrap(), String::from_utf8(sent_to(&untuned_http)).unwrap());
     }
 
     /// The first-party-only features (`anthropicFirstPartyRoute`: turn-scoped `clear_at` reminders and their beta, eager

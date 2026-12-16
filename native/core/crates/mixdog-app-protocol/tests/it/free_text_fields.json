@@ -2222,6 +2222,46 @@
     }
    },
    "model/proxy/execute": {
+    "/result/failure/quotaHold": {
+     "source": "native/core/crates/mixdog-core-domains/src/domains/ai_admin/model_proxy.rs failure_in (serde_json::from_value into mixdog-core-api domain/provider.rs QuotaHold, its `kind` tag matched to a variant)",
+     "fields": [
+      "/kind"
+     ]
+    },
+    "/result/reason/quotaHold": {
+     "source": "native/core/crates/mixdog-core-domains/src/domains/ai_admin/model_proxy.rs failure_in (serde_json::from_value into mixdog-core-api domain/provider.rs QuotaHold, its `kind` tag matched to a variant)",
+     "fields": [
+      "/kind"
+     ]
+    },
+    "/result/failure/quotaLimitScope": {
+     "source": "native/core/crates/mixdog-core-domains/src/domains/ai_admin/model_proxy.rs failure_in (serde_json::from_value into mixdog-core-api domain/provider.rs QuotaLimitScope); mixdog-ai accounts/policy.rs scope_covers",
+     "fields": [
+      "/kind",
+      "/models/*",
+      "/except/*"
+     ],
+     "open": {
+      "/scopes/*": {
+       "class": "refused",
+       "reason": "a nested QuotaLimitScope of an `all`/`any` scope, read by the same deserialisation: its kind matched to a variant, its model tokens matched against model ids (policy.rs scope_covers)"
+      }
+     }
+    },
+    "/result/reason/quotaLimitScope": {
+     "source": "native/core/crates/mixdog-core-domains/src/domains/ai_admin/model_proxy.rs failure_in (serde_json::from_value into mixdog-core-api domain/provider.rs QuotaLimitScope); mixdog-ai accounts/policy.rs scope_covers",
+     "fields": [
+      "/kind",
+      "/models/*",
+      "/except/*"
+     ],
+     "open": {
+      "/scopes/*": {
+       "class": "refused",
+       "reason": "a nested QuotaLimitScope of an `all`/`any` scope, read by the same deserialisation: its kind matched to a variant, its model tokens matched against model ids (policy.rs scope_covers)"
+      }
+     }
+    },
     "/result/failure/partialUsage/raw": {
      "source": "native/core/crates/mixdog-core-domains/src/domains/ai_admin/model_proxy.rs usage_in",
      "open": {
@@ -2560,7 +2600,8 @@
     "request thread/pushNotice /params/*",
     "request thread/pushNotice /text",
     "request thread/rememberPromptHistory /text",
-    "request thread/setProgressHint /text"
+    "request thread/setProgressHint /text",
+    "request voice/setVoiceVocabulary /terms/*"
    ]
   },
   {
@@ -2887,7 +2928,9 @@
     "answer model/proxy/execute /result/failure/notices/*/notice/code",
     "answer model/proxy/execute /result/failure/notices/*/notice/params/{}",
     "answer model/proxy/execute /result/failure/outcome/outcome",
+    "answer model/proxy/execute /result/failure/quotaHold/kind",
     "answer model/proxy/execute /result/failure/quotaLimit",
+    "answer model/proxy/execute /result/failure/quotaLimitScope/kind",
     "answer model/proxy/execute /result/failure/quotaScope",
     "answer model/proxy/execute /result/failure/transport/fault",
     "answer model/proxy/execute /result/models/*/defaultReasoningLevel",
@@ -2907,7 +2950,9 @@
     "answer model/proxy/execute /result/reason/notices/*/notice/code",
     "answer model/proxy/execute /result/reason/notices/*/notice/params/{}",
     "answer model/proxy/execute /result/reason/outcome/outcome",
+    "answer model/proxy/execute /result/reason/quotaHold/kind",
     "answer model/proxy/execute /result/reason/quotaLimit",
+    "answer model/proxy/execute /result/reason/quotaLimitScope/kind",
     "answer model/proxy/execute /result/reason/quotaScope",
     "answer model/proxy/execute /result/reason/transport/fault",
     "answer model/proxy/execute /result/result",
@@ -3412,6 +3457,28 @@
     "request thread/start /draft/route/model",
     "request thread/start /draft/route/modelParameters/*",
     "request thread/start /draft/route/provider"
+   ]
+  },
+  {
+   "class": "refused",
+   "reason": "an account id of the provider's roster a route is pinned to: stored on the route (mixdog-ai service/admin_route.rs route_account) and matched against the roster's row ids on every send (mixdog-ai accounts/rotation.rs pinned, registry/key_pool.rs pin_off_roster); a pin holding a lone unit names no account",
+   "fields": [
+    "request modelProxy/run /call/request/options/accountPin",
+    "request thread/continueInModel /route/account",
+    "request thread/fork /route/account",
+    "request thread/start /draft/route/account"
+   ]
+  },
+  {
+   "class": "refused",
+   "reason": "the models a quota stop covers: model-name tokens matched against a model id by the boundary rule (mixdog-ai accounts/policy.rs scope_covers, names_model), and the nested scopes of an `all`/`any` scope, read the same way; never typed text",
+   "fields": [
+    "answer model/proxy/execute /result/failure/quotaLimitScope/except/*",
+    "answer model/proxy/execute /result/failure/quotaLimitScope/models/*",
+    "answer model/proxy/execute /result/failure/quotaLimitScope/scopes/*/**",
+    "answer model/proxy/execute /result/reason/quotaLimitScope/except/*",
+    "answer model/proxy/execute /result/reason/quotaLimitScope/models/*",
+    "answer model/proxy/execute /result/reason/quotaLimitScope/scopes/*/**"
    ]
   },
   {
@@ -4950,6 +5017,8 @@
     "request voice/getVoiceStatus /threadId",
     "request voice/prepareTranscription /opId",
     "request voice/prepareTranscription /threadId",
+    "request voice/setVoiceVocabulary /opId",
+    "request voice/setVoiceVocabulary /threadId",
     "request voice/toggleVoice /opId",
     "request voice/toggleVoice /threadId",
     "request voice/transcribeAudio /input/takeId",

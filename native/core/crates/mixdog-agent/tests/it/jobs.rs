@@ -475,46 +475,6 @@ fn agent_missing_board_record_is_undeliverable() {
 }
 
 #[tokio::test]
-async fn agent_pending_delivery_and_cancel_grace_are_not_undeliverable() {
-    backend();
-    let clock = Arc::new(TestClock(AtomicI64::new(1_000)));
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let board = JobBoard::new(clock, Some(Arc::new(ControlledNotices(tx))), None);
-
-    board
-        .register(NewJob {
-            task_id: Some("t_pending".into()),
-            operation: "spawn".into(),
-            owner: JobOwner { caller_session_id: Some("lead".into()), ..JobOwner::default() },
-            meta: JobMeta { session_id: Some("s_pending".into()), tag: Some("w1".into()), ..JobMeta::default() },
-            ..NewJob::default()
-        })
-        .unwrap();
-    board.complete("t_pending", Completion { result: Some(TaskResult::Content("answer".into())), ..Completion::new("completed") });
-    let (tid, reply) = mixdog_rt::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.expect("pending delivery reaches notifier").unwrap();
-    assert_eq!(tid, "t_pending");
-    assert!(!board.session_delivered("s_pending", Some("t_pending")));
-    assert!(!board.session_undeliverable("s_pending", Some("t_pending")));
-
-    board
-        .register(NewJob {
-            task_id: Some("t_grace".into()),
-            operation: "spawn".into(),
-            owner: JobOwner { caller_session_id: Some("lead".into()), ..JobOwner::default() },
-            meta: JobMeta { session_id: Some("s_grace".into()), tag: Some("w2".into()), ..JobMeta::default() },
-            notify_on_cancel: true,
-            ..NewJob::default()
-        })
-        .unwrap();
-    board.cancel("t_grace", "stopped", CancelNotice::Default);
-    assert!(!board.session_delivered("s_grace", Some("t_grace")));
-    assert!(!board.session_undeliverable("s_grace", Some("t_grace")));
-
-    let _ = reply.send(true);
-    board.cancel("t_grace", "cleanup", CancelNotice::Never);
-}
-
-#[tokio::test]
 async fn agent_declined_handoff_retryable_by_reconcile_waits_until_run_ends() {
     backend();
     let clock = Arc::new(TestClock(AtomicI64::new(1_000)));
@@ -641,4 +601,56 @@ async fn failed_agent_without_result_is_delivered_once_notice_lands() {
     board.cleanup_jobs(&Scope::default(), false);
     assert!(board.session_delivered("s_fail_nobody", Some("t_fail_nobody")));
     assert!(!board.session_undeliverable("s_fail_nobody", Some("t_fail_nobody")));
+}
+
+#[tokio::test]
+async fn block_task_cancel_refuses_task_tool_cancel_but_allows_internal_and_session_close_cancel() {
+    use std::sync::atomic::AtomicUsize;
+
+    use mixdog_agent::agent_tool::board::CancelAll;
+    use mixdog_tools::exec::{AgentTaskCancellation, AgentTasks};
+
+    backend();
+    let clock = Arc::new(TestClock(AtomicI64::new(1_000)));
+    let board = JobBoard::of_tool_calls(clock, None);
+    let stopped = Arc::new(AtomicUsize::new(0));
+    let stopped_hook = stopped.clone();
+    let owner = JobOwner { caller_session_id: Some("lead".into()), ..JobOwner::default() };
+    let task_id = board
+        .register(NewJob {
+            operation: "ask_user".into(),
+            owner: owner.clone(),
+            cancel: Some(Arc::new(move || {
+                stopped_hook.fetch_add(1, Ordering::SeqCst);
+            })),
+            block_task_cancel: true,
+            ..NewJob::default()
+        })
+        .unwrap();
+
+    // Model-initiated `task cancel` (`AgentTasks::cancel`) is refused and leaves the task running.
+    let refused = AgentTasks::cancel(&board, &ThreadId::from("lead"), &task_id, "cancelled by task control");
+    assert!(
+        matches!(refused, Some(AgentTaskCancellation::Refused { ref reason }) if reason.contains("waiting for user input")),
+        "expected Refused, got {refused:?}"
+    );
+    assert_eq!(stopped.load(Ordering::SeqCst), 0);
+    assert_eq!(board.get(&task_id, &Scope::default()).unwrap().status, "running");
+
+    // Session-close `cancel_all` still stops and cancels the protected task.
+    let cancelled = board.cancel_all(&CancelAll {
+        reason: "the session was closed".into(),
+        scope: Scope { caller_session_id: Some("lead".into()), host_pid: None },
+        notice: CancelNotice::Never,
+        ..CancelAll::default()
+    });
+    assert_eq!(cancelled, vec![task_id.clone()]);
+    assert_eq!(stopped.load(Ordering::SeqCst), 1);
+    assert_eq!(board.get(&task_id, &Scope::default()).unwrap().status, "cancelled");
+
+    // Once terminal, `AgentTasks::cancel` reports AlreadySettled rather than Refused.
+    assert_eq!(
+        AgentTasks::cancel(&board, &ThreadId::from("lead"), &task_id, "cancelled by task control"),
+        Some(AgentTaskCancellation::AlreadySettled { status: "cancelled".into() })
+    );
 }

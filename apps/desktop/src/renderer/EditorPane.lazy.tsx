@@ -22,6 +22,7 @@ import {
 } from './editor-pane-surfaces';
 import { editorViewKindForPath } from './editor-delimited';
 import { EditorPaneTextBody } from './editor-pane-text-body';
+import { pageMediaPause } from './media-resume';
 import { useEditorPaneLayout } from './editor-pane-session-layout';
 import { useEditorPaneStatus } from './editor-pane-session-status';
 import { formatEditorDocumentForSave } from './editor-pane-session-format';
@@ -34,7 +35,6 @@ import { readEditorViewState, type EditorGraphContext } from './editor-monaco-pr
 import { useEditorActiveDocument } from './use-editor-active-document';
 import { useEditorSurfaceLifecycle } from './use-editor-surface-lifecycle';
 import { useEditorFooterSlot } from './use-editor-footer-slot';
-import { ensureEditorLoad, reportEditorLoadStage } from './renderer-load-metrics';
 import type { EditorFileHandle } from './editor-pane-model';
 import { useEditorFileSession } from './use-editor-file-session';
 import { useEditorAnsiOutput, useEditorQuickDiff } from './use-editor-decorations';
@@ -100,8 +100,6 @@ export default function EditorPane({
   revealed?: boolean;
 }) {
   const api = window.mixdogDesktop;
-  ensureEditorLoad(projectPath, relPath, accessToken);
-  reportEditorLoadStage(projectPath, relPath, accessToken, 'module');
   const abs = `${projectPath.replace(/[\\/]+$/, '')}/${relPath}`;
   const viewStateKey = normalizedFilePath(abs);
   // A preview's zoom is remembered per file and surface (dock vs. tab).
@@ -165,7 +163,7 @@ export default function EditorPane({
     relPath,
     lightTheme,
   });
-  const syncLspRef = useRef<(kind?: 'change' | 'save') => Promise<boolean>>(async () => false);
+  const syncLspRef = useRef<(kind?: 'change' | 'save', savedContent?: string) => Promise<boolean>>(async () => false);
   const withLspDocumentRef = useRef<<T>(run: () => Promise<T>) => Promise<T>>((run) => run());
   const {
     load,
@@ -204,6 +202,9 @@ export default function EditorPane({
     onEditorChange,
     completePreview,
     failPreview,
+    renewPreview,
+    previewDownload,
+    cancelPreview,
     setRichHeld,
   } = useEditorFileSession({
     editorRef,
@@ -295,7 +296,7 @@ export default function EditorPane({
   };
   useEffect(() => {
     if (mediaForeground) return;
-    mediaRef.current?.pause();
+    if (mediaRef.current) pageMediaPause(mediaRef.current);
   }, [mediaForeground]);
   useEditorActiveDocument({
     editorRef,
@@ -481,7 +482,9 @@ export default function EditorPane({
     );
   }
   if (!load) {
-    return <EditorPaneLoadingSurface breadcrumbs={editorBreadcrumbs} />;
+    return (
+      <EditorPaneLoadingSurface breadcrumbs={editorBreadcrumbs} download={previewDownload} onCancel={cancelPreview} />
+    );
   }
   if (preview && viewKind !== 'svg') {
     return (
@@ -496,6 +499,7 @@ export default function EditorPane({
         mediaRef={mediaRef}
         onComplete={completePreview}
         onFail={failPreview}
+        onRenew={renewPreview}
         onOpen={openExternally}
       />
     );

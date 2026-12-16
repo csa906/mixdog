@@ -137,16 +137,14 @@ mod windows {
         }
 
         pub(crate) fn resize(&self, size: PtySize) -> io::Result<()> {
-            match *self.console() {
-                Some(console) => {
-                    let hr = unsafe { ResizePseudoConsole(console, coord(size)) };
-                    if hr < 0 {
-                        return Err(io::Error::from_raw_os_error(hr & 0xffff));
-                    }
-                    Ok(())
-                }
-                None => Ok(()),
+            let Some(console) = *self.console() else {
+                return Ok(());
+            };
+            let hr = unsafe { ResizePseudoConsole(console, coord(size)) };
+            if hr < 0 {
+                return Err(io::Error::from_raw_os_error(hr & 0xffff));
             }
+            Ok(())
         }
 
         /// Called once the root has exited.
@@ -217,7 +215,7 @@ mod windows {
             let observe = |_: winspawn::Stage| {};
             let process = winspawn::spawn_observed_until(
                 containment.job(),
-                winspawn::Join::BeforeRun,
+                winspawn::Join::AtCreationOrBeforeRun,
                 &winspawn::Spawn {
                     program: launch.program(),
                     command_line: &launch.command_line(),

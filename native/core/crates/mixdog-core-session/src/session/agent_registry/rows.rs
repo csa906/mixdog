@@ -3,6 +3,7 @@
 //! `terminal-reaper/row-helpers.mjs`). Rows, sessions and tombstones stay JSON objects, the
 //! shape Node reads them in.
 
+use mixdog_agent::agent_tool::flow::seams::shown_route;
 use mixdog_agent::agent_tool::scope::Owner;
 use mixdog_agent::agent_tool::scope::Scope;
 use mixdog_agent::agent_tool::scope::SessionFacts;
@@ -120,20 +121,10 @@ pub const MAX_TAG_TOMBSTONES: usize = 500;
 pub const SETTLED_ROW_RETENTION_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
 /// `CLOSE_PROVENANCE_VERSION`.
 pub const CLOSE_PROVENANCE_VERSION: f64 = 1.0;
-/// `PROCESS_RESTART_FAILURE`.
-const PROCESS_RESTART_FAILURE: &str = "process-restart";
 /// `ACTIVE_STAGES` (`tool-def.mjs`).
 pub const ACTIVE_STAGES: [&str; 6] = ["connecting", "requesting", "streaming", "tool_running", "running", "cancelling"];
 
-/// JavaScript truthiness of a JSON value (`undefined` is `None`).
-pub fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
-        Some(_) => true,
-    }
-}
+pub use mixdog_js::truthy_opt as truthy;
 
 /// `row.a || row.b`.
 pub fn either<'a>(row: &'a Row, a: &str, b: &str) -> Option<&'a Value> {
@@ -322,8 +313,17 @@ pub fn apply_upsert(prev: Option<&Row>, normalized: Row, now_iso: &str) -> Row {
 }
 
 /// `workerRowFromSession`: the row a session contributes, `None` without a tag and id.
-/// `extra` overrides the session's own fields; `runtime_stage` is the live runtime's.
-pub fn row_from_session(session: &Row, fallback_tag: &str, extra: &Row, runtime_stage: Option<&str>, now_iso: &str) -> Option<Row> {
+/// `extra` overrides the session's own fields; `runtime_stage` is the live runtime's. The route is the one the session
+/// shows ([`shown_route`]), `turn` its running turn's admitted pick.
+pub fn row_from_session(
+    session: &Row,
+    fallback_tag: &str,
+    extra: &Row,
+    runtime_stage: Option<&str>,
+    turn: Option<Option<&Value>>,
+    now_iso: &str,
+) -> Option<Row> {
+    let route = shown_route(session, turn);
     let pick = |own: &str| clean(session.get(own));
     let over = |key: &str| clean(extra.get(key));
     let first = |values: [String; 2]| text_or_null(values.into_iter().find(|v| !v.is_empty()).unwrap_or_default());
@@ -357,13 +357,13 @@ pub fn row_from_session(session: &Row, fallback_tag: &str, extra: &Row, runtime_
         first([clean(either(extra, "ownerSessionId", "parentSessionId")), clean(either(session, "ownerSessionId", "parentSessionId"))]),
     );
     row.insert("agent".into(), first([over("agent"), pick("agent")]));
-    row.insert("provider".into(), first([over("provider"), pick("provider")]));
-    row.insert("model".into(), first([over("model"), pick("model")]));
+    row.insert("provider".into(), first([over("provider"), clean(route.get("provider"))]));
+    row.insert("model".into(), first([over("model"), clean(route.get("model"))]));
     row.insert("preset".into(), first([over("preset"), pick("presetName")]));
-    row.insert("effort".into(), first([over("effort"), pick("effort")]));
+    row.insert("effort".into(), first([over("effort"), clean(route.get("effort"))]));
     row.insert(
         "fast".into(),
-        match (extra.get("fast"), session.get("fast")) {
+        match (extra.get("fast"), route.get("fast")) {
             (Some(Value::Bool(b)), _) => Value::Bool(*b),
             (_, Some(Value::Bool(true))) => Value::Bool(true),
             _ => Value::Null,
@@ -443,16 +443,6 @@ pub fn session_facts(session: &Row) -> SessionFacts {
         isolated_worker_id: opt("isolatedWorkerId"),
     }
 }
-
-/// `isUnnotifiedRestartFailure`.
-pub fn is_unnotified_restart_failure(row: &Row) -> bool {
-    row.get("status").and_then(Value::as_str) == Some("failed")
-        && row.get("failureReason").and_then(Value::as_str) == Some(PROCESS_RESTART_FAILURE)
-        && !clean(row.get("ownerSessionId")).is_empty()
-        && !truthy(row.get("restartNotified"))
-}
-
-// ---- tombstones ------------------------------------------------------------------------
 
 /// `tagTombstoneKey`.
 pub fn tombstone_key(row: &Row) -> String {
@@ -603,8 +593,6 @@ pub fn resumable_after_reap(record: &Row) -> bool {
     let closed_at = stamp_ms(record.get("ownerClosedAt"));
     !(closed_at > 0.0 && closed_at >= stamp_ms(record.get("lastTurnCompletedAt")))
 }
-// ---- retention -------------------------------------------------------------------------
-
 /// `sessionActivityAt`.
 pub fn session_activity_at(record: &Row) -> f64 {
     ["updatedAt", "finishedAt", "lastUsedAt", "createdAt"].into_iter().map(|k| stamp_ms(record.get(k))).fold(0.0, f64::max)

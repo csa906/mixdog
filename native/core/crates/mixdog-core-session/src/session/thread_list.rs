@@ -1,4 +1,3 @@
-// Transparent names for existing callback/record shapes; no ownership or ordering change.
 type ThreadRowHook = dyn Fn(&ThreadSummary) + Send + Sync;
 
 use std::sync::Arc;
@@ -26,14 +25,18 @@ use mixdog_core_base::support::invalid;
 use mixdog_core_base::support::wrong_method;
 use mixdog_protocol::ThreadSummary;
 use mixdog_store::sqlite::SqliteStore;
+use mixdog_store::sqlite::lead::CatalogCursor;
 use mixdog_store::sqlite::lead::LeadFilter;
+use mixdog_store::sqlite::lead::LeadPage;
 use mixdog_store::sqlite::lead::LeadRow;
 use mixdog_store::sqlite::lead::decode_catalog_cursor;
 use mixdog_store::sqlite::lead::encode_catalog_cursor;
 
 use super::TaskWorkspace;
+use super::thread_edges::is_listed_as;
 use super::thread_edges::on_roster;
 use super::transcript::summary_of_list_row;
+use super::transcript::truthy;
 
 pub const LIST: &str = "thread/list";
 const STARTED: &str = "thread/started";
@@ -122,17 +125,6 @@ impl LiveListOverlay {
     }
 }
 
-/// JavaScript truthiness of a stored value.
-fn truthy(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Null => false,
-        serde_json::Value::Bool(flag) => *flag,
-        serde_json::Value::Number(number) => number.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
-        serde_json::Value::String(text) => !text.is_empty(),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => true,
-    }
-}
-
 /// `String(value || '').trim()` (with `.toLowerCase()` when `lower`).
 fn clean_text(value: Option<&serde_json::Value>, lower: bool) -> String {
     let text = value.filter(|v| truthy(v)).map(mixdog_js::value_to_string).unwrap_or_default();
@@ -140,14 +132,32 @@ fn clean_text(value: Option<&serde_json::Value>, lower: bool) -> String {
     if lower { text.to_lowercase() } else { text }
 }
 
-/// The root owner an agent session works for while its turn is in flight (its `ownerSessionId ||
-/// parentSessionId`, with `owner: 'agent'` or an agent other than `lead`); `None` otherwise.
+/// The root owner an agent session works for while its turn is in flight; `None` otherwise.
 fn working_agent_owner(handle: &super::SessionHandle) -> Option<String> {
     handle.cell.run.load().as_ref()?;
-    let header = handle.cell.header.load();
+    agent_owner(&handle.cell.header.load())
+}
+
+/// The root owner an agent session's header names (its `ownerSessionId || parentSessionId`, with `owner: 'agent'` or an agent
+/// other than `lead`); `None` for a session that is no agent's.
+fn agent_owner(header: &mixdog_store::schema::record::Header) -> Option<String> {
     let owner = clean_text(header.get("ownerSessionId").filter(|v| truthy(v)).or_else(|| header.get("parentSessionId")), false);
     let agent = clean_text(header.get("agent"), true);
     (clean_text(header.get("owner"), true) == "agent" || (!agent.is_empty() && agent != "lead")).then_some(owner)
+}
+
+/// The page's catalog cursor, an `EINVALIDCURSOR` failure when it does not decode.
+fn cursor_after(cursor: Option<&str>) -> Result<Option<CatalogCursor>, CoreError> {
+    decode_catalog_cursor(cursor).map_err(|error| coded(DOMAIN, "EINVALIDCURSOR", error.to_string()))
+}
+
+/// The cursor after a page's last row when more follow.
+fn next_cursor(page: &LeadPage) -> Option<String> {
+    if page.more { page.rows.last().map(|row| encode_catalog_cursor(&row.row)) } else { None }
+}
+
+fn listed_id(listed: &LeadRow) -> ThreadId {
+    ThreadId::from(listed.row.get("id").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned())
 }
 
 impl super::SessionDirectory {
@@ -178,13 +188,8 @@ impl ListOverlay for LiveListOverlay {
                 continue;
             }
             live.own.push(id.clone());
-            let header = handle.cell.header.load();
-            let owner = clean_text(header.get("ownerSessionId").filter(|v| truthy(v)).or_else(|| header.get("parentSessionId")), false);
-            let agent = clean_text(header.get("agent"), true);
-            if !owner.is_empty()
-                && (clean_text(header.get("owner"), true) == "agent" || (!agent.is_empty() && agent != "lead"))
-                && !live.agents.iter().any(|known| known.as_str() == owner)
-            {
+            let Some(owner) = agent_owner(&handle.cell.header.load()) else { continue };
+            if !owner.is_empty() && !live.agents.iter().any(|known| known.as_str() == owner) {
                 live.agents.push(ThreadId::from(owner));
             }
         }
@@ -265,7 +270,7 @@ pub struct ThreadListService {
     /// Set once a listing has been answered.
     loaded: std::sync::atomic::AtomicBool,
     /// The row last sent on the app feed per thread, so a row that did not change is not sent again.
-    announced: std::sync::Mutex<std::collections::HashMap<String, ThreadSummary>>,
+    announced: std::sync::Mutex<std::collections::HashMap<Box<str>, Box<ThreadSummary>>>,
 }
 
 /// The longest a list waits for the projections queued before it: the interactive lane's job lease (`mixdog-rt` `lane_lease`,
@@ -309,15 +314,23 @@ impl ThreadListService {
 
     fn announce_row(&self, app: &mixdog_core_base::state::SectionFeedState, thread: ThreadSummary, started: bool, restored: bool) {
         let mut announced = self.announced.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if announced.get(thread.id.as_str()) == Some(&thread) {
-            if !restored {
-                return;
+        let changed = if let Some(existing) = announced.get_mut(thread.id.as_str()) {
+            if **existing == thread {
+                false
+            } else {
+                **existing = thread.clone();
+                true
             }
         } else {
-            announced.insert(thread.id.as_str().to_owned(), thread.clone());
+            announced.insert(Box::from(thread.id.as_str()), Box::new(thread.clone()));
+            true
+        };
+        if changed {
             if let Some(hook) = self.on_row.get() {
                 hook(&thread);
             }
+        } else if !restored {
+            return;
         }
         if started {
             app.notify(STARTED, &mixdog_app_protocol::v2::thread::ThreadStartedParams { thread });
@@ -328,7 +341,10 @@ impl ThreadListService {
 
     /// A thread left the catalog: its next row is news again.
     pub fn forget(&self, thread: &ThreadId) {
-        self.announced.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(thread.as_str());
+        let mut announced = self.announced.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if announced.remove(thread.as_str()).is_some() && announced.is_empty() {
+            announced.shrink_to_fit();
+        }
     }
 
     /// Whether a listing has been answered, which decides how a room call publishes the catalog.
@@ -425,10 +441,10 @@ impl ThreadListService {
     /// rows after `cursor`, each with the live `working` / `agentWorking` laid over and `archived` set
     /// for the archived ones, and the cursor that continues after the last row when more follow.
     pub async fn catalog_page(&self, cursor: Option<&str>, limit: usize) -> Result<(Vec<serde_json::Value>, Option<String>), CoreError> {
-        let after = decode_catalog_cursor(cursor).map_err(|error| coded(DOMAIN, "EINVALIDCURSOR", error.to_string()))?;
+        let after = cursor_after(cursor)?;
         self.caught_up().await;
         let page = self.store.lead_page(after, LeadFilter::default(), limit).await.map_err(|error| failed(DOMAIN, error.to_string()))?;
-        let next = if page.more { page.rows.last().map(|row| encode_catalog_cursor(&row.row)) } else { None };
+        let next = next_cursor(&page);
         Ok((page.rows.into_iter().map(|row| self.catalog_row_of(row)).collect(), next))
     }
 
@@ -438,16 +454,16 @@ impl ThreadListService {
     /// lookup failed, and a room-store failure costs the page's room rows. Unlike a `thread/list` call it does not mark the
     /// catalog loaded.
     pub async fn summaries_page(&self, cursor: Option<String>, limit: usize) -> Result<SummaryPage, CoreError> {
-        let after = decode_catalog_cursor(cursor.as_deref()).map_err(|error| coded(DOMAIN, "EINVALIDCURSOR", error.to_string()))?;
+        let after = cursor_after(cursor.as_deref())?;
         let shared_workspace = self.workspace().await.ok();
         self.caught_up().await;
         let page = self.store.lead_page(after, LeadFilter::default(), limit).await.map_err(|error| failed(DOMAIN, error.to_string()))?;
-        let next = if page.more { page.rows.last().map(|row| encode_catalog_cursor(&row.row)) } else { None };
+        let next = next_cursor(&page);
         let mut failures: Vec<(usize, ThreadId, CoreError)> = Vec::new();
         let mut ordinary: Vec<(usize, ThreadSummary)> = Vec::new();
-        let mut rooms: Vec<(usize, ThreadSummary)> = Vec::new();
+        let mut rooms: Vec<(usize, ThreadSummary, String)> = Vec::new();
         for (at, listed) in page.rows.iter().enumerate() {
-            let id = ThreadId::from(listed.row.get("id").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned());
+            let id = listed_id(listed);
             let workspace = match &shared_workspace {
                 Some(workspace) => workspace.clone(),
                 None => match self.workspace().await {
@@ -459,23 +475,26 @@ impl ThreadListService {
                 },
             };
             let row = self.row_of(&id, listed, &workspace);
-            // Only a room's log or member row is the rooms' to stamp or leave out (`ListRooms::with_rooms`).
+            // Only a room's log or member row is the rooms' to stamp or leave out (`ListRooms::with_rooms`), so it is judged as
+            // they send it.
             if mixdog_core_base::rooms::ids::is_room_thread_session_id(id.as_str()) {
-                rooms.push((at, row));
-            } else {
+                rooms.push((at, row, workspace));
+            } else if is_listed_as(listed, &row.title, &workspace) {
                 ordinary.push((at, row));
             }
         }
         let mut kept = ordinary;
         if !rooms.is_empty() {
-            let ids: Vec<(usize, ThreadId)> = rooms.iter().map(|(at, row)| (*at, row.id.clone())).collect();
-            match self.rooms.with_rooms(rooms.into_iter().map(|(_, row)| row).collect()).await {
+            let ids: Vec<(usize, ThreadId, String)> = rooms.iter().map(|(at, row, workspace)| (*at, row.id.clone(), workspace.clone())).collect();
+            match self.rooms.with_rooms(rooms.into_iter().map(|(_, row, _)| row).collect()).await {
                 Ok(stamped) => {
                     let mut by_id: std::collections::HashMap<String, ThreadSummary> =
                         stamped.into_iter().map(|row| (row.id.as_str().to_owned(), row)).collect();
-                    kept.extend(ids.into_iter().filter_map(|(at, id)| by_id.remove(id.as_str()).map(|row| (at, row))));
+                    kept.extend(ids.into_iter().filter_map(|(at, id, workspace)| {
+                        by_id.remove(id.as_str()).filter(|row| is_listed_as(&page.rows[at], &row.title, &workspace)).map(|row| (at, row))
+                    }));
                 }
-                Err(error) => failures.extend(ids.into_iter().map(|(at, id)| (at, id, failed(DOMAIN, error.clone())))),
+                Err(error) => failures.extend(ids.into_iter().map(|(at, id, _)| (at, id, failed(DOMAIN, error.clone())))),
             }
             kept.sort_by_key(|(at, _)| *at);
         }
@@ -495,9 +514,8 @@ impl ThreadListService {
     }
 
     fn catalog_row_of(&self, listed: LeadRow) -> serde_json::Value {
+        let overlay = self.overlay.of(&listed_id(&listed));
         let mut row = listed.row;
-        let id = ThreadId::from(row.get("id").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned());
-        let overlay = self.overlay.of(&id);
         if overlay.working == Some(true) {
             row.insert("working".to_owned(), serde_json::Value::Bool(true));
         }
@@ -525,9 +543,10 @@ impl ThreadListService {
         self.task_workspace.path().await.map_err(|error| failed(DOMAIN, error))
     }
 
-    /// The row `thread/list` shows for `id` over the listed row in hand (what the index held when it was written).
+    /// The row `thread/list` shows for `id` over the row in hand (what the index held when it was written); `None` when the row
+    /// it would send is not listed.
     pub(super) async fn summary_of(&self, id: &ThreadId, listed: &LeadRow, workspace: &str) -> Result<Option<ThreadSummary>, CoreError> {
-        let row = self.with_rooms(vec![self.row_of(id, listed, workspace)]).await?.pop();
+        let row = self.with_rooms(vec![self.row_of(id, listed, workspace)]).await?.pop().filter(|row| is_listed_as(listed, &row.title, workspace));
         if let Some(row) = &row {
             self.published(&[row.id.as_str()]);
         }
@@ -552,7 +571,9 @@ impl ThreadListService {
     }
 
     /// At most `limit` rows of the listing after `params.cursor`, read from the index in one read, ended where its rows have
-    /// filled `budget` bytes (the cursor then names the last row kept, so the next page begins at the first row left out).
+    /// filled `budget` bytes (the cursor then names the last row kept, so the next page begins at the first row left out). Only
+    /// the rows listed as they are sent (`is_listed_as`) are answered; a page whose rows are all unlisted answers none and the
+    /// cursor after them.
     async fn page_of(&self, params: ThreadListParams, limit: usize, budget: usize) -> Result<ThreadListResponse, CoreError> {
         if params.search_term.as_deref().is_some_and(|term| !term.is_empty()) {
             return Err(invalid("searchTerm", "absent: the listing has no text search (`thread/search` is the search)"));
@@ -563,22 +584,15 @@ impl ThreadListService {
         if params.sort_direction.is_some_and(|direction| direction != SortDirection::Desc) {
             return Err(invalid("sortDirection", "desc: the listing is newest activity first"));
         }
-        let after = decode_catalog_cursor(params.cursor.as_deref()).map_err(|error| coded(DOMAIN, "EINVALIDCURSOR", error.to_string()))?;
+        let after = cursor_after(params.cursor.as_deref())?;
         let workspace = self.workspace().await?;
         // The rooms make up rows that lead the catalog, so they belong to the unfiltered first page.
         let whole = after.is_none() && params.archived.is_none() && params.cwd.is_none();
         let filter = LeadFilter { archived: params.archived, cwd: params.cwd };
         self.caught_up().await;
         let page = self.store.lead_page(after, filter, limit).await.map_err(|error| failed(DOMAIN, error.to_string()))?;
-        let mut next_cursor = if page.more { page.rows.last().map(|row| encode_catalog_cursor(&row.row)) } else { None };
-        let mut rows: Vec<ThreadSummary> = page
-            .rows
-            .iter()
-            .map(|listed| {
-                let id = ThreadId::from(listed.row.get("id").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned());
-                self.row_of(&id, listed, &workspace)
-            })
-            .collect();
+        let mut next_cursor = next_cursor(&page);
+        let mut rows: Vec<ThreadSummary> = page.rows.iter().map(|listed| self.row_of(&listed_id(listed), listed, &workspace)).collect();
         let mut held = 0;
         let kept = rows
             .iter()
@@ -592,7 +606,10 @@ impl ThreadListService {
             rows.truncate(kept);
             next_cursor = Some(encode_catalog_cursor(&page.rows[kept - 1].row));
         }
+        let leads: std::collections::HashMap<&str, &LeadRow> =
+            page.rows.iter().map(|listed| (listed.row.get("id").and_then(serde_json::Value::as_str).unwrap_or_default(), listed)).collect();
         let mut data = self.with_rooms(rows).await?;
+        data.retain(|row| leads.get(row.id.as_str()).is_some_and(|listed| is_listed_as(listed, &row.title, &workspace)));
         if whole {
             let mut missing = Vec::new();
             for log in self.rooms.room_threads().await.map_err(|error| failed(DOMAIN, error))? {
@@ -1262,6 +1279,28 @@ mod tests {
         assert!(!service.catalog_loaded(), "a seed is not a listing");
     }
 
+    /// A saved room whose log has no title of its own (its naming failed at creation, so the log is titled by a first message
+    /// with no word in it) goes out under the room's name on every listing path: a fresh `thread/list`, the room's republish
+    /// (`summary`) and the seed. The roster judges the row as the listing sends it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_saved_rooms_log_without_a_title_of_its_own_is_listed_under_the_rooms_name() {
+        let mut golden = golden();
+        let log = json!({ "record": { "id": "sess_room_room01", "title": "?", "updatedAt": 4000, "createdAt": 500, "cwd": "/tasks" } });
+        golden["sessions"].as_array_mut().expect("sessions").push(log);
+        let data = crate::session::testing::DataDir::default();
+        let service = service_with(&data, &golden, Arc::new(SavedRooms::default()), Arc::new(crate::session::testing::FixedTaskWorkspace("/tasks"))).await;
+        let id = ThreadId::from("sess_room_room01".to_owned());
+        assert!(service.catalog_row(id.as_str()).await.expect("catalog row").is_some(), "the catalog shows the log");
+        let answer = value(&service, request(LIST, json!({ "limit": 1000 }), None)).await.expect("thread/list");
+        let titles: Vec<(&str, &str)> =
+            answer["data"].as_array().expect("data").iter().map(|row| (row["id"].as_str().expect("id"), row["title"].as_str().unwrap_or_default())).collect();
+        assert!(titles.contains(&("sess_room_room01", "Saved name")), "a fresh listing shows the room: {titles:?}");
+        assert_eq!(service.summary(&id).await.expect("summary").map(|row| row.title), Some("Saved name".to_owned()), "the room's republish");
+        let (seeded_rows, failed, _) = seeded(&service, 3).await;
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(seeded_rows.iter().any(|row| row.id.as_str() == "sess_room_room01" && row.title == "Saved name"), "the seed");
+    }
+
     /// A failing room store costs the room rows only: every ordinary row is still answered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn summary_pages_answer_every_ordinary_row_when_the_room_store_fails() {
@@ -1639,6 +1678,27 @@ mod tests {
         let answer = value(&service, request(LIST, json!({ "limit": 1000 }), None)).await.expect("list");
         assert!(listed(&answer), "the rule is the emptiness rule, not the id");
         assert!(service.summary(&ThreadId::from(id.to_owned())).await.expect("summary").is_some());
+    }
+
+    /// A session the catalog shows but the roster does not list (a title with no word in it, no message) is in no `thread/list`
+    /// page, and no listing tells the catalog's observer of it: a reconnect's listing never brings back a row that left the list,
+    /// nor lets a paired phone download from it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_listing_neither_answers_nor_publishes_a_row_the_roster_does_not_list() {
+        let golden = golden();
+        let data = crate::session::testing::DataDir::default();
+        let service = service(&data, &golden).await;
+        let publications = Arc::new(Publications::default());
+        service.observe(publications.clone());
+        let id = "sess_hidden";
+        let header = json!({ "id": id, "title": "...", "cwd": "/tasks", "createdAt": 9_000_000_000_000_i64, "updatedAt": 9_000_000_000_000_i64 });
+        let head = CatalogHead { session: id.into(), log_id: "L".into(), base_session: None, header: header.as_object().expect("object").clone().into() };
+        service.store.upsert(head, DirtyMark::Clear).await.expect("upsert");
+        assert!(service.catalog_row(id).await.expect("catalog row").is_some(), "the catalog shows the session");
+        let answer = value(&service, request(LIST, json!({ "limit": 1000 }), None)).await.expect("list");
+        let ids: Vec<&str> = answer["data"].as_array().expect("data").iter().map(|row| row["id"].as_str().expect("id")).collect();
+        assert_eq!(ids, ["s_c", "s_a", "s_b", "s_d"], "the listing answers only listed rows");
+        assert_eq!(*publications.0.lock().unwrap(), ["s_c", "s_a", "s_b", "s_d"], "the listing publishes only listed rows");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2049,5 +2109,81 @@ mod tests {
         for params in [json!({ "searchTerm": "x" }), json!({ "sortKey": "createdAt" }), json!({ "sortDirection": "asc" })] {
             assert!(matches!(refused(params).await, CoreError::InvalidParams { .. }));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn announced_compact_table_preserves_lifecycle_reuses_slots_and_reclaims_when_empty() {
+        assert!(
+            std::mem::size_of::<(Box<str>, Box<ThreadSummary>)>() < std::mem::size_of::<(String, ThreadSummary)>(),
+            "compact announced entries must shrink hash table slots"
+        );
+
+        let data = crate::session::testing::DataDir::default();
+        let list = Arc::new(service(&data, &golden()).await);
+        let (_summaries, app, section) = room_rig_on(list.clone());
+        drop(app.drain_text());
+        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hook_calls.clone();
+        list.on_row(Arc::new(move |_| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let frames = || -> Vec<String> {
+            app.drain_text()
+                .into_iter()
+                .filter_map(|text| text.find('{').map(|at| serde_json::from_str::<Value>(&text[at..]).expect("frame")))
+                .filter_map(|frame| frame["method"].as_str().map(str::to_owned))
+                .collect()
+        };
+
+        let mut row: ThreadSummary = serde_json::from_value(json!({
+            "id": "s_life",
+            "preview": "hello",
+            "title": "Before",
+            "updatedAt": 1000,
+            "messageCount": 2,
+            "cwd": "C:\\Repo",
+            "classification": "project",
+            "projectPath": "C:\\Repo",
+            "workspace": { "projectPath": "C:\\Repo", "cwd": "C:\\Repo", "branch": "main", "revision": 0, "transition": { "state": "idle", "txId": null } }
+        }))
+        .expect("summary");
+
+        // `started` emits once and suppresses exact repeats; `announce_restored` re-emits without `on_row`.
+        list.announce(&section, row.clone(), true);
+        assert_eq!(frames(), [STARTED]);
+        assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        list.announce(&section, row.clone(), false);
+        assert!(frames().is_empty());
+        list.announce_restored(&section, row.clone());
+        assert_eq!(frames(), [SUMMARY_UPDATED]);
+        assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let (key_ptr, val_ptr) = {
+            let announced = list.announced.lock().unwrap();
+            let (key, val) = announced.get_key_value("s_life").expect("announced entry");
+            (key.as_ptr(), std::ptr::from_ref(val.as_ref()))
+        };
+
+        // Updating a metadata field reuses the existing key and boxed summary slot in place.
+        row.workspace.as_mut().expect("workspace")["branch"] = json!("release");
+        list.announce(&section, row.clone(), false);
+        assert_eq!(frames(), [SUMMARY_UPDATED]);
+        assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        {
+            let announced = list.announced.lock().unwrap();
+            let (key, val) = announced.get_key_value("s_life").expect("announced entry");
+            assert_eq!(key.as_ptr(), key_ptr, "update must reuse the existing key allocation");
+            assert_eq!(std::ptr::from_ref(val.as_ref()), val_ptr, "update must reuse the existing boxed slot");
+        }
+
+        // Forgetting the last entry reclaims the now-empty table and makes the row news again.
+        list.forget(&row.id);
+        {
+            let announced = list.announced.lock().unwrap();
+            assert_eq!((announced.len(), announced.capacity()), (0, 0), "empty announced table must reclaim capacity");
+        }
+        list.announce(&section, row, false);
+        assert_eq!(frames(), [SUMMARY_UPDATED]);
+        assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 }

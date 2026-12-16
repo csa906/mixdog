@@ -1,6 +1,6 @@
-//! The builds of an agent of the ACP registry ([`Distribution::Registry`]): which build the registry's index offers this
-//! system, the fetcher that downloads and unpacks one, and installing it in `<acp data>/bin/<preset id>/<version>/`, named by
-//! that folder's `installed.json`.
+//! The builds of an agent of the ACP registry ([`Distribution::Registry`]): which build the registry's index, or the
+//! version the preset holds, offers this system, the fetcher that downloads and unpacks one, and installing it in
+//! `<acp data>/bin/<preset id>/<version>/`, named by that folder's `installed.json`.
 //!
 //! [`Distribution::Registry`]: crate::preset::Distribution::Registry
 
@@ -15,8 +15,11 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::agents::Agents;
+use crate::files::TextFiles;
 use crate::preset::AgentPreset;
+use crate::preset::BuildSource;
 use crate::preset::Distribution;
+use crate::preset::PinnedBuild;
 use crate::preset::Version;
 use crate::session::Program;
 use crate::upkeep::Action;
@@ -139,6 +142,32 @@ pub fn build_of(index: &Value, agent_id: &str, target: &str, hosts: &[String]) -
     })
 }
 
+/// The build of the held `version` for `target` among `builds`, its archive on one of `hosts`.
+pub fn pinned_of(version: Version, builds: &[PinnedBuild], target: &str, hosts: &[String]) -> Result<Build, String> {
+    let pinned = builds.iter().find(|build| build.target == target).ok_or_else(|| format!("no build of {version} is held for {target}"))?;
+    if !allowed_archive(&pinned.archive, hosts) {
+        return Err(format!("{} is not on a host the build may come from", pinned.archive));
+    }
+    Ok(Build {
+        version,
+        archive: pinned.archive.clone(),
+        cmd: pinned.cmd.clone(),
+        args: pinned.args.clone(),
+        sha256: pinned.sha256.to_ascii_lowercase(),
+        hosts: hosts.to_vec(),
+        helpers: Vec::new(),
+    })
+}
+
+/// `digest`, the SHA-256 of the archive downloaded for `build`, checked against the one the build names: an archive
+/// whose digest differs is refused, before anything of it is unpacked.
+pub fn check_digest(build: &Build, digest: &str) -> Result<(), String> {
+    if digest.eq_ignore_ascii_case(&build.sha256) {
+        return Ok(());
+    }
+    Err(format!("the archive {} was refused: its SHA-256 is {digest}, not the expected {}", build.archive, build.sha256))
+}
+
 /// The build of a preset this machine holds, as its `installed.json` names it.
 #[derive(Clone, Debug)]
 pub(crate) struct Installed {
@@ -196,12 +225,12 @@ impl Agents {
         }))
     }
 
-    /// `preset`'s registry build installed or brought to the registry's newest as `plan` allows, and the build this machine
-    /// holds after it. A build that is not there is installed by the feature's install step alone, never by a check; one
-    /// that is there is replaced only while no session of it runs and none starts. A registry that cannot be reached
-    /// leaves the installed build as it is.
+    /// `preset`'s registry build installed or brought to the registry's newest, or to the version the preset holds, as
+    /// `plan` allows, and the build this machine holds after it. A build that is not there is installed by the feature's
+    /// install step alone, never by a check; one that is there is replaced only while no session of it runs and none
+    /// starts. A registry that cannot be reached leaves the installed build as it is.
     pub(crate) async fn keep_current(&self, preset: &AgentPreset, plan: Plan, check: u64, installed: Option<Installed>) -> Option<Installed> {
-        let (Some(fetcher), Distribution::Registry { index_url, agent_id, allowed_archive_hosts, helpers, kept_current: true, .. }) =
+        let (Some(fetcher), Distribution::Registry { source, allowed_archive_hosts, helpers, kept_current: true, .. }) =
             (self.parts.registry.clone(), &preset.distribution)
         else {
             return installed;
@@ -212,8 +241,10 @@ impl Agents {
         let action = if installed.is_some() { Action::Update } else { Action::Install };
         let offered = async {
             let target = this_target().ok_or_else(|| format!("the registry has no build of {} for this system", preset.label))?;
-            let index = fetcher.index(index_url).await?;
-            let build = build_of(&index, agent_id, target, allowed_archive_hosts)?;
+            let build = match source {
+                BuildSource::Index { index_url, agent_id } => build_of(&fetcher.index(index_url).await?, agent_id, target, allowed_archive_hosts)?,
+                BuildSource::Pinned { version, builds } => pinned_of(*version, builds, target, allowed_archive_hosts)?,
+            };
             if build.version < preset.minimum_version {
                 return Err(format!("the registry offers {} {}, and {} or later is needed", preset.label, build.version, preset.minimum_version));
             }
@@ -259,31 +290,39 @@ impl Agents {
 
     /// Clears away what the builds of the registry agents Mixdog keeps current left behind: every folder of a preset's
     /// builds but the installed one (a build an update could not remove, an unpack that was ended), and the staging
-    /// homes of sign-ins that did not end. Run at the daemon's start, before any of their processes runs.
+    /// homes of sign-ins that did not end.
     pub(crate) async fn sweep_builds(&self) {
+        if self.shared_home.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         for preset in &self.parts.presets {
             if !matches!(preset.distribution, Distribution::Registry { kept_current: true, .. }) {
                 continue;
             }
-            let installed = match self.installed(preset).await {
-                Ok(installed) => installed.map(|installed| installed.version),
-                // A record that cannot be read names no build to keep: what is there is left as it is.
-                Err(_) => continue,
-            };
-            let folder = self.builds(preset);
-            let Ok(root) = absolute(folder.clone()) else { continue };
-            for name in self.parts.files.folders(root).await.unwrap_or_default() {
-                if Some(&name) != installed.as_ref()
-                    && let Ok(old) = absolute(folder.join(&name))
-                {
-                    crate::connection::remove_folder(self.parts.files.as_ref(), old, OLD_BUILD).await;
+            {
+                let _unpack = self.unpacking.acquire().await.expect("the unpack gate is never closed");
+                let folder = self.builds(preset);
+                if let Ok(root) = absolute(folder.clone()) {
+                    // Only sweep non-staging version folders when the active build record is readable and resolved;
+                    // a transient read/resolve error must never look like "no build installed" and delete a live version.
+                    let active = self.installed(preset).await.ok().flatten().map(|installed| installed.version);
+                    for name in self.parts.files.folders(root).await.unwrap_or_default() {
+                        let removable = match active.as_deref() {
+                            Some(installed) => name != installed,
+                            None => name.starts_with(STAGING),
+                        };
+                        if removable && let Ok(old) = absolute(folder.join(&name)) {
+                            crate::connection::remove_folder(self.parts.files.as_ref(), old, OLD_BUILD).await;
+                        }
+                    }
                 }
             }
             let home = self.home(preset);
             let (Some(homes), Some(own)) = (home.parent(), home.file_name().map(|name| format!("{}{LOGIN_HOME}", name.to_string_lossy()))) else { continue };
             let Ok(root) = absolute(homes.to_path_buf()) else { continue };
             for name in self.parts.files.folders(root).await.unwrap_or_default() {
-                if name.starts_with(&own)
+                if let Some(rest) = name.strip_prefix(&own)
+                    && !is_live_pid_staging(rest)
                     && let Ok(staging) = absolute(homes.join(&name))
                 {
                     crate::connection::remove_folder(self.parts.files.as_ref(), staging, "the staging home of a sign-in that did not end").await;
@@ -300,51 +339,51 @@ impl Agents {
         // What an install that was ended before it was done left, once nothing of it writes any more.
         for name in files.folders(absolute(folder.clone())?).await.unwrap_or_default() {
             if name.starts_with(STAGING) {
-                let files = files.clone();
                 let target = absolute(folder.join(name))?;
-                let _ = finish_holding(held.clone(), async move { files.remove_folder(target).await }).await;
+                let _ = finish_holding(held.clone(), files, |files| async move { files.remove_folder(target).await }).await;
             }
         }
         let staging = absolute(folder.join(format!("{STAGING}{}", uuid::Uuid::new_v4().simple())))?;
-        {
-            let files = files.clone();
-            let target = staging.clone();
-            finish_holding(held.clone(), async move { files.make_folder(target).await }).await?;
-        }
+        let target = staging.clone();
+        finish_holding(held.clone(), files, |files| async move { files.make_folder(target).await }).await?;
         let placed = async {
             let unpacked = staging.as_path().join("build");
             fetcher.unpack(build, &staging.as_path().join("archive"), &unpacked, held.clone()).await?;
             let version = absolute(folder.join(build.version.to_string()))?;
-            {
-                let files = files.clone();
-                let target = version.clone();
-                finish_holding(held.clone(), async move { files.remove_folder(target).await }).await?;
-            }
-            {
-                let files = files.clone();
-                let from = absolute(unpacked)?;
-                finish_holding(held.clone(), async move { files.rename(from, version).await }).await?;
-            }
+            let target = version.clone();
+            finish_holding(held.clone(), files, |files| async move { files.remove_folder(target).await }).await?;
+            let from = absolute(unpacked)?;
+            finish_holding(held.clone(), files, |files| async move { files.rename(from, version).await }).await?;
             let record = json!({ "version": build.version.to_string(), "cmd": build.cmd, "args": build.args, "sha256": build.sha256 });
-            let files = files.clone();
             let target = absolute(folder.join(INSTALLED))?;
-            finish_holding(held.clone(), async move { files.replace(target, record.to_string()).await }).await
+            finish_holding(held.clone(), files, |files| async move { files.replace(target, record.to_string()).await }).await
         }
         .await;
-        let files = files.clone();
-        let _ = finish_holding(held, async move { files.remove_folder(staging).await }).await;
+        let _ = finish_holding(held, files, |files| async move { files.remove_folder(staging).await }).await;
         placed
     }
 }
 
-/// Runs a file-lane step to its end while keeping `held`, even if the caller's future is dropped mid-flight.
-async fn finish_holding<T: Send + 'static>(held: Unpacking, work: impl std::future::Future<Output = T> + Send + 'static) -> T {
+/// Runs `step` on `files` to its end while keeping `held`, even if the caller's future is dropped mid-flight.
+async fn finish_holding<T, F>(held: Unpacking, files: &Arc<dyn TextFiles>, step: impl FnOnce(Arc<dyn TextFiles>) -> F) -> T
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = T> + Send + 'static,
+{
+    let work = step(files.clone());
     let (tx, rx) = tokio::sync::oneshot::channel();
     drop(mixdog_rt::spawn("acp.registry.place", TaskClass::Work, async move {
         let _held = held;
         let _ = tx.send(work.await);
     }));
     rx.await.expect("the place task never panics")
+}
+
+fn is_live_pid_staging(rest: &str) -> bool {
+    rest.strip_prefix("pid-")
+        .and_then(|after| after.split('-').next())
+        .and_then(|pid| pid.parse::<u32>().ok())
+        .is_some_and(|pid| pid == std::process::id() || mixdog_statefile::process_exists(pid))
 }
 
 #[cfg(test)]
@@ -395,6 +434,91 @@ mod tests {
         assert!(build_of(&index(good, DIGEST, "a"), "other", "linux-x86_64", &hosts).is_err());
     }
 
+    /// A held version's build is taken for this system as it is named, only from an allowed host; an archive is taken
+    /// only with the digest its build names.
+    #[test]
+    fn a_held_build_is_taken_as_named_and_its_archive_only_with_its_digest() {
+        let hosts = vec!["dl.google.com".to_owned()];
+        let pinned = |archive: &str| PinnedBuild {
+            target: "linux-x86_64".into(),
+            archive: archive.into(),
+            cmd: "agy_acp_server.par".into(),
+            args: vec!["--uid=".into()],
+            sha256: DIGEST.into(),
+        };
+        let good = "https://dl.google.com/agy-extensions/releases/linux/x.zip";
+        let build = pinned_of(Version::new(1, 5, 2), &[pinned(good)], "linux-x86_64", &hosts).expect("the build");
+        assert_eq!((build.version, build.archive.as_str(), build.sha256.as_str()), (Version::new(1, 5, 2), good, DIGEST.to_ascii_lowercase().as_str()));
+        assert!(pinned_of(Version::new(1, 5, 2), &[pinned(good)], "darwin-aarch64", &hosts).is_err(), "no build for the target");
+        assert!(pinned_of(Version::new(1, 5, 2), &[pinned("https://downloads.example/x.zip")], "linux-x86_64", &hosts).is_err());
+        assert_eq!(check_digest(&build, DIGEST), Ok(()));
+        let refused = check_digest(&build, &"0".repeat(64)).expect_err("another digest");
+        assert!(refused.contains("refused") && refused.contains(&build.sha256), "{refused}");
+    }
+
+    struct NoRefusals;
+    #[async_trait]
+    impl crate::agents::Refusals for NoRefusals {
+        async fn read(&self) -> std::collections::HashMap<String, String> {
+            std::collections::HashMap::new()
+        }
+        async fn keep(&self, _: std::collections::HashMap<String, String>) {}
+        async fn read_windows(&self) -> crate::agents::Windows {
+            std::collections::HashMap::new()
+        }
+        async fn keep_windows(&self, _: crate::agents::Windows) {}
+    }
+
+    struct NoProcesses;
+    #[async_trait]
+    impl mixdog_core_api::domain::process::ProcessManager for NoProcesses {
+        async fn spawn(
+            &self,
+            _: mixdog_core_api::domain::process::SpawnRequest,
+        ) -> Result<mixdog_core_api::domain::process::SpawnedProcess, mixdog_core_api::domain::process::ProcessError> {
+            Err(mixdog_core_api::domain::process::ProcessError::UnknownHandle)
+        }
+        fn subscribe(
+            &self,
+            _: &mixdog_protocol::ProcessHandle,
+            _: Option<u64>,
+        ) -> Result<
+            Box<dyn mixdog_core_api::domain::common::EventSource<mixdog_core_api::domain::process::ProcessEvent>>,
+            mixdog_core_api::domain::process::ProcessError,
+        > {
+            Err(mixdog_core_api::domain::process::ProcessError::UnknownHandle)
+        }
+        fn subscribe_holding(
+            &self,
+            _: &mixdog_protocol::ProcessHandle,
+            _: Option<u64>,
+        ) -> Result<
+            Box<dyn mixdog_core_api::domain::common::EventSource<mixdog_core_api::domain::process::ProcessEvent>>,
+            mixdog_core_api::domain::process::ProcessError,
+        > {
+            Err(mixdog_core_api::domain::process::ProcessError::UnknownHandle)
+        }
+        async fn write_stdin(&self, _: &mixdog_protocol::ProcessHandle, _: Vec<u8>) -> Result<(), mixdog_core_api::domain::process::ProcessError> {
+            Err(mixdog_core_api::domain::process::ProcessError::UnknownHandle)
+        }
+        fn close_stdin(&self, _: &mixdog_protocol::ProcessHandle) -> Result<(), mixdog_core_api::domain::process::ProcessError> {
+            Err(mixdog_core_api::domain::process::ProcessError::UnknownHandle)
+        }
+        fn resize_pty(
+            &self,
+            _: &mixdog_protocol::ProcessHandle,
+            _: mixdog_core_api::domain::process::PtySize,
+        ) -> Result<(), mixdog_core_api::domain::process::ProcessError> {
+            Err(mixdog_core_api::domain::process::ProcessError::UnknownHandle)
+        }
+        fn kill(&self, _: &mixdog_protocol::ProcessHandle) -> Result<(), mixdog_core_api::domain::process::ProcessError> {
+            Err(mixdog_core_api::domain::process::ProcessError::UnknownHandle)
+        }
+        fn list(&self) -> Vec<mixdog_core_api::domain::process::ProcessInfo> {
+            Vec::new()
+        }
+    }
+
     /// Cancelling `place` while a post-unpack file-lane rename is still in flight keeps `Unpacking` held until the
     /// rename finishes, so the next install cannot acquire the gate and remove `.staging-*` underneath it.
     #[tokio::test]
@@ -403,60 +527,7 @@ mod tests {
         use tokio::sync::Notify;
 
         use crate::agents::AgentsParts;
-        use crate::agents::Refusals;
         use crate::files::TextFiles;
-        use mixdog_core_api::domain::common::EventSource;
-        use mixdog_core_api::domain::process::ProcessError;
-        use mixdog_core_api::domain::process::ProcessEvent;
-        use mixdog_core_api::domain::process::ProcessInfo;
-        use mixdog_core_api::domain::process::ProcessManager;
-        use mixdog_core_api::domain::process::PtySize;
-        use mixdog_core_api::domain::process::SpawnRequest;
-        use mixdog_core_api::domain::process::SpawnedProcess;
-        use mixdog_protocol::ProcessHandle;
-
-        struct NoRefusals;
-        #[async_trait]
-        impl Refusals for NoRefusals {
-            async fn read(&self) -> std::collections::HashMap<String, String> {
-                std::collections::HashMap::new()
-            }
-            async fn keep(&self, _: std::collections::HashMap<String, String>) {}
-            async fn read_windows(&self) -> crate::agents::Windows {
-                std::collections::HashMap::new()
-            }
-            async fn keep_windows(&self, _: crate::agents::Windows) {}
-        }
-
-        struct NoProcesses;
-        #[async_trait]
-        impl ProcessManager for NoProcesses {
-            async fn spawn(&self, _: SpawnRequest) -> Result<SpawnedProcess, ProcessError> {
-                Err(ProcessError::UnknownHandle)
-            }
-            fn subscribe(&self, _: &ProcessHandle, _: Option<u64>) -> Result<Box<dyn EventSource<ProcessEvent>>, ProcessError> {
-                Err(ProcessError::UnknownHandle)
-            }
-            fn subscribe_holding(&self, _: &ProcessHandle, _: Option<u64>) -> Result<Box<dyn EventSource<ProcessEvent>>, ProcessError> {
-                Err(ProcessError::UnknownHandle)
-            }
-            async fn write_stdin(&self, _: &ProcessHandle, _: Vec<u8>) -> Result<(), ProcessError> {
-                Err(ProcessError::UnknownHandle)
-            }
-            fn close_stdin(&self, _: &ProcessHandle) -> Result<(), ProcessError> {
-                Err(ProcessError::UnknownHandle)
-            }
-            fn resize_pty(&self, _: &ProcessHandle, _: PtySize) -> Result<(), ProcessError> {
-                Err(ProcessError::UnknownHandle)
-            }
-            fn kill(&self, _: &ProcessHandle) -> Result<(), ProcessError> {
-                Err(ProcessError::UnknownHandle)
-            }
-            fn list(&self) -> Vec<ProcessInfo> {
-                Vec::new()
-            }
-        }
-
         struct BlockingRename {
             entered: Arc<Notify>,
             release: Arc<Notify>,
@@ -505,7 +576,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().expect("temp dir");
-        let preset = crate::preset::builtin().into_iter().find(|preset| preset.id == "antigravity").expect("official preset");
+        let preset = crate::preset::test_presets().into_iter().find(|preset| preset.id == "antigravity").expect("official preset");
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let done = Arc::new(Notify::new());
@@ -554,5 +625,65 @@ mod tests {
         release.notify_one();
         rename_done.await;
         let _permit = agents.unpacking.clone().acquire_owned().await.expect("Unpacking releases once rename completes");
+    }
+
+    #[tokio::test]
+    async fn sweep_builds_preserves_live_login_staging_and_skips_shared_home() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let preset = crate::preset::test_presets().into_iter().find(|preset| preset.id == "antigravity").expect("official preset");
+        let data_dir = dir.path().join("acp-agents");
+        let files = Arc::new(crate::files::ServiceFiles {
+            files: Arc::new(mixdog_workspace::localfs::LocalFileService::new()),
+            lane: mixdog_rt::testing::tokens().interactive_io,
+        });
+        let homes = absolute(data_dir.join("homes")).unwrap();
+        let live = format!("antigravity{LOGIN_HOME}pid-{}-active", std::process::id());
+        let dead = format!("antigravity{LOGIN_HOME}pid-99999999-dead");
+        let legacy = format!("antigravity{LOGIN_HOME}leftover");
+        for name in [&live, &dead, &legacy] {
+            files.make_folder(absolute(homes.as_path().join(name)).unwrap()).await.unwrap();
+        }
+        let builds = absolute(data_dir.join("bin").join(&preset.id)).unwrap();
+        files.make_folder(absolute(builds.as_path().join("0.9.0")).unwrap()).await.unwrap();
+        let Distribution::Registry { helpers, .. } = &preset.distribution else { panic!("registry preset") };
+        for program in std::iter::once("agy").chain(helpers.iter().map(String::as_str)) {
+            files.create(absolute(builds.as_path().join("1.0.0").join(program)).unwrap(), String::new()).await.unwrap();
+        }
+        files.create(absolute(builds.as_path().join(INSTALLED)).unwrap(), json!({"version":"1.0.0","cmd":"agy"}).to_string()).await.unwrap();
+
+        let make_agents = || {
+            Agents::new(crate::agents::AgentsParts {
+                refusals: Arc::new(NoRefusals),
+                presets: vec![preset.clone()],
+                processes: Arc::new(NoProcesses),
+                files: files.clone(),
+                fit: crate::mcp::in_process_fit(),
+                enabled: Arc::new(|| true),
+                changed: Arc::new(|| {}),
+                probe_cwd: dir.path().to_path_buf(),
+                definitions: data_dir.clone(),
+                data_dir: data_dir.clone(),
+                temp_dir: dir.path().join("acp-tmp"),
+                env: Arc::new(|_: &str| None),
+                mcp_bridge: None,
+                registry: None,
+            })
+        };
+
+        // Shared home (`mixdog exec`): sweep_builds must leave every build and staging folder untouched.
+        let shared = make_agents();
+        shared.mark_shared_home().await;
+        shared.sweep_builds().await;
+        let mut versions = files.folders(builds.clone()).await.unwrap();
+        versions.sort();
+        assert_eq!(versions, ["0.9.0", "1.0.0"]);
+        let staged = files.folders(homes.clone()).await.unwrap();
+        assert!(staged.contains(&dead) && staged.contains(&legacy) && staged.contains(&live));
+
+        // Owning daemon: removes stale build, dead-PID staging, and legacy staging, while preserving kept build and live-PID staging.
+        let owner = make_agents();
+        owner.sweep_builds().await;
+        assert_eq!(files.folders(builds).await.unwrap(), ["1.0.0"]);
+        assert_eq!(files.folders(homes).await.unwrap(), [live]);
     }
 }

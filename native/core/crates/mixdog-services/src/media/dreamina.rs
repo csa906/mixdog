@@ -12,24 +12,56 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
-use mixdog_js::locale_compare_en_numeric;
 use mixdog_rt::{DurabilityIo, InLane, LaneToken};
 use mixdog_statefile::{Opts, read_content, write_json};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
-use super::catalog::{CatalogFailure, Model, Projected};
-use super::jobs::{GeneratedMedia, MAX_GENERATED_MEDIA_BYTES, MediaClip, MediaFailure, MediaOutput};
+use super::catalog::CatalogFailure;
+use super::jobs::{DEFAULT_VIDEO_REFERENCES, GeneratedMedia, MAX_GENERATED_MEDIA_BYTES, MediaClip, MediaFailure, MediaOutput};
 use super::references::ImageReference;
 use crate::lane::on_lane;
-use crate::tidy::process::{DEFAULT_PROCESS_TIMEOUT, Processes, RunOptions};
+use crate::tidy::process::DEFAULT_PROCESS_TIMEOUT;
+
+mod cli;
+mod contract;
+mod failures;
+mod journal;
+mod models;
+
+#[cfg(test)]
+pub(super) use cli::format_install_error;
+pub(super) use cli::redact_cli_text;
+pub use cli::{CliReply, DreaminaCli, ProcessCli};
+use cli::{GATE_PERMITS, Released, SharedCli, recommendation};
+use contract::{Contract, EDITS, Edit, asked_languages, offered_languages, rework_flags};
+pub use contract::{
+    EDIT_CUTOUT, EDIT_DEPTH, EDIT_INTERPOLATE, EDIT_PROMOTE, EDIT_TRANSLATE, EDIT_UPSCALE, EDIT_VIDEO_EDIT, edit_kind, edit_offers, is_edit, upscale_edit,
+};
+use failures::{
+    CUTOUT_CANCELED_BEFORE, CUTOUT_CANCELED_THERE, CUTOUT_EMPTY, CUTOUT_STOPPED_HERE, CUTOUT_UNFINISHED, CUTOUT_UNKNOWN, canceled, ending_with, failed_items,
+    kept_background, left_on_canvas, lost_submission_failure, post_submit_failure, price_timeout, submission_location, uncut, unfinished_in_retention,
+    unknown_to_dreamina,
+};
+pub(super) use failures::{already_submitted, already_submitted_at, append_submission_location};
+use journal::{
+    BatchItem, CutoutSubmission, HandedPicture, Handover, JOURNAL_CHANGED, PENDING_CLEANUPS, SUBMITTED_HOOKS, cleanup_nodes_for, clear_submitted,
+    register_cleanup_keeping, settled_nodes, try_mark_submitted,
+};
+pub(super) use journal::{
+    DreaminaSubmission, SubmissionHook, discard_saved, drop_pending_cleanup, finalize_saved, mutate_submissions, read_journal, register_submitted_hook,
+    unresolved,
+};
+#[cfg(test)]
+pub(super) use journal::{read_submissions, submissions_path, try_mark_submitted_for_test};
+pub(super) use models::option_flags;
+pub use models::{mode_for, project};
+use models::{voice_entry, voice_only, without_vip_resolutions};
 
 pub const DREAMINA_LANE: &str = "dreamina";
 /// Failure code when cancellation arrived after Dreamina already accepted a paid submission.
@@ -42,6 +74,8 @@ pub(super) const MEDIA_PRICE_TIMEOUT: &str = "MEDIA_PRICE_TIMEOUT";
 pub(super) const JOB_ID_OPTION: &str = "__mixdogJobId";
 /// Internal option carrying a persisted [`DreaminaSubmission`] to resume after an app restart.
 pub(super) const RESUME_OPTION: &str = "__mixdogDreaminaResume";
+/// Internal option carrying who pays for the job ([`Dreamina::payer`] when it was submitted): a run is charged to no other.
+pub(super) const PAYER_OPTION: &str = "__mixdogDreaminaPayer";
 /// Shared cap on error text surfaced from Dreamina CLI replies and job snapshots.
 pub(super) const MAX_ERROR_CHARS: usize = 500;
 const CLI_NAME: &str = "dreamina-canvas";
@@ -71,6 +105,36 @@ fn update_command(version: &CliReply) -> Option<(&'static str, &'static str)> {
     Some(if distribution == "global" { UPDATE_COMMANDS[0] } else { UPDATE_COMMANDS[1] })
 }
 
+/// The oldest Dreamina CLI Mixdog keeps: a connected older one is updated on its own once the core starts.
+pub(super) const LOWEST_CLI_VERSION: &str = "1.5.2";
+
+/// The numbers of a dotted version (`1.4.0`, `v1.5.2-beta`), none when it is not one.
+fn version_numbers(text: &str) -> Option<Vec<u64>> {
+    let text = text.trim();
+    let numbers = text.strip_prefix('v').unwrap_or(text).split(['-', '+']).next()?;
+    numbers.split('.').map(|part| part.parse().ok()).collect()
+}
+
+/// Whether the CLI that answered `version` is older than [`LOWEST_CLI_VERSION`]; none when its version cannot be read.
+fn below_lowest(version: &CliReply) -> Option<bool> {
+    let found = version_numbers(version.data()["version"].as_str().filter(|_| version.ok())?)?;
+    Some(found < version_numbers(LOWEST_CLI_VERSION)?)
+}
+
+/// Where this core's own update of an old CLI stands ([`Dreamina::update_old_cli`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum AutoUpdate {
+    /// Not decided yet.
+    Pending,
+    /// Not connected, no CLI, a version that cannot be read or is not old, or an edition without a known installer.
+    LeftAlone,
+    /// Waiting for nothing of this core to use the CLI or hold a charged run open.
+    Waiting,
+    Installed,
+    /// The installer it chose failed, for the reason given: the connector offers the update instead.
+    Failed(String, (&'static str, &'static str)),
+}
+
 /// The CLI's exits for a missing sign-in, for an operation whose outcome is not known yet, and for
 /// the refusals that ran nothing (an invalid request, a missing approval, a policy block).
 pub(super) const EXIT_LOGIN_REQUIRED: i32 = 11;
@@ -87,6 +151,9 @@ pub(super) const PRICE_BUDGET: Duration = Duration::from_secs(25);
 const PRICE_STEP_TIMEOUT: Duration = Duration::from_secs(20);
 /// Uploads and downloads carry whole videos.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// How long Dreamina keeps a charged run to be collected: its CLI guide keeps a sample for at most 7 days and lets the
+/// record of a submission expire. A run still unfinished then is asked about once more and no longer followed.
+pub(super) const RUN_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Device sign-in wait (`auth wait --timeout`) and its process budget: one non-looping wait while the user completes OAuth.
 const SIGN_IN_WAIT_WINDOW: &str = "10m";
 const SIGN_IN_WAIT_PROCESS_TIMEOUT: Duration = Duration::from_secs(11 * 60);
@@ -94,22 +161,22 @@ const SIGN_IN_WAIT_PROCESS_TIMEOUT: Duration = Duration::from_secs(11 * 60);
 /// still running when the window closes is waited for again so provider progress updates surface.
 const OBSERVE_WAIT_WINDOW: &str = "15s";
 const OBSERVE_WAIT_PROCESS_TIMEOUT: Duration = Duration::from_secs(90);
+/// The window of a single query (`--timeout 0` queries once).
+const QUERY_ONCE: &str = "0";
+/// A run whose job holds no lane slot is queried once, then again after a pause that doubles from the first to the
+/// most: a query every ten minutes where the CLI's own wait polls every five seconds.
+const FOLLOW_PAUSE_FIRST: Duration = Duration::from_secs(30);
+const FOLLOW_PAUSE_MOST: Duration = Duration::from_secs(10 * 60);
+/// How many runs without a lane slot query Dreamina at once; the others wait their turn.
+const FOLLOWERS: usize = 2;
 
 const NOT_INSTALLED: &str = "The Dreamina CLI (dreamina-canvas) is not installed.";
 const NOT_CONNECTED: &str = "Dreamina is not connected. Connect it in Extensions → Connectors.";
+const PAYER_SWITCHED: &str = "The Dreamina account or space chosen in Mixdog changed after this job was started, so it was not charged to the one chosen now. Nothing was spent. Start it again to run it there.";
 const SIGN_IN_AGAIN: &str = "Dreamina needs you to sign in again. Reconnect it in Extensions → Connectors.";
+/// Why a charged run being followed waits: Dreamina answers about it only once the user signs in again.
+const SIGN_IN_TO_COLLECT: &str = "Dreamina needs you to sign in again before it hands over this charged generation. Reconnect it in Extensions → Connectors; Mixdog keeps asking and collects the result once you have.";
 
-/// Prompt-only modes first, then frames, then any references.
-const IMAGE_MODES: [&str; 2] = ["t2i", "i2i"];
-const VIDEO_MODES: [&str; 3] = ["t2v", "first_last_frame", "m2v"];
-const AUDIO_MODES: [&str; 2] = ["tts", "music"];
-/// Studio option → the CLI flag that carries it.
-const OPTION_FLAGS: [(&str, &str); 5] =
-    [("aspectRatio", "--ratio"), ("resolution", "--resolution"), ("quality", "--quality"), ("duration", "--duration"), ("count", "--count")];
-/// The modes a video's references can run in, as a choice Studio offers.
-const REFERENCE_MODES: [&str; 2] = ["first_last_frame", "m2v"];
-/// The value that leaves a setting the model does not require to Dreamina.
-const AUTO: &str = "auto";
 /// The alphabet of the CLI's own node ids.
 const NODE_ID_CHARS: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
 /// The wording a price is measured with: Dreamina prices images and videos by model, mode and options, not by words.
@@ -118,63 +185,6 @@ const PRICE_PROMPT: &str = "price check";
 const UNROUTABLE_MODELS: [&str; 4] = ["elevenlabs_v3", "elevenlabs_v4", "minimax_speech_2.8_hd", "minimax_speech_2.8_turbo"];
 /// The voices one `voice list` page holds at most.
 const VOICE_PAGE: usize = 100;
-
-/// Reworks of a finished image or video, run as models of the Dreamina lane with it as their one source:
-/// a smart upscale, a cutout from the background, smoother motion, a depth video, or the final render of
-/// a draft.
-pub const EDIT_UPSCALE: &str = "edit:upscale";
-pub const EDIT_CUTOUT: &str = "edit:cutout";
-pub const EDIT_INTERPOLATE: &str = "edit:interpolate";
-pub const EDIT_DEPTH: &str = "edit:depth";
-pub const EDIT_PROMOTE: &str = "edit:promote";
-
-/// One rework: the model naming it, the kind it reworks and makes, the CLI step and the option it takes
-/// (the CLI flag, the Studio option and the values it offers).
-struct Edit {
-    model: &'static str,
-    kind: &'static str,
-    step: &'static str,
-    setting: Option<(&'static str, &'static str, &'static [&'static str])>,
-}
-
-const EDITS: [Edit; 5] = [
-    Edit { model: EDIT_UPSCALE, kind: "image", step: "upscale", setting: Some(("--resolution", "resolution", &["2K", "4K", "8K"])) },
-    Edit { model: EDIT_CUTOUT, kind: "image", step: "cutout", setting: None },
-    Edit { model: EDIT_UPSCALE, kind: "video", step: "upscale", setting: Some(("--resolution", "resolution", &["2K", "4K"])) },
-    Edit { model: EDIT_INTERPOLATE, kind: "video", step: "interpolate", setting: Some(("--fps", "fps", &["30", "60"])) },
-    Edit { model: EDIT_DEPTH, kind: "video", step: "depth-capture", setting: Some(("--resolution", "resolution", &["480p", "720p"])) },
-];
-
-pub fn is_edit(model: &str) -> bool {
-    model == EDIT_PROMOTE || EDITS.iter().any(|edit| edit.model == model)
-}
-
-/// The kind a rework of `model` makes from a source of `kind`, when it reworks that kind at all.
-pub fn edit_kind(model: &str, kind: &str) -> Option<&'static str> {
-    if model == EDIT_PROMOTE {
-        return (kind == "video").then_some("video");
-    }
-    EDITS.iter().find(|edit| edit.model == model && edit.kind == kind).map(|edit| edit.kind)
-}
-
-/// The values the rework `model` of a `kind` takes for its one option (an image upscale's sizes); none for a rework without one.
-pub fn edit_values(model: &str, kind: &str) -> &'static [&'static str] {
-    EDITS.iter().find(|edit| edit.model == model && edit.kind == kind).and_then(|edit| edit.setting).map_or(&[], |(_, _, values)| values)
-}
-
-/// The reworks of a `kind` as the media tool lists them: each model, with the values its one option takes.
-pub fn edit_offers(kind: &str) -> Vec<Value> {
-    let reworks = EDITS.iter().filter(|edit| edit.kind == kind).map(|edit| {
-        let mut offer = Map::new();
-        offer.insert("model".into(), json!(edit.model));
-        if let Some((_, option, values)) = edit.setting {
-            offer.insert(option.into(), json!(values));
-        }
-        Value::Object(offer)
-    });
-    let promote = (kind == "video").then(|| json!({ "model": EDIT_PROMOTE }));
-    reworks.chain(promote).collect()
-}
 
 /// How many references of each type a generation brings.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -198,180 +208,6 @@ impl Counts {
     }
 }
 
-/// One CLI call: the JSON envelope it printed (`{ ok, data | error, … }`) and how it ended.
-#[derive(Debug, Clone, Default)]
-pub struct CliReply {
-    pub exit: i32,
-    pub timed_out: bool,
-    pub body: Value,
-    /// What the CLI printed when it gave no envelope (a failed start included).
-    pub output: String,
-}
-
-const REDACTED: &str = "[REDACTED]";
-
-static DREAMINA_JSON_SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)"((?:credit_?confirmation_?|delete_?confirmation_?|session_?|auth_?|device_?|user_?|csrf_?)?(?:token|code|secret|cookie|session(?:_?id)?|authorization|verification_?uri(?:_?complete)?))"\s*:\s*"(?:[^"\\]|\\.)*""#)
-        .expect("constant pattern")
-});
-static DREAMINA_CLI_FLAG_SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(--?(?:credit-token|delete-token|device-code|user-code|session-id|session|token|cookie|auth|secret|api-key)(?:=|\s+))[^\s"'&;]+"#)
-        .expect("constant pattern")
-});
-static DREAMINA_LABEL_SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b((?:device|user|verification|confirmation|session|auth)[ _-]?(?:code|token|id)\s*[:=]\s*)[^\s"',;}\]]+"#).expect("constant pattern")
-});
-static DREAMINA_QUERY_SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)([?&](?:code|user_?code|device_?code|token|access_?token|refresh_?token|id_?token|session|session_?id|sid|ticket|auth|sig|signature|key|secret|state|credential)=)[^&\s"'<>#]+"#)
-        .expect("constant pattern")
-});
-static DREAMINA_HEADER_SECRET: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?im)^((?:authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*).+$"#).expect("constant pattern"));
-static DREAMINA_URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)(https?://)[^\s/@]+:[^\s/@]+@"#).expect("constant pattern"));
-static DREAMINA_SESSION_URL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)(https?://[^/\s"'<>]+)/(?:auth|login|oauth|device|session|callback)(?:/|\?|#)[^\s"'<>]*"#).expect("constant pattern"));
-
-/// Scrubs OAuth tokens, confirmation/device codes, cookies, auth headers, and session URLs before
-/// CLI output or diagnostics reach the renderer or log.
-pub(super) fn redact_cli_text(text: &str) -> String {
-    let scrubbed = mixdog_ai::oauth::scrub::scrub_oauth_secrets(text, &[]);
-    let scrubbed = DREAMINA_JSON_SECRET.replace_all(&scrubbed, |caps: &regex::Captures<'_>| format!("\"{}\":\"{REDACTED}\"", &caps[1]));
-    let scrubbed = DREAMINA_CLI_FLAG_SECRET.replace_all(&scrubbed, format!("${{1}}{REDACTED}").as_str());
-    let scrubbed = DREAMINA_LABEL_SECRET.replace_all(&scrubbed, format!("${{1}}{REDACTED}").as_str());
-    let scrubbed = DREAMINA_QUERY_SECRET.replace_all(&scrubbed, format!("${{1}}{REDACTED}").as_str());
-    let scrubbed = DREAMINA_HEADER_SECRET.replace_all(&scrubbed, format!("${{1}}{REDACTED}").as_str());
-    let scrubbed = DREAMINA_URL_USERINFO.replace_all(&scrubbed, format!("${{1}}{REDACTED}@").as_str());
-    DREAMINA_SESSION_URL.replace_all(&scrubbed, format!("${{1}}/{REDACTED}").as_str()).into_owned()
-}
-
-impl CliReply {
-    pub fn ok(&self) -> bool {
-        self.body.get("ok") == Some(&Value::Bool(true))
-    }
-
-    pub fn data(&self) -> &Value {
-        &self.body["data"]
-    }
-
-    fn code(&self) -> Option<i64> {
-        self.body.pointer("/error/code").and_then(Value::as_i64)
-    }
-
-    /// The error's summary and its verified causes, or what the CLI printed, redacted and bounded. Each part
-    /// is redacted before they are joined and capped, so a cause that opens with a header line is still scrubbed
-    /// as one and no secret is cut in half before redaction.
-    pub fn error_text(&self) -> String {
-        let text = if let Some(error) = self.body.get("error") {
-            let causes = error["diagnostics"].as_array().into_iter().flatten().filter_map(|cause| cause["detail"].as_str());
-            let parts: Vec<String> =
-                std::iter::once(error["message"].as_str().unwrap_or_default()).chain(causes).filter(|part| !part.is_empty()).map(redact_cli_text).collect();
-            parts.join(" ")
-        } else if self.output.is_empty() {
-            format!("{CLI_NAME} gave no answer (exit {}).", self.exit)
-        } else {
-            redact_cli_text(&self.output)
-        };
-        mixdog_js::slice_utf16(&text, MAX_ERROR_CHARS)
-    }
-}
-
-/// The `dreamina-canvas` process, behind a seam tests replace.
-#[async_trait]
-pub trait DreaminaCli: Send + Sync {
-    async fn installed(&self) -> bool;
-    /// `dreamina-canvas --format json --non-interactive <args>`; `cancel` ends it early.
-    async fn run(&self, args: Vec<String>, timeout: Duration, cancel: Option<CancellationToken>) -> CliReply;
-    /// Runs the known official Dreamina installer command for this platform.
-    async fn install(&self, terminal: &str, command: &str) -> Result<(), String>;
-}
-
-/// The update the CLI recommends on any reply (`meta.updateRecommendation`).
-fn recommendation(reply: &CliReply) -> Option<&Value> {
-    reply.body.pointer("/meta/updateRecommendation").filter(|value| value.is_object())
-}
-
-/// The installed CLI, run under the shared process manager.
-pub struct ProcessCli {
-    processes: Processes,
-    /// `~/bin`, where the CLI's installer puts it: read when this process's PATH does not reach it.
-    home_bin: Option<PathBuf>,
-    cwd: PathBuf,
-}
-
-impl ProcessCli {
-    pub fn new(processes: Processes, home: Option<PathBuf>, cwd: PathBuf) -> Self {
-        Self { processes, home_bin: home.map(|home| home.join("bin")), cwd }
-    }
-
-    async fn locate(&self) -> Option<PathBuf> {
-        if let Some(found) = self.processes.which(CLI_NAME, None).await {
-            return Some(found);
-        }
-        let candidate = self.home_bin.as_ref()?.join(if cfg!(windows) { "dreamina-canvas.exe" } else { CLI_NAME });
-        let probe = candidate.clone();
-        on_disk(self.processes.durability(), move |lane| mixdog_fsio::exists(lane, &probe)).await.unwrap_or(false).then_some(candidate)
-    }
-}
-
-/// The last printed line that is a reply envelope.
-fn envelope(text: &str) -> Option<Value> {
-    text.lines()
-        .rev()
-        .map(str::trim)
-        .filter(|line| line.starts_with('{'))
-        .find_map(|line| serde_json::from_str::<Value>(line).ok().filter(|value| value.get("ok").is_some()))
-}
-
-fn first_output(error: &str, stderr: &str, stdout: &str) -> String {
-    [error, stderr.trim(), stdout.trim()]
-        .into_iter()
-        .find(|text| !text.is_empty())
-        .map(|text| mixdog_js::slice_utf16(&redact_cli_text(text), MAX_ERROR_CHARS))
-        .unwrap_or_default()
-}
-
-pub(super) fn format_install_error(code: i32, error: &str, stderr: &str, stdout: &str) -> String {
-    bound_message(format!("The Dreamina CLI installer did not finish (exit {code}): {}", first_output(error, stderr, stdout)))
-}
-
-#[async_trait]
-impl DreaminaCli for ProcessCli {
-    async fn installed(&self) -> bool {
-        self.locate().await.is_some()
-    }
-
-    async fn run(&self, args: Vec<String>, timeout: Duration, cancel: Option<CancellationToken>) -> CliReply {
-        let Some(bin) = self.locate().await else {
-            return CliReply { exit: -1, output: NOT_INSTALLED.to_owned(), ..CliReply::default() };
-        };
-        let mut argv = vec!["--format".to_owned(), "json".to_owned(), "--non-interactive".to_owned()];
-        argv.extend(args);
-        let mut options = RunOptions::new(&self.cwd);
-        options.timeout = timeout;
-        options.cancel = cancel.as_ref();
-        let result = self.processes.run(&bin.to_string_lossy(), &argv, options).await;
-        let body = envelope(&result.stdout).or_else(|| envelope(&result.stderr)).unwrap_or(Value::Null);
-        let output = if body.is_null() { first_output(&result.error, &result.stderr, &result.stdout) } else { String::new() };
-        CliReply { exit: result.code, timed_out: result.timed_out, body, output }
-    }
-
-    async fn install(&self, terminal: &str, command: &str) -> Result<(), String> {
-        if !UPDATE_COMMANDS.contains(&(terminal, command)) {
-            return Err("Refused to run an unrecognized Dreamina update command.".to_owned());
-        }
-        let (program, args) =
-            if cfg!(windows) { ("powershell", vec!["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command]) } else { ("bash", vec!["-c", command]) };
-        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
-        let mut options = RunOptions::new(&self.cwd);
-        options.timeout = TRANSFER_TIMEOUT;
-        let result = self.processes.run(program, &args, options).await;
-        if result.code == 0 && !result.timed_out {
-            return Ok(());
-        }
-        Err(format_install_error(result.code, &result.error, &result.stderr, &result.stdout))
-    }
-}
-
 /// Runs file work as a job on the durability lane.
 async fn on_disk<T: Send + 'static>(io: DurabilityIo, work: impl FnOnce(&InLane<DurabilityIo>) -> std::io::Result<T> + Send + 'static) -> std::io::Result<T> {
     let job = io.submit_wait(&CancellationToken::new(), work).await.map_err(|error| std::io::Error::other(format!("lane job was not queued: {error:?}")))?;
@@ -391,24 +227,41 @@ struct Saved {
     project_id: String,
     /// The canvas web URL returned by `canvas create`, when known.
     canvas_url: String,
-    /// Account identity last observed for this connection, to detect external CLI account switches.
+    /// The account connected in Mixdog, which pays for runs; only connecting changes it, and empty (not read when
+    /// connecting) pays for none.
     account_key: String,
+    /// The space the user chose in Mixdog to pay for runs: a team's id, or empty for their personal space, which pays
+    /// until a team is chosen here. Only that choice changes it; a run the CLI would bill elsewhere is refused.
+    space: String,
+    /// The chosen team's name, as Dreamina gave it when it was chosen.
+    space_name: String,
 }
 
 impl Default for Saved {
     fn default() -> Self {
-        Self { connected: false, credit_limit: DEFAULT_CREDIT_LIMIT, project_id: String::new(), canvas_url: String::new(), account_key: String::new() }
+        Self {
+            connected: false,
+            credit_limit: DEFAULT_CREDIT_LIMIT,
+            project_id: String::new(),
+            canvas_url: String::new(),
+            account_key: String::new(),
+            space: String::new(),
+            space_name: String::new(),
+        }
     }
 }
 
 impl Saved {
     fn from_json(value: &Value) -> Self {
+        let text = |key: &str| value[key].as_str().unwrap_or_default().to_owned();
         Self {
             connected: value["connected"].as_bool().unwrap_or(false),
             credit_limit: value["creditLimit"].as_i64().filter(|limit| *limit > 0).unwrap_or(DEFAULT_CREDIT_LIMIT),
-            project_id: value["projectId"].as_str().unwrap_or_default().to_owned(),
-            canvas_url: value["canvasUrl"].as_str().unwrap_or_default().to_owned(),
-            account_key: value["accountKey"].as_str().unwrap_or_default().to_owned(),
+            project_id: text("projectId"),
+            canvas_url: text("canvasUrl"),
+            account_key: text("accountKey"),
+            space: text("space"),
+            space_name: text("spaceName"),
         }
     }
 
@@ -419,95 +272,15 @@ impl Saved {
             "projectId": self.project_id,
             "canvasUrl": self.canvas_url,
             "accountKey": self.account_key,
+            "space": self.space,
+            "spaceName": self.space_name,
         })
     }
-}
 
-/// Persisted identity of a paid background-cutout rework run for one output of a transparent image generation.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct CutoutSubmission {
-    pub index: usize,
-    pub submit_id: String,
-    pub project_id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub node_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_node_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credits: Option<i64>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub failed: bool,
-}
-
-/// Persisted identity of a paid Dreamina run so a restart can resume observing it or tell the user where it lives.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct DreaminaSubmission {
-    /// `"node"`, `"rework"`, or `"promotion"`.
-    pub kind: String,
-    pub submit_id: String,
-    pub project_id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub node_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_node_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credits: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_seconds: Option<f64>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub canvas_url: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cutouts: Vec<CutoutSubmission>,
-}
-
-fn lock_state_file(file: &Path) -> std::io::Result<mixdog_statefile::LockHold> {
-    let (sent, taken) = std::sync::mpsc::channel();
-    let hold = mixdog_statefile::hold_lock_one_deadline(&mixdog_statefile::lock_path(file), &mixdog_statefile::LockOpts::default(), move |outcome| {
-        let _ = sent.send(outcome);
-    });
-    match taken.recv() {
-        Ok(Ok(())) => Ok(hold),
-        Ok(Err(mixdog_statefile::LockError::Io(error))) => Err(error),
-        Ok(Err(busy)) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, busy.to_string())),
-        Err(_) => Err(std::io::Error::other("the lock thread ended without an answer")),
+    /// The space chosen to pay for runs, as status shows it.
+    fn chosen_space(&self) -> Value {
+        if self.space.is_empty() { json!({ "kind": "personal" }) } else { json!({ "kind": "team", "teamId": self.space, "teamName": self.space_name }) }
     }
-}
-
-pub(super) fn submissions_path(media_dir: &Path) -> PathBuf {
-    media_dir.join(RUNS_FILE)
-}
-
-pub(super) fn read_submissions_checked(media_dir: &Path) -> Result<HashMap<String, DreaminaSubmission>, String> {
-    let path = submissions_path(media_dir);
-    match super::store::read_state(&path, Value::is_object) {
-        Ok(Some(Value::Object(map))) => {
-            Ok(map.into_iter().filter_map(|(key, value)| serde_json::from_value::<DreaminaSubmission>(value).ok().map(|sub| (key, sub))).collect())
-        }
-        Ok(None) => Ok(HashMap::new()),
-        Ok(Some(_)) => Err("dreamina submission journal is not a JSON object".to_owned()),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-pub(super) fn read_submissions(media_dir: &Path) -> HashMap<String, DreaminaSubmission> {
-    read_submissions_checked(media_dir).unwrap_or_default()
-}
-
-pub(super) fn mutate_submissions(media_dir: &Path, change: impl FnOnce(&mut Map<String, Value>) -> bool) -> std::io::Result<()> {
-    let path = submissions_path(media_dir);
-    let _hold = lock_state_file(&path)?;
-    let mut map = match super::store::read_state(&path, Value::is_object) {
-        Ok(Some(Value::Object(map))) => map,
-        Ok(_) => Map::new(),
-        Err(error) => return Err(std::io::Error::other(error.to_string())),
-    };
-    if !change(&mut map) {
-        return Ok(());
-    }
-    let bytes = serde_json::to_vec(&Value::Object(map)).map_err(std::io::Error::other)?;
-    super::store::write_atomic(&path, &bytes, true)
 }
 
 /// Process-wide set of live per-run scratch folders so another `Dreamina` instance on the same data directory
@@ -559,118 +332,97 @@ impl Drop for ScratchGuard {
     }
 }
 
-/// Atomic submission/cancel coordinator registered by `MediaJobs` for one Dreamina run.
-pub(super) trait SubmissionHook: Send + Sync {
-    /// Atomically marks the job submitted under the jobs lock if not already cancelled; returns `false` if cancelled.
-    fn try_mark_submitted(&self) -> bool;
-    /// Clears the submitted mark when the CLI refuses the run before spending credits.
-    fn clear_submitted(&self);
-}
-
-static SUBMITTED_HOOKS: LazyLock<Mutex<HashMap<String, Arc<dyn SubmissionHook>>>> = LazyLock::new(Mutex::default);
-
-/// Keeps a `MediaJobs` submission observer registered for the lifetime of one Dreamina run.
-pub(super) struct SubmittedHookGuard {
-    key: String,
-}
-
-impl Drop for SubmittedHookGuard {
-    fn drop(&mut self) {
-        held(&SUBMITTED_HOOKS).remove(&self.key);
-    }
-}
-
-pub(super) fn register_submitted_hook(job_id: &str, hook: Arc<dyn SubmissionHook>) -> SubmittedHookGuard {
-    let key = job_id.to_owned();
-    held(&SUBMITTED_HOOKS).insert(key.clone(), hook);
-    SubmittedHookGuard { key }
-}
-
-fn try_mark_submitted(key: &str, cancel: &CancellationToken) -> bool {
-    let hook = held(&SUBMITTED_HOOKS).get(key).cloned();
-    match hook {
-        Some(hook) => hook.try_mark_submitted(),
-        None => !cancel.is_cancelled(),
-    }
-}
-
-fn clear_submitted(key: &str) {
-    let hook = held(&SUBMITTED_HOOKS).get(key).cloned();
-    if let Some(hook) = hook {
-        hook.clear_submitted();
-    }
-}
-
-#[cfg(test)]
-pub(super) fn try_mark_submitted_for_test(key: &str) -> bool {
-    let hook = held(&SUBMITTED_HOOKS).get(key).cloned();
-    match hook {
-        Some(hook) => hook.try_mark_submitted(),
-        None => true,
-    }
-}
-
-struct PendingCleanup {
-    dreamina: Arc<Dreamina>,
-    nodes: Vec<(String, String)>,
-}
-
-static PENDING_CLEANUPS: LazyLock<Mutex<HashMap<String, PendingCleanup>>> = LazyLock::new(Mutex::default);
-
-fn register_pending_cleanup(job_id: &str, dreamina: Arc<Dreamina>, nodes: Vec<(String, String)>) {
-    held(&PENDING_CLEANUPS).insert(job_id.to_owned(), PendingCleanup { dreamina, nodes });
-}
-
-/// Discards remote canvas nodes and clears the persisted submission record after all local outputs are durably saved.
-pub(super) async fn finalize_saved(job_id: &str) {
-    let pending = held(&PENDING_CLEANUPS).remove(job_id);
-    if let Some(PendingCleanup { dreamina, nodes }) = pending {
-        for (project, node) in nodes {
-            if !project.is_empty() && !node.is_empty() {
-                dreamina.discard(&project, &node).await;
-            }
+/// The credits that pay for a run and the space they belong to (`credits`, `{ kind, teamId?, teamName?, role? }`,
+/// why they are unknown): the selected space's (`space current`), in a team space this member's allocation of the
+/// team's. A CLI without spaces (before 1.5.2) runs on the personal account of `auth account`.
+fn billed_space(account: &Value, space: &CliReply) -> (Value, Value, Option<String>) {
+    let personal = || Some(&account["availableCredits"]).filter(|credits| !credits.is_null()).cloned().unwrap_or(Value::Null);
+    if space.ok() {
+        let data = space.data();
+        let own = Some(&data["credits"]["available"]).filter(|credits| !credits.is_null()).cloned();
+        if data["kind"] == "team" {
+            let team = &data["team"];
+            let credits = Some(&team["credits"]["available"]).filter(|credits| !credits.is_null()).cloned().or(own).unwrap_or(Value::Null);
+            return (credits, json!({ "kind": "team", "teamId": team["teamId"], "teamName": team["name"], "role": team["role"] }), None);
         }
-        dreamina.forget_submission(job_id).await;
+        return (own.unwrap_or_else(personal), json!({ "kind": "personal" }), None);
+    }
+    if space.exit == 2 {
+        return (personal(), json!({ "kind": "personal" }), None);
+    }
+    (Value::Null, Value::Null, Some(bound_message(format!("Could not read the Dreamina space that pays for runs: {}", space.error_text()))))
+}
+
+/// Who the CLI would charge for a run now.
+struct Payer {
+    /// The signed-in account, as [`account_key_of`] names it.
+    account: String,
+    /// The team whose space pays, empty for the account's personal space.
+    team: String,
+    team_name: String,
+    /// The canvas selected in that space.
+    canvas: Option<String>,
+    /// The CLI selects spaces (1.5.2 and later); one without them bills the personal space.
+    spaces: bool,
+}
+
+/// Who a `space current` reply says would pay, the account read from `account` (an `auth account` reply's data) when
+/// the reply does not name it; `None` when the CLI could not say.
+fn payer_of(space: &CliReply, account: &Value) -> Option<Payer> {
+    let spaces = space.ok();
+    if !spaces && space.exit != 2 {
+        return None;
+    }
+    let data = if spaces { space.data() } else { &Value::Null };
+    let named = account_key_of(data);
+    let team = if data["kind"] == "team" { &data["team"] } else { &Value::Null };
+    Some(Payer {
+        account: if named.is_empty() { account_key_of(account) } else { named },
+        team: value_text(&team["teamId"]),
+        team_name: value_text(&team["name"]),
+        canvas: data["currentCanvas"]["canvas"]["projectId"].as_str().map(str::to_owned),
+        spaces,
+    })
+}
+
+/// Who pays for runs as the connection names it: the account and the space chosen in Mixdog; empty while not connected.
+fn payer_key(saved: &Saved) -> String {
+    if saved.connected { format!("{}\n{}", saved.account_key, saved.space) } else { String::new() }
+}
+
+/// How the user knows a space: a team by its name and id, the personal space by an empty id.
+fn space_label(team: &str, name: &str) -> String {
+    match (team, name) {
+        ("", _) => "your personal space".to_owned(),
+        (team, "") => format!("the team space {team}"),
+        (team, name) => format!("the team space {name} ({team})"),
     }
 }
 
-/// Drops an in-memory post-save cleanup handle without touching remote canvas nodes or recovery records.
-pub(super) fn drop_pending_cleanup(job_id: &str) {
-    held(&PENDING_CLEANUPS).remove(job_id);
-}
-
-fn cleanup_nodes_for(sub: &DreaminaSubmission, keep_draft_node: bool) -> Vec<(String, String)> {
-    let mut nodes = Vec::new();
-    for cutout in &sub.cutouts {
-        if !cutout.node_id.is_empty() {
-            nodes.push((cutout.project_id.clone(), cutout.node_id.clone()));
-        }
-        if let Some(output) = cutout.output_node_id.as_deref().filter(|id| !id.is_empty()) {
-            nodes.push((cutout.project_id.clone(), output.to_owned()));
-        }
+/// Why runs are refused while the CLI would bill another account or space than the ones chosen in Mixdog: who would
+/// pay, and the ways back.
+fn payer_mismatch(saved: &Saved, payer: &Payer) -> Option<String> {
+    if saved.account_key.is_empty() {
+        return Some(
+            "Mixdog does not know which Dreamina account was connected, so it charges none. Nothing was spent. Connect Dreamina again in Extensions → Connectors → Dreamina."
+                .to_owned(),
+        );
     }
-    match sub.kind.as_str() {
-        "node" => {
-            if !keep_draft_node && !sub.node_id.is_empty() {
-                nodes.push((sub.project_id.clone(), sub.node_id.clone()));
-            }
-        }
-        "rework" => {
-            if !sub.node_id.is_empty() {
-                nodes.push((sub.project_id.clone(), sub.node_id.clone()));
-            }
-            if let Some(output) = sub.output_node_id.as_deref().filter(|id| !id.is_empty()) {
-                nodes.push((sub.project_id.clone(), output.to_owned()));
-            }
-        }
-        "promotion" => {
-            if let Some(output) = sub.output_node_id.as_deref().filter(|id| !id.is_empty()) {
-                nodes.push((sub.project_id.clone(), output.to_owned()));
-            }
-        }
-        _ => {}
+    if payer.account != saved.account_key {
+        return Some(
+            "The Dreamina CLI is signed in to another account than the one connected in Mixdog, so it would charge that one. Nothing was spent. Connect Dreamina again in Extensions → Connectors → Dreamina to let this account pay, or sign the Dreamina CLI back in to the connected account."
+                .to_owned(),
+        );
     }
-    nodes
+    let (team, name) = (&payer.team, &payer.team_name);
+    if *team == saved.space {
+        return None;
+    }
+    let (paying, chosen) = (space_label(team, name), space_label(&saved.space, &saved.space_name));
+    let back = if saved.space.is_empty() { "personal".to_owned() } else { format!("team {}", saved.space) };
+    Some(format!(
+        "Dreamina would charge {paying}, but {chosen} is the space chosen in Mixdog. Nothing was spent. Choose {paying} in Extensions → Connectors → Dreamina, or switch the Dreamina CLI back with `{CLI_NAME} space use {back}`."
+    ))
 }
 
 /// Stable identifier of the signed-in Dreamina account from `auth account`.
@@ -696,13 +448,15 @@ struct SignIn {
     failure: Option<String>,
 }
 
-type CanvasFlight = Shared<BoxFuture<'static, Result<String, String>>>;
+type CanvasFlight = Shared<BoxFuture<'static, Result<String, MediaFailure>>>;
 #[derive(Clone)]
 struct CatalogRead {
     rows: Vec<Value>,
     failed_kinds: Vec<&'static str>,
     failed_voice_models: Vec<String>,
     non_vip: bool,
+    /// A rework's post-edit specification did not answer: the upscale models it names are missing.
+    failed_specs: bool,
 }
 type CatalogFlight = Shared<BoxFuture<'static, Result<CatalogRead, CatalogFailure>>>;
 type PriceFlight = Shared<BoxFuture<'static, Result<i64, MediaFailure>>>;
@@ -715,6 +469,52 @@ struct Catalog {
     reading: Option<CatalogFlight>,
     /// Earliest instant `models_with_warning()` may start another background re-read of a partial catalog.
     retry_after: Option<Instant>,
+}
+
+/// A read's rows with what it failed to list kept from the `previous` rows, and the warning of what is still missing.
+fn merge_read(previous: Option<&[Value]>, mut partial: CatalogRead) -> (Vec<Value>, Option<String>) {
+    if let Some(previous) = previous {
+        for kind in &partial.failed_kinds {
+            partial.rows.extend(previous.iter().filter(|row| row["type"] == *kind).cloned());
+        }
+        for model in &partial.failed_voice_models {
+            if let Some(voices) = previous
+                .iter()
+                .find(|row| row["type"] == "audio" && row["model"] == *model)
+                .and_then(|row| row.get("voices"))
+                .filter(|voices| voices.as_array().is_some_and(|list| !list.is_empty()))
+                .cloned()
+                && let Some(row) = partial.rows.iter_mut().find(|row| row["type"] == "audio" && row["model"] == *model)
+            {
+                row["voices"] = voices;
+            }
+        }
+        if partial.non_vip {
+            without_vip_resolutions(&mut partial.rows);
+        }
+    }
+    let missing_kind = partial.failed_kinds.iter().any(|kind| !partial.rows.iter().any(|row| row["type"] == *kind));
+    let missing_voice_models: HashSet<&str> = partial
+        .failed_voice_models
+        .iter()
+        .filter(|model| {
+            partial
+                .rows
+                .iter()
+                .find(|row| row["type"] == "audio" && row["model"] == model.as_str())
+                .is_some_and(|row| !row.get("voices").is_some_and(|voices| voices.as_array().is_some_and(|list| !list.is_empty())))
+        })
+        .map(String::as_str)
+        .collect();
+    // Do not offer a voice-only speech model until at least one selectable voice has loaded.
+    if !missing_voice_models.is_empty() {
+        partial
+            .rows
+            .retain(|row| !(row["type"] == "audio" && row["model"].as_str().is_some_and(|model| missing_voice_models.contains(model)) && voice_only(row)));
+    }
+    let warning = (missing_kind || !missing_voice_models.is_empty() || partial.failed_specs)
+        .then(|| "Some Dreamina models or voices could not be loaded yet. Reload models to retry.".to_owned());
+    (partial.rows, warning)
 }
 
 type UploadCache = HashMap<(String, String), Arc<OnceCell<String>>>;
@@ -736,7 +536,7 @@ impl PlaceOptions {
 }
 
 pub struct Dreamina {
-    cli: Arc<dyn DreaminaCli>,
+    cli: SharedCli,
     file: PathBuf,
     /// Where references and results pass through, one folder per generation.
     scratch: PathBuf,
@@ -750,6 +550,8 @@ pub struct Dreamina {
     sign_in: Mutex<Option<SignIn>>,
     /// The installer of the update the CLI announced on the last status check, when its edition has one.
     update_available: Mutex<Option<(&'static str, &'static str)>>,
+    /// Where this core's own update of an old CLI stands.
+    auto_update: tokio::sync::watch::Sender<AutoUpdate>,
     /// The working canvas being created, so generations started together share it.
     creating: Mutex<Option<(u64, CanvasFlight)>>,
     /// The price Dreamina last named for each kind of generation ([`price_key`]), with expiry.
@@ -766,11 +568,20 @@ pub struct Dreamina {
     catalog_retry_cooldown_ms: AtomicU64,
     /// Per video model, the resolutions a draft it makes can be promoted to (`None`: it makes no drafts).
     drafts: Mutex<HashMap<String, Option<Vec<String>>>>,
+    /// What the installed CLI takes, as the last catalog read (or rework) found it in its `schema`.
+    contract: Mutex<Option<Arc<Contract>>>,
+    /// Counts the times the models were forgotten, so a read begun before is not kept after.
+    models_gen: AtomicU64,
     /// The resource each reference became on a canvas, by canvas, type and content: a picture or clip used
     /// again there is not sent again, and uploads of the same one at once share the first.
     uploads: Mutex<UploadCache>,
     /// Ensures orphaned scratch directories left by a killed process are reaped once per startup.
     swept: OnceCell<()>,
+    /// Held shared by every run from its payer check to its end, and alone by a space switch, a stopped recovery or the
+    /// automatic CLI update.
+    runs: tokio::sync::Semaphore,
+    /// One turn to query Dreamina for a run whose job holds no lane slot.
+    followers: tokio::sync::Semaphore,
 }
 
 /// One generation as the lane hands it over.
@@ -781,7 +592,7 @@ pub struct DreaminaRequest<'a> {
     pub options: &'a Value,
     pub references: Vec<ImageReference>,
     /// Video and audio clips: a rework's source, or references a generation follows.
-    pub clips: &'a [MediaClip],
+    pub clips: Vec<MediaClip>,
     pub cancel: &'a CancellationToken,
     pub progress: &'a (dyn Fn(f64) + Send + Sync),
 }
@@ -793,8 +604,34 @@ fn counts_of(images: usize, clips: &[MediaClip]) -> Counts {
 
 impl DreaminaRequest<'_> {
     fn counts(&self) -> Counts {
-        counts_of(self.references.len(), self.clips)
+        counts_of(self.references.len(), &self.clips)
     }
+}
+
+/// A run Dreamina accepted and that is journaled, with what following it to its end needs: none of what it uploaded.
+enum Accepted {
+    Node(NodeRun),
+    Single(SingleRun),
+    Batch { submission: DreaminaSubmission, persist_key: String },
+}
+
+/// A generation's node run.
+struct NodeRun {
+    submission: DreaminaSubmission,
+    persist_key: String,
+    managed: bool,
+    cut_out: bool,
+    limit: i64,
+    total: i64,
+}
+
+/// A rework or a promotion: one run whose result is downloaded, charged on `charge_node` when it names one.
+struct SingleRun {
+    submission: DreaminaSubmission,
+    persist_key: String,
+    managed: bool,
+    credits: Option<i64>,
+    charge_node: Option<String>,
 }
 
 /// What a generation's price depends on for one account: everything but its wording and the content of its
@@ -815,87 +652,70 @@ fn arg(text: impl Into<String>) -> String {
     text.into()
 }
 
-fn canceled() -> MediaFailure {
-    MediaFailure::new("canceled", "MEDIA_CANCELED")
+/// The `MediaJobs` id a run is journaled under, when a job manages it.
+fn job_id(options: &Value) -> Option<&str> {
+    options.get(JOB_ID_OPTION).and_then(Value::as_str).filter(|id| !id.is_empty())
 }
 
-fn price_timeout() -> MediaFailure {
-    MediaFailure::new("Dreamina took too long to check the price.", MEDIA_PRICE_TIMEOUT)
+fn not_connected_catalog() -> CatalogFailure {
+    CatalogFailure { code: Some("MEDIA_LANE_UNAUTHENTICATED".to_owned()), timed_out: false, message: Some(NOT_CONNECTED.to_owned()) }
 }
 
-pub(super) fn already_submitted() -> MediaFailure {
-    MediaFailure::new(
-        "Dreamina already started this generation, so Mixdog stopped waiting instead of canceling it. The result will stay on your Dreamina canvas.",
-        MEDIA_ALREADY_SUBMITTED,
-    )
+/// A catalog that could not be read, as the failure of the price or run that needed it.
+fn catalog_unavailable(failure: CatalogFailure, fallback: &str) -> MediaFailure {
+    let code = failure.code.unwrap_or_else(|| "MEDIA_CATALOG_UNAVAILABLE".to_owned());
+    MediaFailure::new(failure.message.unwrap_or_else(|| fallback.to_owned()), &code)
 }
 
-pub(super) fn submission_location(sub: &DreaminaSubmission) -> String {
-    let node = sub.output_node_id.as_deref().filter(|id| !id.is_empty()).unwrap_or(sub.node_id.as_str());
-    let mut detail =
-        if !node.is_empty() { format!("project {}, node {node}", sub.project_id) } else { format!("project {}, submission {}", sub.project_id, sub.submit_id) };
-    if let Some(cutout_node) = sub
-        .cutouts
-        .last()
-        .and_then(|cutout| cutout.output_node_id.as_deref().filter(|id| !id.is_empty()).or((!cutout.node_id.is_empty()).then_some(cutout.node_id.as_str())))
-        && cutout_node != node
-    {
-        detail.push_str(&format!(", cutout node {cutout_node}"));
-    }
-    if sub.canvas_url.is_empty() {
-        format!("your Dreamina canvas ({detail})")
-    } else {
-        format!("your Dreamina canvas ({}, {detail})", redact_cli_text(&sub.canvas_url))
-    }
+/// Why following a paid run ended without its result.
+enum Unfollowed {
+    /// Canceled here: the run itself goes on.
+    Canceled,
+    /// Dreamina holds no record of it and says it could be submitted again.
+    Unknown,
+    /// Not known to have finished when asked about for the last time (why that question went unanswered).
+    Unfinished(Option<String>),
 }
 
-pub(super) fn append_submission_location(sub: &DreaminaSubmission, message: String) -> String {
-    let location = submission_location(sub);
-    let suffix = format!(". The result is kept on {location}.");
-    if message.contains(&location) {
-        if message.encode_utf16().count() <= MAX_ERROR_CHARS {
-            return message;
+impl From<Unfollowed> for MediaFailure {
+    fn from(why: Unfollowed) -> Self {
+        match why {
+            Unfollowed::Canceled => already_submitted(),
+            Unfollowed::Unknown => unknown_to_dreamina(),
+            Unfollowed::Unfinished(unanswered) => unfinished_in_retention(unanswered),
         }
-        let suffix_len = suffix.encode_utf16().count();
-        if suffix_len >= MAX_ERROR_CHARS {
-            return mixdog_js::slice_utf16(&suffix, MAX_ERROR_CHARS);
+    }
+}
+
+/// Says on a followed run's job that it waits for the user to sign in to Dreamina while Dreamina asks for that, and
+/// unsays it once Dreamina answers otherwise or the following ends.
+struct SignInWait {
+    job: Option<Arc<dyn SubmissionHook>>,
+    said: bool,
+}
+
+impl SignInWait {
+    fn say(&mut self, waiting: bool) {
+        if waiting != self.said {
+            self.said = waiting;
+            if let Some(job) = &self.job {
+                job.waits_for_sign_in(waiting.then_some(SIGN_IN_TO_COLLECT));
+            }
         }
-        let prefix_budget = MAX_ERROR_CHARS.saturating_sub(suffix_len + 3);
-        let sliced = mixdog_js::slice_utf16(message.trim(), prefix_budget);
-        return format!("{}...{suffix}", sliced.trim_end());
     }
-    let trimmed = message.trim().trim_end_matches('.');
-    let combined = format!("{trimmed}{suffix}");
-    if combined.encode_utf16().count() <= MAX_ERROR_CHARS {
-        return combined;
-    }
-    let suffix_len = suffix.encode_utf16().count();
-    if suffix_len >= MAX_ERROR_CHARS {
-        return mixdog_js::slice_utf16(&suffix, MAX_ERROR_CHARS);
-    }
-    let prefix_budget = MAX_ERROR_CHARS.saturating_sub(suffix_len + 3);
-    let sliced = mixdog_js::slice_utf16(trimmed, prefix_budget);
-    format!("{}...{suffix}", sliced.trim_end())
 }
 
-fn post_submit_failure(sub: &DreaminaSubmission, failure: MediaFailure) -> MediaFailure {
-    MediaFailure { message: append_submission_location(sub, failure.message), ..failure }
+impl Drop for SignInWait {
+    fn drop(&mut self) {
+        self.say(false);
+    }
 }
 
-pub(super) fn already_submitted_at(sub: &DreaminaSubmission) -> MediaFailure {
-    let message = format!(
-        "Dreamina already started and charged this generation, so Mixdog stopped waiting instead of canceling it. Find the result on {}.",
-        submission_location(sub)
-    );
-    MediaFailure::new(mixdog_js::slice_utf16(&message, MAX_ERROR_CHARS), MEDIA_ALREADY_SUBMITTED)
-}
-
-fn lost_submission_failure(sub: &DreaminaSubmission) -> MediaFailure {
-    let message = format!(
-        "This generation was already charged on Dreamina before the restart, and Dreamina could no longer resume it here. Find the result on {}.",
-        submission_location(sub)
-    );
-    MediaFailure::new(mixdog_js::slice_utf16(&message, MAX_ERROR_CHARS), MEDIA_ALREADY_SUBMITTED)
+/// When the reply says Dreamina holds no record of the submission (`submission.state` absent), whether it says the run
+/// could be submitted again (`submission.resubmittable`). Its recovery guide reads a missing `submission` as accepted.
+fn absent(reply: &CliReply) -> Option<bool> {
+    let submission = &reply.data()["submission"];
+    (submission["state"] == "absent").then(|| submission["resubmittable"] == true)
 }
 
 fn bound_message(text: String) -> String {
@@ -991,11 +811,17 @@ fn credit_limit_failure(what: &str, cost: Option<i64>, limit: i64) -> MediaFailu
     MediaFailure::new(message, "MEDIA_CREDIT_LIMIT")
 }
 
-fn check_credit_limit(kind: &str, options: &Value, total: i64, limit: i64) -> Result<(), MediaFailure> {
+/// Whether a picture asked for on a transparent background is cut out from it once made: the mode it ran in
+/// took no `--background` of its own.
+fn cuts_out(kind: &str, options: &Value, flags: &[String]) -> bool {
+    kind == "image" && options["background"] == "transparent" && !flags.iter().any(|flag| flag == "--background=transparent")
+}
+
+fn check_credit_limit(cut_out: bool, total: i64, limit: i64) -> Result<(), MediaFailure> {
     if total > limit {
         return Err(credit_limit_failure("the generation", Some(total), limit));
     }
-    if kind == "image" && options["background"] == "transparent" && total >= limit {
+    if cut_out && total >= limit {
         return Err(MediaFailure::new(
             format!(
                 "This transparent generation costs up to {total} credits plus background removal, which leaves no room under the limit of {limit} credits per generation. Nothing was spent. Raise the limit in Extensions → Connectors → Dreamina."
@@ -1052,330 +878,6 @@ fn value_text(value: &Value) -> String {
         Value::String(text) => text.trim().to_owned(),
         Value::Number(number) => number.to_string(),
         _ => String::new(),
-    }
-}
-
-fn flag<'a>(mode: &'a Value, name: &str) -> Option<&'a Value> {
-    mode["flags"].as_array()?.iter().find(|entry| entry["flag"] == name)
-}
-
-fn listed(flag: &Value) -> Vec<String> {
-    flag["values"].as_array().map(|values| values.iter().map(value_text).filter(|value| !value.is_empty()).collect()).unwrap_or_default()
-}
-
-/// Whether `value` asks for no flag: "auto" on one the model does not require and does not list itself.
-fn leaves_to_dreamina(flag: &Value, value: &str) -> bool {
-    value == AUTO && flag["required"] != true && !listed(flag).iter().any(|listed| listed == AUTO)
-}
-
-/// How many references of `media` (image, video or audio) a mode takes at most.
-fn capacity(mode: &Value, media: &str) -> i64 {
-    let refs = &mode["references"];
-    let typed = refs["types"].as_array().into_iter().flatten().find(|entry| entry["mediaType"] == media);
-    typed.map_or(0, |entry| entry["max"].as_i64().unwrap_or(0).min(refs["max"].as_i64().unwrap_or(0)))
-}
-
-/// Whether a mode takes exactly these references: as many in all as it allows, of each type as many as
-/// that type allows, and only one of the types it keeps apart.
-fn accepts(mode: &Value, counts: Counts) -> bool {
-    let refs = &mode["references"];
-    let total = counts.total() as i64;
-    if total < refs["min"].as_i64().unwrap_or(0) || total > refs["max"].as_i64().unwrap_or(0) {
-        return false;
-    }
-    let apart = refs["mutuallyExclusiveTypes"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|media| counts.of(media) > 0).count();
-    if apart > 1 {
-        return false;
-    }
-    ["image", "video", "audio"].into_iter().all(|media| {
-        let given = counts.of(media) as i64;
-        given == 0
-            || refs["types"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|entry| entry["mediaType"] == media && entry["min"].as_i64().unwrap_or(0) <= given && given <= entry["max"].as_i64().unwrap_or(0))
-    })
-}
-
-/// Whether Studio offers a mode: an image or a video mode with no scenario of its own, or any audio
-/// mode (an audio model's scenarios are what it does).
-fn offered(row: &Value, mode: &Value) -> bool {
-    row["type"] == "audio" || mode.get("scenario").is_none_or(Value::is_null)
-}
-
-/// Whether an audio mode reads the words in a voice from the model's list: one that names the voice, or
-/// plain speech that takes no references a voice could come from.
-fn reads_in_voice(row: &Value, mode: &Value) -> bool {
-    row["type"] == "audio" && (flag(mode, "--voice-name").is_some() || mode["references"]["max"].as_i64().unwrap_or(0) == 0)
-}
-
-fn voice_only(row: &Value) -> bool {
-    let modes: Vec<&Value> = row["modes"].as_array().into_iter().flatten().filter(|mode| offered(row, mode)).collect();
-    !modes.is_empty() && modes.iter().all(|mode| reads_in_voice(row, mode))
-}
-
-/// The mode a generation with these references runs in: the reference mode the user chose when it
-/// takes them, else one reference image is a video's first frame, two its first and last frames, more
-/// (or any video or audio clip) a multi-reference generation. Speech in a chosen voice reads the text in
-/// it; without one, the voice comes from the references or the words.
-pub fn mode_for<'a>(row: &'a Value, counts: Counts, chosen: Option<&str>, voiced: bool) -> Option<&'a Value> {
-    let modes = row["modes"].as_array()?;
-    let fits = |mode: &&Value| offered(row, mode) && accepts(mode, counts) && reads_in_voice(row, mode) == voiced;
-    if let Some(chosen) = chosen.filter(|_| counts.total() > 0)
-        && let Some(mode) = modes.iter().filter(fits).find(|mode| mode["name"] == chosen)
-    {
-        return Some(mode);
-    }
-    let order: &[&str] = match row["type"].as_str() {
-        Some("video") => &VIDEO_MODES,
-        Some("audio") => &AUDIO_MODES,
-        _ => &IMAGE_MODES,
-    };
-    order.iter().find_map(|name| modes.iter().filter(fits).find(|mode| mode["name"] == *name)).or_else(|| modes.iter().find(fits))
-}
-
-/// The value a forbidden combination names for one parameter (`string_value`, `int_value`, …).
-fn combination_value(entry: &Value) -> String {
-    entry.as_object().into_iter().flatten().find(|(key, _)| key.ends_with("_value")).map(|(_, value)| value_text(value)).unwrap_or_default()
-}
-
-/// The combination of chosen flags the mode refuses, worded for the tile.
-fn forbidden(mode: &Value, flags: &[String]) -> Option<String> {
-    let combinations = match &mode["forbiddenParamCombinations"] {
-        Value::Array(list) => list.iter().collect(),
-        Value::Object(_) => vec![&mode["forbiddenParamCombinations"]],
-        _ => Vec::new(),
-    };
-    combinations.into_iter().find_map(|combination| {
-        let pairs: Vec<(String, String)> =
-            combination.as_object()?.iter().map(|(param, entry)| (param.clone(), combination_value(entry))).filter(|(_, value)| !value.is_empty()).collect();
-        let chosen = |param: &str, value: &str| flags.iter().any(|flag| *flag == format!("--{param}={value}"));
-        (!pairs.is_empty() && pairs.iter().all(|(param, value)| chosen(param, value))).then(|| {
-            let named: Vec<String> = pairs.iter().map(|(param, value)| format!("{param} {value}")).collect();
-            format!("This model does not take {} with these references.", named.join(" and "))
-        })
-    })
-}
-
-/// The durations a mode offers: a list of lengths, or a continuous range.
-fn durations(flag: &Value) -> Option<(&'static str, Value)> {
-    if let Some(values) = flag["values"].as_array() {
-        let lengths: Vec<i64> = values.iter().filter_map(|value| value.as_i64().or_else(|| value.as_str()?.trim().parse().ok())).collect();
-        return (!lengths.is_empty()).then(|| ("durations", json!(lengths)));
-    }
-    let (min, max) = (flag["min"].as_i64()?, flag["max"].as_i64()?);
-    match flag["step"].as_i64().filter(|step| *step > 1) {
-        Some(step) => Some(("durations", json!((min..=max).step_by(step as usize).collect::<Vec<_>>()))),
-        None => Some(("durationRange", json!([min, max]))),
-    }
-}
-
-/// A model's Studio controls: what its prompt-only mode offers, the most references of each type any of
-/// its modes takes and how many its omni reference takes in all, the ways a video takes its pictures with
-/// the most frames it pins, and the voices speech reads in.
-fn controls(row: &Value) -> Value {
-    let modes: Vec<&Value> = row["modes"].as_array().into_iter().flatten().filter(|mode| offered(row, mode)).collect();
-    let mut controls = Map::new();
-    if let Some(base) = mode_for(row, Counts::default(), None, false).or_else(|| modes.first().copied()) {
-        for (option, name) in OPTION_FLAGS {
-            let Some(declared) = flag(base, name) else { continue };
-            if option == "duration" {
-                if let Some((key, value)) = durations(declared) {
-                    controls.insert(key.into(), value);
-                }
-                continue;
-            }
-            if option == "count" {
-                if let Some(max) = declared["max"].as_i64().filter(|max| *max > 1) {
-                    controls.insert("maxCount".into(), json!(max));
-                }
-                continue;
-            }
-            let mut values = listed(declared);
-            if !values.is_empty() {
-                // A setting the model does not require is Dreamina's own choice until one is picked, as on its site.
-                if leaves_to_dreamina(declared, AUTO) {
-                    values.insert(0, AUTO.to_owned());
-                }
-                controls.insert(option.into(), json!(values));
-            }
-        }
-    }
-    // Dreamina makes no transparent pictures: one asked for is cut out from its background once made.
-    if row["type"] == "image" {
-        controls.insert("background".into(), json!(["auto", "transparent"]));
-    }
-    let most = |media: &str| modes.iter().map(|mode| capacity(mode, media)).max().unwrap_or(0);
-    controls.insert("maxReferences".into(), json!(most("image")));
-    for (key, media) in [("maxVideoReferences", "video"), ("maxAudioReferences", "audio")] {
-        if most(media) > 0 {
-            controls.insert(key.into(), json!(most(media)));
-        }
-    }
-    // Omni reference may take fewer files in all than its types add up to: Seedance 2.0 takes 9, 3 and 3 within 12.
-    let within = modes.iter().filter(|mode| mode["name"] == "m2v").find_map(|mode| {
-        let total = mode["references"]["max"].as_i64().unwrap_or(0);
-        let types: i64 = ["image", "video", "audio"].into_iter().map(|media| capacity(mode, media)).sum();
-        (total < types).then_some(total)
-    });
-    if let Some(total) = within {
-        controls.insert("maxTotalReferences".into(), json!(total));
-    }
-    let reference_modes: Vec<&str> = REFERENCE_MODES.into_iter().filter(|name| modes.iter().any(|mode| mode["name"] == *name)).collect();
-    if row["type"] == "video" && !reference_modes.is_empty() {
-        controls.insert("referenceModes".into(), json!(reference_modes));
-        let frames = modes.iter().filter(|mode| mode["name"] == "first_last_frame").map(|mode| capacity(mode, "image")).max().unwrap_or(0);
-        if frames > 0 {
-            controls.insert("maxFrames".into(), json!(frames));
-        }
-    }
-    if let Some(voices) = row.get("voices").filter(|voices| voices.as_array().is_some_and(|voices| !voices.is_empty())) {
-        controls.insert("voices".into(), voices.clone());
-    }
-    // Speech that reads only in a listed voice has no choice of none, even if its voice list failed to load.
-    if !modes.is_empty() && modes.iter().all(|mode| reads_in_voice(row, mode)) {
-        controls.insert("voiceRequired".into(), json!(true));
-    }
-    Value::Object(controls)
-}
-
-/// A voice's tags as words: its gender, age and language as the service files them.
-fn voice_tag(value: &str) -> Option<&'static str> {
-    Some(match value {
-        "男" => "Male",
-        "女" => "Female",
-        "幼儿" => "Child",
-        "少年" => "Teen",
-        "青年" => "Young adult",
-        "中年" => "Middle-aged",
-        "老年" => "Senior",
-        "英文" => "English",
-        "中文" => "Chinese",
-        "日文" => "Japanese",
-        "韩文" => "Korean",
-        _ => return None,
-    })
-}
-
-/// One `voice list` entry as Studio lists it: `{ id, label }`, the label its name and readable tags.
-fn voice_entry(voice: &Value) -> Option<Value> {
-    let id = voice["voiceId"].as_str().filter(|id| !id.is_empty())?;
-    let name = voice["voiceName"].as_str().filter(|name| !name.is_empty()).unwrap_or(id);
-    let tags = voice["tags"].as_object().into_iter().flatten().filter_map(|(_, value)| value.as_str().and_then(voice_tag));
-    let label = std::iter::once(name).chain(tags).collect::<Vec<_>>().join(" · ");
-    Some(json!({ "id": id, "label": label }))
-}
-
-/// Takes the resolutions only a VIP plan renders off every mode of the rows.
-fn without_vip_resolutions(rows: &mut [Value]) {
-    for mode in rows.iter_mut().filter_map(|row| row["modes"].as_array_mut()).flatten() {
-        let vip: Vec<String> = match &mode["vipResolutions"] {
-            Value::Array(values) => values.iter().map(value_text).collect(),
-            Value::String(value) => vec![value.trim().to_owned()],
-            _ => continue,
-        };
-        let Some(flags) = mode["flags"].as_array_mut() else { continue };
-        for entry in flags.iter_mut().filter(|entry| entry["flag"] == "--resolution") {
-            if let Some(values) = entry["values"].as_array_mut() {
-                values.retain(|value| !vip.contains(&value_text(value)));
-            }
-        }
-    }
-}
-
-/// The CLI's model rows as Studio models, each under its line: the lines in the order the CLI first lists
-/// them, each newest first.
-pub fn project(rows: &[Value]) -> Projected {
-    let mut projected = Projected::default();
-    for row in rows {
-        let Some(id) = row["model"].as_str().filter(|id| !id.is_empty()) else { continue };
-        let label = row["displayName"].as_str().filter(|label| !label.is_empty()).unwrap_or(id).to_owned();
-        let model = Model { id: id.to_owned(), label, controls: controls(row), description: None, request_model: None, brand: None };
-        match row["type"].as_str() {
-            Some("image") => projected.image.push(model),
-            Some("video") => projected.video.push(model),
-            Some("audio") => projected.audio.push(model),
-            _ => {}
-        }
-    }
-    for models in [&mut projected.image, &mut projected.video, &mut projected.audio] {
-        name_lines(models);
-        newest_first(models);
-    }
-    projected
-}
-
-/// A model's line as its name gives it, the CLI naming no maker: the words before its version, without the
-/// service's own name ("Dreamina Seedance 2.5 Flash" is Seedance), or the whole name when it has no version.
-fn named_line(label: &str) -> String {
-    let words: Vec<&str> = label.split_whitespace().collect();
-    let words = words.strip_prefix(&["Dreamina"]).filter(|rest| !rest.is_empty()).unwrap_or(&words);
-    let line: Vec<&str> = words.iter().copied().take_while(|word| version_word(word).is_none()).collect();
-    if line.is_empty() { words.join(" ") } else { line.join(" ") }
-}
-
-/// A word of a model's name as the version it is, without its "v" ("v3" is 3); `None` for any other word.
-fn version_word(word: &str) -> Option<&str> {
-    let digits = word.strip_prefix(['v', 'V']).unwrap_or(word);
-    digits.starts_with(|c: char| c.is_ascii_digit()).then_some(digits)
-}
-
-/// Every model's line, a line that extends a shorter one of the same kind being that one: "Nano Banana Pro"
-/// is a Nano Banana, "Grok Imagine Video 1.5" a Grok Imagine.
-fn name_lines(models: &mut [Model]) {
-    let named: Vec<String> = models.iter().map(|model| named_line(&model.label)).collect();
-    for (model, line) in models.iter_mut().zip(&named) {
-        let shortest = named.iter().filter(|other| line.starts_with(&format!("{other} "))).min_by_key(|other| other.len());
-        model.brand = Some(shortest.unwrap_or(line).clone());
-    }
-}
-
-/// Each line's models together where the CLI first lists the line, newest first. Dreamina gives no release
-/// dates, so a line's versions order its releases; a name without one follows the ones with one.
-fn newest_first(models: &mut [Model]) {
-    let mut lines: Vec<Option<String>> = Vec::new();
-    for model in models.iter() {
-        if !lines.contains(&model.brand) {
-            lines.push(model.brand.clone());
-        }
-    }
-    let line = |model: &Model| lines.iter().position(|known| *known == model.brand);
-    models.sort_by(|a, b| line(a).cmp(&line(b)).then_with(|| locale_compare_en_numeric(named_version(&b.label), named_version(&a.label))));
-}
-
-/// The version a model's name carries; empty without one.
-fn named_version(label: &str) -> &str {
-    label.split_whitespace().find_map(version_word).unwrap_or_default()
-}
-
-/// The flags a generation's options become in `mode`. A flag the mode does not declare is set by its
-/// sources (a video's first frame sets its shape); a value the mode does not offer is refused.
-pub(super) fn option_flags(mode: &Value, kind: &str, options: &Value) -> Result<Vec<String>, String> {
-    let mut flags = Vec::new();
-    for (option, name) in OPTION_FLAGS {
-        if option == "duration" && kind == "image" {
-            continue;
-        }
-        let Some(declared) = flag(mode, name) else { continue };
-        let value = options.get(option).map(value_text).unwrap_or_default();
-        if value.is_empty() || leaves_to_dreamina(declared, &value) {
-            continue;
-        }
-        let offered = listed(declared);
-        let in_range = || {
-            let number = value.parse::<i64>().ok();
-            number.is_some_and(|number| declared["min"].as_i64().is_none_or(|min| number >= min) && declared["max"].as_i64().is_none_or(|max| number <= max))
-        };
-        let allowed = if offered.is_empty() { in_range() } else { offered.contains(&value) };
-        if !allowed {
-            return Err(format!("{value} is not offered for {} by this model.", name.trim_start_matches('-')));
-        }
-        flags.push(format!("{name}={value}"));
-    }
-    match forbidden(mode, &flags) {
-        Some(refusal) => Err(refusal),
-        None => Ok(flags),
     }
 }
 
@@ -1553,9 +1055,14 @@ fn refusal(run: &CliReply, item: &Value, what: &str, limit: i64) -> Option<Media
 
 impl Dreamina {
     pub fn new(cli: Arc<dyn DreaminaCli>, data_dir: &Path, io: DurabilityIo) -> Arc<Self> {
+        Self::starting(cli, data_dir, io, true)
+    }
+
+    /// `update_cli`: whether this start updates a connected CLI older than [`LOWEST_CLI_VERSION`].
+    pub(super) fn starting(cli: Arc<dyn DreaminaCli>, data_dir: &Path, io: DurabilityIo, update_cli: bool) -> Arc<Self> {
         let folder = data_dir.join("media");
         let dreamina = Arc::new(Self {
-            cli,
+            cli: SharedCli { inner: cli, uses: tokio::sync::Semaphore::new(GATE_PERMITS as usize), released: tokio::sync::Notify::new() },
             file: folder.join("dreamina.json"),
             scratch: folder.join("dreamina"),
             io,
@@ -1564,6 +1071,7 @@ impl Dreamina {
             catalog: Mutex::default(),
             sign_in: Mutex::default(),
             update_available: Mutex::default(),
+            auto_update: tokio::sync::watch::Sender::new(if update_cli { AutoUpdate::Pending } else { AutoUpdate::LeftAlone }),
             creating: Mutex::default(),
             prices: Mutex::default(),
             pricing: Mutex::default(),
@@ -1572,14 +1080,22 @@ impl Dreamina {
             price_budget_ms: AtomicU64::new(PRICE_BUDGET.as_millis() as u64),
             catalog_retry_cooldown_ms: AtomicU64::new(PARTIAL_CATALOG_RETRY_COOLDOWN.as_millis() as u64),
             drafts: Mutex::default(),
+            contract: Mutex::default(),
+            models_gen: AtomicU64::new(0),
             uploads: Mutex::default(),
             swept: OnceCell::new(),
+            runs: tokio::sync::Semaphore::new(GATE_PERMITS as usize),
+            followers: tokio::sync::Semaphore::new(FOLLOWERS),
         });
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let this = dreamina.clone();
             handle.spawn(async move {
                 this.ensure_scratch_swept().await;
             });
+            if update_cli {
+                let this = dreamina.clone();
+                handle.spawn(async move { this.update_old_cli().await });
+            }
         }
         dreamina
     }
@@ -1623,31 +1139,6 @@ impl Dreamina {
             .await;
     }
 
-    async fn record_submission(&self, key: &str, submission: &DreaminaSubmission) -> Result<(), MediaFailure> {
-        let (dir, key) = (self.media_dir(), key.to_owned());
-        let value = serde_json::to_value(submission)
-            .map_err(|error| MediaFailure::new(bound_message(format!("Could not record Dreamina recovery state: {error}")), "MEDIA_STORAGE_ERROR"))?;
-        on_disk(self.io, move |_| {
-            mutate_submissions(&dir, |map| {
-                map.insert(key, value);
-                true
-            })
-        })
-        .await
-        .map_err(|error| MediaFailure::new(bound_message(format!("Could not save Dreamina recovery state before running: {error}")), "MEDIA_STORAGE_ERROR"))
-    }
-
-    async fn forget_submission(&self, key: &str) {
-        let (dir, key) = (self.media_dir(), key.to_owned());
-        let _ = on_disk(self.io, move |_| mutate_submissions(&dir, |map| map.shift_remove(&key).is_some())).await;
-    }
-
-    #[cfg(test)]
-    pub(super) async fn pending_submissions(&self) -> HashMap<String, DreaminaSubmission> {
-        let dir = self.media_dir();
-        on_disk(self.io, move |_| Ok(read_submissions(&dir))).await.unwrap_or_default()
-    }
-
     fn price_budget(&self) -> Duration {
         Duration::from_millis(self.price_budget_ms.load(Ordering::Relaxed))
     }
@@ -1670,6 +1161,11 @@ impl Dreamina {
         self.cli.run(args.iter().map(|text| (*text).to_owned()).collect(), DEFAULT_PROCESS_TIMEOUT, None).await
     }
 
+    /// Who pays for a run started now: the account and space chosen in Mixdog, bound to a job when it is submitted.
+    pub(super) async fn payer(&self) -> String {
+        payer_key(&self.saved().await)
+    }
+
     async fn saved(&self) -> Saved {
         if let Some(saved) = held(&self.saved).clone() {
             return saved;
@@ -1689,10 +1185,6 @@ impl Dreamina {
     /// Changes the saved connection and writes it; in-memory state updates only after the save succeeds.
     async fn update(&self, change: impl FnOnce(&mut Saved)) -> Result<Saved, String> {
         self.update_checked(None, change).await
-    }
-
-    async fn update_if_gen(&self, expected_gen: u64, change: impl FnOnce(&mut Saved)) -> Result<Saved, String> {
-        self.update_checked(Some(expected_gen), change).await
     }
 
     async fn update_checked(&self, expected_gen: Option<u64>, change: impl FnOnce(&mut Saved)) -> Result<Saved, String> {
@@ -1722,6 +1214,89 @@ impl Dreamina {
         self.saved().await.connected
     }
 
+    /// Brings a connected CLI older than [`LOWEST_CLI_VERSION`] up to date with its edition's known installer: once, at the
+    /// first moment no call, run or still journaled charged run of this core needs the CLI. A failure keeps the old CLI
+    /// and offers the update on the connector instead.
+    async fn update_old_cli(&self) {
+        let outcome = self.update_if_old().await;
+        self.auto_update.send_replace(outcome);
+    }
+
+    async fn update_if_old(&self) -> AutoUpdate {
+        if self.installer_for_old_cli().await.is_none() {
+            return AutoUpdate::LeftAlone;
+        }
+        loop {
+            let mut journal = std::pin::pin!(JOURNAL_CHANGED.notified());
+            journal.as_mut().enable();
+            if let Some(_alone) = self.alone_with_cli().await {
+                // Decided again now: while it waited the user may have disconnected, updated or changed edition.
+                let Some((terminal, command)) = self.installer_for_old_cli().await else {
+                    return AutoUpdate::LeftAlone;
+                };
+                if let Err(error) = self.cli.inner.install(terminal, command).await {
+                    return AutoUpdate::Failed(error, (terminal, command));
+                }
+                // An installer that delivered nothing can still exit 0 (`curl … | bash`).
+                let version = self.cli.inner.run(vec![arg("version")], DEFAULT_PROCESS_TIMEOUT, None).await;
+                if below_lowest(&version) != Some(false) {
+                    let found =
+                        version.data()["version"].as_str().filter(|_| version.ok()).map_or_else(|| "no version".to_owned(), |found| format!("version {found}"));
+                    let error =
+                        bound_message(format!("The Dreamina CLI installer finished, but the CLI still reports {found}, not {LOWEST_CLI_VERSION} or later."));
+                    return AutoUpdate::Failed(error, (terminal, command));
+                }
+                *held(&self.update_available) = None;
+                self.forget_models();
+                return AutoUpdate::Installed;
+            }
+            self.auto_update.send_replace(AutoUpdate::Waiting);
+            tokio::select! {
+                () = journal => {}
+                () = self.cli.released.notified() => {}
+            }
+        }
+    }
+
+    /// The installer of the edition now answering, when Dreamina is connected and its CLI is installed and reports a
+    /// version below [`LOWEST_CLI_VERSION`]; none leaves it alone. Asked outside the CLI's hold, which is this update's to
+    /// take or already its own.
+    async fn installer_for_old_cli(&self) -> Option<(&'static str, &'static str)> {
+        if !self.connected().await || !self.cli.installed().await {
+            return None;
+        }
+        let version = self.cli.inner.run(vec![arg("version")], DEFAULT_PROCESS_TIMEOUT, None).await;
+        update_command(&version).filter(|_| below_lowest(&version) == Some(true))
+    }
+
+    /// The runs and the CLI held alone while no charged run is journaled; none while anything else holds either, or the
+    /// journal holds a run or cannot be read.
+    async fn alone_with_cli(&self) -> Option<(tokio::sync::SemaphorePermit<'_>, tokio::sync::SemaphorePermit<'_>)> {
+        // Read once without the runs held, so a space switch or a stopped recovery is not refused while a run is open;
+        // again once held, as saving a job's results journals its open runs outside them.
+        if !self.journal_empty().await {
+            return None;
+        }
+        let runs = self.runs.try_acquire_many(GATE_PERMITS).ok()?;
+        let calls = self.cli.uses.try_acquire_many(GATE_PERMITS).ok()?;
+        self.journal_empty().await.then_some((runs, calls))
+    }
+
+    async fn journal_empty(&self) -> bool {
+        let dir = self.media_dir();
+        on_disk(self.io, move |_| Ok(read_journal(&dir))).await.is_ok_and(|journal| journal.is_ok_and(|runs| runs.is_empty()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn auto_update(&self) -> tokio::sync::watch::Receiver<AutoUpdate> {
+        self.auto_update.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(super) fn knows_contract(&self) -> bool {
+        held(&self.contract).is_some()
+    }
+
     fn sign_in_view(&self) -> (Value, Value) {
         match &*held(&self.sign_in) {
             Some(sign_in) if sign_in.failure.is_none() => (json!({ "url": sign_in.url, "code": sign_in.code, "expiresAt": sign_in.expires_at }), Value::Null),
@@ -1741,36 +1316,14 @@ impl Dreamina {
         *held(&self.creating) = None;
     }
 
-    /// Detects an external CLI account switch and clears saved canvas/project, prices, drafts, and uploads.
-    async fn sync_account(&self, account_data: &Value) {
-        let key = account_key_of(account_data);
-        if key.is_empty() {
-            return;
-        }
-        let saved = self.saved().await;
-        if saved.account_key == key {
-            return;
-        }
-        let switched = !saved.account_key.is_empty();
-        if switched {
-            self.clear_session_caches();
-        }
-        let _ = self
-            .update(|s| {
-                if switched {
-                    s.project_id.clear();
-                    s.canvas_url.clear();
-                }
-                s.account_key = key;
-            })
-            .await;
-    }
-
     /// What the connector shows: the CLI, its sign-in and account, and Mixdog's live connection state.
     pub async fn status(&self) -> Value {
         self.ensure_scratch_swept().await;
         let saved = self.saved().await;
         let (sign_in, failure) = self.sign_in_view();
+        let recovering = self.recovering().await;
+        let recovery_error = json!(Self::recovery_error(&recovering));
+        let recovering = recovering.map_or(Value::Null, Value::Array);
         let mut view = json!({
             "installed": false,
             "version": null,
@@ -1783,6 +1336,12 @@ impl Dreamina {
             "signIn": sign_in,
             "error": failure,
             "update": null,
+            "space": null,
+            "chosenSpace": saved.chosen_space(),
+            "spaceMismatch": null,
+            "teams": null,
+            "recovering": recovering,
+            "recoveryError": recovery_error,
         });
         if !view["signIn"].is_null() {
             // Asked again and again while the user signs in: the CLI is consulted once it ends.
@@ -1800,14 +1359,27 @@ impl Dreamina {
         }
         let installer = update_command(&version);
         let update = recommendation(&version).or_else(|| recommendation(&auth));
+        let failed = match &*self.auto_update.borrow() {
+            AutoUpdate::Failed(error, chosen) => Some((error.clone(), *chosen)),
+            _ => None,
+        };
+        let unupdated = failed.filter(|_| update.is_none() && below_lowest(&version) != Some(false));
+        // After a failed automatic install, the installer it chose stands for an edition the CLI no longer names.
+        let offered = if update.is_some() { installer } else { unupdated.as_ref().map(|(_, chosen)| installer.unwrap_or(*chosen)) };
         if let Some(update) = update {
             view["update"] = json!({
                 "version": update["recommendedVersion"],
                 "summary": update["releaseSummary"],
                 "installable": installer.is_some(),
             });
+        } else if let Some((error, _)) = &unupdated {
+            view["update"] = json!({
+                "version": LOWEST_CLI_VERSION,
+                "summary": bound_message(format!("Mixdog could not install it on its own: {error}")),
+                "installable": offered.is_some(),
+            });
         }
-        *held(&self.update_available) = update.and(installer);
+        *held(&self.update_available) = offered;
         if !auth.ok() {
             view["error"] = json!(auth.error_text());
             if auth.timed_out {
@@ -1831,9 +1403,31 @@ impl Dreamina {
         let account = self.call(&["auth", "account"]).await;
         if account.ok() {
             let data = account.data();
-            self.sync_account(data).await;
-            view["account"] = json!({ "name": data["displayName"], "credits": data["availableCredits"] });
-            if data["availableCredits"].is_null() || data["availableCredits"].as_str().is_some_and(|s| s.trim().is_empty()) {
+            let space = self.call(&["space", "current"]).await;
+            let (credits, active, space_error) = billed_space(data, &space);
+            view["account"] = json!({ "name": data["displayName"], "credits": credits });
+            view["space"] = active;
+            view["spaceMismatch"] = json!(payer_of(&space, data).and_then(|payer| payer_mismatch(&saved, &payer)));
+            let discovery = &data["teamSpaceDiscovery"];
+            if discovery.is_object() {
+                view["teams"] = json!({ "status": discovery["status"], "hasTeamSpace": discovery["hasTeamSpace"], "teams": discovery["teams"] });
+                // A CLI too old for the account's team spaces says which version they need, before any update merely
+                // recommended.
+                if let Some(upgrade) = discovery["clientUpgrade"].as_object() {
+                    let needed = upgrade.get("minimumSupportedVersion").cloned().unwrap_or(Value::Null);
+                    view["update"] = json!({
+                        "version": needed,
+                        "summary": format!("Team spaces need Dreamina CLI {} or later.", value_text(&needed)),
+                        "installable": installer.is_some(),
+                        "required": true,
+                        "url": upgrade.get("upgradeUrl").cloned().unwrap_or(Value::Null),
+                    });
+                    *held(&self.update_available) = installer;
+                }
+            }
+            if let Some(error) = space_error {
+                view["accountError"] = json!(error);
+            } else if credits.is_null() || credits.as_str().is_some_and(|s| s.trim().is_empty()) {
                 view["accountError"] = json!("Dreamina did not return a credit balance.");
             }
             view["connected"] = json!(saved.connected);
@@ -1849,10 +1443,13 @@ impl Dreamina {
         view
     }
 
-    /// `{ connected?, creditLimit?, update?, signOut? }`: connects (installing the CLI first when the computer has
+    /// `{ connected?, creditLimit?, update?, signOut?, stopRecovery?, space? }`: connects (installing the CLI first when the computer has
     /// none, and signing in when the CLI holds no sign-in), disconnects, sets the most credits one generation may spend, installs the known CLI
     /// update when one was announced, or signs the CLI out, which ends the connection; signing out and
-    /// connecting together signs another account in. Answers the new status.
+    /// connecting together signs another account in. `stopRecovery` (`{ "job": "<job id>", "confirmed": true }`)
+    /// stops collecting a charged run ([`Self::stop_recovery`]). `space` (`"personal"` or `{ "team": "<team id>" }`)
+    /// chooses whose credits pay for runs. Answers the new status, with `stoppedRecovery: { job, location }` after a
+    /// stop.
     pub async fn set(self: &Arc<Self>, input: &Value) -> Result<Value, String> {
         if input.get("update") == Some(&Value::Bool(true)) {
             let Some((terminal, command)) = *held(&self.update_available) else {
@@ -1869,12 +1466,23 @@ impl Dreamina {
         if input.get("signOut") == Some(&Value::Bool(true)) {
             self.sign_out().await?;
         }
+        let stopped = match input.get("stopRecovery").filter(|stop| !stop.is_null()) {
+            Some(stop) => Some(self.stop_recovery(stop).await?),
+            None => None,
+        };
+        if let Some(space) = input.get("space").filter(|space| !space.is_null()) {
+            self.use_space(space).await?;
+        }
         match input.get("connected").and_then(Value::as_bool) {
             Some(true) => self.connect().await?,
             Some(false) => self.disconnect().await?,
             None => {}
         }
-        Ok(self.status().await)
+        let mut view = self.status().await;
+        if let Some((job, location)) = stopped {
+            view["stoppedRecovery"] = json!({ "job": job, "location": location });
+        }
+        Ok(view)
     }
 
     async fn connect(self: &Arc<Self>) -> Result<(), String> {
@@ -1959,6 +1567,152 @@ impl Dreamina {
         });
     }
 
+    /// Chooses the space whose credits pay for runs, `"personal"` or `{ "team": "<team id>" }`, switching the CLI to it.
+    /// A canvas belongs to its space, so the next run is placed on a canvas of the chosen one; prices and models are
+    /// read again for it. Refused while a run is under way or a charged run is still journaled, or the journal cannot
+    /// be read: the CLI follows and downloads a run only from the space it was charged in.
+    async fn use_space(&self, space: &Value) -> Result<(), String> {
+        let team = space.get("team").map(value_text);
+        let chosen = match (space.as_str(), team) {
+            (Some("personal"), _) => String::new(),
+            // The CLI takes a team by its positive decimal id.
+            (None, Some(id)) if !id.is_empty() && !id.starts_with('0') && id.bytes().all(|byte| byte.is_ascii_digit()) => id,
+            _ => return Err("space is \"personal\" or { \"team\": \"<team id>\" } with a team id from teams.".to_owned()),
+        };
+        let Ok(switching) = self.runs.try_acquire_many(GATE_PERMITS) else {
+            return Err("A Dreamina run is under way; switch spaces once it ends.".to_owned());
+        };
+        let _switching = Released::new(switching, &self.cli.released);
+        let journaled = self
+            .recovering()
+            .await
+            .map_err(|error| bound_message(format!("Mixdog keeps the space: its record of charged Dreamina runs could not be read ({error}).")))?;
+        if !journaled.is_empty() {
+            let jobs: Vec<String> = journaled.iter().map(|run| value_text(&run["job"])).collect();
+            return Err(bound_message(format!(
+                "Dreamina holds {} charged run(s) Mixdog has not saved yet (job {}); switch spaces once they are saved, or they could no longer be collected. Stopping the recovery of one lets it go, its result left on the Dreamina canvas.",
+                jobs.len(),
+                jobs.join(", ")
+            )));
+        }
+        let args =
+            if chosen.is_empty() { vec![arg("space"), arg("use"), arg("personal")] } else { vec![arg("space"), arg("use"), arg("team"), chosen.clone()] };
+        let reply = self.cli.run(args, DEFAULT_PROCESS_TIMEOUT, None).await;
+        if !reply.ok() {
+            return Err(bound_message(format!("Dreamina could not switch spaces: {}", reply.error_text())));
+        }
+        self.clear_session_caches();
+        let current = self.call(&["space", "current"]).await;
+        let name = payer_of(&current, &Value::Null).filter(|payer| payer.team == chosen).map(|payer| payer.team_name).unwrap_or_default();
+        self.update(|saved| {
+            saved.project_id.clear();
+            saved.canvas_url.clear();
+            saved.space = chosen;
+            saved.space_name = name;
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// The charged runs Mixdog still means to collect, by job, with where each result is on Dreamina, and why the
+    /// record of each it cannot read is unreadable (`unreadable`).
+    async fn recovering(&self) -> Result<Vec<Value>, String> {
+        let dir = self.media_dir();
+        let journaled = on_disk(self.io, move |_| Ok(read_journal(&dir))).await.map_err(|error| error.to_string())??;
+        let mut runs: Vec<(String, Value)> = journaled
+            .iter()
+            .map(|(job, run)| {
+                let entry = match run {
+                    Ok(sub) => json!({ "job": job, "location": submission_location(sub) }),
+                    Err(unreadable) => json!({ "job": job, "location": unreadable.location, "unreadable": unreadable.why }),
+                };
+                (job.clone(), entry)
+            })
+            .collect();
+        runs.sort_by(|(left, _), (right, _)| left.cmp(right));
+        Ok(runs.into_iter().map(|(_, entry)| entry).collect())
+    }
+
+    /// Why Mixdog cannot collect every charged run it journaled: its journal or a run's record cannot be read.
+    fn recovery_error(recovering: &Result<Vec<Value>, String>) -> Option<String> {
+        let unreadable: Vec<&str> = match recovering {
+            Err(error) => return Some(bound_message(format!("Mixdog's record of charged Dreamina runs could not be read: {error}"))),
+            Ok(runs) => runs.iter().filter_map(|run| run["unreadable"].as_str()).collect(),
+        };
+        (!unreadable.is_empty()).then(|| bound_message(format!("Mixdog cannot collect these charged runs: {}.", unreadable.join("; "))))
+    }
+
+    /// Stops collecting the charged run journaled for a job on the user's word (`{ job, confirmed: true }`): the only
+    /// way to let go of a run Dreamina never resolves, which otherwise keeps the space. Nothing is deleted on Dreamina
+    /// and nothing runs again. Answers the job and where its result stays.
+    async fn stop_recovery(&self, stop: &Value) -> Result<(String, String), String> {
+        let job = stop
+            .get("job")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|job| !job.is_empty())
+            .ok_or_else(|| "stopRecovery is { \"job\": \"<job id>\", \"confirmed\": true }.".to_owned())?
+            .to_owned();
+        let Ok(stopping) = self.runs.try_acquire_many(GATE_PERMITS) else {
+            return Err("A Dreamina run is under way; stop the recovery once it ends.".to_owned());
+        };
+        let _stopping = Released::new(stopping, &self.cli.released);
+        // A job saving its results now journals its still-open runs again once they are saved.
+        if held(&PENDING_CLEANUPS).contains_key(&job) {
+            return Err(format!("Job {job} is saving its Dreamina results; stop its recovery once it ends."));
+        }
+        let dir = self.media_dir();
+        let read_from = dir.clone();
+        let journaled = on_disk(self.io, move |_| Ok(read_journal(&read_from)))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| bound_message(format!("Mixdog's record of charged Dreamina runs could not be read: {error}")))?;
+        let location = match journaled.get(&job) {
+            None => return Err(format!("Mixdog is not recovering a Dreamina run of job {job}.")),
+            Some(Ok(sub)) => submission_location(sub),
+            Some(Err(unreadable)) => unreadable.location.clone(),
+        };
+        if stop.get("confirmed") != Some(&Value::Bool(true)) {
+            return Err(bound_message(format!(
+                "Stopping the recovery of job {job} lets its charged result go from Mixdog for good: nothing is deleted on Dreamina or run again, and the result stays on {location}. Confirm to stop it."
+            )));
+        }
+        let key = job.clone();
+        on_disk(self.io, move |_| mutate_submissions(&dir, |map| map.shift_remove(&key).is_some()))
+            .await
+            .map_err(|error| bound_message(format!("The recovery of job {job} could not be stopped: {error}")))?;
+        Ok((job, location))
+    }
+
+    /// Who the CLI would charge now: the account `space current` names, else the one `auth account` reads (a CLI
+    /// without spaces, which bills the personal space).
+    async fn current_payer(&self) -> Result<Payer, MediaFailure> {
+        let space = self.call(&["space", "current"]).await;
+        if !space.ok() && space.exit != 2 {
+            return Err(step_failure("check which space pays", &space));
+        }
+        let account = if space.ok() && !account_key_of(space.data()).is_empty() {
+            Value::Null
+        } else {
+            let reply = self.call(&["auth", "account"]).await;
+            if !reply.ok() {
+                return Err(step_failure("check which account pays", &reply));
+            }
+            reply.data().clone()
+        };
+        payer_of(&space, &account).ok_or_else(|| step_failure("check which space pays", &space))
+    }
+
+    /// Refuses, before anything is placed, a run the CLI would charge to another account or space than the ones
+    /// chosen in Mixdog: both can be switched outside Mixdog. Answers who pays.
+    async fn check_payer(&self) -> Result<Payer, MediaFailure> {
+        let payer = self.current_payer().await?;
+        match payer_mismatch(&self.saved().await, &payer) {
+            None => Ok(payer),
+            Some(message) => Err(MediaFailure::new(message, "MEDIA_PAYER_CHANGED")),
+        }
+    }
+
     async fn mark_connected(&self) -> Result<(), String> {
         let account_key = {
             let reply = self.call(&["auth", "account"]).await;
@@ -2007,6 +1761,9 @@ impl Dreamina {
     /// Drops the rows and the read in flight: the next caller reads the list of the connection as it is now.
     fn forget_models(&self) {
         *held(&self.catalog) = Catalog::default();
+        let mut contract = held(&self.contract);
+        self.models_gen.fetch_add(1, Ordering::AcqRel);
+        *contract = None;
     }
 
     /// The model rows of the connection: the ones known, else the one read every caller shares.
@@ -2019,7 +1776,7 @@ impl Dreamina {
     /// trigger background recovery without losing the surviving kinds.
     pub async fn models_with_warning(self: &Arc<Self>) -> Result<(Vec<Value>, Option<String>), CatalogFailure> {
         if !self.connected().await {
-            return Err(CatalogFailure { code: Some("MEDIA_LANE_UNAUTHENTICATED".to_owned()), timed_out: false, message: Some(NOT_CONNECTED.to_owned()) });
+            return Err(not_connected_catalog());
         }
         let flight = {
             let mut catalog = held(&self.catalog);
@@ -2043,7 +1800,7 @@ impl Dreamina {
     /// listings after it. Makes no CLI calls while Dreamina is not connected in Mixdog.
     pub async fn refresh_models(self: &Arc<Self>) -> Result<Vec<Value>, CatalogFailure> {
         if !self.connected().await {
-            return Err(CatalogFailure { code: Some("MEDIA_LANE_UNAUTHENTICATED".to_owned()), timed_out: false, message: Some(NOT_CONNECTED.to_owned()) });
+            return Err(not_connected_catalog());
         }
         let flight = self.reading(&mut held(&self.catalog));
         self.settle(flight).await
@@ -2068,50 +1825,7 @@ impl Dreamina {
     async fn settle_with_warning(&self, flight: CatalogFlight) -> Result<(Vec<Value>, Option<String>), CatalogFailure> {
         let read = flight.clone().await;
         let mut catalog = held(&self.catalog);
-        let merged = read.map(|mut partial| {
-            if let Some(previous) = catalog.rows.as_ref() {
-                for kind in &partial.failed_kinds {
-                    partial.rows.extend(previous.iter().filter(|row| row["type"] == *kind).cloned());
-                }
-                for model in &partial.failed_voice_models {
-                    if let Some(voices) = previous
-                        .iter()
-                        .find(|row| row["type"] == "audio" && row["model"] == *model)
-                        .and_then(|row| row.get("voices"))
-                        .filter(|voices| voices.as_array().is_some_and(|list| !list.is_empty()))
-                        .cloned()
-                        && let Some(row) = partial.rows.iter_mut().find(|row| row["type"] == "audio" && row["model"] == *model)
-                    {
-                        row["voices"] = voices;
-                    }
-                }
-                if partial.non_vip {
-                    without_vip_resolutions(&mut partial.rows);
-                }
-            }
-            let missing_kind = partial.failed_kinds.iter().any(|kind| !partial.rows.iter().any(|row| row["type"] == *kind));
-            let missing_voice_models: HashSet<&str> = partial
-                .failed_voice_models
-                .iter()
-                .filter(|model| {
-                    partial
-                        .rows
-                        .iter()
-                        .find(|row| row["type"] == "audio" && row["model"] == model.as_str())
-                        .is_some_and(|row| !row.get("voices").is_some_and(|voices| voices.as_array().is_some_and(|list| !list.is_empty())))
-                })
-                .map(String::as_str)
-                .collect();
-            // Do not offer a voice-only speech model until at least one selectable voice has loaded.
-            if !missing_voice_models.is_empty() {
-                partial.rows.retain(|row| {
-                    !(row["type"] == "audio" && row["model"].as_str().is_some_and(|model| missing_voice_models.contains(model)) && voice_only(row))
-                });
-            }
-            let warning = (missing_kind || !missing_voice_models.is_empty())
-                .then(|| "Some Dreamina models or voices could not be loaded yet. Reload models to retry.".to_owned());
-            (partial.rows, warning)
-        });
+        let merged = read.map(|partial| merge_read(catalog.rows.as_deref(), partial));
         if catalog.reading.as_ref().is_some_and(|current| current.ptr_eq(&flight)) {
             catalog.reading = None;
             match &merged {
@@ -2132,12 +1846,11 @@ impl Dreamina {
     /// The image, video and audio model rows the CLI lists, without the resolutions only a VIP plan
     /// renders when the account has none; every speech model's row carries the voices it can read in.
     async fn read_models(&self) -> Result<CatalogRead, CatalogFailure> {
-        let (image, video, audio, account) = futures::join!(
-            self.call(&["model", "list", "--type", "image"]),
-            self.call(&["model", "list", "--type", "video"]),
-            self.call(&["model", "list", "--type", "audio"]),
-            self.call(&["auth", "account"])
-        );
+        // Read anew with every list, so a CLI updated meanwhile is spoken to as it now is.
+        let (contract, failed_specs) = self.read_contract().await?;
+        let listings = ["image", "video", "audio"].map(|kind| ["model", contract.models, "--type", kind]);
+        let (image, video, audio, account) =
+            futures::join!(self.call(&listings[0]), self.call(&listings[1]), self.call(&listings[2]), self.call(&["auth", "account"]));
         let failure = |reply: &CliReply| {
             let signed_out = reply.exit == EXIT_LOGIN_REQUIRED;
             CatalogFailure {
@@ -2160,8 +1873,15 @@ impl Dreamina {
                 }
                 continue;
             }
+            let reworks = contract.offers(kind);
             rows.extend(
-                reply.data()["items"].as_array().into_iter().flatten().filter(|row| !UNROUTABLE_MODELS.iter().any(|model| row["model"] == *model)).cloned(),
+                reply.data()["items"].as_array().into_iter().flatten().filter(|row| !UNROUTABLE_MODELS.iter().any(|model| row["model"] == *model)).map(|row| {
+                    let mut row = row.clone();
+                    if !reworks.is_empty() {
+                        row["reworks"] = json!(reworks);
+                    }
+                    row
+                }),
             );
         }
         if rows.is_empty()
@@ -2175,7 +1895,7 @@ impl Dreamina {
             .filter(|(_, row)| row["type"] == "audio")
             .filter_map(|(index, row)| row["model"].as_str().map(|model| (index, model.to_owned())))
             .collect();
-        let voice_results = futures::future::join_all(audio_models.iter().map(|(_, model)| self.voices(model))).await;
+        let voice_results = futures::future::join_all(audio_models.iter().map(|(_, model)| self.voices(contract.voices, model))).await;
         let mut failed_voice_models = Vec::new();
         for ((index, model), result) in audio_models.into_iter().zip(voice_results) {
             match result {
@@ -2188,23 +1908,20 @@ impl Dreamina {
             return Err(failure(&account));
         }
         let non_vip = account.ok() && account.data()["isVip"] != true;
-        if account.ok() {
-            self.sync_account(account.data()).await;
-            // An account that could not be read keeps every resolution: Dreamina still refuses what the plan lacks.
-            if non_vip {
-                without_vip_resolutions(&mut rows);
-            }
+        // An account that could not be read keeps every resolution: Dreamina still refuses what the plan lacks.
+        if non_vip {
+            without_vip_resolutions(&mut rows);
         }
-        Ok(CatalogRead { rows, failed_kinds, failed_voice_models, non_vip })
+        Ok(CatalogRead { rows, failed_kinds, failed_voice_models, non_vip, failed_specs })
     }
 
-    /// Every voice the speech model reads in, page after page.
-    async fn voices(&self, model: &str) -> Result<Vec<Value>, CliReply> {
+    /// Every voice the speech model reads in, page after page, from the CLI's voice list (`listing`).
+    async fn voices(&self, listing: &str, model: &str) -> Result<Vec<Value>, CliReply> {
         let mut voices = Vec::new();
         let mut offset = 0;
         loop {
             let (count, at) = (format!("--count={VOICE_PAGE}"), format!("--offset={offset}"));
-            let reply = self.call(&["voice", "list", &format!("--model={model}"), &count, &at]).await;
+            let reply = self.call(&["voice", listing, &format!("--model={model}"), &count, &at]).await;
             if !reply.ok() {
                 return Err(reply);
             }
@@ -2264,27 +1981,56 @@ impl Dreamina {
                     }
                     result
                 });
-                let shared: CanvasFlight =
-                    async move { task.await.unwrap_or_else(|_| Err("Dreamina canvas creation ended unexpectedly.".to_owned())) }.boxed().shared();
+                let shared: CanvasFlight = async move {
+                    task.await.unwrap_or_else(|_| Err(MediaFailure::new("Dreamina canvas creation ended unexpectedly.", "MEDIA_UPSTREAM_FAILED")))
+                }
+                .boxed()
+                .shared();
                 *creating = Some((id, shared.clone()));
                 shared
             }
         };
-        flight.await.map_err(|message| MediaFailure::new(message, "MEDIA_UPSTREAM_FAILED"))
+        flight.await
     }
 
-    async fn create_canvas(&self, generation: u64) -> Result<String, String> {
-        let reply = self.call(&["canvas", "create", CANVAS_NAME]).await;
-        if !reply.ok() {
-            return Err(bound_message(format!("Dreamina could not create its canvas: {}", reply.error_text())));
+    /// Makes the working canvas in the space chosen in Mixdog. Dreamina makes it in the space the CLI selects, which
+    /// can be switched outside Mixdog at any moment, and then runs on it only from that space: so it is made selected
+    /// (`--use`), and kept only when the chosen space then reads it as its selected canvas, which no other space's
+    /// canvas can be. A CLI without spaces has only the account to check again.
+    async fn create_canvas(&self, generation: u64) -> Result<String, MediaFailure> {
+        let failed = |message: String| MediaFailure::new(bound_message(message), "MEDIA_UPSTREAM_FAILED");
+        let before = self.check_payer().await?;
+        let mut args = vec!["canvas", "create", CANVAS_NAME];
+        if before.spaces {
+            args.push("--use");
         }
-        let project = reply.data()["project"]["projectId"].as_str().filter(|id| !id.is_empty()).ok_or("Dreamina created a canvas without an id.")?.to_owned();
+        let reply = self.call(&args).await;
+        if !reply.ok() {
+            return Err(failed(format!("Dreamina could not create its canvas: {}", reply.error_text())));
+        }
+        let project = reply.data()["project"]["projectId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| failed("Dreamina created a canvas without an id.".to_owned()))?
+            .to_owned();
         let canvas_url = reply.data()["project"]["webUrl"].as_str().map(str::trim).filter(|url| !url.is_empty()).unwrap_or_default().to_owned();
-        self.update_if_gen(generation, |saved| {
+        let after = self.check_payer().await?;
+        if before.spaces && after.canvas.as_deref() != Some(project.as_str()) {
+            let saved = self.saved().await;
+            return Err(MediaFailure::new(
+                bound_message(format!(
+                    "Dreamina made Mixdog's canvas outside {}, the space chosen in Mixdog, as its space was switched meanwhile. Nothing was placed on it or spent. Try again.",
+                    space_label(&saved.space, &saved.space_name)
+                )),
+                "MEDIA_PAYER_CHANGED",
+            ));
+        }
+        self.update_checked(Some(generation), |saved| {
             saved.project_id.clone_from(&project);
             saved.canvas_url = canvas_url;
         })
-        .await?;
+        .await
+        .map_err(failed)?;
         Ok(project)
     }
 
@@ -2307,21 +2053,51 @@ impl Dreamina {
     /// Generates one image or video and takes its node off the canvas once the result is read. A
     /// generation that may still finish (canceled or not followed to its end) keeps its node, so the
     /// result stays on the Dreamina canvas.
-    pub async fn generate(self: &Arc<Self>, request: DreaminaRequest<'_>) -> Result<GeneratedMedia, MediaFailure> {
+    pub async fn generate(self: &Arc<Self>, mut request: DreaminaRequest<'_>) -> Result<GeneratedMedia, MediaFailure> {
         self.ensure_scratch_swept().await;
         let saved = self.saved().await;
         let work = ScratchGuard::new(&self.scratch, self.io);
+        // A space switch waits for no run: it is refused while this one holds the gate.
+        let _running = Released::new(self.runs.acquire().await.expect("dreamina run gate never closes"), &self.cli.released);
+        let switched = match request.options.get(PAYER_OPTION).and_then(Value::as_str) {
+            Some(bound) => bound != payer_key(&self.saved().await),
+            None => false,
+        };
         let outcome = if let Some(submission) = request.options.get(RESUME_OPTION).and_then(|v| serde_json::from_value::<DreaminaSubmission>(v.clone()).ok()) {
             self.resume_submission(&request, submission, &saved, work.path()).await
-        } else if !saved.connected {
-            Err(MediaFailure::new(NOT_CONNECTED, "MEDIA_LANE_UNAUTHENTICATED"))
-        } else if is_edit(request.model) {
-            self.run_edit(&request, saved.credit_limit, work.path()).await
         } else {
-            self.run_node(&request, &saved.account_key, saved.credit_limit, work.path()).await
+            let accepted = if !saved.connected {
+                Err(MediaFailure::new(NOT_CONNECTED, "MEDIA_LANE_UNAUTHENTICATED"))
+            } else if switched {
+                Err(MediaFailure::new(PAYER_SWITCHED, "MEDIA_PAYER_CHANGED"))
+            } else if let Err(failure) = self.check_payer().await {
+                Err(failure)
+            } else if is_edit(request.model) {
+                self.run_edit(&request, saved.credit_limit, work.path()).await
+            } else {
+                self.run_node(&request, &saved.account_key, saved.credit_limit, work.path()).await
+            };
+            match accepted {
+                Ok(accepted) => {
+                    // A run may be followed for days: what it uploaded is not kept that long.
+                    request.references = Vec::new();
+                    request.clips = Vec::new();
+                    self.follow_accepted(accepted, &request, work.path()).await
+                }
+                Err(failure) => Err(failure),
+            }
         };
         work.cleanup().await;
         outcome
+    }
+
+    /// Follows an accepted run to its end and hands back what it made.
+    async fn follow_accepted(self: &Arc<Self>, accepted: Accepted, request: &DreaminaRequest<'_>, work: &Path) -> Result<GeneratedMedia, MediaFailure> {
+        match accepted {
+            Accepted::Node(run) => self.follow_node(run, request, work).await,
+            Accepted::Single(run) => self.follow_single(run, request, work).await,
+            Accepted::Batch { mut submission, persist_key } => self.follow_batch(&mut submission, request, work, &persist_key).await,
+        }
     }
 
     /// Picks up a paid submission persisted before a restart: continues observing and downloads its result,
@@ -2333,18 +2109,36 @@ impl Dreamina {
         saved: &Saved,
         work: &Path,
     ) -> Result<GeneratedMedia, MediaFailure> {
-        let managed = request.options.get(JOB_ID_OPTION).and_then(Value::as_str).is_some_and(|id| !id.is_empty());
-        let persist_key = request.options.get(JOB_ID_OPTION).and_then(Value::as_str).filter(|id| !id.is_empty()).unwrap_or(&sub.submit_id).to_owned();
+        let managed = job_id(request.options).is_some();
+        let persist_key = job_id(request.options).unwrap_or(&sub.submit_id).to_owned();
         if request.cancel.is_cancelled() {
             return Err(already_submitted_at(&sub));
         }
         if !saved.connected {
             return Err(lost_submission_failure(&sub));
         }
-        let operation = match self.observe(&sub.submit_id, &sub.project_id, request.cancel, request.progress).await {
+        if sub.kind == "batch" {
+            return self.follow_batch(&mut sub, request, work, &persist_key).await;
+        }
+        // Its cutout stage handed over pictures with their background before the restart, which is final for the job:
+        // the same pictures are handed over again and no cutout is taken up.
+        if let Some(handover) = sub.handover.clone() {
+            let mut outputs = Vec::with_capacity(handover.pictures.len());
+            for (index, picture) in handover.pictures.into_iter().enumerate() {
+                let (bytes, mime) = self
+                    .download(&picture.project_id, &picture.resource, &work.join(format!("handover-{index}")))
+                    .await
+                    .map_err(|failure| post_submit_failure(&sub, failure))?;
+                outputs.push(MediaOutput { bytes, mime, duration_seconds: None, meta: picture.meta });
+            }
+            self.release_run(&sub, false, managed, &persist_key).await;
+            return Ok(GeneratedMedia { outputs, revised_prompt: None, usage: None, credits: handover.credits, warning: Some(handover.warning) });
+        }
+        let operation = match self.observe(&persist_key, &sub.submit_id, &sub.project_id, request.cancel, request.progress).await {
             Ok(operation) => operation,
             Err(_) if request.cancel.is_cancelled() => return Err(already_submitted_at(&sub)),
-            Err(_) => return Err(lost_submission_failure(&sub)),
+            // Unfinished at its last query, or unknown to Dreamina: said as it is, with where to look.
+            Err(failure) => return Err(post_submit_failure(&sub, failure)),
         };
         let resources = match succeeded(&operation) {
             Ok(resources) => resources,
@@ -2374,19 +2168,18 @@ impl Dreamina {
             self.record_charges(&sub.project_id, node, &resources, &mut outputs).await;
         }
         let mut credits = sub.credits;
+        let mut warning = None;
         let mut keep_draft_node = false;
         if sub.kind == "node" {
-            if request.kind == "image" && request.options["background"] == "transparent" {
-                let spent_so_far = credits.unwrap_or(0);
-                let (cut, spent) =
-                    self.cut_out(outputs, request, saved.credit_limit.saturating_sub(spent_so_far), work, &persist_key, &mut sub).await.map_err(|failure| {
-                        MediaFailure::new(
-                            append_submission_location(&sub, format!("Dreamina made the picture but could not remove its background. {}", failure.message)),
-                            MEDIA_ALREADY_SUBMITTED,
-                        )
-                    })?;
+            if request.kind == "image" && request.options["background"] == "transparent" && !sub.background_made {
+                let pictures = outputs.into_iter().zip(resources.iter().cloned()).collect();
+                let (cut, cut_credits, said) = self
+                    .cut_out(pictures, request, (saved.credit_limit, credits), work, &persist_key, &mut sub)
+                    .await
+                    .map_err(|failure| uncut(&sub, &failure))?;
                 outputs = cut;
-                credits = credits.map(|base| base + spent);
+                credits = cut_credits;
+                warning = said;
             }
             let promotions = if request.kind == "video" && outputs.len() == 1 { self.draft_promotions(request.model).await } else { None };
             if let (Some(resolutions), Some(output)) = (promotions, outputs.first_mut())
@@ -2396,81 +2189,146 @@ impl Dreamina {
                 keep_draft_node = true;
             }
         }
-        let cleanup_nodes = cleanup_nodes_for(&sub, keep_draft_node);
+        self.release_run(&sub, keep_draft_node, managed, &persist_key).await;
+        Ok(GeneratedMedia { outputs, revised_prompt: None, usage: None, credits, warning })
+    }
+
+    /// Once a run's results are in hand: its nodes come off the canvas after its job has saved them, or now, with its
+    /// record, for a run no job keeps.
+    async fn release_run(self: &Arc<Self>, sub: &DreaminaSubmission, keep_draft_node: bool, managed: bool, persist_key: &str) {
+        let cleanup_nodes = cleanup_nodes_for(sub, keep_draft_node);
         if managed {
-            register_pending_cleanup(&persist_key, self.clone(), cleanup_nodes);
+            register_cleanup_keeping(persist_key, self.clone(), cleanup_nodes, None);
         } else {
             for (project, node) in cleanup_nodes {
                 self.discard(&project, &node).await;
             }
-            self.forget_submission(&persist_key).await;
+            self.forget_submission(persist_key).await;
         }
-        Ok(GeneratedMedia { outputs, revised_prompt: None, usage: None, credits })
     }
 
     /// Reworks the one source (an image reference or a video clip): saves it as a node of its own, runs
     /// the rework on that node with the credit limit as the approved ceiling, follows it, downloads what it
     /// made and takes both nodes off the canvas. Dreamina names no price for a rework before it runs; the
     /// ceiling is what bounds it. A draft's promotion works on the draft's own node instead.
-    async fn run_edit(self: &Arc<Self>, request: &DreaminaRequest<'_>, limit: i64, work: &Path) -> Result<GeneratedMedia, MediaFailure> {
+    async fn run_edit(self: &Arc<Self>, request: &DreaminaRequest<'_>, limit: i64, work: &Path) -> Result<Accepted, MediaFailure> {
         if request.model == EDIT_PROMOTE {
-            return self.run_promotion(request, limit, work).await;
+            return self.run_promotion(request, limit).await;
         }
         let edit = EDITS
             .iter()
             .find(|edit| edit.model == request.model && edit.kind == request.kind)
             .ok_or_else(|| MediaFailure::new(format!("Dreamina cannot rework a {} that way.", request.kind), "MEDIA_OPTION_UNSUPPORTED"))?;
-        let source = match (request.kind, request.references.as_slice(), request.clips) {
-            ("image", [image], []) => Source::Image(image),
-            ("video", [], [clip]) if clip.kind == "video" => Source::Clip(clip),
-            _ => return Err(MediaFailure::new(format!("A Dreamina rework takes exactly one {}.", request.kind), "MEDIA_TOO_MANY_REFERENCES")),
+        let contract = self.contract().await?;
+        let offer = contract
+            .offer(edit)
+            .ok_or_else(|| MediaFailure::new(format!("The installed Dreamina CLI has no {} for a {}.", edit.step, edit.kind), "MEDIA_OPTION_UNSUPPORTED"))?;
+        let flags = rework_flags(edit, offer, request.options).map_err(|message| MediaFailure::new(message, "MEDIA_OPTION_UNSUPPORTED"))?;
+        match edit.model {
+            EDIT_VIDEO_EDIT => {
+                let [clip] = request.clips.as_slice() else {
+                    return Err(MediaFailure::new(
+                        "A video edit works on exactly one video; give the pictures it names as references.",
+                        "MEDIA_TOO_MANY_REFERENCES",
+                    ));
+                };
+                if clip.kind != "video" || request.prompt.trim().is_empty() {
+                    return Err(MediaFailure::new("A video edit takes a video and a prompt saying what to change.", "MEDIA_OPTION_UNSUPPORTED"));
+                }
+                // The CLI states no limit for the pictures it names: as many as any video run takes without one.
+                if request.references.len() > DEFAULT_VIDEO_REFERENCES {
+                    return Err(MediaFailure::new(
+                        format!("A video edit names at most {DEFAULT_VIDEO_REFERENCES} pictures; {} were given.", request.references.len()),
+                        "MEDIA_TOO_MANY_REFERENCES",
+                    ));
+                }
+                let mut flags = flags;
+                flags.push(format!("--prompt={}", request.prompt.trim()));
+                return self.rework(edit, &Source::Clip(clip), flags, &request.references, request, limit, work).await;
+            }
+            EDIT_TRANSLATE => {
+                let ([clip], []) = (request.clips.as_slice(), request.references.as_slice()) else {
+                    return Err(MediaFailure::new("A translation works on exactly one video.", "MEDIA_TOO_MANY_REFERENCES"));
+                };
+                if clip.kind != "video" {
+                    return Err(MediaFailure::new("A translation works on exactly one video.", "MEDIA_TOO_MANY_REFERENCES"));
+                }
+                let languages = asked_languages(offer, request.options).map_err(|message| MediaFailure::new(message, "MEDIA_OPTION_UNSUPPORTED"))?;
+                return self.rework_batch(edit, vec![Source::Clip(clip)], Some(languages), flags, request, limit, work).await;
+            }
+            _ => {}
+        }
+        let sources: Vec<Source> = match (request.kind, request.references.is_empty(), request.clips.is_empty()) {
+            ("image", false, true) => request.references.iter().map(Source::Image).collect(),
+            ("video", true, false) if request.clips.iter().all(|clip| clip.kind == "video") => request.clips.iter().map(Source::Clip).collect(),
+            _ => return Err(MediaFailure::new(format!("A Dreamina rework takes only the {}s it reworks.", request.kind), "MEDIA_TOO_MANY_REFERENCES")),
         };
-        self.rework(edit, &source, request.options, request, limit, work).await
+        let most = offer["sources"].as_u64().unwrap_or(1) as usize;
+        if sources.len() > most {
+            return Err(MediaFailure::new(
+                format!("This rework takes at most {most} {}s at once; {} were given.", request.kind, sources.len()),
+                "MEDIA_TOO_MANY_REFERENCES",
+            ));
+        }
+        if let [source] = sources.as_slice() {
+            return self.rework(edit, source, flags, &[], request, limit, work).await;
+        }
+        self.rework_batch(edit, sources, None, flags, request, limit, work).await
     }
 
-    /// Runs the rework `edit` on `source` with `options` under the credit limit; the source is saved under
-    /// the title of `request`'s prompt.
+    /// Runs the rework `edit` on `source` with its `flags` under the credit limit, naming `references` uploaded beside
+    /// it; the source is saved under the title of `request`'s prompt.
+    #[allow(clippy::too_many_arguments)]
     async fn rework(
         self: &Arc<Self>,
         edit: &Edit,
         source: &Source<'_>,
-        options: &Value,
+        mut flags: Vec<String>,
+        references: &[ImageReference],
         request: &DreaminaRequest<'_>,
         limit: i64,
         work: &Path,
-    ) -> Result<GeneratedMedia, MediaFailure> {
-        let (cancel, progress) = (request.cancel, request.progress);
-        let mut flags = Vec::new();
-        if let Some((name, option, values)) = edit.setting {
-            let value = options
-                .get(option)
-                .map(value_text)
-                .filter(|value| values.contains(&value.as_str()))
-                .ok_or_else(|| MediaFailure::new(format!("This rework takes {} {}.", option, values.join(", ")), "MEDIA_OPTION_UNSUPPORTED"))?;
-            // The image upscale of a chosen size is the service's pro upscale.
-            if edit.kind == "image" && edit.step == "upscale" {
-                flags.push(arg("--mode=pro"));
-            }
-            flags.push(format!("{name}={value}"));
-        }
+    ) -> Result<Accepted, MediaFailure> {
+        let cancel = request.cancel;
         let node = node_id();
         let at = node.as_str();
         let title = source_title(request.prompt);
         let title = title.as_str();
-        let project = self.on_canvas(|project| async move { self.import(&project, at, source, title, cancel, work).await }).await?;
+        let named = Mutex::new(Vec::new());
+        let named_ref = &named;
+        let project = self
+            .on_canvas(|project| async move {
+                let placed = self.import(&project, at, source, title, cancel, work).await?;
+                held(named_ref).clear();
+                if let Placed::CanvasGone = placed {
+                    return Ok(placed);
+                }
+                for (index, picture) in references.iter().enumerate() {
+                    let path = work.join(format!("reference-{}.{}", index + 1, extension(picture.mime())));
+                    match self.reference(&project, ("image", picture.bytes()), path, cancel).await {
+                        Ok(Some(resource)) => held(named_ref).push(format!("--ref=res:{resource}")),
+                        Ok(None) => return Ok(Placed::CanvasGone),
+                        Err(failure) => {
+                            self.discard(&project, at).await;
+                            return Err(failure);
+                        }
+                    }
+                }
+                Ok(Placed::Done)
+            })
+            .await?;
+        flags.extend(held(&named).drain(..));
         if cancel.is_cancelled() {
             self.discard(&project, &node).await;
             return Err(canceled());
         }
         let submit = uuid::Uuid::new_v4().to_string();
         let duration_seconds = match source {
-            Source::Clip(clip) if matches!(edit.model, EDIT_UPSCALE | EDIT_INTERPOLATE | EDIT_DEPTH) => {
-                clip.asset.as_ref().and_then(|asset| asset["durationSeconds"].as_f64())
-            }
+            Source::Clip(clip) => clip.asset.as_ref().and_then(|asset| asset["durationSeconds"].as_f64()),
             _ => None,
         };
-        let managed = request.options.get(JOB_ID_OPTION).and_then(Value::as_str).is_some_and(|id| !id.is_empty());
-        let persist_key = request.options.get(JOB_ID_OPTION).and_then(Value::as_str).filter(|id| !id.is_empty()).unwrap_or(&submit);
+        let managed = job_id(request.options).is_some();
+        let persist_key = job_id(request.options).unwrap_or(&submit);
         let mut submission = DreaminaSubmission {
             kind: "rework".to_owned(),
             submit_id: submit.clone(),
@@ -2481,6 +2339,9 @@ impl Dreamina {
             duration_seconds,
             canvas_url: self.saved().await.canvas_url,
             cutouts: Vec::new(),
+            handover: None,
+            background_made: false,
+            items: Vec::new(),
         };
         if let Err(failure) = self.record_submission(persist_key, &submission).await {
             self.discard(&project, &node).await;
@@ -2492,7 +2353,8 @@ impl Dreamina {
             return Err(canceled());
         }
         let args = [
-            vec![arg("node"), arg(edit.step), arg(edit.kind), format!("--project-id={project}"), format!("--node-id={node}")],
+            edit.args(),
+            vec![format!("--project-id={project}"), format!("--node-id={node}")],
             flags,
             vec![format!("--submit-id={submit}"), format!("--credit-ceiling={limit}")],
         ]
@@ -2510,13 +2372,22 @@ impl Dreamina {
         submission.output_node_id = output.clone();
         submission.credits = credits;
         let _ = self.record_submission(persist_key, &submission).await;
-        let finished = match self.observe(&submit, &project, cancel, progress).await {
+        Ok(Accepted::Single(SingleRun { submission, persist_key: persist_key.to_owned(), managed, credits, charge_node: output }))
+    }
+
+    /// Follows a rework or a promotion to its end and downloads what it made; both its nodes come off the canvas once
+    /// its job has saved it.
+    async fn follow_single(self: &Arc<Self>, run: SingleRun, request: &DreaminaRequest<'_>, work: &Path) -> Result<GeneratedMedia, MediaFailure> {
+        let SingleRun { submission, persist_key, managed, credits, charge_node } = run;
+        let persist_key = persist_key.as_str();
+        let (submit, project) = (submission.submit_id.as_str(), submission.project_id.as_str());
+        let finished = match self.observe(persist_key, submit, project, request.cancel, request.progress).await {
             Ok(finished) => finished,
             Err(failure) => {
                 if !managed {
                     self.forget_submission(persist_key).await;
                 }
-                return Err(if cancel.is_cancelled() { already_submitted_at(&submission) } else { post_submit_failure(&submission, failure) });
+                return Err(if request.cancel.is_cancelled() { already_submitted_at(&submission) } else { post_submit_failure(&submission, failure) });
             }
         };
         let resources = match succeeded(&finished) {
@@ -2530,7 +2401,7 @@ impl Dreamina {
             }
         };
         // A result that could not be downloaded stays on the canvas, to be taken from the Dreamina site.
-        let mut outputs = match self.download_all(&project, &resources, duration_seconds, work).await {
+        let mut outputs = match self.download_all(project, &resources, submission.duration_seconds, work).await {
             Ok(outputs) => outputs,
             Err(failure) => {
                 if !managed {
@@ -2539,26 +2410,390 @@ impl Dreamina {
                 return Err(post_submit_failure(&submission, failure));
             }
         };
-        if let Some(output) = &output {
-            self.record_charges(&project, output, &resources, &mut outputs).await;
+        if let Some(node) = &charge_node {
+            self.record_charges(project, node, &resources, &mut outputs).await;
         }
-        let cleanup_nodes = cleanup_nodes_for(&submission, false);
-        if managed {
-            register_pending_cleanup(persist_key, self.clone(), cleanup_nodes);
+        self.release_run(&submission, false, managed, persist_key).await;
+        Ok(GeneratedMedia { outputs, revised_prompt: None, usage: None, credits, warning: None })
+    }
+
+    /// Runs the rework `edit` once for each source, or once for each of `languages` on its one source, as one batch
+    /// with the credit limit as the ceiling of the whole batch, so Dreamina prices it all before running any of it.
+    /// Every source is saved as a node of its own and every run is journaled under its submit id before the batch
+    /// is submitted.
+    #[allow(clippy::too_many_arguments)]
+    async fn rework_batch(
+        self: &Arc<Self>,
+        edit: &Edit,
+        sources: Vec<Source<'_>>,
+        languages: Option<Vec<String>>,
+        mut flags: Vec<String>,
+        request: &DreaminaRequest<'_>,
+        limit: i64,
+        work: &Path,
+    ) -> Result<Accepted, MediaFailure> {
+        let cancel = request.cancel;
+        let nodes: Vec<String> = sources.iter().map(|_| node_id()).collect();
+        let title = source_title(request.prompt);
+        let (nodes_ref, sources_ref, title_ref) = (&nodes, &sources, title.as_str());
+        let project = self
+            .on_canvas(|project| async move {
+                for (index, source) in sources_ref.iter().enumerate() {
+                    let placed = self.import(&project, &nodes_ref[index], source, title_ref, cancel, &work.join(format!("source-{index}"))).await;
+                    if !matches!(placed, Ok(Placed::Done)) {
+                        self.discard_all(&project, &nodes_ref[..index]).await;
+                        return placed;
+                    }
+                }
+                Ok(Placed::Done)
+            })
+            .await?;
+        let languages = match languages {
+            Some(asked) => {
+                let offered = match self.inspect_translation(&project, &nodes[0], cancel).await {
+                    Ok(facts) => offered_languages(&facts, &asked).map_err(|message| MediaFailure::new(message, "MEDIA_OPTION_UNSUPPORTED")),
+                    Err(failure) => Err(failure),
+                };
+                match offered {
+                    Ok(languages) => languages,
+                    Err(failure) => {
+                        self.discard_all(&project, &nodes).await;
+                        return Err(failure);
+                    }
+                }
+            }
+            None => Vec::new(),
+        };
+        if cancel.is_cancelled() {
+            self.discard_all(&project, &nodes).await;
+            return Err(canceled());
+        }
+        let duration = |source: &Source| match source {
+            Source::Clip(clip) => clip.asset.as_ref().and_then(|asset| asset["durationSeconds"].as_f64()),
+            _ => None,
+        };
+        let item = |index: usize, source: usize, language: &str| BatchItem {
+            index,
+            source,
+            submit_id: uuid::Uuid::new_v4().to_string(),
+            node_id: nodes[source].clone(),
+            language: language.to_owned(),
+            output_node_id: None,
+            credits: None,
+            duration_seconds: duration(&sources[source]),
+            failed: None,
+            collected: false,
+        };
+        let items: Vec<BatchItem> = if languages.is_empty() {
+            (0..sources.len()).map(|index| item(index, index, "")).collect()
         } else {
-            for (project, node) in cleanup_nodes {
+            languages.iter().enumerate().map(|(index, language)| item(index, 0, language)).collect()
+        };
+        let first = items[0].submit_id.clone();
+        let persist_key = job_id(request.options).unwrap_or(&first).to_owned();
+        let mut submission = DreaminaSubmission {
+            kind: "batch".to_owned(),
+            submit_id: first,
+            project_id: project.clone(),
+            node_id: String::new(),
+            output_node_id: None,
+            credits: None,
+            duration_seconds: None,
+            canvas_url: self.saved().await.canvas_url,
+            cutouts: Vec::new(),
+            handover: None,
+            background_made: false,
+            items,
+        };
+        if let Err(failure) = self.record_submission(&persist_key, &submission).await {
+            self.discard_all(&project, &nodes).await;
+            return Err(failure);
+        }
+        if !try_mark_submitted(&persist_key, cancel) {
+            self.forget_submission(&persist_key).await;
+            self.discard_all(&project, &nodes).await;
+            return Err(canceled());
+        }
+        let mut args = edit.args();
+        args.push(format!("--project-id={project}"));
+        args.extend(nodes.iter().map(|node| format!("--node-id={node}")));
+        args.extend(languages.iter().map(|language| format!("--target-language={language}")));
+        args.append(&mut flags);
+        args.extend(submission.items.iter().map(|item| format!("--submit-id={}", item.submit_id)));
+        args.push(format!("--credit-ceiling={limit}"));
+        let run = self.cli.run(args, DEFAULT_PROCESS_TIMEOUT, None).await;
+        // Refused as a whole, the batch ran nothing; any other end may have run every item, each followed by its id.
+        let mut refused = if run.ok() { Vec::new() } else { refusal(&run, &Value::Null, "the rework", limit).into_iter().collect() };
+        if refused.is_empty() && run.ok() {
+            let replies = run.data()["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+            for item in &mut submission.items {
+                let Some(reply) = replies.iter().find(|reply| reply["submitId"] == item.submit_id.as_str()) else { continue };
+                if let Some(failure) = refusal(&run, reply, "the rework", limit) {
+                    item.failed = Some(failure.message.clone());
+                    refused.push(failure);
+                    continue;
+                }
+                item.output_node_id = reply["nodeId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
+                item.credits = reply["authorizedCredits"].as_i64();
+            }
+        }
+        if (!run.ok() && !refused.is_empty()) || submission.items.iter().all(|item| item.failed.is_some()) {
+            self.forget_submission(&persist_key).await;
+            clear_submitted(&persist_key);
+            self.discard_all(&project, &nodes).await;
+            let first = refused.swap_remove(0);
+            if submission.items.len() == 1 || !run.ok() {
+                return Err(first);
+            }
+            return Err(MediaFailure { message: bound_message(format!("Dreamina refused every item: {}", failed_items(&submission.items))), ..first });
+        }
+        let _ = self.record_submission(&persist_key, &submission).await;
+        Ok(Accepted::Batch { submission, persist_key })
+    }
+
+    /// Follows every run of a batch not yet collected, each on its own, and hands back what each made marked with
+    /// its source, language and place in the batch, what made nothing named in the warning of the first result. A
+    /// run not collected now (its result could not be downloaded, it was still unfinished at its last query, or Dreamina
+    /// left it to the user) stays journaled under its id beside what the others made, so a recovery collects it instead
+    /// of submitting it twice; when no run was collected the batch fails as such a single run does, with its code.
+    async fn follow_batch(
+        self: &Arc<Self>,
+        sub: &mut DreaminaSubmission,
+        request: &DreaminaRequest<'_>,
+        work: &Path,
+        persist_key: &str,
+    ) -> Result<GeneratedMedia, MediaFailure> {
+        let managed = job_id(request.options).is_some();
+        let subtitles = request.options["subtitles"] == true;
+        let (mut outputs, mut unsubtitled, mut credits) = (Vec::new(), Vec::new(), None::<i64>);
+        let (mut collected, mut open, mut open_code) = (Vec::new(), Vec::new(), None);
+        let total = sub.items.len();
+        for position in 0..total {
+            let item = sub.items[position].clone();
+            if item.failed.is_some() || item.collected {
+                continue;
+            }
+            let finished = match self.observe(persist_key, &item.submit_id, &sub.project_id, request.cancel, request.progress).await {
+                Ok(finished) => finished,
+                Err(_) if request.cancel.is_cancelled() => return Err(already_submitted_at(sub)),
+                Err(failure) => {
+                    open.push(format!("{} ({})", item.label(), failure.message.trim_end_matches('.')));
+                    open_code.get_or_insert(failure.code);
+                    continue;
+                }
+            };
+            let resources = match succeeded(&finished) {
+                Ok(resources) => resources,
+                Err(failure) => {
+                    sub.items[position].failed = Some(failure.message);
+                    let _ = self.record_submission(persist_key, sub).await;
+                    continue;
+                }
+            };
+            let folder = work.join(format!("item-{position}"));
+            let mut made = match self.download_all(&sub.project_id, &resources, item.duration_seconds, &folder).await {
+                Ok(made) => made,
+                Err(failure) => {
+                    open.push(format!("{} ({})", item.label(), failure.message.trim_end_matches('.')));
+                    open_code.get_or_insert(failure.code);
+                    continue;
+                }
+            };
+            if let Some(node) = item.output_node_id.as_deref() {
+                self.record_charges(&sub.project_id, node, &resources, &mut made).await;
+            }
+            for (number, (output, resource)) in made.iter_mut().zip(&resources).enumerate() {
+                output.meta.insert("sourceIndex".into(), json!(item.source));
+                // Its place in the whole batch, the same on every recovery, so a result saved before is not saved again.
+                output.meta.insert("outputIndex".into(), json!(position + number * total));
+                if !item.language.is_empty() {
+                    output.meta.insert("language".into(), json!(item.language));
+                }
+                if subtitles {
+                    match self.subtitle(&sub.project_id, resource, &folder.join(format!("subtitle-{number}"))).await {
+                        Ok(subtitle) => {
+                            output.meta.insert("subtitle".into(), subtitle);
+                        }
+                        Err(failure) => unsubtitled.push(format!("{} came without its subtitle ({})", item.label(), failure.message)),
+                    }
+                }
+            }
+            if let Some(spent) = item.credits {
+                credits = Some(credits.unwrap_or(0) + spent);
+            }
+            outputs.extend(made);
+            collected.push(position);
+        }
+        if outputs.is_empty() {
+            if open.is_empty() {
+                for (project, node) in cleanup_nodes_for(sub, false) {
+                    self.discard(&project, &node).await;
+                }
+                self.forget_submission(persist_key).await;
+                return Err(MediaFailure::new(bound_message(format!("Dreamina made nothing: {}", failed_items(&sub.items))), "MEDIA_UPSTREAM_FAILED"));
+            }
+            let mut failure = MediaFailure::new(bound_message(format!("Dreamina did not hand over {}", open.join("; "))), "MEDIA_UPSTREAM_FAILED");
+            failure.code = open_code.flatten().or(failure.code);
+            return Err(post_submit_failure(sub, failure));
+        }
+        let unmade = sub.items.iter().filter(|item| item.failed.is_some()).count();
+        let mut warnings = Vec::new();
+        if unmade > 0 {
+            warnings.push(format!("Dreamina made {} of {total}; nothing came of {}.", total - unmade, failed_items(&sub.items)));
+        }
+        if !open.is_empty() {
+            warnings.push(format!("Still to collect from Dreamina, by its own id on the next start: {}.", open.join("; ")));
+        }
+        warnings.extend(unsubtitled);
+        if !warnings.is_empty() {
+            outputs[0].meta.insert("warning".into(), json!(bound_message(warnings.join(" "))));
+        }
+        let mut after = sub.clone();
+        for position in collected {
+            after.items[position].collected = true;
+        }
+        let (nodes, keep) = if unresolved(&after) { (settled_nodes(&after), Some(after)) } else { (cleanup_nodes_for(sub, false), None) };
+        if managed {
+            register_cleanup_keeping(persist_key, self.clone(), nodes, keep);
+        } else {
+            for (project, node) in nodes {
                 self.discard(&project, &node).await;
             }
-            self.forget_submission(persist_key).await;
+            match keep {
+                Some(open_runs) => {
+                    let _ = self.record_submission(persist_key, &open_runs).await;
+                }
+                None => self.forget_submission(persist_key).await,
+            }
         }
-        Ok(GeneratedMedia { outputs, revised_prompt: None, usage: None, credits })
+        Ok(GeneratedMedia { outputs, revised_prompt: None, usage: None, credits, warning: None })
+    }
+
+    async fn discard_all(&self, project: &str, nodes: &[String]) {
+        for node in nodes {
+            self.discard(project, node).await;
+        }
+    }
+
+    /// What Dreamina can translate the saved video into, asked without charge: `{ languages, maxLanguages,
+    /// maxSourceSeconds? }`, or why it cannot translate it.
+    async fn inspect_translation(&self, project: &str, node: &str, cancel: &CancellationToken) -> Result<Value, MediaFailure> {
+        let args = vec![arg("node"), arg("translate"), arg("video"), arg("inspect"), format!("--project-id={project}"), format!("--node-id={node}")];
+        let reply = self.cli.run(args, DEFAULT_PROCESS_TIMEOUT, Some(cancel.clone())).await;
+        if cancel.is_cancelled() {
+            return Err(canceled());
+        }
+        if !reply.ok() {
+            return Err(step_failure("check the video for translation", &reply));
+        }
+        let item = &reply.data()["items"][0];
+        let facts = &item["preflight"]["videoTranslation"];
+        let languages: Vec<&str> = facts["targetLanguages"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if item["errorCode"].as_i64().is_some_and(|code| code != 0) || languages.is_empty() {
+            let reasons: Vec<&str> = item["diagnostics"].as_array().into_iter().flatten().filter_map(|entry| entry["detail"].as_str()).collect();
+            let why = if reasons.is_empty() { "it is not eligible.".to_owned() } else { redact_cli_text(&reasons.join(" ")) };
+            return Err(MediaFailure::new(bound_message(format!("Dreamina cannot translate this video: {why}")), "MEDIA_OPTION_UNSUPPORTED"));
+        }
+        let mut found = json!({ "languages": languages, "maxLanguages": facts["maxLanguages"] });
+        if let Some(most) = facts["maxSourceDurationMs"].as_f64() {
+            found["maxSourceSeconds"] = mixdog_js::json_number(most / 1000.0);
+        }
+        Ok(found)
+    }
+
+    /// The languages Dreamina can translate `clip` into, read without charge from a node of it saved for the
+    /// question and taken off again, all of it within the price budget; a CLI that cannot translate is told before
+    /// anything is uploaded.
+    pub async fn translation_languages(self: &Arc<Self>, clip: &MediaClip) -> Result<Value, MediaFailure> {
+        if !self.saved().await.connected {
+            return Err(MediaFailure::new(NOT_CONNECTED, "MEDIA_LANE_UNAUTHENTICATED"));
+        }
+        if clip.kind != "video" {
+            return Err(MediaFailure::new("A translation works on a video.", "MEDIA_OPTION_UNSUPPORTED"));
+        }
+        let budget = self.price_budget();
+        let translate = EDITS.iter().find(|edit| edit.model == EDIT_TRANSLATE).expect("translation is a rework");
+        let cancel = CancellationToken::new();
+        let work = ScratchGuard::new(&self.scratch, self.io);
+        let node = node_id();
+        let source = Source::Clip(clip);
+        let placed = Mutex::new(None::<String>);
+        let (at, source_ref, cancel_ref, work_path, placed_ref) = (node.as_str(), &source, &cancel, work.path(), &placed);
+        let step = async {
+            if self.contract().await?.offer(translate).is_none() {
+                return Err(MediaFailure::new("The installed Dreamina CLI cannot translate a video; update it.", "MEDIA_OPTION_UNSUPPORTED"));
+            }
+            // The clip is the user's own: it goes only to a canvas of the account and space chosen in Mixdog.
+            self.check_payer().await?;
+            let project = self
+                .on_canvas(|project| async move {
+                    let imported = self.import(&project, at, source_ref, CANVAS_NAME, cancel_ref, work_path).await;
+                    if matches!(imported, Ok(Placed::Done)) {
+                        *held(placed_ref) = Some(project);
+                    }
+                    imported
+                })
+                .await?;
+            let found = self.inspect_translation(&project, at, cancel_ref).await;
+            held(placed_ref).take();
+            self.discard(&project, at).await;
+            found
+        };
+        let found = tokio::select! {
+            found = step => found,
+            () = mixdog_rt::time::sleep(budget) => {
+                cancel.cancel();
+                if let Some(project) = held(&placed).take() {
+                    self.discard_in_background(project, node.clone());
+                }
+                Err(price_timeout())
+            }
+        };
+        work.cleanup().await;
+        found
+    }
+
+    /// The subtitle Dreamina attached to a translated result: `{ fileName, text }`.
+    async fn subtitle(&self, project: &str, resource: &str, folder: &Path) -> Result<Value, MediaFailure> {
+        let created = folder.to_path_buf();
+        on_disk(self.io, move |lane| mixdog_fsio::create_dir_all(lane, &created))
+            .await
+            .map_err(|error| MediaFailure::new(format!("The subtitle could not be received: {error}"), "MEDIA_UPSTREAM_FAILED"))?;
+        let args = vec![
+            arg("resource"),
+            arg("download"),
+            arg(resource),
+            format!("--project-id={project}"),
+            format!("--output={}", folder.display()),
+            arg("--attachment=subtitle"),
+        ];
+        let reply = self.cli.run(args, TRANSFER_TIMEOUT, None).await;
+        let reported = PathBuf::from(reply.data()["path"].as_str().unwrap_or_default());
+        if !reply.ok() || reported.as_os_str().is_empty() {
+            return Err(step_failure("download the subtitle", &reply));
+        }
+        let name = reported.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let bytes = read_result_bounded(self.io, folder.to_path_buf(), reported, MAX_GENERATED_MEDIA_BYTES).await?;
+        let text = String::from_utf8(bytes).map_err(|_| MediaFailure::new("The subtitle Dreamina sent is not text.", "MEDIA_UPSTREAM_FAILED"))?;
+        Ok(json!({ "fileName": name, "text": text }))
+    }
+
+    /// How many sources the rework `model` of `kind` takes at once on the installed CLI.
+    pub async fn rework_sources(&self, model: &str, kind: &str) -> usize {
+        let Ok(contract) = self.contract().await else { return 1 };
+        EDITS
+            .iter()
+            .find(|edit| edit.model == model && edit.kind == kind)
+            .and_then(|edit| contract.offer(edit))
+            .and_then(|offer| offer["sources"].as_u64())
+            .map_or(1, |most| most as usize)
     }
 
     /// Renders a draft in full: the draft's node, kept on the canvas when it was made, is promoted to the
     /// chosen resolution with the credit limit as the approved ceiling. The draft stays, to be promoted
     /// again; the final video's node is taken off once it is read.
-    async fn run_promotion(self: &Arc<Self>, request: &DreaminaRequest<'_>, limit: i64, work: &Path) -> Result<GeneratedMedia, MediaFailure> {
-        let [clip] = request.clips else {
+    async fn run_promotion(self: &Arc<Self>, request: &DreaminaRequest<'_>, limit: i64) -> Result<Accepted, MediaFailure> {
+        let [clip] = request.clips.as_slice() else {
             return Err(MediaFailure::new("A promotion takes exactly one draft video.", "MEDIA_TOO_MANY_REFERENCES"));
         };
         let draft = clip
@@ -2580,8 +2815,8 @@ impl Dreamina {
         }
         let submit = uuid::Uuid::new_v4().to_string();
         let duration_seconds = clip.asset.as_ref().and_then(|asset| asset["durationSeconds"].as_f64());
-        let managed = request.options.get(JOB_ID_OPTION).and_then(Value::as_str).is_some_and(|id| !id.is_empty());
-        let persist_key = request.options.get(JOB_ID_OPTION).and_then(Value::as_str).filter(|id| !id.is_empty()).unwrap_or(&submit);
+        let managed = job_id(request.options).is_some();
+        let persist_key = job_id(request.options).unwrap_or(&submit);
         let saved = self.saved().await;
         let canvas_url = if saved.project_id == project { saved.canvas_url } else { String::new() };
         let mut submission = DreaminaSubmission {
@@ -2594,6 +2829,9 @@ impl Dreamina {
             duration_seconds,
             canvas_url,
             cutouts: Vec::new(),
+            handover: None,
+            background_made: false,
+            items: Vec::new(),
         };
         self.record_submission(persist_key, &submission).await?;
         if !try_mark_submitted(persist_key, request.cancel) {
@@ -2624,47 +2862,10 @@ impl Dreamina {
         }
         let credits = data["authorizedCredits"].as_i64().or_else(|| data["totalMaxCredits"].as_i64());
         let output = data["nodeId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
-        submission.output_node_id = output.clone();
+        submission.output_node_id = output;
         submission.credits = credits;
         let _ = self.record_submission(persist_key, &submission).await;
-        let finished = match self.observe(&submit, project, request.cancel, request.progress).await {
-            Ok(finished) => finished,
-            Err(failure) => {
-                if !managed {
-                    self.forget_submission(persist_key).await;
-                }
-                return Err(if request.cancel.is_cancelled() { already_submitted_at(&submission) } else { post_submit_failure(&submission, failure) });
-            }
-        };
-        let resources = match succeeded(&finished) {
-            Ok(resources) => resources,
-            Err(failure) => {
-                for (project, node) in cleanup_nodes_for(&submission, false) {
-                    self.discard(&project, &node).await;
-                }
-                self.forget_submission(persist_key).await;
-                return Err(failure);
-            }
-        };
-        let outputs = match self.download_all(project, &resources, duration_seconds, work).await {
-            Ok(outputs) => outputs,
-            Err(failure) => {
-                if !managed {
-                    self.forget_submission(persist_key).await;
-                }
-                return Err(post_submit_failure(&submission, failure));
-            }
-        };
-        let cleanup_nodes = cleanup_nodes_for(&submission, false);
-        if managed {
-            register_pending_cleanup(persist_key, self.clone(), cleanup_nodes);
-        } else {
-            for (project, node) in cleanup_nodes {
-                self.discard(&project, &node).await;
-            }
-            self.forget_submission(persist_key).await;
-        }
-        Ok(GeneratedMedia { outputs, revised_prompt: None, usage: None, credits })
+        Ok(Accepted::Single(SingleRun { submission, persist_key: persist_key.to_owned(), managed, credits, charge_node: None }))
     }
 
     /// Credits one generation of the request would cost: the price Dreamina last named for the same
@@ -2769,7 +2970,9 @@ impl Dreamina {
             let work_path = work.path().to_path_buf();
             let node_ref = node.clone();
             async move {
-                let request = DreaminaRequest { kind, model, prompt, options, references: Vec::new(), clips: &[], cancel: &cancel, progress: &|_: f64| {} };
+                self.check_payer().await?;
+                let request =
+                    DreaminaRequest { kind, model, prompt, options, references: Vec::new(), clips: Vec::new(), cancel: &cancel, progress: &|_: f64| {} };
                 let project = self.placed_with(&node_ref, &request, mode, flags, &work_path, PlaceOptions::preview(), Some(&placed_project)).await?;
                 let quoted = self.quote(&project, &node_ref, &cancel, PRICE_STEP_TIMEOUT).await;
                 *held(&placed_project) = None;
@@ -2797,10 +3000,7 @@ impl Dreamina {
 
     /// The mode the references choose on the model and the flags of the options, refused as Dreamina would refuse them.
     async fn plan(self: &Arc<Self>, kind: &str, model: &str, counts: Counts, options: &Value) -> Result<(Value, Vec<String>), MediaFailure> {
-        let rows = self.models().await.map_err(|failure| {
-            let code = failure.code.unwrap_or_else(|| "MEDIA_CATALOG_UNAVAILABLE".to_owned());
-            MediaFailure::new(failure.message.unwrap_or_else(|| "The Dreamina model list is unavailable.".to_owned()), &code)
-        })?;
+        let rows = self.models().await.map_err(|failure| catalog_unavailable(failure, "The Dreamina model list is unavailable."))?;
         let row = rows
             .iter()
             .find(|row| row["model"] == model && row["type"] == kind)
@@ -2822,10 +3022,6 @@ impl Dreamina {
 
     /// Saves the node on the working canvas, on a new one when the old was deleted on the Dreamina site;
     /// answers the canvas it is on.
-    async fn placed(self: &Arc<Self>, node: &str, request: &DreaminaRequest<'_>, mode: &Value, flags: &[String], work: &Path) -> Result<String, MediaFailure> {
-        self.placed_with(node, request, mode, flags, work, PlaceOptions::generation(), None).await
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn placed_with(
         self: &Arc<Self>,
@@ -2983,12 +3179,12 @@ impl Dreamina {
         reply.data()["totalMaxCredits"].as_i64().ok_or_else(|| MediaFailure::new("Dreamina gave no price for the generation.", "MEDIA_UPSTREAM_FAILED"))
     }
 
-    async fn run_node(self: &Arc<Self>, request: &DreaminaRequest<'_>, account_key: &str, limit: i64, work: &Path) -> Result<GeneratedMedia, MediaFailure> {
+    async fn run_node(self: &Arc<Self>, request: &DreaminaRequest<'_>, account_key: &str, limit: i64, work: &Path) -> Result<Accepted, MediaFailure> {
         let counts = request.counts();
         let (mode, flags) = self.plan(request.kind, request.model, counts, request.options).await?;
         let key = price_key(account_key, request.kind, request.model, &mode, &flags, counts, request.prompt);
         let node = node_id();
-        let project = self.placed(&node, request, &mode, &flags, work).await?;
+        let project = self.placed_with(&node, request, &mode, &flags, work, PlaceOptions::generation(), None).await?;
         let total = match self.quote(&project, &node, request.cancel, DEFAULT_PROCESS_TIMEOUT).await {
             Ok(total) => total,
             Err(failure) => {
@@ -2997,7 +3193,8 @@ impl Dreamina {
             }
         };
         held(&self.prices).insert(key, (total, Instant::now()));
-        let stopped = if let Err(over) = check_credit_limit(request.kind, request.options, total, limit) {
+        let cut_out = cuts_out(request.kind, request.options, &flags);
+        let stopped = if let Err(over) = check_credit_limit(cut_out, total, limit) {
             Some(over)
         } else if request.cancel.is_cancelled() {
             Some(canceled())
@@ -3028,9 +3225,20 @@ impl Dreamina {
         }
         let submit = uuid::Uuid::new_v4().to_string();
         let duration_seconds = (request.kind != "image").then(|| request.options["duration"].as_f64()).flatten();
-        let managed = request.options.get(JOB_ID_OPTION).and_then(Value::as_str).is_some_and(|id| !id.is_empty());
-        let persist_key = request.options.get(JOB_ID_OPTION).and_then(Value::as_str).filter(|id| !id.is_empty()).unwrap_or(&submit);
-        let mut submission = DreaminaSubmission {
+        let managed = job_id(request.options).is_some();
+        let persist_key = job_id(request.options).unwrap_or(&submit);
+        let background_made = request.kind == "image" && request.options["background"] == "transparent" && !cut_out;
+        // Releases that do not know `backgroundMade` read a stopped first cutout as none owed, and submit none on recovery.
+        let stopped_cutout = CutoutSubmission {
+            index: 0,
+            submit_id: String::new(),
+            project_id: String::new(),
+            node_id: String::new(),
+            output_node_id: None,
+            credits: None,
+            failed: true,
+        };
+        let submission = DreaminaSubmission {
             kind: "node".to_owned(),
             submit_id: submit.clone(),
             project_id: project.clone(),
@@ -3039,7 +3247,10 @@ impl Dreamina {
             credits: Some(total),
             duration_seconds,
             canvas_url: self.saved().await.canvas_url,
-            cutouts: Vec::new(),
+            cutouts: if background_made { vec![stopped_cutout] } else { Vec::new() },
+            handover: None,
+            background_made,
+            items: Vec::new(),
         };
         if let Err(failure) = self.record_submission(persist_key, &submission).await {
             self.discard(&project, &node).await;
@@ -3065,7 +3276,16 @@ impl Dreamina {
             self.discard(&project, &node).await;
             return Err(refused);
         }
-        let operation = match self.observe(&submit, &project, request.cancel, request.progress).await {
+        Ok(Accepted::Node(NodeRun { submission, persist_key: persist_key.to_owned(), managed, cut_out, limit, total }))
+    }
+
+    /// Follows a generation's node run to its end, downloads what it made and cuts out the pictures it owes a cutout.
+    async fn follow_node(self: &Arc<Self>, run: NodeRun, request: &DreaminaRequest<'_>, work: &Path) -> Result<GeneratedMedia, MediaFailure> {
+        let NodeRun { mut submission, persist_key, managed, cut_out, limit, total } = run;
+        let persist_key = persist_key.as_str();
+        let (submit, project, node) = (submission.submit_id.clone(), submission.project_id.clone(), submission.node_id.clone());
+        let duration_seconds = submission.duration_seconds;
+        let operation = match self.observe(persist_key, &submit, &project, request.cancel, request.progress).await {
             Ok(operation) => operation,
             Err(failure) => {
                 if !managed {
@@ -3092,23 +3312,23 @@ impl Dreamina {
             }
         };
         self.record_charges(&project, &node, &resources, &mut outputs).await;
-        let mut credits = total;
-        if request.kind == "image" && request.options["background"] == "transparent" {
+        let mut credits = Some(total);
+        let mut warning = None;
+        if cut_out {
             // Until every picture is cut out, the generation's node is what keeps them; only a cancel or post-submit error stops that.
-            let (cut, spent) = match self.cut_out(outputs, request, limit.saturating_sub(total), work, persist_key, &mut submission).await {
+            let pictures = outputs.into_iter().zip(resources.iter().cloned()).collect();
+            let (cut, cut_credits, said) = match self.cut_out(pictures, request, (limit, credits), work, persist_key, &mut submission).await {
                 Ok(result) => result,
                 Err(failure) => {
                     if !managed {
                         self.forget_submission(persist_key).await;
                     }
-                    return Err(MediaFailure::new(
-                        append_submission_location(&submission, format!("Dreamina made the picture but could not remove its background. {}", failure.message)),
-                        MEDIA_ALREADY_SUBMITTED,
-                    ));
+                    return Err(uncut(&submission, &failure));
                 }
             };
             outputs = cut;
-            credits += spent;
+            credits = cut_credits;
+            warning = said;
         }
         // A draft keeps its node, the one thing a promotion works on. The CLI promotes a node, not one of
         // its results, so only a draft that made one video can be promoted.
@@ -3118,87 +3338,156 @@ impl Dreamina {
             output.meta.insert("dreaminaDraft".into(), json!({ "projectId": project, "nodeId": node, "resolutions": resolutions }));
             keep_draft_node = true;
         }
-        let cleanup_nodes = cleanup_nodes_for(&submission, keep_draft_node);
-        if managed {
-            register_pending_cleanup(persist_key, self.clone(), cleanup_nodes);
-        } else {
-            for (project, node) in cleanup_nodes {
-                self.discard(&project, &node).await;
-            }
-            self.forget_submission(persist_key).await;
-        }
-        Ok(GeneratedMedia { outputs, revised_prompt: None, usage: None, credits: Some(credits) })
+        self.release_run(&submission, keep_draft_node, managed, persist_key).await;
+        Ok(GeneratedMedia { outputs, revised_prompt: None, usage: None, credits, warning })
     }
 
-    /// Each picture cut out from its background under what remains of the per-run credit limit, and what the
-    /// cutouts cost together. Each cutout's submission identity is persisted in `submission.cutouts` BEFORE
+    /// Each picture, with the resource it was downloaded from, cut out from its background under what remains of the
+    /// per-run credit limit, what the generation and its cutouts cost together (`base` the generation's own), and the
+    /// job's warning. A picture whose cutout did not happen comes with its background and a warning of its own saying
+    /// why; the job's warning names every such picture. That handover is final for the job: it is journaled with the
+    /// job's warning before any picture is saved, so a restart hands over the same pictures and takes up no cutout. A
+    /// cutout Dreamina says ended comes off the canvas; one that may still finish stays there, which the job's warning
+    /// says, and only its record goes. Each cutout's submission identity is persisted in `submission.cutouts` BEFORE
     /// invoking the CLI so a restart resumes it instead of charging a second cutout.
     async fn cut_out(
         self: &Arc<Self>,
-        pictures: Vec<MediaOutput>,
+        pictures: Vec<(MediaOutput, String)>,
         request: &DreaminaRequest<'_>,
-        remaining_budget: i64,
+        (limit, base): (i64, Option<i64>),
         work: &Path,
         persist_key: &str,
         submission: &mut DreaminaSubmission,
-    ) -> Result<(Vec<MediaOutput>, i64), MediaFailure> {
+    ) -> Result<(Vec<MediaOutput>, Option<i64>, Option<String>), MediaFailure> {
         let edit = EDITS.iter().find(|edit| edit.model == EDIT_CUTOUT).expect("the cutout is a rework");
-        let mut cut = Vec::with_capacity(pictures.len());
+        let total = pictures.len();
+        let mut cut = Vec::with_capacity(total);
+        // Where each result was made: the journaled handover downloads it from there again.
+        let mut made = Vec::with_capacity(total);
+        let mut kept = Vec::new();
+        // Cutouts Dreamina may still finish: they stay on the canvas, without a record.
+        let mut left = Vec::new();
         let mut spent = 0;
-        let mut remaining = remaining_budget;
-        let mut stopped = false;
-        for (index, picture) in pictures.into_iter().enumerate() {
+        let mut remaining = limit.saturating_sub(base.unwrap_or(0));
+        // The first picture whose background removal did not happen: the pictures after it keep their background too.
+        let mut stopped: Option<usize> = None;
+        'pictures: for (index, (mut picture, resource)) in pictures.into_iter().enumerate() {
             let cutout_work = work.join(format!("cutout-{index}"));
-            if let Some(existing_pos) = submission.cutouts.iter().position(|c| c.index == index) {
-                let existing = submission.cutouts[existing_pos].clone();
-                if existing.failed {
-                    stopped = true;
-                    cut.push(picture);
-                    continue;
-                }
-                let finished = match self.observe(&existing.submit_id, &existing.project_id, request.cancel, request.progress).await {
+            let why = 'uncut: {
+                let position = match submission.cutouts.iter().position(|c| c.index == index) {
+                    Some(position) if submission.cutouts[position].failed => {
+                        break 'uncut "Dreamina's removal of it failed on an earlier try".to_owned();
+                    }
+                    Some(position) => position,
+                    None => {
+                        if remaining <= 0 {
+                            break 'uncut "the credit limit per generation was used up before its removal".to_owned();
+                        }
+                        if let Some(first) = stopped {
+                            break 'uncut format!("its removal stopped after picture {first}");
+                        }
+                        if request.cancel.is_cancelled() {
+                            break 'uncut CUTOUT_CANCELED_BEFORE.to_owned();
+                        }
+                        let cutout_node = node_id();
+                        let at = cutout_node.as_str();
+                        let title = source_title(request.prompt);
+                        let title = title.as_str();
+                        let source = Source::Made(&picture);
+                        let source_ref = &source;
+                        let cutout_work_ref = cutout_work.as_path();
+                        let cutout_project = match self
+                            .on_canvas(|project| async move { self.import(&project, at, source_ref, title, request.cancel, cutout_work_ref).await })
+                            .await
+                        {
+                            Ok(project) => project,
+                            Err(_) if request.cancel.is_cancelled() => break 'uncut CUTOUT_CANCELED_BEFORE.to_owned(),
+                            Err(failure) => break 'uncut failure.message,
+                        };
+                        if request.cancel.is_cancelled() {
+                            self.discard(&cutout_project, &cutout_node).await;
+                            break 'uncut CUTOUT_CANCELED_BEFORE.to_owned();
+                        }
+                        let cutout_submit = uuid::Uuid::new_v4().to_string();
+                        submission.cutouts.push(CutoutSubmission {
+                            index,
+                            submit_id: cutout_submit.clone(),
+                            project_id: cutout_project.clone(),
+                            node_id: cutout_node.clone(),
+                            output_node_id: None,
+                            credits: None,
+                            failed: false,
+                        });
+                        if let Err(failure) = self.record_submission(persist_key, submission).await {
+                            submission.cutouts.pop();
+                            self.discard(&cutout_project, &cutout_node).await;
+                            return Err(failure);
+                        }
+                        if request.cancel.is_cancelled() {
+                            submission.cutouts.pop();
+                            let _ = self.record_submission(persist_key, submission).await;
+                            self.discard(&cutout_project, &cutout_node).await;
+                            break 'uncut CUTOUT_CANCELED_BEFORE.to_owned();
+                        }
+                        let args = [
+                            edit.args(),
+                            vec![
+                                format!("--project-id={cutout_project}"),
+                                format!("--node-id={cutout_node}"),
+                                format!("--submit-id={cutout_submit}"),
+                                format!("--credit-ceiling={remaining}"),
+                            ],
+                        ]
+                        .concat();
+                        let run = self.cli.run(args, DEFAULT_PROCESS_TIMEOUT, None).await;
+                        let item = &run.data()["items"][0];
+                        if let Some(refused) = refusal(&run, item, "the rework", remaining) {
+                            submission.cutouts.pop();
+                            let _ = self.record_submission(persist_key, submission).await;
+                            self.discard(&cutout_project, &cutout_node).await;
+                            break 'uncut refused.message;
+                        }
+                        if let Some(entry) = submission.cutouts.last_mut() {
+                            entry.output_node_id = item["nodeId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
+                            entry.credits = item["authorizedCredits"].as_i64().or_else(|| run.data()["totalMaxCredits"].as_i64());
+                        }
+                        let _ = self.record_submission(persist_key, submission).await;
+                        submission.cutouts.len() - 1
+                    }
+                };
+                let entry = submission.cutouts[position].clone();
+                let finished = match self.follow(persist_key, &entry.submit_id, &entry.project_id, request.cancel, request.progress).await {
                     Ok(finished) => finished,
-                    Err(_) if request.cancel.is_cancelled() => return Err(already_submitted_at(submission)),
-                    Err(failure) => return Err(post_submit_failure(submission, failure)),
+                    // It may still finish: it stays on the canvas, and the handover drops its record.
+                    Err(unfollowed) => {
+                        left.push(entry);
+                        break 'uncut match unfollowed {
+                            Unfollowed::Canceled => CUTOUT_STOPPED_HERE,
+                            Unfollowed::Unknown => CUTOUT_UNKNOWN,
+                            Unfollowed::Unfinished(_) => CUTOUT_UNFINISHED,
+                        }
+                        .to_owned();
+                    }
                 };
                 let resources = match succeeded(&finished) {
                     Ok(resources) => resources,
                     Err(failure) => {
+                        self.drop_cutout(persist_key, submission, position).await;
                         let state = finished["state"].as_str().unwrap_or("").to_ascii_lowercase();
-                        if matches!(state.as_str(), "failed" | "canceled" | "cancelled" | "rejected") {
-                            if !existing.node_id.is_empty() {
-                                self.discard(&existing.project_id, &existing.node_id).await;
-                            }
-                            if let Some(output) = existing.output_node_id.as_deref().filter(|id| !id.is_empty()) {
-                                self.discard(&existing.project_id, output).await;
-                            }
-                            if let Some(entry) = submission.cutouts.get_mut(existing_pos) {
-                                entry.failed = true;
-                                entry.node_id.clear();
-                                entry.output_node_id = None;
-                            }
-                            let _ = self.record_submission(persist_key, submission).await;
-                            mixdog_rt::node_console_error!("[media] dreamina cutout stopped; the pictures left stay as made: {}", failure.message);
-                            stopped = true;
-                            cut.push(picture);
-                            continue;
-                        }
-                        return Err(post_submit_failure(submission, failure));
+                        break 'uncut if matches!(state.as_str(), "canceled" | "cancelled") { CUTOUT_CANCELED_THERE.to_owned() } else { failure.message };
                     }
                 };
-                let mut downloaded = match self.download_all(&existing.project_id, &resources, None, &cutout_work).await {
+                let mut downloaded = match self.download_all(&entry.project_id, &resources, None, &cutout_work).await {
                     Ok(outputs) => outputs,
                     Err(failure) => return Err(post_submit_failure(submission, failure)),
                 };
-                if let Some(output_node) = existing.output_node_id.as_deref().filter(|id| !id.is_empty()) {
-                    self.record_charges(&existing.project_id, output_node, &resources, &mut downloaded).await;
+                if let Some(output_node) = entry.output_node_id.as_deref().filter(|id| !id.is_empty()) {
+                    self.record_charges(&entry.project_id, output_node, &resources, &mut downloaded).await;
                 }
-                let Some(mut output) = downloaded.into_iter().next() else {
-                    stopped = true;
-                    cut.push(picture);
-                    continue;
+                let (Some(mut output), Some(resource)) = (downloaded.into_iter().next(), resources.first()) else {
+                    break 'uncut CUTOUT_EMPTY.to_owned();
                 };
-                let charge = existing.credits.or_else(|| output.meta.get("credits").and_then(Value::as_i64)).unwrap_or(remaining).max(0);
+                let charge = entry.credits.or_else(|| output.meta.get("credits").and_then(Value::as_i64)).unwrap_or(remaining).max(0);
                 spent += charge;
                 remaining = remaining.saturating_sub(charge);
                 match (picture.meta.get("credits").and_then(Value::as_i64), output.meta.get("credits").and_then(Value::as_i64)) {
@@ -3206,132 +3495,38 @@ impl Dreamina {
                     _ => output.meta.shift_remove("credits"),
                 };
                 cut.push(output);
-                continue;
-            }
-            if stopped || remaining <= 0 {
-                cut.push(picture);
-                continue;
-            }
-            let cutout_node = node_id();
-            let at = cutout_node.as_str();
-            let title = source_title(request.prompt);
-            let title = title.as_str();
-            let source = Source::Made(&picture);
-            let source_ref = &source;
-            let cutout_work_ref = cutout_work.as_path();
-            let cutout_project =
-                match self.on_canvas(|project| async move { self.import(&project, at, source_ref, title, request.cancel, cutout_work_ref).await }).await {
-                    Ok(project) => project,
-                    Err(failure) if request.cancel.is_cancelled() => return Err(failure),
-                    Err(failure) => {
-                        mixdog_rt::node_console_error!("[media] dreamina cutout stopped; the pictures left stay as made: {}", failure.message);
-                        stopped = true;
-                        cut.push(picture);
-                        continue;
-                    }
-                };
-            if request.cancel.is_cancelled() {
-                self.discard(&cutout_project, &cutout_node).await;
-                return Err(canceled());
-            }
-            let cutout_submit = uuid::Uuid::new_v4().to_string();
-            submission.cutouts.push(CutoutSubmission {
-                index,
-                submit_id: cutout_submit.clone(),
-                project_id: cutout_project.clone(),
-                node_id: cutout_node.clone(),
-                output_node_id: None,
-                credits: None,
-                failed: false,
-            });
-            if let Err(failure) = self.record_submission(persist_key, submission).await {
-                submission.cutouts.pop();
-                self.discard(&cutout_project, &cutout_node).await;
-                return Err(failure);
-            }
-            if request.cancel.is_cancelled() {
-                submission.cutouts.pop();
-                let _ = self.record_submission(persist_key, submission).await;
-                self.discard(&cutout_project, &cutout_node).await;
-                return Err(canceled());
-            }
-            let args = vec![
-                arg("node"),
-                arg(edit.step),
-                arg(edit.kind),
-                format!("--project-id={cutout_project}"),
-                format!("--node-id={cutout_node}"),
-                format!("--submit-id={cutout_submit}"),
-                format!("--credit-ceiling={remaining}"),
-            ];
-            let run = self.cli.run(args, DEFAULT_PROCESS_TIMEOUT, None).await;
-            let item = &run.data()["items"][0];
-            let output_node = item["nodeId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
-            if let Some(refused) = refusal(&run, item, "the rework", remaining) {
-                submission.cutouts.pop();
-                let _ = self.record_submission(persist_key, submission).await;
-                self.discard(&cutout_project, &cutout_node).await;
-                mixdog_rt::node_console_error!("[media] dreamina cutout stopped; the pictures left stay as made: {}", refused.message);
-                stopped = true;
-                cut.push(picture);
-                continue;
-            }
-            let cutout_credits = item["authorizedCredits"].as_i64().or_else(|| run.data()["totalMaxCredits"].as_i64());
-            if let Some(entry) = submission.cutouts.last_mut() {
-                entry.output_node_id = output_node.clone();
-                entry.credits = cutout_credits;
-            }
-            let _ = self.record_submission(persist_key, submission).await;
-            let finished = match self.observe(&cutout_submit, &cutout_project, request.cancel, request.progress).await {
-                Ok(finished) => finished,
-                Err(_) if request.cancel.is_cancelled() => return Err(already_submitted_at(submission)),
-                Err(failure) => return Err(post_submit_failure(submission, failure)),
+                made.push((entry.project_id.clone(), resource.clone()));
+                continue 'pictures;
             };
-            let resources = match succeeded(&finished) {
-                Ok(resources) => resources,
-                Err(failure) => {
-                    let state = finished["state"].as_str().unwrap_or("").to_ascii_lowercase();
-                    if matches!(state.as_str(), "failed" | "canceled" | "cancelled" | "rejected") {
-                        self.discard(&cutout_project, &cutout_node).await;
-                        if let Some(output) = output_node.as_deref() {
-                            self.discard(&cutout_project, output).await;
-                        }
-                        if let Some(entry) = submission.cutouts.last_mut() {
-                            entry.failed = true;
-                            entry.node_id.clear();
-                            entry.output_node_id = None;
-                        }
-                        let _ = self.record_submission(persist_key, submission).await;
-                        mixdog_rt::node_console_error!("[media] dreamina cutout stopped; the pictures left stay as made: {}", failure.message);
-                        stopped = true;
-                        cut.push(picture);
-                        continue;
-                    }
-                    return Err(post_submit_failure(submission, failure));
-                }
-            };
-            let mut downloaded = match self.download_all(&cutout_project, &resources, None, &cutout_work).await {
-                Ok(outputs) => outputs,
-                Err(failure) => return Err(post_submit_failure(submission, failure)),
-            };
-            if let Some(output) = output_node.as_deref() {
-                self.record_charges(&cutout_project, output, &resources, &mut downloaded).await;
-            }
-            let Some(mut output) = downloaded.into_iter().next() else {
-                stopped = true;
-                cut.push(picture);
-                continue;
-            };
-            let charge = cutout_credits.or_else(|| output.meta.get("credits").and_then(Value::as_i64)).unwrap_or(remaining).max(0);
-            spent += charge;
-            remaining = remaining.saturating_sub(charge);
-            match (picture.meta.get("credits").and_then(Value::as_i64), output.meta.get("credits").and_then(Value::as_i64)) {
-                (Some(own), Some(cutout)) => output.meta.insert("credits".into(), json!(own + cutout)),
-                _ => output.meta.shift_remove("credits"),
-            };
-            cut.push(output);
+            picture.meta.insert("warning".into(), json!(bound_message(kept_background(&[(index + 1, why.clone())], total))));
+            cut.push(picture);
+            made.push((submission.project_id.clone(), resource));
+            kept.push((index + 1, why));
+            stopped.get_or_insert(index + 1);
         }
-        Ok((cut, spent))
+        let credits = base.map(|base| base + spent);
+        if kept.is_empty() {
+            return Ok((cut, credits, None));
+        }
+        let notice = if left.is_empty() { String::new() } else { left_on_canvas(submission, &left) };
+        let warning = ending_with(kept_background(&kept, total), &notice);
+        submission.cutouts.retain(|cutout| !left.iter().any(|open| open.submit_id == cutout.submit_id));
+        let pictures = cut.iter().zip(made).map(|(output, (project_id, resource))| HandedPicture { project_id, resource, meta: output.meta.clone() }).collect();
+        submission.handover = Some(Handover { pictures, credits, warning: warning.clone() });
+        self.record_submission(persist_key, submission).await?;
+        Ok((cut, credits, Some(warning)))
+    }
+
+    /// A cutout Dreamina says ended without a picture: its nodes come off the canvas and its record says it failed, so no
+    /// recovery asks again.
+    async fn drop_cutout(&self, persist_key: &str, submission: &mut DreaminaSubmission, position: usize) {
+        let Some(entry) = submission.cutouts.get_mut(position) else { return };
+        entry.failed = true;
+        let (project, node, output) = (entry.project_id.clone(), std::mem::take(&mut entry.node_id), entry.output_node_id.take());
+        for node in [Some(node), output].into_iter().flatten().filter(|id| !id.is_empty()) {
+            self.discard(&project, &node).await;
+        }
+        let _ = self.record_submission(persist_key, submission).await;
     }
 
     /// Marks each downloaded result with the credits Dreamina recorded for it on `node`; one with no record
@@ -3438,23 +3633,77 @@ impl Dreamina {
         Ok(Placed::Done)
     }
 
-    /// Waits for a paid submission to end, window after window, forwarding any progress reported by the
-    /// provider. Canceling here stops waiting without claiming the paid run itself was canceled.
-    async fn observe(&self, submit: &str, project: &str, cancel: &CancellationToken, progress: &(dyn Fn(f64) + Send + Sync)) -> Result<Value, MediaFailure> {
+    /// Waits for a paid submission to end, forwarding any progress reported by the provider; see [`Self::follow`].
+    async fn observe(
+        &self,
+        key: &str,
+        submit: &str,
+        project: &str,
+        cancel: &CancellationToken,
+        progress: &(dyn Fn(f64) + Send + Sync),
+    ) -> Result<Value, MediaFailure> {
+        self.follow(key, submit, project, cancel, progress).await.map_err(MediaFailure::from)
+    }
+
+    /// Follows a paid submission to its end: window after window while its job holds a lane slot, else one query at a
+    /// time, each after a longer pause and in its turn among the runs followed so. A query that goes unanswered is asked
+    /// again on that pacing; while Dreamina asks for a sign-in, the job says it waits for one. At its job's
+    /// [`SubmissionHook::follow_until`] it is asked about once more and then no longer followed. Canceling here stops
+    /// waiting without claiming the paid run itself was canceled.
+    async fn follow(
+        &self,
+        key: &str,
+        submit: &str,
+        project: &str,
+        cancel: &CancellationToken,
+        progress: &(dyn Fn(f64) + Send + Sync),
+    ) -> Result<Value, Unfollowed> {
+        let job = held(&SUBMITTED_HOOKS).get(key).cloned();
+        let until = job.as_ref().and_then(|job| job.follow_until());
+        let mut signing_in = SignInWait { job: job.clone(), said: false };
+        let mut pause = Duration::ZERO;
+        let mut asked_again = false;
         loop {
-            let args = vec![arg("operation"), arg("wait"), arg(submit), format!("--project-id={project}"), format!("--timeout={OBSERVE_WAIT_WINDOW}")];
-            let reply = self.cli.run(args, OBSERVE_WAIT_PROCESS_TIMEOUT, Some(cancel.clone())).await;
-            if cancel.is_cancelled() {
-                return Err(already_submitted());
+            let released = job.as_ref().is_some_and(|job| job.released());
+            let mut turn = None;
+            if released || asked_again {
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(Unfollowed::Canceled),
+                    () = mixdog_rt::time::sleep(pause) => {}
+                }
+                turn = tokio::select! {
+                    () = cancel.cancelled() => return Err(Unfollowed::Canceled),
+                    permit = self.followers.acquire() => permit.ok(),
+                };
             }
+            let last = until.is_some_and(|until| mixdog_rt::time::Instant::now() >= until);
+            let window = if released || last { QUERY_ONCE } else { OBSERVE_WAIT_WINDOW };
+            let args = vec![arg("operation"), arg("wait"), arg(submit), format!("--project-id={project}"), format!("--timeout={window}")];
+            let reply = self.cli.run(args, OBSERVE_WAIT_PROCESS_TIMEOUT, Some(cancel.clone())).await;
+            drop(turn);
+            if cancel.is_cancelled() {
+                return Err(Unfollowed::Canceled);
+            }
+            signing_in.say(reply.exit == EXIT_LOGIN_REQUIRED);
             if let Some(reported) = operation_progress(&reply) {
                 progress(reported);
             }
-            if reply.ok() {
+            // Dreamina's recovery guide: a submission it holds no record of still counts as accepted, unless it says the run
+            // could be submitted again, which is for the user to settle.
+            let unknown = absent(&reply);
+            if unknown == Some(true) {
+                return Err(Unfollowed::Unknown);
+            }
+            if reply.ok() && unknown.is_none() {
                 return Ok(reply.data().clone());
             }
-            if reply.exit != EXIT_INCOMPLETE && !reply.timed_out {
-                return Err(step_failure("follow the generation", &reply));
+            let unanswered = unknown.is_none() && reply.exit != EXIT_INCOMPLETE && !reply.timed_out;
+            if last {
+                return Err(Unfollowed::Unfinished(unanswered.then(|| reply.error_text())));
+            }
+            asked_again = unanswered || unknown.is_some();
+            if released || asked_again {
+                pause = if pause.is_zero() { FOLLOW_PAUSE_FIRST } else { (pause * 2).min(FOLLOW_PAUSE_MOST) };
             }
         }
     }

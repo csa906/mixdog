@@ -23,7 +23,58 @@ export const TRANSCRIPT_READ_STAGES = [
   'ipc-send',
   'ipc-unchanged',
   'ipc-hidden',
+  'entry-start',
+  'visible-register',
+  'visible-retry',
+  'follow-start',
+  'follow-joined',
+  'follow-release',
+  'follow-restoring',
+  'follow-failed',
+  'follow-backoff',
+  'follow-attached',
+  'follow-snapshot',
+  'follow-replay',
+  'follow-replayed',
+  'follow-lost',
+  'entry-lane',
+  'entry-covered',
+  'entry-unavailable',
+  'entry-retry',
+  'entry-ready',
+  'entry-visible',
+  'entry-left',
+  // A visit still waiting for history or for its rows to be shown (use-conversation-timeline.ts).
+  'entry-waiting',
 ] as const;
+
+/** What an `entry-waiting` visit still waits on, by name: each one the visit itself holds. */
+export const TRANSCRIPT_ENTRY_WAITS = [
+  // Only a stored preview is in hand, no live lane.
+  'preview',
+  // The list is held one frame behind the cover.
+  'list-held',
+  // The reader's place is not among the rows yet (a list not mounted before stays unmounted).
+  'reader-place',
+  // No list is mounted for another reason.
+  'list-unmounted',
+  // A read of older rows is out (a pane with no row yet), or the rows around a record.
+  'read-older',
+  'read-around',
+  // The reveal has not looked at the rows yet.
+  'not-sampled',
+  // What the reveal's last look found: its elements missing, the reader not where the visit puts it.
+  'refs',
+  'reader',
+  // The rows in view not yet at their final boxes: a body still to parse, sizes to relearn, the dock's current height not
+  // yet the list's inset, visible list geometry/window not yet committed, a font the rows in view use still loading.
+  'parse',
+  'relearn',
+  'dock-inset',
+  'layout',
+  'font',
+] as const;
+export type TranscriptEntryWait = (typeof TRANSCRIPT_ENTRY_WAITS)[number];
 
 export interface TranscriptReadDiagnostic {
   kind: 'transcript-read';
@@ -33,10 +84,12 @@ export interface TranscriptReadDiagnostic {
   atMs: number;
   elapsedMs?: number;
   durationMs?: number;
+  retryMs?: number;
   itemCount?: number;
   attempt?: number;
   accepted?: boolean;
   hasLane?: boolean;
+  waits?: TranscriptEntryWait[];
 }
 
 export function transcriptReadTraceId(value: unknown): string | undefined {
@@ -65,7 +118,7 @@ export function normalizeTranscriptReadDiagnostic(value: unknown): TranscriptRea
     stage: input.stage as TranscriptReadDiagnostic['stage'],
     atMs: Math.min(Number.MAX_SAFE_INTEGER, input.atMs),
   };
-  for (const field of ['elapsedMs', 'durationMs', 'itemCount', 'attempt'] as const) {
+  for (const field of ['elapsedMs', 'durationMs', 'retryMs', 'itemCount', 'attempt'] as const) {
     const number = input[field];
     if (typeof number === 'number' && Number.isFinite(number) && number >= 0) {
       result[field] = Math.min(Number.MAX_SAFE_INTEGER, Math.round(number * 10) / 10);
@@ -74,11 +127,17 @@ export function normalizeTranscriptReadDiagnostic(value: unknown): TranscriptRea
   for (const field of ['accepted', 'hasLane'] as const) {
     if (typeof input[field] === 'boolean') result[field] = input[field];
   }
+  if (Array.isArray(input.waits)) {
+    result.waits = TRANSCRIPT_ENTRY_WAITS.filter((wait) => (input.waits as unknown[]).includes(wait));
+  }
   return result;
 }
 
 export type TranscriptReadDetails = Partial<
-  Pick<TranscriptReadDiagnostic, 'elapsedMs' | 'durationMs' | 'itemCount' | 'attempt' | 'accepted' | 'hasLane'>
+  Pick<
+    TranscriptReadDiagnostic,
+    'elapsedMs' | 'durationMs' | 'retryMs' | 'itemCount' | 'attempt' | 'accepted' | 'hasLane' | 'waits'
+  >
 >;
 
 let diagnosticSink = (diagnostic: TranscriptReadDiagnostic): void => {

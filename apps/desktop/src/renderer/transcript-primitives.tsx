@@ -1,7 +1,6 @@
 import { createContext, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import type { TranscriptItem } from './desktop-types';
 import { t, uiFormatLocale } from './i18n';
-import { uiTimeUnit } from './ui-format';
 import { MxIcon } from './MxIcon';
 import { copyTextToClipboard } from './text-format';
 import { announceStatus } from './status-announcer';
@@ -35,34 +34,6 @@ export function timeMs(value: unknown): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-export function formatWorkElapsed(value: unknown): string {
-  const elapsed = Math.max(0, Number(value) || 0);
-  if (!Number.isFinite(elapsed) || elapsed < 1_000) return '';
-  const days = Math.floor(elapsed / 86_400_000);
-  const hours = Math.floor((elapsed % 86_400_000) / 3_600_000);
-  const minutes = Math.floor((elapsed % 3_600_000) / 60_000);
-  const seconds = Math.floor((elapsed % 60_000) / 1_000);
-  if (days > 0) return `${uiTimeUnit(days, 'day')} ${uiTimeUnit(hours, 'hour')} ${uiTimeUnit(minutes, 'minute')}`;
-  if (hours > 0)
-    return `${uiTimeUnit(hours, 'hour')} ${uiTimeUnit(minutes, 'minute')} ${uiTimeUnit(seconds, 'second')}`;
-  if (minutes > 0) return `${uiTimeUnit(minutes, 'minute')} ${uiTimeUnit(seconds, 'second')}`;
-  return uiTimeUnit(seconds, 'second');
-}
-
-/** A running clock read at a glance: seconds under a minute, then minutes alone ("24m"), hours and minutes past an
- *  hour, days and hours past a day. */
-export function formatWorkClock(value: unknown): string {
-  const elapsed = Math.max(0, Number(value) || 0);
-  if (!Number.isFinite(elapsed) || elapsed < 1_000) return '';
-  const days = Math.floor(elapsed / 86_400_000);
-  const hours = Math.floor((elapsed % 86_400_000) / 3_600_000);
-  const minutes = Math.floor((elapsed % 3_600_000) / 60_000);
-  if (days > 0) return `${uiTimeUnit(days, 'day')} ${uiTimeUnit(hours, 'hour')}`;
-  if (hours > 0) return `${uiTimeUnit(hours, 'hour')} ${uiTimeUnit(minutes, 'minute')}`;
-  if (minutes > 0) return uiTimeUnit(minutes, 'minute');
-  return uiTimeUnit(Math.floor(elapsed / 1_000), 'second');
-}
-
 // CSS measures the shimmer in terminal cells, where CJK characters are wide.
 const WIDE_CELL =
   /[\u1100-\u115F\u2E80-\u303E\u3041-\u33FF\u3400-\u4DBF\u4E00-\u9FFF\uA000-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE6F\uFF00-\uFF60\uFFE0-\uFFE6]/;
@@ -91,6 +62,14 @@ export function TextShimmer({ text, active = true }: { text: string; active?: bo
   );
 }
 
+/** Text a control copies only when used: `text()` gives it, `revision` is new whenever it is, `empty` when there is
+ *  none. */
+export interface CopiedOnUse {
+  revision: unknown;
+  empty: boolean;
+  text: () => string;
+}
+
 export function CopyControl({
   value,
   label,
@@ -98,7 +77,7 @@ export function CopyControl({
   className,
   tooltipSide = 'top',
 }: {
-  value: string;
+  value: string | CopiedOnUse;
   /** Catalog key; interpolated with `labelOptions`. */
   label: string;
   labelOptions?: Record<string, unknown>;
@@ -109,7 +88,9 @@ export function CopyControl({
   const generation = useRef(0);
   const pending = useRef(false);
   const [status, setStatus] = useState<'idle' | 'pending' | 'copied' | 'failed'>('idle');
-  // biome-ignore lint/correctness/useExhaustiveDependencies: value is the reset trigger; the body does not read it
+  // A new text to copy shows the control idle again.
+  const revision = typeof value === 'string' ? value : value.revision;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: revision is the reset trigger; the body does not read it
   useLayoutEffect(() => {
     pending.current = false;
     setStatus('idle');
@@ -117,15 +98,17 @@ export function CopyControl({
       generation.current += 1;
       window.clearTimeout(copiedTimer.current);
     };
-  }, [value]);
+  }, [revision]);
+  const empty = typeof value === 'string' ? !value : value.empty;
   const copy = async () => {
-    if (!value || pending.current) return;
+    const text = typeof value === 'string' ? value : value.text();
+    if (!text || pending.current) return;
     const requestGeneration = generation.current;
     pending.current = true;
     window.clearTimeout(copiedTimer.current);
     setStatus('pending');
     try {
-      await copyTextToClipboard(value);
+      await copyTextToClipboard(text);
       if (requestGeneration !== generation.current) return;
       setStatus('copied');
       announceStatus(t('Copied'));
@@ -147,7 +130,7 @@ export function CopyControl({
       type="button"
       className={className}
       onClick={() => void copy()}
-      disabled={!value || status === 'pending'}
+      disabled={empty || status === 'pending'}
       aria-busy={status === 'pending' || undefined}
       aria-label={feedback || t(label, labelOptions)}
       data-copied={copied || undefined}

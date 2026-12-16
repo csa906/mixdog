@@ -167,13 +167,18 @@ pub struct OneShotCall {
     pub shape: CallShape,
 }
 
-/// `model_parameters` with every cache layer unmarked (`NO_PROMPT_CACHE`); other parameters stay.
+/// The `cacheStrategy` of a request sent with [`PromptCache::Off`] (`NO_PROMPT_CACHE`): every cache layer unmarked.
+pub fn no_prompt_cache_strategy() -> serde_json::Value {
+    serde_json::json!({ "tools": "none", "system": "none", "tier3": "none", "messages": "none" })
+}
+
+/// `model_parameters` with every cache layer unmarked; other parameters stay.
 fn without_prompt_cache(parameters: Option<serde_json::Value>) -> Option<serde_json::Value> {
     let mut parameters = match parameters {
         Some(serde_json::Value::Object(map)) => map,
         _ => serde_json::Map::new(),
     };
-    parameters.insert("cacheStrategy".to_owned(), serde_json::json!({ "tools": "none", "system": "none", "tier3": "none", "messages": "none" }));
+    parameters.insert("cacheStrategy".to_owned(), no_prompt_cache_strategy());
     Some(serde_json::Value::Object(parameters))
 }
 
@@ -187,6 +192,8 @@ pub struct OneShotOutput {
     /// The stream broke after text and the answer is what arrived: not a finished answer.
     pub cut: bool,
     pub usage: Usage,
+    /// The model the provider reported serving the call; empty when it named none.
+    pub model: String,
 }
 
 /// A route's provider plus the host plumbing a call needs. Cheap to clone.
@@ -232,7 +239,7 @@ impl OneShot {
 
     fn independent_options(&self, call: &OneShotCall) -> RequestOptions {
         RequestOptions {
-            effort: Some(mixdog_ai::effort::served_effort(self.provider.id().as_str(), &call.shape.effort).to_owned()),
+            effort: Some(call.shape.effort.clone()),
             effort_projection: None,
             tool_choice: None,
             hosted_tools: Vec::new(),
@@ -280,6 +287,7 @@ impl OneShot {
                         stop: response.stop,
                         cut: response.stream_cut || response.truncated,
                         usage: response.usage,
+                        model: response.model,
                     });
                 }
                 SendResult::RetryRound => continue,
@@ -326,8 +334,11 @@ fn falls_to_next_route(error: &ProviderError) -> bool {
 fn summary_failure(error: AgentError) -> SummaryFailure {
     match error {
         AgentError::Aborted => SummaryFailure::Aborted,
-        AgentError::Provider(e) if falls_to_next_route(&e) => SummaryFailure::NextRoute(e.into_message()),
-        AgentError::Provider(e) => SummaryFailure::Failed(mixdog_ai::service::error_text::provider_error_text(&e, "agent")),
+        AgentError::Provider(e) => {
+            // The compaction's failure names this cause to the user: the sentence any provider failure reads as, never its body.
+            let text = mixdog_ai::service::error_text::provider_cause_text(&e);
+            if falls_to_next_route(&e) { SummaryFailure::NextRoute(text) } else { SummaryFailure::Failed(text) }
+        }
         AgentError::ContextOverflow(o) => {
             let text = o.cause.clone().unwrap_or_else(|| AgentError::ContextOverflow(o).to_string());
             SummaryFailure::Overflow(text)
@@ -339,7 +350,7 @@ fn summary_failure(error: AgentError) -> SummaryFailure {
 #[async_trait]
 impl SummarySender for OneShot {
     async fn send(&self, system: &str, prompt: &str, call: &SummaryCall) -> Result<SummaryResponse, SummaryFailure> {
-        let call = OneShotCall {
+        let request = OneShotCall {
             model: call.model.clone(),
             max_output_tokens: call.max_output_tokens.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
             max_output_tokens_at_most: call.max_output_tokens_at_most.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
@@ -349,9 +360,22 @@ impl SummarySender for OneShot {
         // Off the stack of the run whose compaction asks for it; its cancel is this value's token, or the caller's drop.
         let one = self.clone();
         let (system, prompt) = (system.to_owned(), prompt.to_owned());
-        let out = on_own_task("agent.summary", async move { one.call_prompt(&call, &system, &prompt).await })
+        let out = on_own_task("agent.summary", async move { one.call_prompt(&request, &system, &prompt).await })
             .await
             .unwrap_or(Err(AgentError::Aborted))
+            .inspect_err(|error| {
+                if call.shape.request_kind.as_deref() == Some("compaction")
+                    && let AgentError::Provider(error) = error
+                {
+                    mixdog_ai::service::error_text::trace_compaction_error(
+                        self.tool_env.thread_id.as_str(),
+                        self.provider.id().as_str(),
+                        &call.model,
+                        "isolated",
+                        error,
+                    );
+                }
+            })
             .map_err(summary_failure)?;
         if out.cut {
             // Reached only when the retraction was refused; a summary the stream broke in is never an answer.
@@ -366,6 +390,96 @@ impl SummarySender for OneShot {
             stop: out.stop,
             usage: reported.then_some(out.usage),
             input_excludes_cache: mixdog_ai::registry::accounted::adapter_input_excludes_cache(&*self.provider),
+            model: (!out.model.is_empty()).then_some(out.model),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mixdog_ai::service::error_text::{ErrorView, PresentOptions, present_error_text};
+    use mixdog_core_api::domain::provider::{DeliveryState, ErrorKind};
+
+    use super::*;
+    use crate::run::CompactFailure;
+
+    #[test]
+    fn an_unsupported_summary_model_can_be_replaced_by_the_next_route() {
+        let mut error = ProviderError::new(ErrorKind::InvalidRequest, DeliveryState::NotProcessed);
+        error.status = Some(400);
+        error.code = Some("model_not_supported".into());
+        assert!(matches!(summary_failure(AgentError::Provider(Box::new(error))), SummaryFailure::NextRoute(_)));
+    }
+
+    /// A summary route refused with a 429 fails the compaction naming that route and the provider's cause in the words any
+    /// provider failure is shown with, the retry wait and the provider's own message included; the refusal's body never
+    /// reaches the turn.
+    #[test]
+    fn a_summary_route_429_names_the_route_and_the_providers_cause() {
+        let mut refusal = ProviderError::new(ErrorKind::RateLimited, DeliveryState::NotProcessed);
+        refusal.status = Some(429);
+        refusal.retry_after = Some(std::time::Duration::from_secs(90));
+        refusal.message = r#"OpenAI 429: {"error":{"message":"Rate limit reached for gpt-5-mini","type":"requests"}}"#.into();
+        let cause = match summary_failure(AgentError::Provider(Box::new(refusal))) {
+            SummaryFailure::NextRoute(text) => text,
+            other => panic!("a 429 falls to the next route: {other:?}"),
+        };
+        assert_eq!(cause, "Provider is rate-limited (retry in 90s): Rate limit reached for gpt-5-mini");
+        let shown = turn_text(cause);
+        assert_eq!(shown, "Compact failed on OpenAI OAuth gpt-5-mini: Provider is rate-limited (retry in 90s): Rate limit reached for gpt-5-mini");
+        assert!(!shown.contains('{') && !shown.contains("OpenAI 429"));
+    }
+
+    /// An agent's plain usage-limit notice is the provider's own message, not a body: its reset time reaches the compaction's
+    /// failure.
+    #[test]
+    fn a_summary_route_plain_usage_limit_notice_keeps_its_reset_time() {
+        let mut refusal = ProviderError::new(ErrorKind::QuotaExhausted, DeliveryState::NotProcessed);
+        refusal.message = "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 8 hours.".into();
+        let cause = match summary_failure(AgentError::Provider(Box::new(refusal))) {
+            SummaryFailure::NextRoute(text) => text,
+            other => panic!("a spent quota falls to the next route: {other:?}"),
+        };
+        let shown = turn_text(cause);
+        assert!(shown.starts_with("Compact failed on OpenAI OAuth gpt-5-mini: "), "{shown}");
+        assert!(
+            shown.ends_with(": Usage Limit Reached You have reached your current quota for this period. Your limit will reset in 3 days, 8 hours."),
+            "{shown}"
+        );
+    }
+
+    /// The turn's text of a compaction that failed on the `openai-oauth`/`gpt-5-mini` summary route with `cause`.
+    fn turn_text(cause: String) -> String {
+        let failed =
+            AgentError::CompactFailed(Box::new(CompactFailure { stage: "pre_send", provider: "openai-oauth".into(), model: "gpt-5-mini".into(), cause }));
+        present_error_text(&ErrorView::object(failed.to_string()), &PresentOptions { surface: "turn".into(), ..PresentOptions::default() })
+    }
+
+    fn refused(kind: ErrorKind, status: u16, message: &str) -> String {
+        let mut refusal = ProviderError::new(kind, DeliveryState::NotProcessed);
+        refusal.status = Some(status);
+        refusal.message = message.into();
+        match summary_failure(AgentError::Provider(Box::new(refusal))) {
+            SummaryFailure::NextRoute(text) | SummaryFailure::Failed(text) => text,
+            other => panic!("a refusal fails the route: {other:?}"),
+        }
+    }
+
+    /// A gateway's HTML denial page is no structured message: the compaction's cause is the typed sentence alone.
+    #[test]
+    fn a_summary_route_403_html_body_never_reaches_the_compaction_failure() {
+        let cause = refused(ErrorKind::Permission, 403, "OpenAI 403: <html><body><h1>Access denied</h1><p>Ray ID: 8f2c token=abc</p></body></html>");
+        assert_eq!(cause, "Access denied by the provider.");
+        let shown = turn_text(cause);
+        assert_eq!(shown, "Compact failed on OpenAI OAuth gpt-5-mini: Access denied by the provider.");
+        assert!(!shown.contains("<html") && !shown.contains("Ray ID"));
+    }
+
+    /// A size refusal on a summary route still names the route: the size sentence is the cause, not the whole failure.
+    #[test]
+    fn a_summary_route_413_names_the_route() {
+        let cause = refused(ErrorKind::RequestTooLarge, 413, "OpenAI 413: <html>Request Entity Too Large</html>");
+        assert!(!cause.contains('<'), "{cause}");
+        assert_eq!(turn_text(cause.clone()), format!("Compact failed on OpenAI OAuth gpt-5-mini: {cause}"));
     }
 }

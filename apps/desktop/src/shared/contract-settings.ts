@@ -1,5 +1,5 @@
 // Code Tidy engine status and desktop settings.
-
+import type { BrowserPermissionPolicy } from './browser-permission-policy';
 /** Where a Code Tidy engine comes from: a managed download under the tools
  *  dir, a binary the host already provides (PATH/project), or nothing yet. */
 export type DesktopTidyEngineSource = 'managed' | 'host' | 'missing';
@@ -96,8 +96,6 @@ export function isSessionRetentionDays(key: SessionRetentionSettingKey, value: u
   return typeof value === 'number' && choices.includes(value);
 }
 
-import type { BrowserPermissionPolicy } from './browser-permission-policy';
-
 export type DesktopSettingKey =
   | 'autoClear'
   | 'autoCompact'
@@ -115,6 +113,7 @@ export type DesktopSettingKey =
   | 'browserAutoSignIn'
   | 'browserHidDevices'
   | 'saveChatLogins'
+  | 'autoCleanupFinished'
   | 'computerInstalled'
   | 'browserInstalled';
 
@@ -170,6 +169,10 @@ export interface DesktopSettings {
   /** Save a login typed into a chat input card to the vault (설정 › 인증 관리).
    *  Default on; it is the input card's save default. */
   saveChatLogins: boolean;
+  /** Settings → General: finished background commands and settled agents leave
+   *  the status bar once their result is delivered. Default on; off keeps them
+   *  until the user clears them. */
+  autoCleanupFinished: boolean;
   /** Extensions → Built-in install markers: the card presents Install first
    *  and only shows its toggle after activation. A profile that already had
    *  the control on is treated as installed (grandfathered). */

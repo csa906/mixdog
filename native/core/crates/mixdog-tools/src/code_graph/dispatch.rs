@@ -5,18 +5,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+use mixdog_graph_host::wire::SourceSpan;
+
 use super::args::Args;
 use super::cache::{GraphCache, Lease, check_cancelled, is_cancelled};
 use super::federation::{TrustSnapshot, drop_cwd_anchors, plan_federation, run_federation};
 use super::graph::Graph;
 use super::modes::{self, Ctx};
-use super::output::Warnings;
+use super::output::{Sections, Warnings};
 use super::roots::{
     FileAnchor, abs_from, find_dir_project_root, path_within_root, resolve_aggregate_anchor_root, resolve_directory_root, resolve_file_anchor_root,
 };
-
-const MODES: [&str; 12] =
-    ["overview", "imports", "dependents", "related", "impact", "symbols", "find_symbol", "symbol_search", "search", "references", "callers", "callees"];
 
 /// Path of `abs` under `root` with forward slashes, or the absolute path when outside it.
 pub(super) fn display_rel(abs: &Path, root: &Path) -> String {
@@ -46,15 +45,23 @@ pub(super) fn display_rel(abs: &Path, root: &Path) -> String {
 /// nothing (a missing-file answer), and such an answer is never cached.
 pub(super) struct Answer {
     pub text: String,
+    pub sources: Vec<SourceSpan>,
     pub dependency_roots: Option<Vec<PathBuf>>,
     /// False when the answer is known partial (a federated section failed, or the graph left
     /// unindexed files): Node's `markScopedCacheIncomplete`, so the result is not reused.
     pub complete: bool,
-    /// The whole answer is an error body (`classifyResultKind`). A single call's error does not
+    /// The whole answer is an error body. A single call's error does not
     /// make it incomplete, but a federated parent counts an erroring section as a failed one.
     pub error: bool,
     /// The files the graphs behind the answer held unindexed (`options._parseWarnings`).
     pub warnings: Warnings,
+}
+
+impl Answer {
+    /// An anchor's refusal: an error body that recorded no dependency.
+    fn refused(text: String) -> Self {
+        Answer { text, sources: Vec::new(), dependency_roots: None, complete: true, error: true, warnings: Warnings::default() }
+    }
 }
 
 /// What a call knows beyond its arguments: where trusted roots come from, and the session's cwd
@@ -70,7 +77,8 @@ pub(super) fn run(args: &Args, default_cwd: &Path, env: &Env<'_>) -> Result<Answ
     run_scoped(args, default_cwd, env, &[])
 }
 
-/// `runCodeGraphWork`: `symbols[]` and `files[]` fan out into `# <mode> <item>` sections.
+/// `runCodeGraphWork`: `symbols[]` and `files[]` fan out into `# <mode> <item>` sections. An outline answer that lists
+/// declarations, with no `symbols` filter, ends with one line naming the calls that follow from it.
 #[allow(clippy::too_many_arguments, reason = "internal section fanout dispatcher")]
 fn answer_sections(
     mode: &str,
@@ -83,42 +91,52 @@ fn answer_sections(
     cancel: Option<&AtomicBool>,
 ) -> Result<Section, String> {
     check_cancelled(cancel)?;
-    let mode = if mode == "symbols" && args.body == Some(true) && !args.symbol_list().is_empty() { "find_symbol" } else { mode };
-    let batch_mode = if mode == "search" { "symbol_search" } else { mode };
+    let outlined: std::cell::RefCell<Vec<String>> = std::cell::RefCell::default();
     // A mode's failure fails the call; inside a fan-out it is that section's `Error:` body (`_fanoutSections`).
     let raw = |a: &Args| -> Result<Section, String> {
         check_cancelled(cancel)?;
-        answer(mode, a, base, default_cwd, root, graph, needs_full_graph).map(Section::whole)
+        let section = answer(mode, a, base, default_cwd, root, graph, needs_full_graph)?;
+        if mode == "outline" && modes::lists_declarations(&section.text) {
+            outlined.borrow_mut().extend(a.file.clone());
+        }
+        Ok(section)
     };
     let caught = |section: Result<Section, String>| section.unwrap_or_else(|e| Section::whole(format!("Error: {e}")));
     // `files` scopes the symbol modes: one entry becomes the anchor, several fan out per file.
-    let scope_files = if BATCHABLE.contains(&batch_mode) && args.file.as_deref().is_none_or(|f| f.trim().is_empty()) { args.file_list() } else { Vec::new() };
+    let scope_files = if BATCHABLE.contains(&mode) && args.file.as_deref().is_none_or(|f| f.trim().is_empty()) { args.file_list() } else { Vec::new() };
     let one = |a: &Args| -> Result<Section, String> {
         match scope_files.as_slice() {
             [] => raw(a),
             [only] => raw(&a.with_file(only)),
-            many => fanout(many, cancel, |f| format!("file {f}"), |f| caught(raw(&a.with_file(f)))),
+            many => fanout(many, cancel, "file", |f| caught(raw(&a.with_file(f)))),
         }
     };
-    if BATCHABLE.contains(&batch_mode) {
-        let list = args.symbol_list();
-        match list.as_slice() {
-            [] => {}
-            [only] if args.symbol.as_deref() == Some(only.as_str()) => {}
-            [only] => return one(&args.with_symbol(only)),
-            many => return fanout(many, cancel, |s| format!("{batch_mode} {s}"), |s| caught(one(&args.with_symbol(s)))),
+    let mut section = if BATCHABLE.contains(&mode) {
+        match args.symbol_list().as_slice() {
+            [] => one(args),
+            [only] if args.symbol.as_deref() == Some(only.as_str()) => one(args),
+            [only] => one(&args.with_symbol(only)),
+            many => fanout(many, cancel, mode, |s| caught(one(&args.with_symbol(s)))),
         }
-    }
-    if FILE_BATCHABLE.contains(&batch_mode) {
-        let list = args.file_list();
-        match list.as_slice() {
-            [] => {}
-            [only] if args.file.as_deref() == Some(only.as_str()) => {}
-            [only] => return one(&args.with_file(only)),
-            many => return fanout(many, cancel, |f| format!("{batch_mode} {f}"), |f| caught(one(&args.with_file(f)))),
+    } else if FILE_BATCHABLE.contains(&mode) {
+        match args.file_list().as_slice() {
+            [] => one(args),
+            [only] if args.file.as_deref() == Some(only.as_str()) => one(args),
+            [only] => one(&args.with_file(only)),
+            many => fanout(many, cancel, mode, |f| caught(one(&args.with_file(f)))),
         }
+    } else {
+        one(args)
+    }?;
+    let outlined = outlined.take();
+    if !outlined.is_empty() && args.symbol_list().is_empty() {
+        let file = match outlined.as_slice() {
+            [only] => Some(only.as_str()),
+            _ => None,
+        };
+        section.text = format!("{}\n{}", section.text, modes::outline_next_steps(file));
     }
-    one(args)
+    Ok(section)
 }
 
 /// Loads the project graph and verifies only explicit file anchors against disk so same-stamp
@@ -200,7 +218,7 @@ pub(super) fn run_scoped(args: &Args, default_cwd: &Path, env: &Env<'_>, exclude
     {
         if args.files.len() == 1 {
             match resolve_file_anchor_root("code_graph", &args.files[0], &base, explicit)? {
-                FileAnchor::Error(text) => return Ok(Answer { text, dependency_roots: None, complete: true, error: true, warnings: Warnings::default() }),
+                FileAnchor::Error(text) => return Ok(Answer::refused(text)),
                 FileAnchor::Root(Some(anchor_root)) => {
                     root = anchor_root;
                     args.files[0] = abs_from(&base, &args.files[0]).to_string_lossy().into_owned();
@@ -215,13 +233,12 @@ pub(super) fn run_scoped(args: &Args, default_cwd: &Path, env: &Env<'_>, exclude
     }
     if let Some(file) = args.file.as_deref().filter(|_| !has_aggregate) {
         match resolve_file_anchor_root("code_graph", file, &base, explicit)? {
-            FileAnchor::Error(text) => return Ok(Answer { text, dependency_roots: None, complete: true, error: true, warnings: Warnings::default() }),
-            FileAnchor::Root(anchor_root) => {
-                if let Some(anchor_root) = anchor_root {
-                    root = anchor_root;
-                    rerooted = true;
-                }
+            FileAnchor::Error(text) => return Ok(Answer::refused(text)),
+            FileAnchor::Root(Some(anchor_root)) => {
+                root = anchor_root;
+                rerooted = true;
             }
+            FileAnchor::Root(None) => {}
         }
     }
     if !has_file_arg && !explicit && !rerooted {
@@ -234,16 +251,15 @@ pub(super) fn run_scoped(args: &Args, default_cwd: &Path, env: &Env<'_>, exclude
     let mut seen = std::collections::HashSet::new();
     dependency_roots.retain(|path| seen.insert(path.clone()));
     let mode = args.mode.as_str();
-    if !MODES.contains(&mode) {
+    if !super::SCHEMA_MODES.contains(&mode) {
         return Err(format!("code_graph: unknown mode \"{mode}\""));
     }
     if let Some(error) = &args.file_type_error {
         return Err(error.clone());
     }
 
-    let effective_mode = if mode == "symbols" && args.body == Some(true) && !args.symbol_list().is_empty() { "find_symbol" } else { mode };
     let anchors = args.file_list();
-    let scoped_files: Option<Vec<PathBuf>> = if matches!(effective_mode, "symbols" | "find_symbol" | "symbol_search" | "search") && !anchors.is_empty() {
+    let scoped_files: Option<Vec<PathBuf>> = if matches!(mode, "outline" | "definition" | "name_search") && !anchors.is_empty() {
         let paths: Vec<PathBuf> = anchors.iter().map(|a| abs_from(&base, a)).collect();
         paths.iter().all(|p| p.is_file()).then_some(paths)
     } else {
@@ -324,22 +340,23 @@ pub(super) fn run_scoped(args: &Args, default_cwd: &Path, env: &Env<'_>, exclude
     // Node marks the call incomplete once a graph holds an unindexed file (`collectGraphParseWarnings`).
     let complete = section.complete && warnings.is_empty();
     let error = is_error_body(&section.text);
-    Ok(Answer { text: section.text, dependency_roots: Some(dependency_roots), complete, error, warnings })
+    Ok(Answer { text: section.text, sources: section.sources, dependency_roots: Some(dependency_roots), complete, error, warnings })
 }
 
 /// One answer text and whether it is whole: a fanned-out call is whole only when every section is.
 pub(super) struct Section {
     text: String,
+    sources: Vec<SourceSpan>,
     complete: bool,
 }
 
 impl Section {
     fn whole(text: String) -> Self {
-        Self { text, complete: true }
+        Self { text, sources: Vec::new(), complete: true }
     }
 }
 
-/// `classifyResultKind(body) == 'error'`.
+/// Whether `body` reads as an error result.
 pub(super) fn is_error_body(body: &str) -> bool {
     let lower = body.trim_start().to_lowercase();
     if lower.starts_with("[error") {
@@ -353,9 +370,9 @@ pub(super) fn is_error_body(body: &str) -> bool {
 }
 
 /// Modes that take `symbols[]`.
-const BATCHABLE: [&str; 6] = ["symbol", "find_symbol", "symbol_search", "callers", "callees", "references"];
+const BATCHABLE: [&str; 5] = ["definition", "name_search", "callers", "callees", "references"];
 /// Modes that take `files[]` as separate targets.
-const FILE_BATCHABLE: [&str; 6] = ["overview", "imports", "dependents", "related", "impact", "symbols"];
+const FILE_BATCHABLE: [&str; 5] = ["overview", "imports", "importers", "impact", "outline"];
 
 /// Leading `# ...` disclaimer block on `callers` / `impact` sections, split from the body.
 fn split_disclaimer(body: &str) -> (Option<&str>, &str) {
@@ -380,25 +397,39 @@ fn split_disclaimer(body: &str) -> (Option<&str>, &str) {
     if split_at == 0 { (None, body) } else { (Some(&body[..split_at - 1]), rest) }
 }
 
-/// One `# header` section per item, joined by a blank line (`_fanoutSections`): a section that
-/// is an error body, or itself incomplete, makes the whole answer incomplete.
-fn fanout<T>(items: &[T], cancel: Option<&AtomicBool>, header: impl Fn(&T) -> String, run: impl Fn(&T) -> Section) -> Result<Section, String> {
+/// A section that is an error body, or itself incomplete, makes the whole answer incomplete.
+fn fanout(items: &[String], cancel: Option<&AtomicBool>, kind: &str, run: impl Fn(&str) -> Section) -> Result<Section, String> {
     let mut complete = true;
-    let mut parts: Vec<(String, String)> = Vec::new();
+    let mut parts: Vec<(String, Section)> = Vec::new();
     for item in items {
         check_cancelled(cancel)?;
-        let part = run(item);
+        let mut part = run(item);
         if is_cancelled(cancel) {
             return Err(super::cache::CANCELLED_ERR.to_owned());
         }
         complete &= part.complete && !is_error_body(&part.text);
-        parts.push((header(item), part.text));
+        let mut title = format!("{kind} {item}");
+        if kind == "file"
+            && part.sources.is_empty()
+            && part.text.starts_with("(no symbol matches in cwd=")
+            && let Some((scope, details)) = part.text.split_once('\n')
+            && let Some((cwd, _)) = scope.rsplit_once(" file=")
+        {
+            part.text = format!("{cwd})\n{details}");
+            if let Some((files, _)) = parts.iter_mut().find(|(_, other)| other.text == part.text) {
+                files.push_str(", ");
+                files.push_str(item);
+                continue;
+            }
+            title = format!("files: {item}");
+        }
+        parts.push((title, part));
     }
     let mut hoisted: Option<String> = None;
     if parts.len() > 1 {
         let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        for (_, body) in &parts {
-            if let (Some(disc), _) = split_disclaimer(body) {
+        for (_, part) in &parts {
+            if let (Some(disc), _) = split_disclaimer(&part.text) {
                 *counts.entry(disc).or_insert(0) += 1;
             }
         }
@@ -406,23 +437,18 @@ fn fanout<T>(items: &[T], cancel: Option<&AtomicBool>, header: impl Fn(&T) -> St
             hoisted = Some(disc.to_owned());
         }
     }
-    let mut texts = Vec::new();
-    for (title, body) in &parts {
-        let body = match hoisted.as_deref() {
-            Some(disc) => match split_disclaimer(body) {
-                (Some(found), rest) if found == disc => rest,
-                _ => body.as_str(),
-            },
-            None => body.as_str(),
-        };
-        texts.push(format!("# {title}\n{body}"));
+    let mut joined = Sections::default();
+    if let Some(disc) = &hoisted {
+        joined.push("", disc, Vec::new());
     }
-    let joined = texts.join("\n\n");
-    let text = match hoisted {
-        Some(disc) => format!("{disc}\n\n{joined}"),
-        None => joined,
-    };
-    Ok(Section { text, complete })
+    for (title, part) in parts {
+        let body = match split_disclaimer(&part.text) {
+            (Some(found), rest) if Some(found) == hoisted.as_deref() => rest,
+            _ => &part.text,
+        };
+        joined.push(&format!("# {title}\n"), body, part.sources);
+    }
+    Ok(Section { text: joined.text, sources: joined.sources, complete })
 }
 
 fn answer(
@@ -433,7 +459,7 @@ fn answer(
     root: &PathBuf,
     graph: &Graph,
     needs_full_graph: Option<&std::cell::Cell<bool>>,
-) -> Result<String, String> {
+) -> Result<Section, String> {
     let anchor = args.file.as_deref();
     let abs = anchor.map(|a| abs_from(base, a));
     let rel = abs.as_ref().map(|p| display_rel(p, root));
@@ -458,19 +484,20 @@ fn answer(
         scope_prefix,
         needs_full_graph,
     };
-    match mode {
+    let mut sources = Vec::new();
+    let text = match mode {
         "overview" => Ok(modes::overview(&ctx)),
         "imports" => Ok(modes::imports(&ctx)),
-        "dependents" => modes::dependents(&ctx),
-        "related" => Ok(modes::related(&ctx)),
+        "importers" => modes::importers(&ctx),
         "impact" => Ok(modes::impact(&ctx)),
-        "symbols" => Ok(modes::symbols(&ctx)),
-        "find_symbol" => modes::find_symbol(&ctx),
-        "symbol_search" | "search" => modes::symbol_search(&ctx),
-        "references" => modes::references(&ctx),
+        "outline" => Ok(modes::outline(&ctx)),
+        "definition" => modes::definition(&ctx, &mut sources),
+        "name_search" => modes::name_search(&ctx),
+        "references" => modes::references(&ctx, &mut sources),
         "callers" => modes::callers(&ctx),
         _ => modes::callees(&ctx),
-    }
+    }?;
+    Ok(Section { text, sources, complete: true })
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ import { t } from './i18n';
 import { observeFileLinkFit } from './markdown-file-link-fit';
 import { localPathMentionHref, PATH_LINK_CLASS } from './markdown-plugins';
 import { isLocalMarkdownLink, localMarkdownPath, projectRelativeFilePath } from './markdown-url';
-import { prefetchEditorPane, scheduleEditorPanePrefetch } from './lazy-widgets';
+import { cancelEditorPanePrefetch, prefetchEditorPane, scheduleEditorPanePrefetch } from './lazy-widgets';
 import { resolveLocalLinkForOpen, verifyLocalLink, type ResolvedLocalLink } from './local-link-resolver';
 import { isLocalWebPage, localLinkKind, parseLocalFileLocation } from '../shared/local-files';
 import { documentPreviewFormatForPath, editorFileOpener } from '../shared/file-preview';
@@ -33,6 +33,8 @@ import { startFolderDownload } from './project-file-download';
 import { visualizeKindForPath } from '../shared/visualize';
 import { reopenVisualizeTargets } from './visualize-store';
 import { openWebLink, openWebLinkInSystemBrowser, reportOpenFailure, webLinkMenu } from './web-link-open';
+import { sessionIdFromLink } from '../shared/session-link';
+import { followSessionLink } from './session-link-events';
 
 export { openWebLinkInSystemBrowser, webLinkMenu };
 
@@ -149,8 +151,10 @@ interface LocalLinkTarget {
   suffix: string;
   /** Full path for the tooltip; bare names fill it in after `revealTitle`. */
   title?: string;
-  /** Hover intent: warms the editor chunk and fills the tooltip in. */
+  /** Hover intent: downloads the editor chunk and fills the tooltip in. */
   revealTitle?: () => void;
+  /** The hover ended: a download not yet started does not start. */
+  leaveHover?: () => void;
   /** Press intent, for surfaces that never hover: start the editor chunk
    *  before the click so the click itself no longer pays for it. */
   onPointerDown: (event: LinkPress) => void;
@@ -576,6 +580,7 @@ function useLocalLinkTarget(target: string, verify = false): LocalLinkTarget {
     suffix,
     title,
     revealTitle,
+    leaveHover: editorTarget ? cancelEditorPanePrefetch : undefined,
     prefetchDocument,
     onPointerDown: (event) => {
       if (press.down(event)) warmEditor();
@@ -604,6 +609,7 @@ export function LocalPathMention({ path, line, children }: { path: string; line?
       className="tool-path-link"
       title={link.title}
       onMouseEnter={link.revealTitle}
+      onMouseLeave={link.leaveHover}
       onPointerDown={(event) => {
         event.stopPropagation();
         link.onPointerDown(event);
@@ -777,26 +783,32 @@ export function MarkdownLink({
     // A mail address opens the system mail app; left to the anchor, the click
     // was a renderer navigation the window blocks, so nothing happened.
     const mail = /^mailto:/i.test(target);
+    // A session link opens the session here, never through the OS.
+    const linkedSession = sessionIdFromLink(target);
     return (
       <a
         href={href}
         className={className}
         title={title}
+        onAuxClick={linkedSession ? (event) => event.preventDefault() : undefined}
         onClick={
-          mail
+          linkedSession
             ? (event) => {
                 event.preventDefault();
-                openWebLinkInSystemBrowser(sessionId, target);
+                if (event.button === 0) followSessionLink(linkedSession);
               }
-            : undefined
+            : mail
+              ? (event) => {
+                  event.preventDefault();
+                  openWebLinkInSystemBrowser(sessionId, target);
+                }
+              : undefined
         }
       >
         {children}
       </a>
     );
   }
-  const openLocal = link.open;
-
   return (
     <>
       {menu && <ScmContextMenu state={menu} onClose={() => setMenu(null)} />}
@@ -806,6 +818,7 @@ export function MarkdownLink({
         className={mention ? mentionClass : linkClass}
         title={local ? title || link.title : title}
         onMouseEnter={link.revealTitle}
+        onMouseLeave={link.leaveHover}
         onPointerEnter={
           link.prefetchDocument
             ? (event) => {
@@ -842,7 +855,7 @@ export function MarkdownLink({
           event.preventDefault();
           if (event.button !== 1) return;
           if (local) {
-            if (link.webPage) void openLocal(true);
+            if (link.webPage) void link.open(true);
           } else openWebLinkExternal();
         }}
         onClick={(event) => {
@@ -850,7 +863,7 @@ export function MarkdownLink({
           if (local) {
             // A local link must never navigate the renderer, including modified clicks.
             event.preventDefault();
-            if (event.button === 0) void openLocal(asksExternal);
+            if (event.button === 0) void link.open(asksExternal);
             return;
           }
           if (event.button !== undefined && event.button !== 0) return;

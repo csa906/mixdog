@@ -422,7 +422,9 @@ const SessionRow = React.memo(function SessionRow({
   // Pressing a row (mouse, touch, pen) or focusing it is the commitment to
   // open it: request the lane then, so it is usually held by the click's
   // commit. The sidebar dedupes per session and the read joins the open's.
-  const openIntent = useSessionOpenIntent(session.id, onPrefetchSession);
+  const openIntent = useSessionOpenIntent(session.id, onPrefetchSession, {
+    warmContext: !active && !editing && !confirmingDelete && !deleting,
+  });
   const { handlers: openHandlers, finalize: finalizeOpen } = openIntent;
   const activateFromClick = useCallback(
     (event: React.MouseEvent) => {
@@ -442,6 +444,12 @@ const SessionRow = React.memo(function SessionRow({
     },
     [confirmingDelete, deleting, editing, resume, finalizeOpen, onSelectRow, session.id]
   );
+  const toggleFork = (event: React.SyntheticEvent) => {
+    finalizeOpen();
+    event.preventDefault();
+    event.stopPropagation();
+    onToggleFork?.(session.id);
+  };
   useComposerRenameShortcut(!editing && !confirmingDelete && !deleting, session, titleInput, onStartRename);
   const clearNativeDrag = useCallback(() => {
     const drag = nativeDrag.current;
@@ -591,18 +599,9 @@ const SessionRow = React.memo(function SessionRow({
                 ? t('Collapse forks of {{name}}', { name: label })
                 : t('Expand forks of {{name}}', { name: label })
             }
-            onClick={(event) => {
-              finalizeOpen();
-              event.preventDefault();
-              event.stopPropagation();
-              onToggleFork?.(session.id);
-            }}
+            onClick={toggleFork}
             onKeyDown={(event) => {
-              if (event.key !== 'Enter' && event.key !== ' ') return;
-              finalizeOpen();
-              event.preventDefault();
-              event.stopPropagation();
-              onToggleFork?.(session.id);
+              if (event.key === 'Enter' || event.key === ' ') toggleFork(event);
             }}
           >
             {forkExpanded ? (

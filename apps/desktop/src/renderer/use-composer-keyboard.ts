@@ -9,6 +9,7 @@ import { t } from './i18n';
 import { isMobileRemoteSurface } from './mobile-surface';
 import type { SkillMentionResult } from './composer-skill-mentions';
 import type { ComposerImeNewline } from './use-composer-ime';
+import { leavePromptHistory, type PromptHistoryNavigation } from './use-composer-history';
 import { classifyPromptEscape } from '../../../../src/tui/components/prompt-input/escape-policy.mjs';
 import { paletteOwnsPromptVerticalArrow } from '../../../../src/tui/components/prompt-input/restore-policy.mjs';
 
@@ -35,6 +36,20 @@ function movePaletteIndex(
   event.preventDefault();
   setIndex(move);
   return true;
+}
+
+function placeMention(
+  value: string,
+  match: { start: number; end: number },
+  token: string
+): { next: string; caret: number } {
+  const before = value.slice(0, match.start);
+  const after = value.slice(match.end);
+  // The caret lands past the separating space (an existing one is reused),
+  // so the finished mention does not reopen the palette.
+  const separated = after && /^\s/.test(after);
+  const inserted = `${token}${separated ? '' : ' '}`;
+  return { next: `${before}${inserted}${after}`, caret: before.length + inserted.length + (separated ? 1 : 0) };
 }
 
 interface ComposerKeyboardOptions {
@@ -89,16 +104,13 @@ interface ComposerKeyboardOptions {
   };
   history: {
     entries: ComposerHistoryEntry[];
-    navigation: RefObject<{ index: number; seed: string }>;
-    seedAttachments: RefObject<ComposerAttachment[]>;
+    navigation: RefObject<PromptHistoryNavigation>;
     attachmentsRef: RefObject<ComposerAttachment[]>;
     replaceAttachments(attachments: ComposerAttachment[]): void;
   };
   runtime: {
     turnBusy: boolean;
-    /** How plain Enter sends while the turn runs. */
-    way: SendWay;
-    /** The send disc offers the two ways: Ctrl+Enter sends the one `way` is not. */
+    /** "Run after this task" is offered: Ctrl+Enter sends the message that way. */
     wayOffered: boolean;
     draftMode?: boolean;
     /** The prompt this pane sent last that has not settled yet. */
@@ -170,44 +182,30 @@ export function useComposerKeyboard({
   const selectMention = useCallback(
     (path: string | undefined) => {
       if (!path || !mention.match) return;
-      const before = draft.value.slice(0, mention.match.start);
-      const after = draft.value.slice(mention.match.end);
-      // The caret lands past the separating space (an existing one is reused),
-      // so the finished mention does not reopen the palette.
-      const separated = after && /^\s/.test(after);
-      const inserted = `@${path}${separated ? '' : ' '}`;
-      const next = `${before}${inserted}${after}`;
-      const caret = before.length + inserted.length + (separated ? 1 : 0);
+      const { next, caret } = placeMention(draft.value, mention.match, `@${path}`);
       draft.set(next);
       draft.setCaretOffset(caret);
       mention.setDismissed('');
       mention.setResults([]);
-      history.navigation.current = { index: -1, seed: '' };
+      leavePromptHistory(history.navigation, history.attachmentsRef.current);
       window.setTimeout(() => {
         draft.textarea.current?.focus();
         draft.textarea.current?.setSelectionRange(caret, caret);
       }, 0);
     },
-    [draft, history.navigation, mention]
+    [draft, history.navigation, history.attachmentsRef, mention]
   );
 
   // Replaces the typed `$fragment` with `$name ` and parks the caret after it.
   const selectSkillMention = useCallback(
     (name: string | undefined) => {
       if (!name || !skillMention.match) return;
-      const before = draft.value.slice(0, skillMention.match.start);
-      const after = draft.value.slice(skillMention.match.end);
-      // The caret lands past the separating space (an existing one is reused),
-      // so the finished mention does not reopen the palette.
-      const separated = after && /^\s/.test(after);
-      const inserted = `$${name}${separated ? '' : ' '}`;
-      const next = `${before}${inserted}${after}`;
-      const caret = before.length + inserted.length + (separated ? 1 : 0);
+      const { next, caret } = placeMention(draft.value, skillMention.match, `$${name}`);
       draft.ref.current = next;
       draft.set(next);
       draft.setCaretOffset(caret);
       skillMention.setDismissed('');
-      history.navigation.current = { index: -1, seed: '' };
+      leavePromptHistory(history.navigation, history.attachmentsRef.current);
       window.setTimeout(() => {
         draft.textarea.current?.focus();
         draft.textarea.current?.setSelectionRange(caret, caret);
@@ -216,7 +214,7 @@ export function useComposerKeyboard({
         draft.setCaretOffset(caret);
       }, 0);
     },
-    [draft, history.navigation, skillMention]
+    [draft, history.navigation, history.attachmentsRef, skillMention]
   );
 
   const navigateSkillMentionPalette = useCallback(
@@ -265,7 +263,7 @@ export function useComposerKeyboard({
         draft.ref.current = value;
         draft.set(value);
         draft.setCaretOffset(value.length);
-        history.navigation.current = { index: -1, seed: '' };
+        leavePromptHistory(history.navigation, history.attachmentsRef.current);
         window.setTimeout(() => draft.textarea.current?.setSelectionRange(value.length, value.length), 0);
         return true;
       }
@@ -281,7 +279,7 @@ export function useComposerKeyboard({
       }
       return false;
     },
-    [actions, draft, history.navigation, runtime.escapeClearAt, slash]
+    [actions, draft, history.navigation, history.attachmentsRef, runtime.escapeClearAt, slash]
   );
 
   const navigateMentionPalette = useCallback(
@@ -378,7 +376,7 @@ export function useComposerKeyboard({
         const navigation = history.navigation.current;
         if (navigation.index < 0) {
           navigation.seed = event.currentTarget.value;
-          history.seedAttachments.current = history.attachmentsRef.current.map((attachment) => ({ ...attachment }));
+          navigation.seedAttachments = history.attachmentsRef.current.map((attachment) => ({ ...attachment }));
         }
         navigation.index = Math.min(history.entries.length - 1, navigation.index + 1);
         applyHistoryEntry(history.entries[navigation.index]);
@@ -391,7 +389,7 @@ export function useComposerKeyboard({
         navigation.index -= 1;
         const entry: ComposerHistoryEntry =
           navigation.index < 0
-            ? { text: navigation.seed, attachments: history.seedAttachments.current }
+            ? { text: navigation.seed, attachments: navigation.seedAttachments }
             : history.entries[navigation.index];
         const value = applyHistoryEntry(entry);
         window.setTimeout(() => draft.textarea.current?.setSelectionRange(value.length, value.length), 0);
@@ -444,7 +442,7 @@ export function useComposerKeyboard({
         draft.set('');
         actions.clearAttachments();
         runtime.showNotice('');
-        history.navigation.current = { index: -1, seed: '' };
+        leavePromptHistory(history.navigation, history.attachmentsRef.current);
       } else if (escapeIntent.action === 'arm-select') {
         // Silent arm: the first Esc on an empty composer announces nothing; a
         // prompt on an otherwise idle keypress was unwanted noise. The second
@@ -473,7 +471,6 @@ export function useComposerKeyboard({
         key === 'Enter'
           ? composerEnterAction(
               { shiftKey: event.shiftKey, ctrlKey: event.ctrlKey, metaKey: event.metaKey, altKey: event.altKey },
-              runtime.way,
               runtime.wayOffered
             )
           : null;
@@ -546,7 +543,8 @@ export function useComposerKeyboard({
       }
       if (navigateHistory(event)) return;
       if (event.key === 'Enter') {
-        if (mobile) return;
+        // A phone's hardware keyboard has the advertised Ctrl+Enter.
+        if (mobile && enterAction !== 'later') return;
         event.preventDefault();
         if (enterAction === 'newline') insertNewline(event.currentTarget);
         else if (enterAction) void actions.send('', 'keyboard-enter', undefined, enterAction);

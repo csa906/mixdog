@@ -148,6 +148,20 @@ export const fromB64 = (s: string): Uint8Array => {
   return out;
 };
 
+/** Whether `params` holds a Uint8Array as one of its fields (`TransportWriter.sendValue`). */
+const holdsBytes = (params: unknown): boolean => {
+  if (params === null || typeof params !== 'object' || Array.isArray(params)) return false;
+  for (const value of Object.values(params)) if (value instanceof Uint8Array) return true;
+  return false;
+};
+
+/** Bytes a page answer carries: base64 text, or raw bytes from a transport that carries them as they are (`sendValue`). */
+export const bytesOf = (value: unknown): Uint8Array => {
+  if (value instanceof Uint8Array) return value;
+  if (typeof value === 'string') return fromB64(value);
+  throw fail({ kind: 'protocolViolation', what: 'page bytes are neither base64 nor raw' });
+};
+
 export const toB64 = (b: Uint8Array): string => {
   const buf = nodeBuffer();
   if (buf) return buf.from(b.buffer, b.byteOffset, b.byteLength).toString('base64');
@@ -316,6 +330,9 @@ interface CallLimit {
   sent: boolean;
   /** Rejects when the work the request belongs to ended: `run` then leaves whatever it waits in (readiness, backpressure). */
   readonly ended?: Promise<never>;
+  /** Set while the request is pending: takes it out of the pending ones, failing its wait, so its late answer is consumed
+   *  without effect. Absent for a request whose answer the client folds (`callSyncHook`). */
+  retire?: () => void;
 }
 /** A `thread/start` of a control thread: the client keeps the subscription its reply gave. */
 const startsControlThread = (method: string, params: unknown): boolean =>
@@ -346,6 +363,12 @@ const windowCovers = (held: ResumeWindow, asked: ResumeWindow): boolean => {
 };
 const retainWindow = (asked: ResumeWindow, held: ResumeWindow | undefined): ResumeWindow =>
   held && windowCovers(held, asked) ? held : asked;
+interface DetachedThread {
+  fold: ThreadFold<Json>;
+  window: ResumeWindow;
+  subscriptionId: string;
+}
+
 /** The one attach of a thread: its `thread/resume` from the moment it is queued to its answer, and the snapshot request a
  *  legacy replay needs after it. It belongs to the thread, not to a caller or a window. */
 interface Attach {
@@ -385,6 +408,10 @@ const standsAtFeed = (n: JsonRpcNotification): boolean =>
   (n.method === 'thread/transcript/changed' && isObj(n.params) && n.params.change !== undefined);
 
 const SMALL_POSITIONED_SNAPSHOT_UNITS = 128;
+/** Requests past their caller's deadline one connection may still owe an answer. A transcript lane retires at most one
+ *  request per 15 s bound (about 240 an hour), and only while the core leaves those requests unanswered: even several lanes
+ *  reach this only after an hour or more of a core that answers none of them, and the link is then renewed. */
+export const MAX_RETIRED_REQUESTS = 1024;
 const noPace: Pace = () => undefined;
 
 /** Whether `params` is a small positioned `thread/snapshot` that can fold synchronously in one pass. */
@@ -469,6 +496,8 @@ class Engine implements ProtocolClient<Json> {
   private connSeq = 0;
   private nextRequestId = 1;
   private readonly pending = new Map<RequestId, Pending>();
+  /** Requests retired past their caller's deadline, still owed an answer on this connection, with their class. */
+  private readonly retired = new Map<RequestId, RequestClass | undefined>();
   private generation = 0;
   /** How many pending requests are the health machine's own probes. */
   private probesOut = 0;
@@ -495,7 +524,8 @@ class Engine implements ProtocolClient<Json> {
   private readonly subId = new Map<string, string>();
   private readonly awaitingSnapshot = new Set<string>();
   /** A null boundary is a legacy replay whose authoritative head is not known yet. */
-  private readonly replayThrough = new Map<string, number | null>();
+  private readonly replayThrough = new Map<string, { seq: number; tail: number } | null>();
+  private readonly replayable = new Set<string>();
   /** The window each thread's folded state (the one in `store.threads`) was built from. A reply that acknowledges a larger window
    *  is not that state until its snapshot is folded, so a resume after a disconnect claims this window, never the acknowledged one. */
   private readonly foldedWindow = new Map<string, ResumeWindow>();
@@ -503,6 +533,7 @@ class Engine implements ProtocolClient<Json> {
   private readonly tokenWindow = new Map<number, ResumeWindow>();
   /** The core subscription id whose positioned grant matches `store.threads`; survives disconnect so a positioned resume can replay. */
   private readonly foldedSubId = new Map<string, string>();
+  private detached = new WeakMap<object, DetachedThread>();
   /** The subscription id a token's snapshot will commit to `foldedSubId`. */
   private readonly tokenSubId = new Map<number, string>();
   /** The feeds whose resume cursor the core refused (`cursorInvalidated`): attached whole until one is answered. */
@@ -588,7 +619,8 @@ class Engine implements ProtocolClient<Json> {
    *  instead of each starting one. It ends at the next macrotask. */
   private turnOpen = 0;
   private turnSeq = 0;
-  private inbox: Array<{ conn: number; text: string | null } | undefined> = [];
+  /** Frames waiting for a turn: a text, a value the transport parsed, or null for the close that followed them. */
+  private inbox: Array<{ conn: number; text: unknown } | undefined> = [];
   private inboxHead = 0;
   private draining = false;
   private hasInbox(): boolean {
@@ -684,6 +716,7 @@ class Engine implements ProtocolClient<Json> {
           this.writer = null;
           w?.close(1000, 'connect timed out');
           for (const p of drain(this.pending)) p.reject(fail({ kind: 'connectionLost' }));
+          this.retired.clear();
           reject(fail({ kind: 'requestTimeout', method: 'initialize', sent: true }));
         },
         Math.max(0, ms)
@@ -704,6 +737,9 @@ class Engine implements ProtocolClient<Json> {
       frame: (t) => {
         if (conn === this.connSeq) this.arrive(conn, t);
       },
+      message: (value) => {
+        if (conn === this.connSeq) this.arrive(conn, value);
+      },
       progress: () => {
         if (conn === this.connSeq) this.health.progress();
       },
@@ -716,10 +752,10 @@ class Engine implements ProtocolClient<Json> {
       },
     };
     const w = await this.o.connector.open(this.o.target, sink);
-    if (conn !== this.connSeq) {
-      // The attempt was abandoned while the dial was still out: its late socket is closed, never adopted.
-      w.close(1000, 'abandoned');
-      throw fail({ kind: 'connectionLost' });
+    if (conn !== this.connSeq || this.terminal) {
+      // The attempt was abandoned, or the client closed, while the dial was still out: its late socket is closed, never adopted.
+      w.close(1000, this.terminal ? 'client closed' : 'abandoned');
+      throw fail(this.terminal ?? { kind: 'connectionLost' });
     }
     if (early) throw fail({ kind: 'connectionLost' });
     this.writer = w;
@@ -759,6 +795,8 @@ class Engine implements ProtocolClient<Json> {
     this.health.stop();
     this.generation++;
     this.recv.clear();
+    this.detached = new WeakMap();
+    this.replayable.clear();
     this.repeated.clear();
     this.awaitingSnapshot.clear();
     this.replayThrough.clear();
@@ -773,6 +811,7 @@ class Engine implements ProtocolClient<Json> {
     this.forgetUnfollowed(dropped);
     for (const r of dropped) this.touchSurface(r);
     const lost = drain(this.pending);
+    this.retired.clear();
     // A thread attached without a `thread/resume` (`thread/start`) is in the store but not in `subs`: the ladder cannot restore it.
     this.diag('link-down', {
       linkSeq: this.connSeq,
@@ -1036,6 +1075,7 @@ class Engine implements ProtocolClient<Json> {
     this.clearInbox();
     this.health.stop();
     for (const p of drain(this.pending)) p.reject(fail(detail));
+    this.retired.clear();
     for (const u of [...this.unanswered.values()]) u.reject(fail(detail));
     this.unanswered.clear();
     this.feedChains.clear();
@@ -1043,6 +1083,7 @@ class Engine implements ProtocolClient<Json> {
     this.tokenWindow.clear();
     this.tokenSubId.clear();
     this.lostWindows.clear();
+    this.detached = new WeakMap();
     for (const threadId of [...this.held.keys(), ...this.heldRestoring.keys()]) this.releaseHeld(threadId);
     for (const w of this.readyWaiters.splice(0)) w.err(fail(detail));
     this.pulse();
@@ -1062,20 +1103,31 @@ class Engine implements ProtocolClient<Json> {
   private send(frame: Record<string, unknown>, sent?: SentClaim): void {
     const w = this.writer;
     if (!w) throw fail({ kind: 'connectionLost' });
-    const text = JSON.stringify(frame);
+    // A param holding a Uint8Array (an upload's bytes) is handed to a transport that carries it as its value, else written as base64;
+    // either way the frame is measured as the text with that base64, which is what the core reads.
+    let carried = 0;
+    const text = holdsBytes(frame.params)
+      ? JSON.stringify(frame, (_key, value: unknown) => {
+          if (!(value instanceof Uint8Array)) return value;
+          if (!w.sendValue) return toB64(value);
+          carried += Math.ceil(value.byteLength / 3) * 4;
+          return '';
+        })
+      : JSON.stringify(frame);
     // The peer closes the connection (1009) on a text frame over its inbound limit, dropping every subscription and
     // everything the host holds; a frame it would refuse is never put on the wire. `server` is unset for `initialize` itself.
     const limit = this.server?.limits?.maxInboundFrameBytes;
     // A UTF-8 character is at most 3 bytes per UTF-16 unit, so a short enough text needs no encoding to be measured.
-    if (limit !== undefined && text.length * 3 > limit) {
-      const bytes = textEncoder.encode(text).byteLength;
+    if (limit !== undefined && text.length * 3 + carried > limit) {
+      const bytes = textEncoder.encode(text).byteLength + carried;
       if (bytes > limit)
         throw fail({
           kind: 'protocolViolation',
           what: `frame of ${bytes} bytes is over maxInboundFrameBytes ${limit}`,
         });
     }
-    w.send(text, sent);
+    if (carried && w.sendValue) w.sendValue(frame, sent);
+    else w.send(text, sent);
   }
 
   private rpc(
@@ -1083,12 +1135,14 @@ class Engine implements ProtocolClient<Json> {
     params: Json | undefined,
     cls?: RequestClass,
     sync?: (v: Json) => void,
-    sent?: SentClaim
+    sent?: SentClaim,
+    limit?: CallLimit
   ): Promise<Json> {
     return new Promise<Json>((resolve, reject) => {
       const id = this.nextRequestId++;
       try {
         this.pending.set(id, { cls, resolve, reject, ...(sync ? { sync } : {}) });
+        if (limit && !sync) limit.retire = () => this.retire(id, method);
         this.send(params === undefined ? { id, method } : { id, method, params }, sent);
         this.health.requestsChanged();
       } catch (e) {
@@ -1096,6 +1150,20 @@ class Engine implements ProtocolClient<Json> {
         reject(e);
       }
     });
+  }
+
+  private retire(id: RequestId, method: string): void {
+    const p = this.pending.get(id);
+    if (!p) return;
+    this.pending.delete(id);
+    this.retired.set(id, p.cls);
+    this.health.requestsChanged();
+    p.reject(fail({ kind: 'requestTimeout', method, sent: true }));
+    // Forgetting one would make its late answer a protocol violation: a new connection owes none of them instead.
+    if (this.retired.size >= MAX_RETIRED_REQUESTS) {
+      this.diag('link-retired-full', { linkSeq: this.connSeq, retired: this.retired.size });
+      this.dropLink(1000, 'retired requests unanswered');
+    }
   }
 
   private emit(e: ClientEvent): void {
@@ -1178,7 +1246,7 @@ class Engine implements ProtocolClient<Json> {
 
   /** A frame from the transport. It is handled at once while the turn's budget lasts; after that it waits, in arrival order, for
    *  a later turn, as a fold does: a socket read that delivers many frames cannot hold the thread for all of them. */
-  private arrive(conn: number, text: string): void {
+  private arrive(conn: number, text: unknown): void {
     this.health.progress();
     // The frame that opens a turn is its first unit, which every turn runs whatever the budget.
     const opens = this.turnOpen === 0;
@@ -1225,11 +1293,11 @@ class Engine implements ProtocolClient<Json> {
     }
   }
 
-  private onFrame(text: string): void {
+  private onFrame(frame: unknown): void {
     // RFC 6455: 1007 for a payload that does not decode, 1002 for a sequence violation.
     let m: Record<string, unknown>;
     try {
-      m = JSON.parse(text) as Record<string, unknown>;
+      m = (typeof frame === 'string' ? JSON.parse(frame) : frame) as Record<string, unknown>;
     } catch {
       this.violation(1007, 'invalid json');
       return;
@@ -1252,6 +1320,13 @@ class Engine implements ProtocolClient<Json> {
         return;
       }
       this.onNotification(m as unknown as JsonRpcNotification);
+      return;
+    }
+    if (this.retired.has(m.id as RequestId)) {
+      const cls = this.retired.get(m.id as RequestId);
+      this.retired.delete(m.id as RequestId);
+      // Still an answer from the core to this client (a `-32001` retry waits for one); nothing waits on it.
+      if (!('error' in m) || (m.error as JsonRpcErrorBody | undefined)?.code !== -32001) this.countResponse(cls);
       return;
     }
     const p = this.pending.get(m.id as RequestId);
@@ -1548,7 +1623,9 @@ class Engine implements ProtocolClient<Json> {
       this.resuming.delete(f.id);
     }
     const boundary = this.replayThrough.get(f.id);
-    const replayComplete = typeof boundary === 'number' && f.seq >= boundary;
+    if (boundary && snapshot) boundary.tail = 0;
+    else if (boundary && f.seq === boundary.seq && boundary.tail && standsAtFeed(resolved)) boundary.tail--;
+    const replayComplete = Boolean(boundary && (f.seq > boundary.seq || (f.seq === boundary.seq && !boundary.tail)));
     if (replayComplete) this.replayThrough.delete(f.id);
     this.store.emit({ type: 'thread', threadId: f.id, ...(replayComplete ? { replayComplete: true } : {}) });
   }
@@ -1671,11 +1748,11 @@ class Engine implements ProtocolClient<Json> {
     return v;
   }
 
-  private resumeParams(threadId: string, window: ResumeWindow, snapshot: boolean): Json {
-    const prev = snapshot ? undefined : this.store.threads.get(threadId);
-    const prevWindow = this.foldedWindow.get(threadId);
+  private resumeParams(threadId: string, window: ResumeWindow, snapshot: boolean, detached?: DetachedThread): Json {
+    const prev = snapshot ? undefined : (detached?.fold ?? this.store.threads.get(threadId));
+    const prevWindow = detached?.window ?? this.foldedWindow.get(threadId);
     const positioned = this.o.positionedTranscripts === true && isObj(window) && 'lastItems' in window;
-    const prevSubId = positioned ? this.foldedSubId.get(threadId) : undefined;
+    const prevSubId = positioned ? (detached?.subscriptionId ?? this.foldedSubId.get(threadId)) : undefined;
     const held = positioned && prev && isObj(prev.state) && isObj(prev.state.held) ? prev.state.held : undefined;
     const windowVersion = typeof held?.version === 'number' ? held.version : undefined;
     const resumeFrom =
@@ -1723,14 +1800,14 @@ class Engine implements ProtocolClient<Json> {
     if (window) {
       const boundary = s.liveSeq - 1;
       const folded = this.store.threads.get(feedId)?.feed;
+      const tail = s.replayTail ?? 0;
       if (s.mode === 'replay' && !Number.isSafeInteger(s.liveSeq)) {
         this.replayThrough.set(feedId, null);
       } else if (
         s.mode === 'replay' &&
-        boundary >= s.startSeq &&
-        (folded?.epoch !== s.epoch || folded.seq < boundary)
+        (tail > 0 || (boundary >= s.startSeq && (folded?.epoch !== s.epoch || folded.seq < boundary)))
       ) {
-        this.replayThrough.set(feedId, boundary);
+        this.replayThrough.set(feedId, { seq: boundary, tail });
       } else this.replayThrough.delete(feedId);
     }
     this.received(feedId, s.epoch, s.startSeq - 1);
@@ -1740,6 +1817,7 @@ class Engine implements ProtocolClient<Json> {
     this.dropToken(feedId);
     const token = ++this.tokenSeq;
     this.subToken.set(feedId, token);
+    if (window && s.replayTail !== undefined) this.replayable.add(feedId);
     if (window && s.mode === 'snapshot') {
       this.tokenWindow.set(token, window);
       if (s.id !== undefined) this.tokenSubId.set(token, s.id);
@@ -1748,6 +1826,7 @@ class Engine implements ProtocolClient<Json> {
 
   /** The feed's subscription token and the window its snapshot would have folded go together. */
   private dropToken(feedId: string): void {
+    this.replayable.delete(feedId);
     const token = this.subToken.get(feedId);
     if (token !== undefined) {
       this.tokenWindow.delete(token);
@@ -1814,7 +1893,26 @@ class Engine implements ProtocolClient<Json> {
     if (answered && windowCovers(answered.window, window) && (options?.join || windowCovers(window, answered.window)))
       return this.awaitAttach(answered, options, false);
 
-    const params = this.resumeParams(threadId, window, options?.force === true && this.awaitingSnapshot.has(threadId));
+    const owner = !this.subs.has(threadId) && this.o.positionedReplayOwner?.(threadId);
+    const cached = owner ? this.detached.get(owner) : undefined;
+    if (owner) this.detached.delete(owner);
+    const detached =
+      cached &&
+      !options?.force &&
+      !restoring &&
+      !this.store.threads.has(threadId) &&
+      cached.fold.feed.id === threadId &&
+      'lastItems' in cached.window &&
+      'lastItems' in window &&
+      cached.window.lastItems === window.lastItems
+        ? cached
+        : undefined;
+    const params = this.resumeParams(
+      threadId,
+      window,
+      options?.force === true && this.awaitingSnapshot.has(threadId),
+      detached
+    );
     let departed!: (sent: Promise<void>) => void;
     const sent = new Promise<void>((resolve) => (departed = resolve));
     void sent.catch(() => undefined);
@@ -1829,22 +1927,41 @@ class Engine implements ProtocolClient<Json> {
       // Register the attach before any transport can answer it.
       await Promise.resolve();
       if (restoring && generation !== this.generation) throw fail({ kind: 'connectionLost' });
-      const r = (await this.run(
+      let invalidated = false;
+      const accept = (v: Json) => {
+        if (attach.ended) return;
+        if (detached && this.resuming.get(threadId) !== attach)
+          throw fail({ kind: 'requestTimeout', method: 'thread/resume', sent: true });
+        const subscription = (v as unknown as ThreadResumeResponse).subscription;
+        if (detached && !invalidated && subscription.mode === 'replay') {
+          if (this.o.positionedReplayOwner?.(threadId) !== owner || subscription.replayTail === undefined) {
+            invalidated = true;
+            return;
+          }
+          const { feed, state } = detached.fold;
+          if (subscription.epoch !== feed.epoch || subscription.startSeq !== feed.seq + 1) {
+            const what = 'replay does not continue the detached window';
+            this.violation(1002, what);
+            throw fail({ kind: 'protocolViolation', what });
+          }
+          const order = this.received(threadId, feed.epoch, feed.seq);
+          this.store.threads.set(threadId, { feed, order, state: this.book?.folded(threadId, state) ?? state });
+          this.foldedWindow.set(threadId, detached.window);
+        }
+        this.answered(threadId, attach, v);
+        if (!restoring) {
+          this.subs.set(threadId, retainWindow(window, this.subs.get(threadId)));
+          this.lostWindows.delete(threadId);
+        } else {
+          const lost = this.lostWindows.get(threadId);
+          if (lost && windowCovers(window, lost)) this.lostWindows.delete(threadId);
+        }
+      };
+      let r = (await this.run(
         'thread/resume',
         params,
         INTERNAL,
-        (v) => {
-          // The thread was lost while the request was out: its answer cannot revive it.
-          if (attach.ended) return;
-          this.answered(threadId, attach, v);
-          if (!restoring) {
-            this.subs.set(threadId, retainWindow(window, this.subs.get(threadId)));
-            this.lostWindows.delete(threadId);
-          } else {
-            const lost = this.lostWindows.get(threadId);
-            if (lost && windowCovers(window, lost)) this.lostWindows.delete(threadId);
-          }
-        },
+        accept,
         restoring,
         (frame) => {
           departed(frame);
@@ -1852,6 +1969,19 @@ class Engine implements ProtocolClient<Json> {
         },
         limit
       )) as unknown as ThreadResumeResponse;
+      if (invalidated) {
+        if (this.resuming.get(threadId) !== attach || generation !== this.generation)
+          throw fail({ kind: 'requestTimeout', method: 'thread/resume', sent: true });
+        r = (await this.run(
+          'thread/resume',
+          this.resumeParams(threadId, window, true),
+          INTERNAL,
+          accept,
+          true,
+          undefined,
+          limit
+        )) as unknown as ThreadResumeResponse;
+      }
       // A replay an older core could not bound is resolved before the attach is: a phase of this attach, not another one.
       if (
         r.subscription.mode === 'replay' &&
@@ -1979,7 +2109,7 @@ class Engine implements ProtocolClient<Json> {
         this.replayThrough.delete(threadId);
         this.store.emit({ type: 'thread', threadId, replayComplete: true });
       } else {
-        this.replayThrough.set(threadId, head.seq);
+        this.replayThrough.set(threadId, { seq: head.seq, tail: 0 });
       }
       return;
     }
@@ -2029,6 +2159,8 @@ class Engine implements ProtocolClient<Json> {
   }
   /** `ProtocolClient.reopenThread`. */
   reopenThread(threadId: string, window: ResumeWindow, options?: ResumeOptions): Promise<ThreadResumeResponse> {
+    const owner = this.o.positionedReplayOwner?.(threadId);
+    if (owner) this.detached.delete(owner);
     const out = this.resuming.get(threadId);
     const desired = this.subs.get(threadId) ?? out?.window;
     if (desired)
@@ -2125,6 +2257,28 @@ class Engine implements ProtocolClient<Json> {
     };
   }
   async unsubscribeThread(threadId: string, options?: Pick<CallOptions, 'sent'>): Promise<void> {
+    const owner = this.o.positionedReplayOwner?.(threadId);
+    if (owner && this.o.positionedTranscripts && this.replayable.has(threadId) && this.subs.has(threadId)) {
+      const fold = this.store.threads.get(threadId);
+      const window = this.foldedWindow.get(threadId);
+      const subscriptionId = this.foldedSubId.get(threadId);
+      const held = fold && isObj(fold.state) ? fold.state.held : undefined;
+      const subscription = this.threadSubscription(threadId);
+      if (
+        fold &&
+        window &&
+        subscriptionId &&
+        isObj(held) &&
+        typeof held.version === 'number' &&
+        !subscription.snapshotPending &&
+        !subscription.replayPending &&
+        !subscription.restoring &&
+        !this.cursorReset.has(threadId) &&
+        subscription.subscriptionId === subscriptionId
+      ) {
+        this.detached.set(owner, { fold, window, subscriptionId });
+      }
+    }
     this.subs.delete(threadId);
     this.lostWindows.delete(threadId);
     this.cursorReset.delete(threadId);
@@ -2232,6 +2386,7 @@ class Engine implements ProtocolClient<Json> {
       const timer = setTimeout(() => {
         if (out() && !explicit) return;
         end();
+        limit.retire?.();
       }, ms);
       const settle = (): void => {
         clearTimeout(timer);
@@ -2325,7 +2480,7 @@ class Engine implements ProtocolClient<Json> {
       const sent: SentAt = { all: this.responses, byClass: { ...this.classResponses }, feed: this.feedEvents };
       try {
         if (limit) limit.sent = true;
-        return await this.rpc(method, params, info.class, sync, onSent);
+        return await this.rpc(method, params, info.class, sync, onSent, limit);
       } catch (e) {
         const d = detailOf(e);
         if (d.kind === 'rpc' && d.code === -32001) {
@@ -2473,7 +2628,7 @@ class Engine implements ProtocolClient<Json> {
       } catch (e) {
         throw blobError(e);
       }
-      const bytes = fromB64((r as unknown as { bytesB64: string }).bytesB64);
+      const bytes = bytesOf((r as unknown as { bytesB64: unknown }).bytesB64);
       if (bytes.length === 0) throw fail({ kind: 'protocolViolation', what: 'empty blob page' });
       parts.push(bytes);
       offset += bytes.length;
@@ -2491,10 +2646,13 @@ class Engine implements ProtocolClient<Json> {
   }
 
   async putBlob(
-    bytes: Uint8Array,
+    given: Uint8Array,
     mediaType: string,
     options?: Pick<CallOptions, 'sent'> & { onChunkAccepted?(): void }
   ): Promise<BlobRef> {
+    // A plain view of the caller's bytes: a Node `Buffer` (whose `toJSON` runs before `send` sees it as bytes), a typed array of
+    // another realm, or any other byte view is sent as its bytes.
+    const bytes = new Uint8Array(given.buffer, given.byteOffset, given.byteLength);
     const digest = `sha256:${[...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as DigestInput))].map((x) => x.toString(16).padStart(2, '0')).join('')}`;
     const chunk = this.server.limits.maxBlobPutChunkBytes;
     const budget = this.server.limits.maxUploadInFlightBytes;
@@ -2507,7 +2665,8 @@ class Engine implements ProtocolClient<Json> {
       // and the call's send completes after the last record, shared/remote-transport.ts splitRemoteTransportPayload / remote-shim-calls.ts:148).
       const claim = end >= bytes.length && !claimed ? options?.sent : undefined;
       if (end >= bytes.length) claimed = true;
-      const chunkParams = { digest, offset, bytesB64: toB64(bytes.subarray(offset, end)) };
+      // Raw to a transport that carries bytes (`send` writes them as base64 for any other).
+      const chunkParams = { digest, offset, bytesB64: bytes.subarray(offset, end) } as unknown as Json;
       await this.bounded('blob/put', undefined, null, (limit) =>
         this.run('blob/put', chunkParams, READ_C1, undefined, false, claim, limit)
       );

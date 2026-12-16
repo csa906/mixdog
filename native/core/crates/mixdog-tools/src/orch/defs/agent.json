@@ -9,7 +9,7 @@
     "openWorldHint": true,
     "agentHidden": false
   },
-  "description": "Scoped background agents. First spawn: {\"action\":\"spawn\",\"agent\":\"<role-id>\",\"prompt\":\"<brief>\"}. spawn/send returns task_id (or queued target+depth). One tag/scope; never mint a new tag on expiry/loss (same-tag spawn resumes/respawns; close first for fresh). isolation=\"worktree\" uses a copy until integrated. status: progress; read: missed notice; wait: task tool. send resumes idle; close/cancel/cleanup closes. No heartbeat spawn/send.",
+  "description": "Scoped background agents. First spawn: {\"action\":\"spawn\",\"agent\":\"<role-id>\",\"prompt\":\"<brief>\"}. spawn/send returns task_id (or queued target+depth). One tag/scope; never mint a new tag on expiry/loss (same-tag spawn resumes/respawns; close first for fresh). No heartbeat spawn/send.",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -26,11 +26,10 @@
           "cleanup",
           "integrate"
         ],
-        "description": "spawn: agent + prompt/message/file; send: tag/sessionId + prompt/message/file; integrate/read/close/cancel: target (tag/sessionId/task_id; cancel closes+cancels; integrate applies copy unstaged, then removes it unless work remains); status: target, or none=list; cleanup closes delivered idle agents; list: tag filters inactive."
+        "description": "spawn: agent + prompt/file; send: tag/sessionId + message/file, resumes idle. integrate/read/close/cancel: target (tag/sessionId/task_id; read: missed notice; cancel closes+cancels; integrate applies copy unstaged, then removes it unless work remains); status: target's progress, or none=list; cleanup closes delivered idle agents; list: tag filters inactive."
       },
       "task_id": {
-        "type": "string",
-        "description": "From spawn/send."
+        "type": "string"
       },
       "agent": {
         "type": "string",
@@ -41,20 +40,19 @@
         "description": "Stable scope handle; never append suffixes. spawn generates if omitted."
       },
       "sessionId": {
-        "type": "string",
-        "description": "Worker session id target."
+        "type": "string"
       },
       "prompt": {
         "type": "string",
-        "description": "Spawn brief: goal, scope/out-of-scope, done-when (what, not how)."
+        "description": "Spawn brief: goal and why, scope/out-of-scope, done-when; the target and result, never the steps."
       },
       "message": {
         "type": "string",
-        "description": "Send follow-up."
+        "description": "Send follow-up: changes or accepted findings."
       },
       "file": {
         "type": "string",
-        "description": "Task text path instead of prompt/message."
+        "description": "Task text path, not with prompt/message."
       },
       "cwd": {
         "type": "string",
@@ -65,11 +63,11 @@
         "enum": [
           "worktree"
         ],
-        "description": "spawn only, not with cwd (same-tag inherits): copy + build dir."
+        "description": "spawn only, not with cwd (same-tag inherits): copy + build dir until integrated."
       },
       "context": {
         "type": "string",
-        "description": "Shared background/constraints for spawn/send."
+        "description": "spawn/send: the user's decisions and verified facts (path:line); constraints go in prompt."
       },
       "attachments": {
         "type": "array",
@@ -81,19 +79,18 @@
       },
       "model": {
         "type": "string",
-        "description": "spawn only, when user names a model: overrides route (id/name; unknown fails with candidates); keeps role/permissions."
+        "description": "spawn/send, only when user names a model: the agent's model from its next turn until another is named (id/name; unknown fails with candidates); keeps role/permissions; provider/effort/fast need it."
       },
       "provider": {
         "type": "string",
-        "description": "Provider filter; needs model."
+        "description": "Provider filter."
       },
       "effort": {
         "type": "string",
-        "description": "Reasoning effort; needs model."
+        "description": "Reasoning effort."
       },
       "fast": {
-        "type": "boolean",
-        "description": "Fast mode; needs model."
+        "type": "boolean"
       },
       "force": {
         "type": "boolean",

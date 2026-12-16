@@ -21,8 +21,8 @@ change timing, or diagnosing MCP, plugin, or built-in failures.
 
 ## Mutation map
 
-- `set_route` — Main model route
-- `set_agent_route` — Agent-specific route or inheritance
+- `set_route` — Main model route; `route.account` pins its model to one account (`null` = automatic; `status model` `saved.account`)
+- `set_agent_route` — Agent-specific route or inheritance; `route.account` as on `set_route`
 - `set_web_search_route` — Web Search model route (and its `route.fallbacks`)
 - `set_workflow` — Active workflow pack
 - `set_output_style` — Output style
@@ -58,7 +58,7 @@ change timing, or diagnosing MCP, plugin, or built-in failures.
 - `set_worktree_settings` — Worktree defaults: new tasks on the current branch or a new worktree, branch prefix, large-repository warning size, automatic cleanup
 - `set_network_proxy` — Network proxy for AI services: follow the system / proxy variables, a manual proxy address with exceptions, or always direct (`status network-proxy` reports the mode and the route in effect)
 - `forget_provider_auth` — Remove stored provider authentication (one OAuth account at a time, or an API-key provider's key)
-- `set_provider_account` — Select, rename, or reorder OAuth accounts, set automatic switching or the switching policy, or allow paid credits
+- `set_provider_account` — Select, rename, or reorder OAuth accounts, set automatic switching or the switching policy, allow paid credits, or cap one account's usage (`usageCap: {id, percent}`, both required: `percent` 10–90 in steps of 10; `100` or `null` removes the cap)
 - `set_developer_option` — Developer options (approvals, risk-gated providers); `allowAllActions` can only be turned off
 - `connect_connector` — Connect a catalog service (Notion, Linear, Gmail, …; not GitHub, which is the GitHub CLI) for the user: shows a connect card (sign-in, key sheet, or app-password dialog)
 - `add_mcp_server` — Add an MCP server
@@ -66,7 +66,7 @@ change timing, or diagnosing MCP, plugin, or built-in failures.
 - `remove_mcp_server` — Remove an MCP server
 - `set_mcp_enabled` — Enable or disable an MCP server
 - `reconnect_mcp` — Reconnect an MCP server
-- `set_disabled_skills` — Replace the disabled skill list
+- `set_disabled_skills` — Replace the disabled skill list, or make skills user-invoked only (`userOnly`)
 - `set_extension_scope` — Limit a skill, MCP server, or plugin to Projects
 - `add_plugin` — Register a plugin
 - `update_plugin` — Refresh a plugin checkout
@@ -85,8 +85,10 @@ change timing, or diagnosing MCP, plugin, or built-in failures.
 - `set_automation_enabled` — Enable/disable (pause/resume) a schedule/webhook
 - `run_automation` — Run a schedule once now, or re-run a webhook on its latest received payload; the result posts into the owning agent's thread
 - `set_webhook_config` — Webhook listener enabled state, port, or domain
-- `set_desktop_settings` — Desktop keep-awake, run in background after window close, notification volume (Windows), usage pin, usage rail short + long bars, expanded usage accounts, usage rail slots (three / all), Computer observe-only, Browser auto sign-in, saving logins entered in chat, browser HID device connections, session auto-archive / auto-delete days, or the representative bot overlay (`desktop.botOverlay`)
-- `set_appearance` — Desktop theme, imported color theme, UI/code font, UI scale, code size and ligatures, chat text size, skin transparency (outer or main panels), display language, time format, side panels and their position, markdown default view, link previews, or tool activity expansion
+- `set_desktop_settings` — Desktop keep-awake, run in background after window close, notification volume (Windows), usage pin, usage rail short + long bars, usage rail percentage (`usageRailPercent`), expanded usage accounts, usage rail slots (three / all), Computer observe-only, Browser auto sign-in, saving logins entered in chat, browser HID device connections, session auto-archive / auto-delete days, status bar Auto cleanup (`autoCleanupFinished`), or the representative bot overlay (`desktop.botOverlay`)
+- `set_appearance` — Desktop theme, imported color theme, UI/code font, UI scale, code size and ligatures, chat text size, skin transparency (outer or main panels), display language, time format, side panels and their position, markdown default view, link previews, tool activity expansion, next message suggestion, start screen, session tabs, or terminal scrollback
+- `set_dictation_vocabulary` — Dictation vocabulary (the whole list)
+- `set_notification_preferences` — A paired device's notification scope, events and quiet hours
 - `add_hook_rule` — Add a before-tool hook rule
 - `set_hook_rule_enabled` — Enable or disable a hook rule by its `status hooks` index
 - `delete_hook_rule` — Delete a hook rule by its `status hooks` index
@@ -233,7 +235,8 @@ key's source.
   actions") can be turned off here, but turning it on is refused even then:
   only the person turns it on, so `open developer`.
 - `set_quota_auto_resume` is read back as `quotaAutoResume` in `status
-  providers`; turning it off cancels pending resumes.
+  providers`; turning it off cancels the resumes it queued itself. A resume the
+  user reserved stays and still runs at the reset.
 - `set_model_preferences` (`hidden`, `favorite`; omitted = unchanged) matches
   Model management. `list_models` rows show `hidden` / `favorite`; a hidden
   custom-provider model no longer appears in `list_models`.
@@ -309,6 +312,12 @@ markers are read with `status desktop`.
   whisper runtime, model, or ffmpeg, which can take minutes; a failed or
   already-running install fails the action. Disabling keeps the installed
   runtime. `status features` reports `installing` while a download runs.
+- `set_dictation_vocabulary` `vocabulary` replaces the whole Voice card
+  Dictation vocabulary: one term per entry, top priority first; blanks dropped, `[]`
+  clears. Receipt and `status features` `voice.vocabulary`: `terms`, `used` /
+  `dropped` (in or left out of the dictation hint), `previous`. Desktop and
+  phone use it from the next recording; it needs no window and does not
+  install or enable voice.
 
 ## Hooks and media
 
@@ -341,6 +350,11 @@ markers are read with `status desktop`.
   `key`: `global:…`, `plugin:<id>:…`, `builtin:…`) turns off that source's
   skill only, and the next source's skill of the name is used; a bare name
   turns the name off in every source.
+- `set_disabled_skills` with `userOnly: {"<key>": true}` (alone or with
+  `skills`) makes that skill user-invoked only: left out of the model's skill
+  list and loaded only when the user picks it (`/skills`, `$name`). `false`
+  overrides a SKILL.md `disable-model-invocation: true`; `null` follows the
+  file. A status row's `userOnly` is the effective value.
 - User skills are machine-global. Enabled plugin skills and built-in skills are
   also discoverable; project-local `.mixdog/skills` directories are ignored.
 - MCP servers and plugins are machine-global integrations whose visibility may
@@ -420,7 +434,13 @@ markers are read with `status desktop`.
   `skinOuterTransparency` (window frame, titlebar, rail, sidebar, side dock),
   `skinMainTransparency` (conversation area and its cards), or `skinTransparency`
   to set both; and `colorTheme`
-  (an imported theme id from `status appearance` `colorThemes`, or `"builtin"`).
+  (an id from `status appearance` `colorThemes`: `"builtin"`, a read-only
+  preset (`preset: true`, each with a light and a dark variant):
+  `preset:tidewater`, `preset:almanac`, `preset:mossgrove`, `preset:lupine`,
+  `preset:basalt`, `preset:catppuccin`, `preset:dracula`,
+  `preset:everforest`, `preset:gruvbox`, `preset:kanagawa`, `preset:nord`,
+  `preset:one`, `preset:rose-pine`, `preset:solarized`,
+  `preset:tokyo-night`; or an imported theme's id).
   Also `timeFormat` (system|12h|24h), `sidePanelPosition` (right|bottom|auto),
   `uiScale` (0.85–1.5, step 0.05), `codeSize` (10–20), `codeLigatures`
   (bool) and `chatTextSize` (small|default|large|extra-large). Also
@@ -429,6 +449,33 @@ markers are read with `status desktop`.
   The UI label "Light" is `theme: "white"`.
   Importing, exporting or removing a theme file and choosing a skin picture
   or its plate/accent/photo stay in the UI.
+- `set_appearance` General / Display fields (back in `status appearance`):
+  - `nextMessageSuggestion` bool: a suggested next message after each
+    finished reply (one more model call); off clears a shown one.
+  - `startScreen` `last` | `new-projectless`: from the next app launch.
+  - `sessionTabs` `multiple` | `single`: open panes switch, tabs kept.
+  - `terminalScrollback` lines 1000 | 5000 | 10000 (default) | 50000 |
+    100000: open terminals in every window at once.
+- `set_appearance` and `set_desktop_settings` receipts hold `previous` for
+  the named fields (`skinTransparency`: both sliders).
+- `set_desktop_settings` (back in `status desktop` `settings`):
+  - `autoCleanupFinished` (default on): clears finished commands and settled
+    agents from the composer status bar; off keeps them until dismissed.
+  - `usageRailPercent`: longest period's usage in % under each rail bar.
+- `status notifications`: this PC (`pc`) and each paired device, with
+  `canNotify` and effective `preferences` (unstored fields read as default);
+  it writes nothing.
+- `set_notification_preferences` `name` (device id) and `notifications`
+  (patch) change only the named fields of that device:
+  - `scope` `all` | `bots` | `off`
+  - `events` `finished`, `question`, `approval`, `error`: bool
+  - `quietHours` `enabled`, `start` / `end` `"HH:MM"` 00:00–23:59, `days`
+    every | weekdays | weekends, `allowWaiting`
+  Receipt (`scope: "device"`): `previous`, saved `notifications`, `note` if
+  the device cannot notify yet; its next notification follows it. Not paired
+  or unpair queued: refused, nothing written. UI only: pairing (Settings →
+  Connection), the device's permission and push subscription, schedule and
+  webhook results, taskbar flash, skip-if-seen.
 - `set_desktop_settings` `desktop.botOverlay` takes `enabled`, `position`
   (`pinned` above the message box, `pinnedHere`, `free` in the app window,
   `onScreen` free on screen), `keepAbove`, `collapsed`, `autoAdvance`,

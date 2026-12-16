@@ -7,10 +7,13 @@ import type { HistoryEntry } from './history';
 import type { VisualizeServiceDeps } from './service';
 import {
   activePanelTab,
+  cloneHistoryEntries,
+  cloneHostState,
+  cloneSessionState,
   displayedPanes,
   requestedPathsKey,
   type SessionState,
-  shownLayout,
+  shownFilePaths,
   tabCanonicalKey,
   type TabState,
   view,
@@ -155,13 +158,11 @@ export function shownOfKey(hold: TurnHold, key: string): string | undefined {
  *  paths, requires a matching requested path on `hold.shown.fileTabs` so a newly joined tab that
  *  recycled `entry.key` for a different path never hijacks the history click. */
 export function shownOfHistoryEntry(hold: TurnHold, entry: HistoryEntry): string | undefined {
-  if (entry.content) {
-    const shown = shownOfKey(hold, entry.key);
-    return shown && !hold.shown.turn.has(shown) ? shown : undefined;
-  }
   let entryRequested: string | null = null;
-  if (entry.cwd !== undefined) entryRequested = requestedPathsKey(entry.cwd, entry.targets);
-  else if (entry.targets.every((raw) => isAbsolute(raw))) entryRequested = requestedPathsKey('', entry.targets);
+  if (!entry.content) {
+    if (entry.cwd !== undefined) entryRequested = requestedPathsKey(entry.cwd, entry.targets);
+    else if (entry.targets.every((raw) => isAbsolute(raw))) entryRequested = requestedPathsKey('', entry.targets);
+  }
   if (entryRequested === null) {
     const shown = shownOfKey(hold, entry.key);
     return shown && !hold.shown.turn.has(shown) ? shown : undefined;
@@ -235,10 +236,6 @@ export function pickShown(
   publishShown(deps, hold, sessionId);
 }
 
-/** A session's state as both consumers get it: the desktop window's and the
- *  remote mirror's, with the file (or inline content) each tab is of, and
- *  the tabs among them that are the running turn's own, shown as they were
- *  when the user asked to see them (`turnWork` on their views). */
 /** Frozen file-target identity of a shown file tab (no inline sources or live pointers). */
 export interface ShownFileTab {
   cwd: string;
@@ -257,6 +254,10 @@ export function shownFileTabOf(tab: TabState): ShownFileTab {
   };
 }
 
+/** A session's state as both consumers get it: the desktop window's and the
+ *  remote mirror's, with the file (or inline content) each tab is of, and
+ *  the tabs among them that are the running turn's own, shown as they were
+ *  when the user asked to see them (`turnWork` on their views). */
 export interface ShownState {
   state: VisualizeSessionState;
   host: VisualizeHostState;
@@ -271,12 +272,13 @@ export function shownNow(ctx: Pick<VisualizeServiceContext, 'views' | 'sessions'
   const state = ctx.sessions.get(sessionId);
   const tabs = state?.tabs ?? [];
   return {
-    ...structuredClone({ state: ctx.views.stateOf(sessionId), host: ctx.views.hostStateOf(sessionId) }),
+    state: cloneSessionState(ctx.views.stateOf(sessionId)),
+    host: cloneHostState(ctx.views.hostStateOf(sessionId)),
     keys: new Map(tabs.filter((tab) => !tab.url && !tab.verify).map((tab) => [tab.id, tab.key])),
     fileTabs: new Map(
       tabs.filter((tab) => !tab.url && !tab.verify && !tab.inline).map((tab) => [tab.id, shownFileTabOf(tab)])
     ),
-    history: structuredClone(state?.history ?? []),
+    history: cloneHistoryEntries(state?.history ?? []),
     turn: new Set(),
   };
 }
@@ -439,7 +441,7 @@ export async function offscreenTabPng(
       `tab ${tab.id} shows audio or video, which only the side panel can draw; it opens when this turn ends, capture it then`
     );
   }
-  const files = shownLayout(tab, tab.shown?.targets ?? [], tab.targets).map((file) => file.path);
+  const files = shownFilePaths(tab);
   return ctx.deps.exportBytes(sessionId, view(tab), 'png', 0, files);
 }
 

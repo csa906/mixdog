@@ -19,7 +19,7 @@
 # sccache on the GitHub cache wrote an entry per crate and target (3.4 GB in the first half hour of run 46008650381, 395
 # refused writes on one leg) into the 10 GB the repository shares, which evicted the gate's dependency entries and its own.
 # Each program starts once on its own OS before it is uploaded (the x86_64 macOS leg cannot run its own binary).
-# Called once per run: the artifact names are unique per run.
+# Each target is built once per run: its artifact names are unique per run.
 name: mixdogd-build
 
 on:
@@ -38,6 +38,16 @@ on:
         required: false
         type: string
         default: ""
+      online_runners:
+        description: "Comma-wrapped online self-hosted runner names from the caller (e.g. ,mixdog-pc2,, or ,, when none are online); skips the runners probe job when supplied"
+        required: false
+        type: string
+        default: ""
+      platforms:
+        description: "Targets to build: all, unix, linux-x64, macos-arm64, unix-extra (Linux arm64 and macOS x64), or windows"
+        required: false
+        type: string
+        default: all
     secrets:
       MIXDOG_GOOGLE_OAUTH_CLIENT_ID:
         required: false
@@ -58,6 +68,7 @@ jobs:
   # The project's own runners that are online now, read with a token that may list them (the workflow's own may not): a leg
   # that names one (`own`) builds there while it is on, and on its hosted runner otherwise or when the read fails.
   runners:
+    if: ${{ inputs.online_runners == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -76,36 +87,23 @@ jobs:
           echo "own machines online: ${online:-none}"
           echo "online=,$online," >> "$GITHUB_OUTPUT"
 
+  # The relay needs Linux x64, the gate also needs macOS arm64, and the server bundles need all four Unix targets.
   build:
     name: mixdogd-${{ matrix.target }}
     needs: runners
-    runs-on: ${{ matrix.own && contains(needs.runners.outputs.online, format(',{0},', matrix.own)) && matrix.own || matrix.runner }}
+    if: ${{ !cancelled() && (needs.runners.result == 'success' || needs.runners.result == 'skipped') && (!inputs.platforms || inputs.platforms == 'all' || inputs.platforms == 'unix' || inputs.platforms == 'linux-x64') }}
+    runs-on: &build-runner ${{ matrix.own && contains(inputs.online_runners || needs.runners.outputs.online, format(',{0},', matrix.own)) && matrix.own || matrix.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          # The Windows and macOS legs build on the project's own machines while those are on (the PC's twenty cores, the M4's
-          # ten): the hosted Intel Mac compiled mixdogd in 71 minutes and every package waited for it, the hosted Windows runner
-          # in 39 (run 46008650381).
-          # The PC's second runner: on its first the gate's archive build waited 16 minutes for this one to end (run 46427890624).
-          - { target: x86_64-pc-windows-msvc, runner: windows-2022, own: mixdog-pc2, exe: ".exe", run_version: true }
-          # A runner of its own on the M4, so the two macOS legs build side by side.
-          - { target: aarch64-apple-darwin, runner: macos-15, own: mixdog-m4-build2, exe: "", run_version: true }
-          # libvpx has no prebuilt for this target and is built from its source: on an Intel runner for its host, on the M4
-          # for the target ("Build the programs").
-          - { target: x86_64-apple-darwin, runner: macos-15-intel, own: mixdog-m4-build, exe: "", run_version: true, nasm: true }
-          # The Linux legs build on the PC's Linux while it is on, each on a runner of its own, and keep the container's build
-          # folder: a hosted runner compiled each from nothing in 28 minutes (run 46071779966). The arm64 leg cross-builds
-          # there (`cross`: the Dockerfile of an x86_64 image whose compiler targets arm64 with the same glibc 2.28): the
-          # project's arm64 server, four cores, took 27.3 minutes with its third-party crates already built (run 46079321231),
-          # the PC 10 from nothing. The arm64 programs then start in `image` under emulation.
+          # The PC's two Linux runners keep separate container build folders.
           - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04, own: mixdog-pc-linux, exe: "", run_version: true, relay: true, image: "quay.io/pypa/manylinux_2_28_x86_64@sha256:4131ddd7acb9c6c966af02fe7e71edc51e078c2d41f475966697676430bfa2ae" }
-          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm, own: mixdog-pc-linux2, exe: "", run_version: true, image: "quay.io/pypa/manylinux_2_28_aarch64@sha256:abd1230aa9e4058a74b89d27cd14ba18c0db036d7bfe6e6f219a29ea63c24eb6", cross: apps/desktop/scripts/linux-cross-arm64.Dockerfile }
-    env:
+    env: &build-env
       MIXDOG_GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.MIXDOG_GOOGLE_OAUTH_CLIENT_ID }}
       MIXDOG_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.MIXDOG_GOOGLE_OAUTH_CLIENT_SECRET }}
-    steps:
+    steps: &build-steps
       # The project's own machine keeps its build folder (an ignored path, which a clean would remove) between runs.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -154,6 +152,17 @@ jobs:
         run: >-
           node scripts/ci/forget-kept-programs.mjs
           --manifest-path native/core/Cargo.toml --manifest-path scripts/rust-core/tree-helper/Cargo.toml
+      # Cap parallel compile jobs on self-hosted runners so concurrent legs do not oversubscribe the host
+      # (DESKTOP-IBLP835 20c: 8 Windows + 5 + 5 Linux = 18; M4 10c: 4 + 4 macOS = 8) without enabling
+      # the parallel-compiler wrapper (shipped binaries compile on plain stable).
+      - name: Cap parallel compile jobs on self-hosted runners
+        if: ${{ !matrix.image && runner.environment == 'self-hosted' }}
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            echo "CARGO_BUILD_JOBS=8" >> "$GITHUB_ENV"
+          elif [ "$RUNNER_OS" = macOS ]; then
+            echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+          fi
       # A hosted runner's: the project's own machine keeps its registry.
       - name: Restore cargo registry
         if: ${{ !matrix.image && runner.environment == 'github-hosted' }}
@@ -200,7 +209,7 @@ jobs:
             # libvpx's configure takes its architecture from `uname -m` for every Darwin from 20 on and x86_64 for those
             # before (build/make/configure.sh, process_common_toolchain): named Darwin 19, it builds for the target.
             export CHOST=x86_64-apple-darwin19
-            export MAKEFLAGS="-j$(sysctl -n hw.ncpu)"
+            export MAKEFLAGS="-j4"
           fi
           cargo build --locked --release --manifest-path native/core/Cargo.toml -p mixdog-cli --bin mixdogd -p mixdog-askpass --bin mixdog-askpass --target ${{ matrix.target }}
           cargo build --locked --release --manifest-path native/core/Cargo.toml -p mixdog-entry --bin mixdog --target ${{ matrix.target }}
@@ -262,15 +271,17 @@ jobs:
           fi
           keep="$RUNNER_TEMP"
           target=()
+          jobs=()
           if [ "$OWN_MACHINE" = true ]; then
             # The build folder stays for the next run; the script empties it only when the container image or rustc changes.
             keep="${MIXDOG_BUILD_ROOT:-$HOME}/mixdog-release-build"
             mkdir -p "$keep/target-${{ matrix.target }}"
             target=(-v "$keep/target-${{ matrix.target }}:/tmp/target" -e "MIXDOG_BUILD_STAMP=$IMAGE")
+            jobs=(-e CARGO_BUILD_JOBS=5)
           fi
           mkdir -p out "$keep/cargo-registry" "$keep/cargo-git"
           docker run --rm -e MIXDOG_GOOGLE_OAUTH_CLIENT_ID -e MIXDOG_GOOGLE_OAUTH_CLIENT_SECRET \
-            -e MIXDOG_BUILD_RELAY=${{ matrix.relay && '1' || '' }} \
+            -e MIXDOG_BUILD_RELAY=${{ matrix.relay && '1' || '' }} "${jobs[@]}" \
             -v "$PWD:/w" -v "$keep/cargo-registry:/root/.cargo/registry" -v "$keep/cargo-git:/root/.cargo/git" "${target[@]}" \
             "$IMAGE" bash /w/apps/desktop/scripts/linux-build-core-old-glibc.sh 2>&1 | tee out/build.log
           test "${PIPESTATUS[0]}" -eq 0
@@ -347,8 +358,7 @@ jobs:
         run: grep -qaF -- "$MIXDOG_GOOGLE_OAUTH_CLIENT_ID" out/mixdogd${{ matrix.exe }}
       # Seven days, every artifact here: a re-run of a release's failed jobs downloads them again.
       # The process-tree helper every smoke of a shipped mixdogd starts its children through (scripts/rust-core/tree-helper);
-      # the desktop packagers take it as MIXDOG_TREE_HELPER. It is uploaded before mixdogd-<target>: a Unix packager starts once
-      # server-cores has seen the four Unix mixdogd-<target> artifacts (release.yml), so its helper exists by then.
+      # the desktop packagers take it as MIXDOG_TREE_HELPER. They wait for server-cores, which needs all four Unix builds.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: treerun-${{ matrix.target }}
@@ -385,3 +395,53 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || 7 }}
+
+  build-macos-arm64:
+    name: mixdogd-${{ matrix.target }}
+    needs: runners
+    if: ${{ !cancelled() && (needs.runners.result == 'success' || needs.runners.result == 'skipped') && (!inputs.platforms || inputs.platforms == 'all' || inputs.platforms == 'unix' || inputs.platforms == 'macos-arm64') }}
+    runs-on: *build-runner
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # A runner of its own on the M4, so the two macOS legs build side by side.
+          - { target: aarch64-apple-darwin, runner: macos-15, own: mixdog-m4-build2, exe: "", run_version: true }
+    env: *build-env
+    steps: *build-steps
+
+  build-unix-extra:
+    name: mixdogd-${{ matrix.target }}
+    needs: runners
+    if: ${{ !cancelled() && (needs.runners.result == 'success' || needs.runners.result == 'skipped') && (!inputs.platforms || inputs.platforms == 'all' || inputs.platforms == 'unix' || inputs.platforms == 'unix-extra') }}
+    runs-on: *build-runner
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # libvpx has no prebuilt for this target and is built from its source: on an Intel runner for its host, on the M4
+          # for the target ("Build the programs").
+          - { target: x86_64-apple-darwin, runner: macos-15-intel, own: mixdog-m4-build, exe: "", run_version: true, nasm: true }
+          # On the PC, cross-compile for arm64 with glibc 2.28 and smoke the programs in `image` under emulation.
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm, own: mixdog-pc-linux2, exe: "", run_version: true, image: "quay.io/pypa/manylinux_2_28_aarch64@sha256:abd1230aa9e4058a74b89d27cd14ba18c0db036d7bfe6e6f219a29ea63c24eb6", cross: apps/desktop/scripts/linux-cross-arm64.Dockerfile }
+    env: *build-env
+    steps: *build-steps
+
+  build-windows:
+    name: mixdogd-${{ matrix.target }}
+    needs: runners
+    if: ${{ !cancelled() && (needs.runners.result == 'success' || needs.runners.result == 'skipped') && (!inputs.platforms || inputs.platforms == 'all' || inputs.platforms == 'windows') }}
+    runs-on: *build-runner
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # On the PC's twenty cores while it is on: the hosted Windows runner compiled mixdogd in 39 minutes (run 46008650381).
+          # The PC's second runner: on its first the gate's archive build waited 16 minutes for this one to end (run 46427890624).
+          # The shared steps read the Unix legs' keys too; here none applies.
+          - { target: x86_64-pc-windows-msvc, runner: windows-2022, own: mixdog-pc2, exe: ".exe", run_version: true, nasm: false, relay: false, image: "", cross: "" }
+    env: *build-env
+    steps: *build-steps

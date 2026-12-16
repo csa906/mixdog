@@ -12,7 +12,14 @@ import {
   type ThreadReducer,
 } from '../../../packages/protocol-client/src/index.ts';
 import { REMOTE_TOOL_OUTPUT_DISPLAY } from '../../desktop/src/shared/remote-tool-output-display.ts';
-import { CLOSE_DESKTOP_OFFLINE, phoneConnectionOf, terminalOfClose, type PhoneConnection } from './phone-status.ts';
+import {
+  CLOSE_DESKTOP_OFFLINE,
+  deviceKeysOn,
+  pairingLostOf,
+  phoneConnectionOf,
+  terminalOfClose,
+  type PhoneConnection,
+} from './phone-status.ts';
 import { createScreenReporter, type ScreenReporter, type ScreenSource } from './screen-reporter.ts';
 import {
   createRelayConnector,
@@ -191,14 +198,19 @@ export async function connectPhone(options: PhoneClientOptions): Promise<PhoneCl
       options.reused?.();
     },
     closed: (code, reason, info) => {
-      const state = terminalOfClose(code, reason);
+      const keys = deviceKeysOn(options);
+      const state = terminalOfClose(code, reason, keys);
       offline = code === CLOSE_DESKTOP_OFFLINE;
       spread = info.remote && info.ready;
       quiet = info.quiet;
       silent = info.quiet;
       // The failure is reported before a terminal state asks the user.
       options.onClose?.(code, reason, info);
-      if (state) settle({ state });
+      if (state) settle(pairingLostOf(code, reason, keys));
+      // Redialing would meet the same challenge: the page asks for a reload, which also takes the page of a PC moved back.
+      else if (info.deviceKey === 'withheld') settle({ state: 'update-required', reason: 'deviceKeyWithheld' });
+      // Nor would it read this pairing's device key any better.
+      else if (info.deviceKey === 'unavailable') settle({ state: 'update-required', reason: 'deviceKeyUnavailable' });
     },
   });
   // The link exists from the first dial on: a wake, a hide or a suspension that comes before the first connection must reach it too.
@@ -254,6 +266,7 @@ export async function connectPhone(options: PhoneClientOptions): Promise<PhoneCl
     if (options.signal?.aborted) throw new Error('aborted');
     try {
       client = await connect<SessionFold>(connectConfig);
+      break;
     } catch (error) {
       if (terminal || options.signal?.aborted) throw error;
       const detail = error instanceof ClientFailure ? error.detail : undefined;
@@ -262,9 +275,7 @@ export async function connectPhone(options: PhoneClientOptions): Promise<PhoneCl
         throw error;
       }
       await waiter.sleep(0);
-      continue;
     }
-    break;
   }
   if (options.signal?.aborted) {
     void client.close();

@@ -20,6 +20,7 @@ import { useSurfaceActive } from './surface-activity';
 import { timeFormatOptions } from './time-format-preference';
 import { livePanes, releaseVisualizeSessionCards, sameTarget } from './visualize-card-model';
 import { pruneVisualizeProposals, releaseVisualizeProposals } from './visualize-feedback-gate';
+import { pruneVisualizeInlineBodies } from './visualize-inline-body';
 import { pruneVisualizeTweaks, releaseVisualizeTweaks } from './visualize-tweaks-store';
 import { emitVisualizeZoomInput } from './visualize-zoom';
 
@@ -79,6 +80,11 @@ function setHeldCallsFor(sessionId: string, calls: readonly string[] | undefined
   const current = heldCalls.get(sessionId);
   if (current && current.size === clean.length && clean.every((id) => current.has(id))) return;
   heldCalls.set(sessionId, new Set(clean));
+}
+
+function clearHold(sessionId: string): void {
+  heldSince.delete(sessionId);
+  heldCalls.delete(sessionId);
 }
 const listeners = new Set<Listener>();
 const revealListeners = new Set<RevealListener>();
@@ -206,10 +212,12 @@ function clearResyncTimers(): void {
   resyncTimers.clear();
 }
 
-function releaseResyncPin(sessionId: string): void {
-  const remaining = (pendingResyncPins.get(sessionId) ?? 0) - 1;
-  if (remaining > 0) pendingResyncPins.set(sessionId, remaining);
-  else pendingResyncPins.delete(sessionId);
+/** Takes one from `key`'s count, dropping it at zero; whether any remain. */
+function countDown(counts: Map<string, number>, key: string): boolean {
+  const remaining = (counts.get(key) ?? 0) - 1;
+  if (remaining > 0) counts.set(key, remaining);
+  else counts.delete(key);
+  return remaining > 0;
 }
 
 function notifyEmptied(sessionId: string): void {
@@ -218,6 +226,7 @@ function notifyEmptied(sessionId: string): void {
 
 function pruneSessionPaneState(sessionId: string, state: VisualizeSessionState | undefined): void {
   const tabs = state?.tabs ?? [];
+  pruneVisualizeInlineBodies(sessionId, tabs);
   pruneVisualizeTweaks(sessionId, tabs);
   pruneVisualizeProposals(sessionId, tabs);
 }
@@ -459,8 +468,7 @@ function applyHeldFromRaw(sessionId: string, raw: VisualizeSessionState): Visual
     heldSince.set(sessionId, Number.isFinite(since) ? Number(since) : 0);
     setHeldCallsFor(sessionId, calls);
   } else {
-    heldSince.delete(sessionId);
-    heldCalls.delete(sessionId);
+    clearHold(sessionId);
   }
   return state;
 }
@@ -488,10 +496,7 @@ function applyRehydratedSnapshot(
         clearedEvicted = true;
         goneChanged = deleteGoneOnlyEntry(sessionId) || goneChanged;
         if (raw && !raw.tabs.length) applyHeldFromRaw(sessionId, raw);
-        else if (!raw) {
-          heldSince.delete(sessionId);
-          heldCalls.delete(sessionId);
-        }
+        else if (!raw) clearHold(sessionId);
         continue;
       }
       if (!isActiveSession(sessionId)) continue;
@@ -512,14 +517,12 @@ function applyRehydratedSnapshot(
       clearedEvicted = true;
       pruneSessionPaneState(sessionId, undefined);
       if (entry.versions.size > 0) emptied.push(sessionId);
+      recentReaderSessions.delete(sessionId);
       if (raw) {
         goneChanged = syncGoneOnlyState(applyHeldFromRaw(sessionId, raw)) || goneChanged;
-        recentReaderSessions.delete(sessionId);
       } else {
         goneChanged = deleteGoneOnlyEntry(sessionId) || goneChanged;
-        recentReaderSessions.delete(sessionId);
-        heldSince.delete(sessionId);
-        heldCalls.delete(sessionId);
+        clearHold(sessionId);
       }
       continue;
     }
@@ -596,11 +599,7 @@ registerIdleReclaim(() => evictUnpinnedStates(0));
 /** Test seam: forget the in-memory panel memory so storage is re-read. */
 export function resetVisualizePanelMemory(): void {
   disconnectHost?.();
-  startupHydrateRequest = null;
-  startupHydrateFailed = false;
-  startupHydrateSettled = false;
-  bootTouchedSessions?.clear();
-  bootTouchedSessions = null;
+  resetStartupHydrate(false);
   panelMemoryCache = null;
   onScreen.clear();
   recentReaderSessions.clear();
@@ -618,12 +617,25 @@ export function resetVisualizePanelMemory(): void {
   heldCalls.clear();
 }
 
+function endBootTouch(): void {
+  bootTouchedSessions?.clear();
+  bootTouchedSessions = null;
+}
+
+function resetStartupHydrate(settled: boolean): void {
+  startupHydrateRequest = null;
+  startupHydrateFailed = false;
+  startupHydrateSettled = settled;
+  endBootTouch();
+}
+
 function emit(): void {
   for (const listener of listeners) listener();
 }
 
 /** A session was deleted: everything the visualize panel holds for it goes. */
 export function releaseVisualizeSession(sessionId: string): void {
+  pruneVisualizeInlineBodies(sessionId, []);
   bootTouchedSessions?.add(sessionId);
   setVisualizePanelOnScreen(sessionId, false);
   recentReaderSessions.delete(sessionId);
@@ -635,8 +647,7 @@ export function releaseVisualizeSession(sessionId: string): void {
   userOpens.delete(sessionId);
   previewOpens.delete(sessionId);
   missingOpens.delete(sessionId);
-  heldSince.delete(sessionId);
-  heldCalls.delete(sessionId);
+  clearHold(sessionId);
   pendingReveals.delete(sessionId);
   if (updatedTabs.has(sessionId)) {
     updatedTabs = new Map(updatedTabs);
@@ -826,10 +837,7 @@ export function applyVisualizeEvent(event: DesktopVisualizeEvent): void {
     heldSince.set(sessionId, since);
     setHeldCallsFor(sessionId, event.heldCalls);
   }
-  if (released) {
-    heldSince.delete(sessionId);
-    heldCalls.delete(sessionId);
-  }
+  if (released) clearHold(sessionId);
   // A tab the user picked holds the panel no longer than the turn it was
   // picked before or during: not against what a new turn opens, and not
   // against a turn's own opens at its end (also the end of a turn whose
@@ -985,20 +993,14 @@ export function setVisualizePanelOnScreen(sessionId: string, shown: boolean): vo
   let rehydrateReset = false;
   if (shown) {
     onScreen.add(sessionId);
-    if (states.has(sessionId)) {
-      touchState(sessionId);
-    } else if (goneOnlyStates.has(sessionId)) {
-      touchGoneOnlyState(sessionId);
-    } else {
-      const evicted = evictedSessions.get(sessionId);
-      if (evicted) {
-        if (evicted.failed) {
-          evicted.failed = false;
-          rehydrateReset = true;
-        }
-        evicted.retries = 0;
-        rehydrateEvicted();
+    const evicted = touchSession(sessionId);
+    if (evicted) {
+      if (evicted.failed) {
+        evicted.failed = false;
+        rehydrateReset = true;
       }
+      evicted.retries = 0;
+      rehydrateEvicted();
     }
   } else {
     onScreen.delete(sessionId);
@@ -1025,6 +1027,14 @@ export function useVisualizePanelOnScreen(sessionId: string): boolean {
     () => visualizePanelOnScreen(sessionId),
     () => false
   );
+}
+
+/** Marks the session's kept state most recently used; its evicted entry when it keeps none. */
+function touchSession(sessionId: string): EvictedSessionEntry | undefined {
+  if (states.has(sessionId)) touchState(sessionId);
+  else if (goneOnlyStates.has(sessionId)) touchGoneOnlyState(sessionId);
+  else return evictedSessions.get(sessionId);
+  return undefined;
 }
 
 /** The newest version number of each tab (0 without versions). */
@@ -1069,9 +1079,7 @@ function takeSnapshot(
 export function hydrateVisualizeStates(snapshot: readonly VisualizeSessionState[] | null | undefined): void {
   const touched = bootTouchedSessions;
   bootTouchedSessions = null;
-  startupHydrateRequest = null;
-  startupHydrateFailed = false;
-  startupHydrateSettled = true;
+  resetStartupHydrate(true);
   const reopen: string[] = [];
   const next = new Map(states);
   const { shown, holdsChanged } = takeSnapshot(
@@ -1118,11 +1126,7 @@ function collectResyncReveals(
 
 export function resyncVisualizeStates(snapshot: readonly VisualizeSessionState[] | null | undefined): void {
   // A complete replacement, holds included (takeSnapshot).
-  startupHydrateRequest = null;
-  startupHydrateFailed = false;
-  startupHydrateSettled = true;
-  bootTouchedSessions?.clear();
-  bootTouchedSessions = null;
+  resetStartupHydrate(true);
   const before = states;
   const beforeEvicted = new Map(evictedSessions);
   evictedSessions.clear();
@@ -1185,7 +1189,7 @@ export function resyncVisualizeStates(snapshot: readonly VisualizeSessionState[]
         if (states.has(sessionId) || (evicted && !evicted.goneOnly)) requestReveal(sessionId);
       }
     } finally {
-      for (const [sessionId] of missed) releaseResyncPin(sessionId);
+      for (const [sessionId] of missed) countDown(pendingResyncPins, sessionId);
     }
     if (missed.length) enforceRendererCacheBudget();
   }, 0);
@@ -1211,8 +1215,7 @@ function connect(): void {
   }
   if (initialThrew) {
     startupHydrateFailed = true;
-    bootTouchedSessions.clear();
-    bootTouchedSessions = null;
+    endBootTouch();
   } else if (initialRead) {
     const request = Promise.resolve(initialRead)
       .then((snapshot) => {
@@ -1225,15 +1228,13 @@ function connect(): void {
         if (startupHydrateRequest !== request) return;
         startupHydrateRequest = null;
         startupHydrateFailed = true;
-        bootTouchedSessions?.clear();
-        bootTouchedSessions = null;
+        endBootTouch();
         emit();
       });
     startupHydrateRequest = request;
   } else {
     startupHydrateSettled = true;
-    bootTouchedSessions.clear();
-    bootTouchedSessions = null;
+    endBootTouch();
     emit();
   }
   // Remote clients only (the desktop never fires these): re-read after a
@@ -1260,11 +1261,7 @@ function connect(): void {
   disconnectHost = () => {
     connected = false;
     disconnectHost = null;
-    startupHydrateRequest = null;
-    startupHydrateFailed = false;
-    startupHydrateSettled = false;
-    bootTouchedSessions?.clear();
-    bootTouchedSessions = null;
+    resetStartupHydrate(false);
     if (typeof stopChanged === 'function') stopChanged();
     targetWindow.removeEventListener?.('mixdog:remote-reconnected', resync);
     targetWindow.removeEventListener?.('mixdog:remote-state-gap', resync);
@@ -1307,67 +1304,57 @@ export async function awaitVisualizeStateReady(sessionId: string): Promise<boole
   if (!sessionId) return true;
   if (!connected && !startupHydrateSettled && hostSupportsStartupHydrate()) connect();
   if (!states.has(sessionId) && !goneOnlyStates.has(sessionId)) {
-    if (startupHydrateRequest !== null) {
-      await startupHydrateRequest;
-    } else if (startupHydrateFailed) {
-      const api = typeof window === 'undefined' ? undefined : window.mixdogDesktop;
-      if (api?.visualizeState) {
-        const request = Promise.resolve()
-          .then(() => api.visualizeState?.())
-          .then((snapshot) => {
-            if (startupHydrateRequest !== request) return;
-            startupHydrateRequest = null;
-            if (!snapshot) {
-              startupHydrateFailed = true;
-              emit();
-              return;
-            }
-            hydrateVisualizeStates(snapshot);
-            emit();
-          })
-          .catch(() => {
-            if (startupHydrateRequest !== request) return;
-            startupHydrateRequest = null;
-            startupHydrateFailed = true;
-            emit();
-          });
-        startupHydrateRequest = request;
-        await request;
-      }
-    }
+    if (startupHydrateRequest === null && startupHydrateFailed) retryStartupHydrate();
+    if (startupHydrateRequest !== null) await startupHydrateRequest;
   }
-  const evicted = evictedSessions.get(sessionId);
-  if (evicted) {
-    if (rehydrateInFlight) await rehydrateInFlight;
-    const stillEvicted = evictedSessions.get(sessionId);
-    if (stillEvicted) {
-      if (stillEvicted.failed) {
-        stillEvicted.failed = false;
-        stillEvicted.retries = 0;
-        clearRehydrateRetryIfIdle();
-      }
-      // Ensure this session is treated as active for the on-demand rehydration fetch.
-      const prev = sessionReaders.get(sessionId) ?? 0;
-      sessionReaders.set(sessionId, prev + 1);
-      try {
-        rehydrateEvicted();
-        if (rehydrateInFlight) await rehydrateInFlight;
-      } finally {
-        const remaining = (sessionReaders.get(sessionId) ?? 1) - 1;
-        if (remaining > 0) sessionReaders.set(sessionId, remaining);
-        else sessionReaders.delete(sessionId);
-      }
-    }
-  }
+  if (evictedSessions.has(sessionId)) await rehydrateEvictedNow(sessionId);
   return !isVisualizeStatePending(sessionId);
 }
 
-export function useVisualizeStateRehydrating(sessionId: string): boolean {
-  return useSyncExternalStore(
-    subscribe,
-    () => isVisualizeStateRehydrating(sessionId),
-    () => false
-  );
+/** Reads main's snapshot again after the boot hydrate failed, as the new `startupHydrateRequest`. */
+function retryStartupHydrate(): void {
+  const api = typeof window === 'undefined' ? undefined : window.mixdogDesktop;
+  if (!api?.visualizeState) return;
+  const request = Promise.resolve()
+    .then(() => api.visualizeState?.())
+    .then((snapshot) => {
+      if (startupHydrateRequest !== request) return;
+      startupHydrateRequest = null;
+      if (!snapshot) {
+        startupHydrateFailed = true;
+        emit();
+        return;
+      }
+      hydrateVisualizeStates(snapshot);
+      emit();
+    })
+    .catch(() => {
+      if (startupHydrateRequest !== request) return;
+      startupHydrateRequest = null;
+      startupHydrateFailed = true;
+      emit();
+    });
+  startupHydrateRequest = request;
+}
+
+/** Waits out a rehydration in flight, then reads the evicted `sessionId` back from main now, failed or not. */
+async function rehydrateEvictedNow(sessionId: string): Promise<void> {
+  if (rehydrateInFlight) await rehydrateInFlight;
+  const stillEvicted = evictedSessions.get(sessionId);
+  if (!stillEvicted) return;
+  if (stillEvicted.failed) {
+    stillEvicted.failed = false;
+    stillEvicted.retries = 0;
+    clearRehydrateRetryIfIdle();
+  }
+  // Ensure this session is treated as active for the on-demand rehydration fetch.
+  sessionReaders.set(sessionId, (sessionReaders.get(sessionId) ?? 0) + 1);
+  try {
+    rehydrateEvicted();
+    if (rehydrateInFlight) await rehydrateInFlight;
+  } finally {
+    countDown(sessionReaders, sessionId);
+  }
 }
 
 export function useVisualizeStatePending(sessionId: string): boolean {
@@ -1387,28 +1374,17 @@ export function useVisualizeState(sessionId: string): VisualizeSessionState {
       const prevReaders = sessionReaders.get(sessionId) ?? 0;
       sessionReaders.set(sessionId, prevReaders + 1);
       touchRecentReader(sessionId);
-      if (states.has(sessionId)) {
-        touchState(sessionId);
-      } else if (goneOnlyStates.has(sessionId)) {
-        touchGoneOnlyState(sessionId);
-      } else {
-        const evicted = evictedSessions.get(sessionId);
-        if (evicted) {
-          if (evicted.goneOnly && evicted.failed && evicted.retries > REHYDRATE_MAX_RETRIES && prevReaders === 0) {
-            evicted.failed = false;
-            evicted.retries = 0;
-          }
-          if (!evicted.failed) rehydrateEvicted();
+      const evicted = touchSession(sessionId);
+      if (evicted) {
+        if (evicted.goneOnly && evicted.failed && evicted.retries > REHYDRATE_MAX_RETRIES && prevReaders === 0) {
+          evicted.failed = false;
+          evicted.retries = 0;
         }
+        if (!evicted.failed) rehydrateEvicted();
       }
       return () => {
         unsubscribe();
-        const remaining = (sessionReaders.get(sessionId) ?? 0) - 1;
-        if (remaining > 0) sessionReaders.set(sessionId, remaining);
-        else {
-          sessionReaders.delete(sessionId);
-          touchRecentReader(sessionId);
-        }
+        if (!countDown(sessionReaders, sessionId)) touchRecentReader(sessionId);
       };
     },
     [sessionId, surfaceActive]
@@ -1513,16 +1489,31 @@ interface VisualizeHeaderAction {
   inline?: boolean;
   checkbox?: boolean;
   separatorBefore?: boolean;
+  submenu?: readonly unknown[];
+  attention?: boolean;
 }
 
+/** The header's order: the inline comment toggle, then ⋯ in groups — the
+ *  view toggles, the tab's state (versions, a running turn), the exports,
+ *  and the zoom bar last. */
 export function visualizeHeaderActions<T extends VisualizeHeaderAction>(actions: readonly T[]): T[] {
-  const toggles = actions.filter((action) => !action.inline && action.checkbox);
-  const menu = actions.filter((action) => !action.inline && !action.checkbox);
-  return [
-    ...actions.filter((action) => action.inline),
-    ...toggles,
-    ...menu.map((action, index) => (index === 0 && toggles.length ? { ...action, separatorBefore: true } : action)),
+  const menu = actions.filter((action) => !action.inline);
+  const zoomBar = menu.filter((action) => action.id === 'zoom-bar');
+  const rest = menu.filter((action) => action.id !== 'zoom-bar');
+  const state = (action: T) => !action.checkbox && Boolean(action.submenu || action.attention);
+  const groups = [
+    rest.filter((action) => action.checkbox),
+    rest.filter(state),
+    rest.filter((action) => !action.checkbox && !state(action)),
+    zoomBar,
   ];
+  const ordered: T[] = [];
+  for (const group of groups) {
+    group.forEach((action, index) => {
+      ordered.push(index === 0 && ordered.length ? { ...action, separatorBefore: true } : action);
+    });
+  }
+  return [...actions.filter((action) => action.inline), ...ordered];
 }
 
 /** A tab's tooltip: its full label, then every target it shows. */
@@ -1543,7 +1534,7 @@ function forgetVisualizeMissing(sessionId: string): void {
 }
 
 /** The gone file the panel's body names, or '' while it shows its tab. */
-export function visualizeMissingTarget(sessionId: string): string {
+function visualizeMissingTarget(sessionId: string): string {
   return missingOpens.get(sessionId)?.target ?? '';
 }
 

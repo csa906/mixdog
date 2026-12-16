@@ -6,7 +6,7 @@ use mixdog_core_prompt::prompt::source_files::PromptFiles;
 use mixdog_js::{JsRegex, js_trim, locale_compare_en_base};
 use serde_json::Value;
 
-use super::rules::{file_names, read_optional, split_lines, strip_frontmatter};
+use super::rules::{KEY_VALUE, QUOTE_EDGES, file_names, read_optional, split_lines, strip_frontmatter};
 use mixdog_core_config::config::PROFILE_EXPERIENCE_LEVELS;
 use mixdog_core_config::config::PROFILE_LANGUAGES;
 use mixdog_core_config::config::normalize_profile;
@@ -16,8 +16,7 @@ use mixdog_core_domains::domains::instructions::decode_file;
 const DEFAULT_OUTPUT_STYLE_ID: &str = "simple";
 const OUTPUT_STYLE_ORDER: [&str; 4] = ["detailed", "simple", "minimal", "extreme-minimal"];
 
-const OUTPUT_STYLE_ANCHOR: &str =
-    "The section below governs how you write user-facing text; it outranks any other formatting habit and does not apply to code or tool calls.";
+const OUTPUT_STYLE_ANCHOR: &str = "Use this style for user-facing prose unless the user requests another format; it does not govern code or tool calls.";
 
 const EXPERIENCE_PROMPTS: [(&str, &str); 4] = [
     ("beginner", "Assume no development background; briefly explain only the terms and prerequisites needed to understand the answer."),
@@ -30,11 +29,8 @@ const EXPERIENCE_PROMPTS: [(&str, &str); 4] = [
 ];
 
 static STYLE_FRONTMATTER: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^---\r?\n([\s\S]*?)\r?\n---", ""));
-static KEY_VALUE: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^([A-Za-z0-9_-]+):\s*(.*?)\s*$", ""));
-static QUOTE_EDGES: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r#"^['"]|['"]$"#, "g"));
 static LOCALE_SPLIT: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"[-_]", ""));
 static SEPARATORS: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"[_.-]+", "g"));
-static TITLE_SPLIT: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"[_.-]+", "g"));
 static MD_SUFFIX: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"\.md$", "i"));
 static FLAG_TRUE: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^(?:true|1|yes|on)$", ""));
 static FLAG_FALSE: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^(?:false|0|no|off)$", ""));
@@ -98,8 +94,6 @@ fn agent_config(paths: &LeadPaths) -> Value {
     }
 }
 
-// ---- output-style-meta.cjs -------------------------------------------------------------------------
-
 /// `outputStyleCompactKey`.
 fn compact_key(value: &str) -> String {
     SEPARATORS.replace_all_with(&style_slug(value), |_| String::new())
@@ -108,7 +102,7 @@ fn compact_key(value: &str) -> String {
 fn title_case(id: &str) -> String {
     let mut parts = Vec::new();
     let mut from = 0;
-    for range in TITLE_SPLIT.find_iter(id) {
+    for range in SEPARATORS.find_iter(id) {
         parts.push(&id[from..range.start]);
         from = range.end;
     }
@@ -193,8 +187,6 @@ fn match_style<'a>(value: &str, styles: &'a [StyleEntry]) -> Option<&'a StyleEnt
         s.id == id || compact_key(&s.id) == compact || compact_key(&s.label) == compact || s.aliases.iter().any(|a| *a == id || compact_key(a) == compact)
     })
 }
-
-// ---- the style catalog -----------------------------------------------------------------------------
 
 /// The style folders, shipped first.
 fn style_dirs(paths: &LeadPaths) -> [PathBuf; 2] {
@@ -287,8 +279,6 @@ fn load_output_style(paths: &LeadPaths) -> String {
         .join("\n\n")
 }
 
-// ---- profile ---------------------------------------------------------------------------------------
-
 fn language_prompt_of(id: &str) -> Option<&'static str> {
     let key = if id.is_empty() { "system" } else { id };
     PROFILE_LANGUAGES.iter().find(|(i, ..)| *i == key).unwrap_or(&PROFILE_LANGUAGES[0]).2
@@ -379,9 +369,9 @@ fn build_language_section(paths: &LeadPaths, shared_format_active: bool, system_
     ];
     // English output has nothing to mistranslate, so the translation guards would be dead text.
     if language.prompt != "English" {
+        lines.push("- Write as a fluent native speaker would: natural sentences, not translated English phrasing.".to_owned());
         let preserve = if shared_format_active { "" } else { "Preserve identifiers, paths, commands, API names, and exact errors. " };
-        lines.push(format!("- {preserve}Keep technical terms in their established form, usually the original English (blocker, cache, commit); add a short plain explanation only when the reader may not know it. Never invent a literal translation."));
-        lines.push("- Use the loanwords this language's speakers commonly use and never replace them with native words.".to_owned());
+        lines.push(format!("- {preserve}Keep established technical terms and common loanwords, usually the original English (blocker, cache, commit), never a literal translation; add a short plain explanation only when the reader may not know it."));
     }
     format!("# Language\n\n{}", lines.join("\n"))
 }
@@ -419,4 +409,28 @@ pub fn build_lead_language(paths: &LeadPaths, system_locale: &str) -> Option<(St
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "test setup builds fixture trees")]
-mod tests {}
+mod tests {
+    use mixdog_core_prompt::prompt::source_files::LiveFiles;
+
+    use super::*;
+
+    #[test]
+    fn a_non_english_language_section_asks_for_natural_sentences_and_keeps_the_term_guards() {
+        let config = serde_json::json!({});
+        let paths = LeadPaths { plugin_root: Path::new("."), data_dir: Path::new("."), config: Some(&config), files: &LiveFiles };
+        let natural = "- Write as a fluent native speaker would: natural sentences, not translated English phrasing.";
+        let terms = "Keep established technical terms and common loanwords, usually the original English (blocker, cache, commit), never a literal translation; add a short plain explanation only when the reader may not know it.";
+
+        let section = build_language_section(&paths, false, "ko-KR");
+        assert!(section.starts_with("# Language\n\n- Write all user-facing text in Korean;"), "{section}");
+        let lines: Vec<&str> = section.lines().collect();
+        let preserved = format!("- Preserve identifiers, paths, commands, API names, and exact errors. {terms}");
+        assert_eq!(lines[lines.len() - 2..], [natural, preserved.as_str()], "{section}");
+
+        let shared = build_language_section(&paths, true, "ko-KR");
+        assert!(shared.ends_with(&format!("\n{natural}\n- {terms}")), "{shared}");
+
+        let english = build_language_section(&paths, false, "en-US");
+        assert!(!english.contains(natural) && !english.contains(terms), "{english}");
+    }
+}

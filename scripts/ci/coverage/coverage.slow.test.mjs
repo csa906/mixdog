@@ -1068,10 +1068,10 @@ test('the verdict cannot be switched off: any condition, tolerated failure, edit
     [
       'a leg of two profiles uploads its evidence after one of them only',
       (w) => {
-        gateOf(w)['core-pg-macos'].steps.find((step) => step.uses === './.github/actions/upload-evidence').if =
+        gateOf(w)['core-tests-macos'].steps.find((step) => step.uses === './.github/actions/upload-evidence').if =
           "${{ !cancelled() && (steps.services_pg.outcome == 'success' || steps.services_pg.outcome == 'failure') }}";
       },
-      /job core-pg-macos: its evidence upload has the condition/,
+      /job core-tests-macos: its evidence upload has the condition/,
     ],
     [
       'the join of the prepared runtime is tolerated',
@@ -1389,6 +1389,7 @@ test('release refs: no force, candidates only before the gate, and every sink ch
 
 test('a rehearsal pushes, tags, publishes, deploys and uploads nothing, queues with no release and removes what it made: each way of breaking that fails the wiring', () => {
   const root = fileURLToPath(new URL('../../../', import.meta.url));
+  const loaded = loadWorkflows(root);
   const stepOf = (job, pattern) => job.steps.find((step) => pattern.test(step.run ?? '') || pattern.test(step.name ?? ''));
   const mutations = [
     [
@@ -1487,9 +1488,9 @@ test('a rehearsal pushes, tags, publishes, deploys and uploads nothing, queues w
     [
       'a draft writer takes its tag from the workflow env, which a step before it may replace through $GITHUB_ENV',
       (w) => {
-        stepOf(w['release.yml'].jobs.publish, /upload-runtime/).env.RELEASE_TAG = '${{ env.DRAFT_TAG }}';
+        stepOf(w['release.yml'].jobs['seal-release'], /upload-runtime/).env.RELEASE_TAG = '${{ env.DRAFT_TAG }}';
       },
-      /release\.yml#publish step "Upload the runtime archives to the hidden draft" writes a release draft in a rehearsal under the tag an unknown value/,
+      /release\.yml#seal-release step "Upload the runtime archives to the hidden draft" writes a release draft in a rehearsal under the tag an unknown value/,
     ],
     [
       'a desktop package uploads to the draft under the release tag',
@@ -1568,12 +1569,12 @@ test('a rehearsal pushes, tags, publishes, deploys and uploads nothing, queues w
     [
       "a draft writer takes the rehearsal's tag from its job's env, which a step before it may replace through $GITHUB_ENV",
       (w) => {
-        const job = w['release.yml'].jobs.publish;
+        const job = w['release.yml'].jobs['seal-release'];
         const step = stepOf(job, /upload-runtime/);
         job.env = { ...job.env, RELEASE_TAG: step.env.RELEASE_TAG };
         delete step.env.RELEASE_TAG;
       },
-      /release\.yml#publish step "Upload the runtime archives to the hidden draft" writes a release draft in a rehearsal under the tag an unknown value \(its job's RELEASE_TAG, which a step before it may replace through \$GITHUB_ENV\)/,
+      /release\.yml#seal-release step "Upload the runtime archives to the hidden draft" writes a release draft in a rehearsal under the tag an unknown value \(its job's RELEASE_TAG, which a step before it may replace through \$GITHUB_ENV\)/,
     ],
     [
       'a guard on an env value, which a step before it may replace through $GITHUB_ENV',
@@ -1603,9 +1604,9 @@ test('a rehearsal pushes, tags, publishes, deploys and uploads nothing, queues w
     [
       'a forbidden secret read by index',
       (w) => {
-        stepOf(w['release.yml'].jobs.publish, /upload-runtime/).env.NODE_AUTH_TOKEN = "${{ secrets[ 'Npm_Token' ] }}";
+        stepOf(w['release.yml'].jobs['seal-release'], /upload-runtime/).env.NODE_AUTH_TOKEN = "${{ secrets[ 'Npm_Token' ] }}";
       },
-      /release\.yml#publish step "Upload the runtime archives to the hidden draft" may run in a rehearsal and holds NPM_TOKEN, which publishes to npm/,
+      /release\.yml#seal-release step "Upload the runtime archives to the hidden draft" may run in a rehearsal and holds NPM_TOKEN, which publishes to npm/,
     ],
     [
       'a secret read by a name the check cannot evaluate',
@@ -1625,9 +1626,9 @@ test('a rehearsal pushes, tags, publishes, deploys and uploads nothing, queues w
       'the draft is removed before the last job that uploads to it is done',
       (w) => {
         const job = w['release.yml'].jobs['remove-rehearsal-draft'];
-        job.needs = job.needs.filter((name) => name !== 'publish');
+        job.needs = job.needs.filter((name) => name !== 'seal-release');
       },
-      /release\.yml#remove-rehearsal-draft deletes the rehearsal's draft and must need every job that may write it, .*: it does not need publish/,
+      /release\.yml#remove-rehearsal-draft deletes the rehearsal's draft and must need every job that may write it, .*: it does not need seal-release/,
     ],
     [
       'a guard GitHub reads as an order of two strings',
@@ -1663,14 +1664,14 @@ test('a rehearsal pushes, tags, publishes, deploys and uploads nothing, queues w
     ],
   ];
   for (const [label, mutate, pattern] of mutations) {
-    const workflows = structuredClone(loadWorkflows(root));
+    const workflows = structuredClone(loaded);
     mutate(workflows);
     assert.match(wiringProblems(workflows, loadPlan(), loadActions(root)).join('\n'), pattern, label);
   }
   const actions = loadActions(root);
   actions['./.github/actions/assert-sha'].runs.steps.push({ run: 'git push origin HEAD:refs/heads/main', shell: 'bash' });
   assert.match(
-    wiringProblems(loadWorkflows(root), loadPlan(), actions).join('\n'),
+    wiringProblems(structuredClone(loaded), loadPlan(), actions).join('\n'),
     /\(\.\/\.github\/actions\/assert-sha step ""\) may push a branch or a tag in a rehearsal/,
     'a composite action a rehearsal runs pushes'
   );
@@ -1681,7 +1682,7 @@ test('a rehearsal pushes, tags, publishes, deploys and uploads nothing, queues w
     env: { RELEASE_TAG: '${{ inputs.expected }}' },
   });
   assert.match(
-    wiringProblems(loadWorkflows(root), loadPlan(), writing).join('\n'),
+    wiringProblems(structuredClone(loaded), loadPlan(), writing).join('\n'),
     /release\.yml#push-release-refs step "\.\/\.github\/actions\/assert-sha" \(\.\/\.github\/actions\/assert-sha step ""\) writes a release draft in a rehearsal under the tag an unknown value/,
     'a composite action a rehearsal runs writes the draft under a tag of its own inputs'
   );
@@ -1690,14 +1691,14 @@ test('a rehearsal pushes, tags, publishes, deploys and uploads nothing, queues w
   assertSha.inputs = { ...assertSha.inputs, dispatched: { description: 'x', default: '${{ github.event.inputs.rehearsal }}' } };
   assertSha.runs.steps.push({ if: "inputs.dispatched == 'true'", run: 'git push origin HEAD:refs/heads/main', shell: 'bash' });
   assert.match(
-    wiringProblems(loadWorkflows(root), loadPlan(), defaulted).join('\n'),
+    wiringProblems(structuredClone(loaded), loadPlan(), defaulted).join('\n'),
     /\(\.\/\.github\/actions\/assert-sha step ""\) may push a branch or a tag in a rehearsal/,
     'a composite action step guarded by an input whose default is an expression'
   );
   const unreviewed = loadPlan();
   delete unreviewed.rehearsal.runs['release.yml#publish'];
   assert.match(
-    wiringProblems(loadWorkflows(root), unreviewed, actions).join('\n'),
+    wiringProblems(structuredClone(loaded), unreviewed, actions).join('\n'),
     /release\.yml#publish is a release sink a rehearsal may run/,
     'a sink that runs in a rehearsal is reviewed'
   );
@@ -2459,11 +2460,11 @@ test("the workflows spell the gate's artifact names: the rust-lists upload and t
   // the listing names the list leg the plan gives its variant
   const binding = gate.jobs['core-list-linux'].steps.find((step) => step.id === 'ignored-audit').run;
   assert.match(binding, /printf '\{"leg":"%s","sha":"%s"\}\\n' "\$\{OS\}\/core-list\/1of1"/);
-  const macUpload = gate.jobs['core-pg-macos'].steps.find(
+  const macUpload = gate.jobs['core-tests-macos'].steps.find(
     (step) => /upload-artifact/.test(step.uses ?? '') && /rust-lists/.test(step.with.name)
   );
   assert.equal(macUpload.with.name, artifactTemplate('rust-lists', 'macos'));
-  const macBinding = gate.jobs['core-pg-macos'].steps.find((step) => step.id === 'ignored-audit').run;
+  const macBinding = gate.jobs['core-tests-macos'].steps.find((step) => step.id === 'ignored-audit').run;
   assert.match(macBinding, /printf '\{"leg":"%s","sha":"%s"\}\\n' "macos\/core-list\/1of1"/);
   for (const variant of loadPlan().rust.variants) assert.equal(variant.listLeg, `${variant.os}/core-list/1of1`);
   assert.match(

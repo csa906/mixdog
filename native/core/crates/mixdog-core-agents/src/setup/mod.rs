@@ -18,6 +18,7 @@ mod features_status;
 mod mcp;
 mod media_default;
 mod models;
+mod preferences;
 mod requests;
 mod settings;
 mod status;
@@ -47,6 +48,8 @@ pub use features_status::FeatureStatus;
 pub use mcp::McpSetup;
 pub use media_default::MediaDefaultSetup;
 pub use media_default::ProviderAccounts;
+pub use preferences::NotificationDevices;
+pub use preferences::PreferenceSetup;
 pub use requests::SetupRequests;
 pub use requests::SetupRequestsService;
 pub use requests::SetupUiSurface;
@@ -230,7 +233,7 @@ fn applies_to(action: &str) -> &'static str {
         "set_recap_enabled" => "background Memory cycles; no restart required",
         "set_auto_update" => "subsequent automatic update checks",
         "set_ai_session_titles" => "titles generated from now on; existing titles are unchanged",
-        "set_quota_auto_resume" => "subsequent usage-limit stops; turning it off cancels pending resumes",
+        "set_quota_auto_resume" => "subsequent usage-limit stops; turning it off cancels automatic resumes, not ones the user reserved",
         "set_quota_auto_start" => {
             "now for subscription accounts whose usage window is not running (one tiny request each), then each usage-window reset; turning it off drops pending starts"
         }
@@ -288,6 +291,10 @@ fn applies_to(action: &str) -> &'static str {
         "set_webhook_config" => "the webhook worker after configuration reload",
         "add_hook_rule" | "set_hook_rule_enabled" | "delete_hook_rule" => "subsequent tool calls; no restart required",
         "set_media_default" => "media generations that name no lane/model; lane \"\" returns the kind to Auto",
+        "set_dictation_vocabulary" => {
+            "Desktop and phone dictation from the next recording; a recording already being transcribed keeps the list it started with"
+        }
+        "set_notification_preferences" => "that device's notifications from the next one decided; notifications already shown are unchanged",
         _ => "new sessions unless appliedToCurrentSession is true",
     }
 }
@@ -363,7 +370,7 @@ fn ensure_feature_state(
         if let Some(reason) = git_unavailable_reason
             && let Some(obj) = result.as_object_mut()
         {
-            obj.insert("note".into(), Value::String(format!("Preference saved (GitHub tool enabled), but {reason}")));
+            obj.insert("note".into(), Value::String(format!("Preference saved (Git & GitHub enabled), but {reason}")));
         }
         return Ok(result);
     }
@@ -446,7 +453,7 @@ impl ToolService for SetupService {
         {
             return Err(PortError::Failed {
                 capability: "setup".into(),
-                message: "GitHub uses the signed-in GitHub CLI; no connector needed. Use the github tool or Settings → Git.".into(),
+                message: "GitHub uses the signed-in GitHub CLI; no connector needed. Use gh in the shell or Settings → Git.".into(),
             });
         }
         self.authorize(call.thread, action, args).await?;
@@ -583,7 +590,7 @@ impl SetupService {
             "set_builtin_enabled" => {
                 let name = require_enum(args, "name", &TOGGLE_FEATURES)?;
                 if DESKTOP_HOSTED.contains(&name) {
-                    return self.hosted(call).await;
+                    return self.hosted(call.thread, args).await;
                 }
                 let enabled = require_boolean(args, "enabled")?;
                 if name == "voice" {
@@ -595,7 +602,7 @@ impl SetupService {
             "install_builtin" => {
                 let name = require_enum(args, "name", &INSTALLABLE_FEATURES)?;
                 if DESKTOP_HOSTED.contains(&name) {
-                    return self.hosted(call).await;
+                    return self.hosted(call.thread, args).await;
                 }
                 if name == "voice" {
                     return self.set_voice(true).await;
@@ -652,7 +659,7 @@ impl SetupService {
             }
             "status" => self.read_status(call).await,
             "open" => self.open_target(call).await,
-            action if DESKTOP_ROUTED.contains(&action) => self.hosted(call).await,
+            action if DESKTOP_ROUTED.contains(&action) => self.hosted(call.thread, args).await,
             other => Err(PortError::Unavailable { capability: format!("setup.{other}"), message: format!("setup {other} is not served by the config actor") }),
         }
     }
@@ -671,10 +678,7 @@ impl SetupService {
         let body = if domain == "capabilities" {
             status::capabilities()
         } else if status::DESKTOP_DOMAINS.contains(&domain) {
-            match self.desktop.request(call.thread, &serde_json::json!({ "action": "status", "domain": domain })).await? {
-                DesktopAnswer::Done(done) => done,
-                DesktopAnswer::Unclaimed(message) => return Err(PortError::Unavailable { capability: "desktop".into(), message }),
-            }
+            self.hosted(call.thread, &serde_json::json!({ "action": "status", "domain": domain })).await?
         } else {
             let reader = self.readers.get(domain).ok_or_else(|| PortError::Unavailable {
                 capability: format!("setup.status.{domain}"),
@@ -716,9 +720,9 @@ impl SetupService {
             .ok_or_else(|| PortError::Unavailable { capability: "config.settings".into(), message: "the scalar settings are not wired".into() })
     }
 
-    /// Browser and computer run in the desktop window; nobody claiming is an error.
-    async fn hosted(&self, call: &SetupCall<'_>) -> Result<Value, PortError> {
-        match self.desktop.request(call.thread, call.args).await? {
+    /// Browser, computer and the desktop domains run in the desktop window; nobody claiming is an error.
+    async fn hosted(&self, thread: &ThreadId, args: &Value) -> Result<Value, PortError> {
+        match self.desktop.request(thread, args).await? {
             DesktopAnswer::Done(done) => Ok(done),
             DesktopAnswer::Unclaimed(message) => Err(PortError::Unavailable { capability: "desktop".into(), message }),
         }

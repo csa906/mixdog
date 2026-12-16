@@ -8,6 +8,7 @@ import { IslandSegLabel } from './ComposerIsland';
 import { TurnReviewDigestDiff } from './turn-review-digest-diff';
 import { TurnReviewFilesMenu } from './turn-review-files-menu';
 import { statusLabel, statusCode, type TurnReviewFileEntry, type TurnReviewSummary } from './turn-review-model';
+import { composerRevertLeftAlone } from './use-session-diff-revert';
 
 type HeadlineStats = { hasLineStats: boolean; additions: number; deletions: number };
 type TurnReviewSource = { key: string; label: string; summary: TurnReviewSummary };
@@ -67,8 +68,6 @@ export function turnReviewHead({
         <strong>
           {summary.files.size === 1 ? t('1 file changed') : t('{{count}} files changed', { count: summary.files.size })}
         </strong>
-        {/* The counters belong to the TITLE, not to the (now removed)
-            expander side of the row. */}
         {headlineStats.hasLineStats && (
           <span className="diff-stats">
             {headlineStats.additions > 0 && <i>+{headlineStats.additions}</i>}
@@ -242,9 +241,13 @@ function turnReviewRevertControl({
               args: [rel, requestedCheckpointId],
               sessionId,
             })
-            .then(async () => {
-              setReverted((current) => [...current, name]);
-              setRevertedBoundary(turnBoundaryKey);
+            .then(async (reply) => {
+              const leftAlone = composerRevertLeftAlone(reply);
+              if (leftAlone) setRevertError(leftAlone);
+              else {
+                setReverted((current) => [...current, name]);
+                setRevertedBoundary(turnBoundaryKey);
+              }
               window.dispatchEvent(new Event('mixdog:git-changed'));
               if (sessionId) publishReviewInvalidation(sessionId);
               await refreshAgentReviews();
@@ -413,22 +416,7 @@ export function turnReviewFileItems({
         onOpenFile,
         diffStyle,
         revertControl:
-          ownFile && !isReverted
-            ? turnReviewRevertControl({
-                name,
-                rel,
-                confirming,
-                canRevertFile,
-                sessionId: wiring.sessionId,
-                requestedCheckpointId: wiring.requestedCheckpointId,
-                turnBoundaryKey: wiring.turnBoundaryKey,
-                setConfirmFile: wiring.setConfirmFile,
-                setRevertError: wiring.setRevertError,
-                setReverted: wiring.setReverted,
-                setRevertedBoundary: wiring.setRevertedBoundary,
-                refreshAgentReviews: wiring.refreshAgentReviews,
-              })
-            : null,
+          ownFile && !isReverted ? turnReviewRevertControl({ name, rel, confirming, canRevertFile, ...wiring }) : null,
       });
     });
     return [sourceHeader, ...rows];

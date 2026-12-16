@@ -6,6 +6,8 @@
 //! and every ladder terminates — an unbounded one turns a deterministic
 //! provider state into an infinite loop.
 
+use mixdog_ai::providers::openai::persistent::DEADLINE_REACHED;
+use mixdog_ai::providers::openai::persistent::DEADLINE_REASON;
 use mixdog_core_api::domain::provider::StopReason;
 use mixdog_core_api::domain::provider::ToolCall;
 
@@ -48,6 +50,11 @@ pub(crate) enum Outcome {
     Break(Box<ModelResponse>),
 }
 
+/// Persistent reasoning's deadline ran out: the stop the provider gives a response it ended there.
+pub(crate) fn deadline_reached(stop: Option<&StopReason>) -> bool {
+    matches!(stop, Some(StopReason::Other(reason)) if reason.eq_ignore_ascii_case(DEADLINE_REASON))
+}
+
 /// Per-turn counters of the ladders and the caller-facing text aggregate.
 #[derive(Default)]
 pub struct NoToolState {
@@ -56,7 +63,7 @@ pub struct NoToolState {
     refusal_retry_used: bool,
     empty_nudge_streak: u32,
     /// Turn continuations a Stop hook's block has made.
-    stop_continuations: u32,
+    pub(crate) stop_continuations: u32,
     /// The Stop hooks were asked for the ending the turn is taking (B-5: once for every completed turn).
     pub(crate) stop_asked: bool,
     provider_continuation_count: u32,
@@ -87,8 +94,9 @@ enum Carried {
     /// A completion reminder cut it short and a tool call other than `todo` followed: a later
     /// answer replaces it.
     Cut,
-    /// Only `todo` calls followed it, so the answer after them continues it. Once another tool
-    /// call or new input follows, a `reminded` run is cut short and any other is no answer.
+    /// Only `todo` calls followed it, so the answer after them continues it; a `reminded` run is a report a later
+    /// answer replaces. Once another tool call or new input follows, a `reminded` run is cut short and any other is no
+    /// answer.
     Todo {
         reminded: bool,
     },
@@ -116,6 +124,15 @@ pub(crate) fn join_reports<S: AsRef<str>>(parts: &[S]) -> String {
     parts.iter().map(|part| mixdog_js::js_trim(part.as_ref())).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
 
+impl Run {
+    /// The run goes on a turn whose Stop hooks already made `made` continuations on another route: its own are counted
+    /// on from there, within the turn's one budget.
+    pub fn with_stop_continuations(mut self, made: u32) -> Self {
+        self.no_tool.stop_continuations = made;
+        self
+    }
+}
+
 impl NoToolState {
     /// Input taken into the turn is new work: its outcome is the turn's, not
     /// the kept answer's.
@@ -137,6 +154,18 @@ impl NoToolState {
                 None => false,
             });
         }
+    }
+
+    /// A delegated agent's owner receives its last report only: a newer answer replaces every earlier one a completion
+    /// reminder cut short.
+    fn replace_reminded(&mut self) {
+        for runs in &mut self.carried_answers {
+            runs.retain(|(_, carried)| !matches!(carried, Carried::Cut | Carried::Todo { reminded: true }));
+        }
+    }
+
+    fn holds_reminded(&self) -> bool {
+        self.carried_answers.iter().flatten().any(|(_, carried)| matches!(carried, Carried::Cut | Carried::Todo { reminded: true }))
     }
 
     fn reset_output_limit(&mut self) {
@@ -234,18 +263,25 @@ impl Run {
         Ok(true)
     }
 
-    fn finish_turn(&mut self, response: ModelResponse) -> Outcome {
-        if response.has_content() {
+    /// `notice`: the terminal text is the runtime's notice, no answer of the model's: an earlier report a completion reminder
+    /// cut short stands, and the notice follows it.
+    fn finish_turn(&mut self, response: ModelResponse, notice: bool) -> ModelResponse {
+        let answered = !notice && response.has_content();
+        if answered {
             self.compaction_guard.record_progress();
+            if self.tools.is_agent() {
+                self.no_tool.replace_reminded();
+            }
         }
+        let finalize = |state: &NoToolState, response| if notice { state.finalize_as(response, false) } else { state.finalize(response) };
         if self.no_tool.parts.is_empty() {
-            return Outcome::Break(Box::new(self.no_tool.finalize(response)));
+            return finalize(&self.no_tool, response);
         }
         let terminal = response.content.clone();
         let attempts = self.no_tool.max_output_recovery_count;
         // The lead's report has the last answer only: an answer a completion reminder cut short is
         // left out once this one answers (`content` keeps every segment for the transcript).
-        let report_content = if response.has_content() { self.no_tool.report_after_reminded(self.no_tool.parts.len(), &terminal) } else { None };
+        let report_content = if answered { self.no_tool.report_after_reminded(self.no_tool.parts.len(), &terminal) } else { None };
         let aggregated = ModelResponse {
             content: format!("{}{terminal}", self.no_tool.parts.join("")),
             report_content,
@@ -253,7 +289,39 @@ impl Run {
             max_output_recovery_attempts: (attempts > 0).then_some(attempts),
             ..response
         };
-        Outcome::Break(Box::new(self.no_tool.finalize(aggregated)))
+        finalize(&self.no_tool, aggregated)
+    }
+
+    /// The turn ends at its persistent deadline, whatever it left open: no completion reminder, queued input, Stop hook or
+    /// recovery sends again. Calls the response made are the step the deadline let finish (some may already run, started
+    /// as they streamed): they run as any batch does, their results go with the next turn's request, renewed after them,
+    /// and the turn then says it stopped. The statement is the runtime's: it answers nothing, so a report stands before it.
+    pub(crate) async fn end_at_deadline(&mut self, response: ModelResponse) -> Result<(), AgentError> {
+        let (ended, notice) = if response.tool_calls.is_empty() {
+            let own = response.content.strip_suffix(DEADLINE_REACHED).unwrap_or(&response.content);
+            let notice = mixdog_js::js_trim(own).is_empty();
+            (response, notice)
+        } else {
+            self.run_tool_phase(response.clone()).await?;
+            // The calls' message holds the response's replay, reasoning and blocks: the statement is text alone, or history
+            // would hold the calls twice.
+            let statement = ModelResponse {
+                content: DEADLINE_REACHED.to_owned(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                replay: Vec::new(),
+                thinking_blocks: None,
+                server_blocks: Vec::new(),
+                ..response
+            };
+            (statement, true)
+        };
+        let ended = self.finish_turn(ended, notice);
+        if !self.no_tool.stop_asked {
+            self.hold_stop(None).await?;
+        }
+        self.response = Some(ended);
+        Ok(())
     }
 
     pub(crate) async fn resolve_no_tool(&mut self, response: ModelResponse) -> Result<Outcome, AgentError> {
@@ -292,6 +360,9 @@ impl Run {
             let from = self.no_tool.ended_parts_end;
             if self.keep_ended_answer(&response, has_content).await? {
                 self.no_tool.report_stands = true;
+                if self.tools.is_agent() {
+                    self.no_tool.replace_reminded();
+                }
                 let to = self.no_tool.parts.len();
                 self.no_tool.reminded_parts.extend(from..to);
             }
@@ -301,7 +372,7 @@ impl Run {
         if self.hold_stop(Some((&response, has_content))).await? {
             return Ok(Outcome::Continue);
         }
-        Ok(self.finish_turn(response))
+        Ok(Outcome::Break(Box::new(self.finish_turn(response, false))))
     }
 
     pub(crate) async fn hold_stop(&mut self, ended: Option<(&ModelResponse, bool)>) -> Result<bool, AgentError> {
@@ -463,7 +534,6 @@ impl Run {
     /// messages start at `results_from`.
     pub(crate) async fn note_tool_batch_completed(&mut self, calls: &[ToolCall], said: &str, results_from: usize) -> Result<(), AgentError> {
         self.no_tool.continuations_since_tool_batch = 0;
-        self.env.guards.note_progress();
         let results = self.messages[results_from..].to_vec();
         let stale = or_cancelled(&self.cancel, self.env.guards.stale_reminder(calls, &results)).await.ok_or(AgentError::Aborted)?;
         if let Some(stale) = stale {
@@ -485,8 +555,11 @@ impl Run {
                 push_run(&mut runs, part, carried);
             }
         }
+        // A delegated agent's text beside the calls that settle its list after a reminded report goes with that report:
+        // kept if the turn ends without text, replaced with it otherwise.
+        let settles_reminded = self.tools.is_agent() && (!self.no_tool.reminded_parts.is_empty() || self.no_tool.holds_reminded());
         if todo_only && !mixdog_js::js_trim(said).is_empty() {
-            push_run(&mut runs, &format!("{}\n\n", mixdog_js::js_trim_end(said)), Carried::Todo { reminded: false });
+            push_run(&mut runs, &format!("{}\n\n", mixdog_js::js_trim_end(said)), Carried::Todo { reminded: settles_reminded });
         }
         if !runs.is_empty() {
             self.no_tool.carried_answers.push(runs);

@@ -4,6 +4,7 @@
 //! goes through the statefile lane functions, so the caller runs [`collect_turn_artifacts`] inside
 //! a lane job and hands it a `store` for the attachment bytes (see [`store_attachment`]).
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
@@ -375,31 +376,21 @@ struct Shown {
     mime: String,
 }
 
-/// `conversationAttachments(messages)`: the attachments a conversation already shows, newest last. Only what the runtime
-/// recorded in structured fields counts: a user message's stored reference parts and attachment records, and a room speech
-/// row's stored files. Assistant and tool messages hold what a model or tool wrote and never name one.
+/// `conversationAttachments(messages)`: the handles of the attachments a conversation already shows, newest last. Only what
+/// the runtime recorded in structured fields counts: a user message's attachment records and stored reference parts, and a
+/// room speech row's stored files. Assistant and tool messages hold what a model or tool wrote and never name one.
+///
+/// The resolution rule ([`shown_attachment`] reads it): a handle is a name and the bytes shown under it. A name resolves to
+/// the bytes most recently shown under that name; only a record or part that carries the name in its own message makes it
+/// newer, so other names sharing those bytes never move it. A part that carries no name never changes what any name
+/// resolves to: in a message that names its bytes it adds nothing, and elsewhere (a row stored before records held names)
+/// it is shown under the generic name `attachment`. An id resolves to its bytes, under the newest handle that shows them.
 fn conversation_attachments(messages: &Value) -> Vec<Shown> {
+    // `String(a || b).slice(0, limit)`, `None` when neither is truthy.
+    let text = |values: [Option<&Value>; 2], limit: usize| {
+        values.into_iter().flatten().find(|v| truthy(v)).map(|v| mixdog_js::slice_utf16(&value_to_string(v), limit))
+    };
     let mut found: Vec<Shown> = Vec::new();
-    // `String(a || b || fallback).slice(0, limit)`.
-    let text = |values: [Option<&Value>; 2], fallback: &str, limit: usize| {
-        let picked = values.into_iter().flatten().find(|v| truthy(v)).map_or_else(|| fallback.to_owned(), value_to_string);
-        mixdog_js::slice_utf16(&picked, limit)
-    };
-    let mut add = |id: Option<&Value>, kind: Option<&str>, name: [Option<&Value>; 2], mime: [Option<&Value>; 2]| {
-        let id = id.filter(|v| truthy(v)).map(value_to_string).unwrap_or_default();
-        if !is_attachment_id(&id) {
-            return;
-        }
-        let kind = match kind {
-            Some("image") => "image",
-            Some("text") => "text",
-            _ => "file",
-        };
-        // A later occurrence moves the id to the end: the order is recency.
-        found.retain(|shown| shown.id != id);
-        let mime = text(mime, if kind == "image" { "image/png" } else { "application/octet-stream" }, 100);
-        found.push(Shown { id, kind, name: text(name, "attachment", 200), mime });
-    };
     for message in messages.as_array().map_or(&[][..], Vec::as_slice) {
         let meta = message.get("meta");
         let user = message.get("role").and_then(Value::as_str) == Some("user");
@@ -409,6 +400,28 @@ fn conversation_attachments(messages: &Value) -> Vec<Shown> {
         if !user && !speech {
             continue;
         }
+        // What the message shows: (id, kind, name, type), its records first.
+        let mut shown: Vec<(String, &'static str, Option<String>, Option<String>)> = Vec::new();
+        let mut show = |id: Option<&Value>, kind: Option<&str>, name: Option<String>, mime: Option<String>| {
+            let id = id.filter(|v| truthy(v)).map(value_to_string).unwrap_or_default();
+            let kind = match kind {
+                Some("image") => "image",
+                Some("text") => "text",
+                _ => "file",
+            };
+            if is_attachment_id(&id) {
+                shown.push((id, kind, name, mime));
+            }
+        };
+        let records = crate::bots::delivery::rows::normalize_attachments(meta.and_then(|m| m.get("transcript")).and_then(|t| t.get("attachments")));
+        for record in &records {
+            show(
+                record.get("id"),
+                record.get("kind").and_then(Value::as_str),
+                text([record.get("name"), None], 200),
+                text([record.get("mimeType"), None], 100),
+            );
+        }
         let content = message.get("content").and_then(Value::as_array).filter(|_| user);
         let room_parts = room.and_then(|r| r.get("parts")).and_then(Value::as_array);
         for part in content.into_iter().flatten().chain(room_parts.into_iter().flatten()) {
@@ -416,11 +429,25 @@ fn conversation_attachments(messages: &Value) -> Vec<Shown> {
             if !part.get("attachmentRef").is_some_and(truthy) || (kind == "text" && !part.get("textKind").is_some_and(truthy)) {
                 continue;
             }
-            add(part.get("attachmentRef"), Some(kind), [part.get("filename"), part.get("name")], [part.get("mimeType"), part.get("mediaType")]);
+            let (name, mime) = (text([part.get("filename"), part.get("name")], 200), text([part.get("mimeType"), part.get("mediaType")], 100));
+            show(part.get("attachmentRef"), Some(kind), name, mime);
         }
-        let records = crate::bots::delivery::rows::normalize_attachments(meta.and_then(|m| m.get("transcript")).and_then(|t| t.get("attachments")));
-        for record in &records {
-            add(record.get("id"), record.get("kind").and_then(Value::as_str), [record.get("name"), None], [record.get("mimeType"), None]);
+        let named: Vec<String> = shown.iter().filter(|(_, _, name, _)| name.is_some()).map(|(id, ..)| id.clone()).collect();
+        for (id, kind, name, mime) in shown {
+            if name.is_none() && named.contains(&id) {
+                continue;
+            }
+            let name = name.unwrap_or_else(|| "attachment".to_owned());
+            if let Some(at) = found.iter().position(|handle| handle.id == id && handle.name == name) {
+                let handle = found.remove(at);
+                found.push(handle);
+                continue;
+            }
+            // A stored text part states no type: it takes the type its bytes were shown with.
+            let mime = mime
+                .or_else(|| found.iter().rev().find(|handle| handle.id == id).map(|handle| handle.mime.clone()))
+                .unwrap_or_else(|| (if kind == "image" { "image/png" } else { "application/octet-stream" }).to_owned());
+            found.push(Shown { id, kind, name, mime });
         }
     }
     found
@@ -451,80 +478,6 @@ pub fn store_attachment<L: WriteLane>(blobs: &BlobStore, lane: &InLane<L>, bytes
     }
     let digest = blobs.put(lane, bytes).map_err(|e| e.to_string())?;
     Ok(digest.as_str().trim_start_matches("sha256:").to_owned())
-}
-
-#[cfg(test)]
-mod tests {
-    use mixdog_rt::{CancellationToken, DurabilityIo, LaneToken};
-
-    use super::*;
-
-    #[test]
-    fn percent_escapes_decode_as_decode_uri_does() {
-        assert_eq!(decode_uri("sp%20ace.txt").as_deref(), Some("sp ace.txt"));
-        assert_eq!(decode_uri("a%2Fb%23c%E2%82%AC").as_deref(), Some("a%2Fb%23c\u{20ac}"));
-        assert_eq!(decode_uri("%E0%A4%A.txt"), None);
-        assert_eq!(decode_uri("%C0%80"), None);
-    }
-
-    fn on_lane<R: Send + 'static>(job: impl FnOnce(&InLane<DurabilityIo>) -> R + Send + 'static) -> R {
-        let lanes = mixdog_rt::testing::tokens();
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(async { lanes.durability_io.submit(&CancellationToken::new(), job).unwrap().await.unwrap() })
-    }
-    /// An agent's report lists the files its turn wrote that the report does not name: here the one it left out.
-    #[test]
-    fn unreported_writes_are_the_edited_files_the_report_does_not_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = mixdog_workspace::pathguard::canonical(dir.path()).unwrap();
-        let (named, unnamed) = (root.join("named.txt"), root.join("unnamed.txt"));
-        let (a, b) = (named.clone(), unnamed.clone());
-        on_lane(move |lane| {
-            for file in [&a, &b] {
-                mixdog_statefile::append_file(lane, file, b"x").unwrap();
-            }
-        });
-        let edit = |path: &Path| json!({ "role": "assistant", "content": "", "toolCalls": [{ "name": "edit", "arguments": { "file_path": path.to_string_lossy() } }] });
-        let messages = Value::Array(vec![edit(&named), edit(&unnamed)]);
-        let report = format!("Edited {}", named.display());
-        let cwd = root.to_string_lossy().into_owned();
-        let found = on_lane(move |lane| collect_unreported_writes(lane, &messages, &Options { cwd, roots: vec![root], scopes: Vec::new() }, &report));
-        let names: Vec<&str> = found.files.iter().filter_map(|file| file["name"].as_str()).collect();
-        assert_eq!((names, found.omitted), (vec!["unnamed.txt"], 0));
-    }
-    #[test]
-    fn a_stored_attachment_is_readable_under_its_reference() {
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().to_path_buf();
-        let blobs = BlobStore::new(&data);
-        let reference = on_lane(move |lane| store_attachment(&blobs, lane, b"hello\n")).unwrap();
-        assert_eq!(reference.len(), 64);
-        let stored = data.join(mixdog_store::schema::blob::BLOB_DIR).join(&reference[..2]).join(&reference);
-        assert_eq!(mixdog_statefile::read_content(&stored).unwrap().unwrap(), b"hello\n");
-        let blobs = BlobStore::new(&data);
-        assert!(on_lane(move |lane| store_attachment(&blobs, lane, b"")).is_err());
-    }
-    #[test]
-    fn session_roots_are_real_distinct_non_root_folders() {
-        let dir = tempfile::tempdir().unwrap();
-        let real = mixdog_workspace::pathguard::canonical(dir.path()).unwrap();
-        let inner = real.join("inner");
-        let made = inner.clone();
-        on_lane(move |lane| mixdog_statefile::create_private_dir_all(lane, &made).unwrap());
-        let text = |path: &Path| path.to_string_lossy().into_owned();
-        let roots = session_roots(&[
-            String::new(),
-            "  ".into(),
-            text(&real),
-            text(&real.join("inner").join("..")),
-            text(&inner),
-            text(&real.join("missing")),
-            text(real.ancestors().last().unwrap()),
-        ]);
-        assert_eq!(roots, [real, inner]);
-    }
 }
 
 /// What a caller gives `collect_turn_artifacts` besides the messages.
@@ -591,14 +544,48 @@ fn same_path_and_handle<L: IoLane>(lane: &InLane<L>, real: &Path, opened: &Ident
     }
     false
 }
-/// `readContained`: one file inside the roots, read once; `Err` is the reason it was left out, in Node's words without
+/// For each file a caller named, keyed by the name as given (trimmed): whether the caller's session lets `read` open it
+/// without asking; `Err` is why not. Consulted only for a file outside the session's folders.
+pub type OutsideReads = HashMap<String, Result<(), String>>;
+/// Which files a read may reach.
+#[derive(Clone, Copy)]
+enum Reach<'a> {
+    /// Only files inside [`Options::roots`]: what is collected without being named.
+    Roots,
+    /// A file the caller named ([`admit_named`]).
+    Named(&'a OutsideReads),
+}
+/// `raw`, a file the caller named for a handoff, from `options.cwd`: resolved and refused as the `read` tool resolves and
+/// refuses it, and outside `options.roots` admitted only where `outside` lets the caller's session `read` it unasked;
+/// `what` names it in a refusal. Reads the file system: run it in a lane job.
+pub fn admit_named(raw: &str, options: &Options, outside: &OutsideReads, what: &str) -> Result<PathBuf, String> {
+    let value = js_trim(raw);
+    // Judged before the first touch: a refused share is never contacted.
+    let absolute = mixdog_tools::fs::admit_read_path(&base_dir(&options.cwd), value)
+        .map_err(|refusal| format!("{what} \"{value}\" cannot be read in this session: {}", refusal.strip_prefix("Error: ").unwrap_or(&refusal)))?;
+    // A missing file is judged where it would be; its read then fails on its own.
+    let real = mixdog_workspace::pathguard::canonical(&absolute).unwrap_or_else(|_| absolute.clone());
+    if !options.roots.iter().any(|root| within(root, &real)) {
+        let why = match outside.get(value) {
+            Some(Ok(())) => return Ok(absolute),
+            Some(Err(why)) => why.strip_prefix("Error: ").unwrap_or(why).to_owned(),
+            None => "it was not judged".to_owned(),
+        };
+        return Err(format!("{what} \"{value}\" is outside this session's folders, and this session's `read` does not open it without asking: {why}"));
+    }
+    Ok(absolute)
+}
+/// `readContained`: one file within `reach`, read once; `Err` is the reason it was left out, in Node's words without
 /// the surface that leads them (`handoffError`).
-fn read_contained<L: IoLane>(lane: &InLane<L>, raw: &str, options: &Options) -> Result<ContainedFile, String> {
+fn read_contained<L: IoLane>(lane: &InLane<L>, raw: &str, options: &Options, reach: Reach<'_>) -> Result<ContainedFile, String> {
     let value = js_trim(raw);
     if value.is_empty() || value.contains('\0') {
         return Err("an attachment path is empty or invalid".to_owned());
     }
-    let absolute = resolve(&base_dir(&options.cwd), value);
+    let absolute = match reach {
+        Reach::Roots => resolve(&base_dir(&options.cwd), value),
+        Reach::Named(outside) => admit_named(value, options, outside, "attachment")?,
+    };
     let missing = || format!("attachment \"{value}\" does not exist");
     let info = metadata(lane, &absolute).map_err(|_| missing())?;
     if !info.is_file() {
@@ -606,7 +593,7 @@ fn read_contained<L: IoLane>(lane: &InLane<L>, raw: &str, options: &Options) -> 
     }
     let opened = identity(&info);
     let real = mixdog_workspace::pathguard::canonical(&absolute).map_err(|_| missing())?;
-    if !options.roots.iter().any(|root| within(root, &real)) {
+    if matches!(reach, Reach::Roots) && !options.roots.iter().any(|root| within(root, &real)) {
         return Err(format!("attachment \"{value}\" is outside this session's folders"));
     }
     if sensitive::is_sensitive(&absolute, &options.scopes) || sensitive::is_sensitive(&real, &options.scopes) {
@@ -643,7 +630,7 @@ fn readable_candidates<L: IoLane>(lane: &InLane<L>, candidates: &[String], optio
         if !seen.insert(lexical.clone()) {
             continue;
         }
-        let Ok(file) = read_contained(lane, candidate, options) else { continue };
+        let Ok(file) = read_contained(lane, candidate, options, Reach::Roots) else { continue };
         let key = same_platform_path(&file.path.to_string_lossy());
         if key != lexical && seen.contains(&key) {
             continue;
@@ -737,17 +724,45 @@ fn handoff_references(refs: &Value) -> Result<Vec<&str>, String> {
     Ok(list)
 }
 
+/// The handle of `known` a reference names, by id or by name, as [`conversation_attachments`]' rule resolves it.
+fn shown_attachment<'a>(known: &'a [Shown], reference: &str) -> Option<&'a Shown> {
+    known.iter().rev().find(|s| if is_attachment_id(reference) { s.id == reference } else { s.name == reference })
+}
+/// The refusal for `reference`, which no attachment of the conversation is named and no file is (`why`, the read's
+/// refusal): where the conversation shows attachments, it names every handle of them instead of saying no file exists. The
+/// list has no cap of its own: the conversation is the caller's model context, which its window already bounds, and the
+/// one meant may be any of them (an upload stored without a name has no other handle).
+fn unshown(why: String, reference: &str, known: &[Shown]) -> String {
+    if known.is_empty() || why != format!("attachment \"{reference}\" does not exist") {
+        return why;
+    }
+    let handles: Vec<String> = known.iter().rev().map(|shown| format!("\"{}\" {}", shown.name, shown.id)).collect();
+    format!(
+        "attachment \"{reference}\" is no file and names no attachment of this conversation; pass the id of the one meant (name id, newest first): {}",
+        handles.join(", ")
+    )
+}
+
+/// The references of `refs` that [`resolve_handoff_attachments`] reads as files: those the caller's conversation
+/// (`messages`) shows no attachment for.
+pub fn handoff_paths(refs: &Value, messages: &Value) -> Vec<String> {
+    let Ok(list) = handoff_references(refs) else { return Vec::new() };
+    let known = conversation_attachments(messages);
+    list.into_iter().filter(|reference| !is_attachment_id(reference) && shown_attachment(&known, reference).is_none()).map(str::to_owned).collect()
+}
 /// `resolveHandoffAttachments(refs,{ messages, roots, cwd, surface })`: the prompt parts for the `attachments` of a
 /// `session` or `agent` call. Each reference is an attachment the caller's conversation shows (`messages`), by its id or
-/// by its file name (the newest of that name), or a file path inside the roots, which is read once and stored through
-/// `store`. `stored_len` answers the size of a stored attachment (`readAttachmentBuffer(id).length`), `None` when the
-/// store no longer holds it. `Err` is the text Node throws: an unknown id, a path outside the roots, a secret file, an
-/// unsupported type or a limit, naming the reference.
+/// by its file name (the newest of that name), or a file the caller names ([`admit_named`] against `outside`), which is
+/// read once and stored through `store`. `stored_len` answers the size of a stored attachment
+/// (`readAttachmentBuffer(id).length`), `None` when the store no longer holds it. `Err` is the text Node throws: an
+/// unknown id, a path `read` refuses, a secret file, an unsupported type or a limit, naming the reference.
+#[allow(clippy::too_many_arguments, reason = "one resolution, its inputs as Node's call passes them")]
 pub fn resolve_handoff_attachments<L: IoLane>(
     lane: &InLane<L>,
     refs: &Value,
     messages: &Value,
     options: &Options,
+    outside: &OutsideReads,
     surface: &str,
     stored_len: &dyn Fn(&str) -> Option<u64>,
     store: &dyn Fn(&[u8]) -> Result<String, String>,
@@ -761,9 +776,8 @@ pub fn resolve_handoff_attachments<L: IoLane>(
     let mut budget = Budget::default();
     let mut out = Handoff::default();
     for reference in list {
-        // An upload the model knows only by the name its prompt showed: the newest attachment of that name.
         let by_id = is_attachment_id(reference);
-        let shown = if by_id { known.iter().find(|s| s.id == reference) } else { known.iter().rev().find(|s| s.name == reference) };
+        let shown = shown_attachment(&known, reference);
         if by_id && shown.is_none() {
             return Err(refused(format!("attachment {reference} is not in this conversation")));
         }
@@ -773,7 +787,7 @@ pub fn resolve_handoff_attachments<L: IoLane>(
                 (shown.id.clone(), shown.kind, shown.name.clone(), shown.mime.clone(), size)
             }
             None => {
-                let file = read_contained(lane, reference, options).map_err(refused)?;
+                let file = read_contained(lane, reference, options, Reach::Named(outside)).map_err(|why| refused(unshown(why, reference, &known)))?;
                 let Some(typ) = file.typ else {
                     return Err(refused(format!("attachment \"{reference}\" is not an image, PDF, Office or text file")));
                 };
@@ -794,4 +808,111 @@ pub fn resolve_handoff_attachments<L: IoLane>(
         out.records.push(json!({ "id": id, "attachmentRef": id, "kind": kind, "name": name, "mimeType": mime, "size": size }));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use mixdog_rt::{CancellationToken, DurabilityIo, LaneToken};
+
+    use super::*;
+
+    #[test]
+    fn percent_escapes_decode_as_decode_uri_does() {
+        assert_eq!(decode_uri("sp%20ace.txt").as_deref(), Some("sp ace.txt"));
+        assert_eq!(decode_uri("a%2Fb%23c%E2%82%AC").as_deref(), Some("a%2Fb%23c\u{20ac}"));
+        assert_eq!(decode_uri("%E0%A4%A.txt"), None);
+        assert_eq!(decode_uri("%C0%80"), None);
+    }
+
+    fn on_lane<R: Send + 'static>(job: impl FnOnce(&InLane<DurabilityIo>) -> R + Send + 'static) -> R {
+        let lanes = mixdog_rt::testing::tokens();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async { lanes.durability_io.submit(&CancellationToken::new(), job).unwrap().await.unwrap() })
+    }
+    /// An agent's report lists the files its turn wrote that the report does not name: here the one it left out.
+    #[test]
+    fn unreported_writes_are_the_edited_files_the_report_does_not_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = mixdog_workspace::pathguard::canonical(dir.path()).unwrap();
+        let (named, unnamed) = (root.join("named.txt"), root.join("unnamed.txt"));
+        let (a, b) = (named.clone(), unnamed.clone());
+        on_lane(move |lane| {
+            for file in [&a, &b] {
+                mixdog_statefile::append_file(lane, file, b"x").unwrap();
+            }
+        });
+        let edit = |path: &Path| json!({ "role": "assistant", "content": "", "toolCalls": [{ "name": "edit", "arguments": { "file_path": path.to_string_lossy() } }] });
+        let messages = Value::Array(vec![edit(&named), edit(&unnamed)]);
+        let report = format!("Edited {}", named.display());
+        let cwd = root.to_string_lossy().into_owned();
+        let found = on_lane(move |lane| collect_unreported_writes(lane, &messages, &Options { cwd, roots: vec![root], scopes: Vec::new() }, &report));
+        let names: Vec<&str> = found.files.iter().filter_map(|file| file["name"].as_str()).collect();
+        assert_eq!((names, found.omitted), (vec!["unnamed.txt"], 0));
+    }
+    #[test]
+    fn a_stored_attachment_is_readable_under_its_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_path_buf();
+        let blobs = BlobStore::new(&data);
+        let reference = on_lane(move |lane| store_attachment(&blobs, lane, b"hello\n")).unwrap();
+        assert_eq!(reference.len(), 64);
+        let stored = data.join(mixdog_store::schema::blob::BLOB_DIR).join(&reference[..2]).join(&reference);
+        assert_eq!(mixdog_statefile::read_content(&stored).unwrap().unwrap(), b"hello\n");
+        let blobs = BlobStore::new(&data);
+        assert!(on_lane(move |lane| store_attachment(&blobs, lane, b"")).is_err());
+    }
+    #[test]
+    fn session_roots_are_real_distinct_non_root_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = mixdog_workspace::pathguard::canonical(dir.path()).unwrap();
+        let inner = real.join("inner");
+        let made = inner.clone();
+        on_lane(move |lane| mixdog_statefile::create_private_dir_all(lane, &made).unwrap());
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let roots = session_roots(&[
+            String::new(),
+            "  ".into(),
+            text(&real),
+            text(&real.join("inner").join("..")),
+            text(&inner),
+            text(&real.join("missing")),
+            text(real.ancestors().last().unwrap()),
+        ]);
+        assert_eq!(roots, [real, inner]);
+    }
+    /// A file the caller names is admitted inside the session's folders whatever its `read` answers, and outside them
+    /// only where that `read` opens it unasked, refused with the reason elsewhere; `~/` names the home folder, as it
+    /// does to `read`.
+    #[test]
+    fn a_named_file_outside_the_folders_is_admitted_only_where_read_runs_unasked() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = mixdog_workspace::pathguard::canonical(dir.path()).unwrap();
+        let (root, other) = (base.join("proj"), base.join("other"));
+        let (a, b) = (root.clone(), other.clone());
+        on_lane(move |lane| {
+            mixdog_statefile::create_private_dir_all(lane, &a.join("~")).unwrap();
+            mixdog_statefile::create_private_dir_all(lane, &b).unwrap();
+            mixdog_statefile::append_file(lane, &a.join("inside.md"), b"x").unwrap();
+            mixdog_statefile::append_file(lane, &a.join("~").join("notes.md"), b"x").unwrap();
+            mixdog_statefile::append_file(lane, &b.join("outside.md"), b"x").unwrap();
+        });
+        let options = Options { cwd: root.to_string_lossy().into_owned(), roots: vec![root.clone()], scopes: Vec::new() };
+        let outside = other.join("outside.md").to_string_lossy().into_owned();
+        let verdicts = |verdict: Result<(), String>| {
+            OutsideReads::from([(outside.clone(), verdict.clone()), ("inside.md".to_owned(), verdict.clone()), ("~/notes.md".to_owned(), verdict)])
+        };
+        let (free, asks) = (verdicts(Ok(())), verdicts(Err("Error: tool \"read\" denied by hook: no".to_owned())));
+        assert!(admit_named(&outside, &options, &free, "file").is_ok());
+        assert_eq!(
+            admit_named(&outside, &options, &asks, "file"),
+            Err(format!(
+                "file \"{outside}\" is outside this session's folders, and this session's `read` does not open it without asking: tool \"read\" denied by hook: no"
+            ))
+        );
+        assert!(admit_named("inside.md", &options, &asks, "file").is_ok());
+        let home = admit_named("~/notes.md", &options, &free, "file").unwrap();
+        assert!(!home.starts_with(&root), "{}", home.display());
+    }
 }

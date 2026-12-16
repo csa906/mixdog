@@ -124,28 +124,11 @@ pub trait MemoryRuntime: Send + Sync {
 
 /// `routeParams(route)`: the create-call route fields of an agent's catalog route.
 pub fn route_params(route: &Value) -> Map<String, Value> {
-    let leaf = route.as_array().map_or(route, |list| list.first().unwrap_or(&Value::Null));
-    let text = |key: &str| leaf.get(key).and_then(Value::as_str).filter(|text| !text.is_empty());
-    let (Some(provider), Some(model)) = (text("provider"), text("model")) else {
-        return Map::new();
-    };
-    let mut out = Map::new();
-    out.insert("provider".into(), json!(provider));
-    out.insert("model".into(), json!(model));
-    if let Some(effort) = text("effort") {
-        out.insert("effort".into(), json!(effort));
-    }
-    if let Some(fast) = leaf.get("fast").filter(|value| value.is_boolean()) {
-        out.insert("fast".into(), fast.clone());
-    }
-    mixdog_ai::effort::EffortAuto::carry_field(leaf, &mut out);
-    if let Some(parameters) = leaf.get("modelParameters").filter(|value| value.is_object() || value.is_array()) {
-        out.insert("modelParameters".into(), parameters.clone());
-    }
-    out
+    mixdog_ai::service::admin_route::catalog_route_params(route)
 }
 
-/// `routeChange(definition, snapshot)`: the definition's route when the thread runs on another one.
+/// `routeChange(definition, snapshot)`: the definition's route when the thread runs on another one,
+/// or on the same model through another account pin.
 fn route_changed(definition: &Map<String, Value>, snapshot: &Value) -> bool {
     if !truthy(definition.get("provider")) || !snapshot.is_object() {
         return false;
@@ -153,6 +136,7 @@ fn route_changed(definition: &Map<String, Value>, snapshot: &Value) -> bool {
     definition.get("provider") != snapshot.get("provider")
         || definition.get("model") != snapshot.get("model")
         || (definition.contains_key("effort") && definition.get("effort") != snapshot.get("effort"))
+        || definition.get("account") != snapshot.get("account")
 }
 
 /// `contactAgentRows(agents)`: the catalog rows of the contacts, `custom`, not switched off, `kind: bot`.
@@ -188,25 +172,21 @@ type Answer = watch::Receiver<Option<Outcome>>;
 struct Flights {
     next: u64,
     current: HashMap<String, (u64, Answer)>,
-    /// How many agents have a flight in the map.
-    running: watch::Sender<usize>,
 }
 
 impl Flights {
     fn new() -> Self {
-        Self { next: 0, current: HashMap::new(), running: watch::channel(0).0 }
+        Self { next: 0, current: HashMap::new() }
     }
 
     fn register(&mut self, agent_id: &str, answer: Answer, id: u64) {
         self.current.insert(agent_id.to_owned(), (id, answer));
-        self.running.send_replace(self.current.len());
     }
 
     /// The `finally` of a flight: it leaves the map unless a later flight replaced it.
     fn settled(&mut self, agent_id: &str, id: u64) {
         if self.current.get(agent_id).is_some_and(|(current, _)| *current == id) {
             self.current.remove(agent_id);
-            self.running.send_replace(self.current.len());
         }
     }
 }
@@ -425,12 +405,6 @@ impl AgentHomeSessions {
         Ok(json!({ "sessionId": session_id, "archivedSessionId": archived }))
     }
 
-    /// Waits until no agent has a flight, the cleanup of the last one included.
-    pub async fn quiesced(&self) {
-        let mut running = locked(&self.flights).running.subscribe();
-        let _ = running.wait_for(|count| *count == 0).await;
-    }
-
     /// `archiveDeleted`: archive the home thread of each agent whose definition is proven deleted
     /// on disk. The thread is addressed by its fixed id, so a blank home that no summary lists is
     /// archived too; the conversation stays restorable. Absence from a list read never counts:
@@ -505,8 +479,6 @@ impl AgentHomeSessions {
         Ok(self.deps.known_session_ids().await.map_err(dep)?.contains(&session_id))
     }
 }
-
-// ---- memory -----------------------------------------------------------------------------------
 
 /// `requiredAgentId`: the agent must have a home id.
 fn required_agent_id(agent_id: &str) -> Result<(), CoreError> {
@@ -602,8 +574,6 @@ impl AgentMemoryHost {
         Err(failed(DOMAIN, if text.is_empty() { "The agent memory entry could not be deleted." } else { &text }))
     }
 }
-
-// ---- the service ------------------------------------------------------------------------------
 
 /// `requiredString(value, 'agentId', 200)`: a string, trimmed, not empty, at most 200 characters.
 fn required_agent_param(params: &Value) -> Result<String, CoreError> {

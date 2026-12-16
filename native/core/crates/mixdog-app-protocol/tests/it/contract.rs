@@ -173,7 +173,7 @@ fn target_of(list: InventoryList, name: &str) -> Option<&'static Target> {
 }
 
 /// DS-ALL-1: each of the 174 operations, 63 service methods, 195 phone
-/// methods and 322 session actions is mapped exactly once, to a target that
+/// methods and 323 session actions is mapped exactly once, to a target that
 /// exists in the generated tables.
 #[test]
 fn ds_all_1_every_inventory_name_is_mapped_once() {
@@ -182,7 +182,7 @@ fn ds_all_1_every_inventory_name_is_mapped_once() {
         (InventoryList::Operations, "operations", 174),
         (InventoryList::Services, "services", 63),
         (InventoryList::Remote, "remote", 195),
-        (InventoryList::Actions, "actions", 322),
+        (InventoryList::Actions, "actions", 323),
     ];
     let methods: HashSet<&str> = CLIENT_METHODS.iter().map(|s| s.method).collect();
     let notifications: HashSet<&str> = SERVER_NOTIFICATIONS.iter().map(|s| s.method).collect();
@@ -697,8 +697,9 @@ fn a_route_section_carries_the_efforts_and_the_selected_route() {
     assert_eq!(serde_json::to_value(decoded).unwrap(), wire, "no route value is dropped on the wire");
 
     let keys = ["effort", "provider", "model", "turnEffort", "effortOptions"];
+    let generated = mixdog_app_protocol::export::generate();
     for name in ["client_methods.json", "server_notification.json"] {
-        let file = mixdog_app_protocol::export::generate().into_iter().find(|f| f.name == name).unwrap();
+        let file = generated.iter().find(|f| f.name == name).unwrap();
         let schema: Value = serde_json::from_str(&file.content).unwrap();
         let route = &schema["definitions"]["ThreadRoute"]["properties"];
         for key in keys {

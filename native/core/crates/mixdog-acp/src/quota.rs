@@ -1,7 +1,8 @@
-//! The account's quota asked of the agent's own running server: a command the server answers itself, with no model
-//! turn ([`crate::preset::UsageServer`]), sent on one session kept for it beside the sessions the server serves.
-//! Nothing is started to ask: a server that is not running, or serves no other session, is not asked, so the quota
-//! session never keeps a process running that would otherwise end.
+//! The account's quota asked of the agent's own server: a command the server answers itself, with no model turn
+//! ([`crate::preset::UsageReport::Server`]). A shared server is asked on one session kept for it beside the sessions it
+//! serves, and only while it runs and serves another: the quota session never keeps a process running that would
+//! otherwise end. A preset whose every session runs a server of its own is asked on a server started for the read, as a
+//! question's is, under the same sign-in, which ends with the answer.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -18,7 +19,9 @@ use crate::agents::Agents;
 use crate::agents::lock;
 use crate::connection::Incoming;
 use crate::connection::RpcError;
+use crate::host::OwnHostOwner;
 use crate::preset::AgentPreset;
+use crate::preset::ProcessScope;
 use crate::session::AgentSession;
 use crate::session::Open;
 use crate::session::Program;
@@ -91,11 +94,14 @@ impl Agents {
         }));
     }
 
-    /// The quota as `preset`'s running server answers its slash command `command`, in the shape of the CLI's report
-    /// (`command.data`). `None`: the server is not asked (it is not running, serves no other session, or is one that
+    /// The quota as `preset`'s server answers its slash command `command`, in the shape of the CLI's report
+    /// (`command.data`). `None`: the server is not asked (a shared one that is not running, serves no other session, or
     /// did not answer with a quota report before), or its answer was no quota report.
     pub(crate) async fn asked_report(self: &Arc<Self>, preset: &AgentPreset, command: &str) -> Option<Value> {
         let Ok(_permit) = self.quota_gate.acquire().await else { return None };
+        if preset.scope == ProcessScope::PerSessionServer {
+            return self.asked_own_server(preset, command).await;
+        }
         let (server, held) = {
             let mut kept = lock(&self.quota);
             // The kept session is asked for as long as its server serves another session, whether or not that server is
@@ -132,23 +138,7 @@ impl Agents {
             return None;
         }
         unlisted.armed = false;
-        let (waiting, mut stream) = session.attach(true);
-        asking.open = true;
-        let prompt = session.prompt(vec![json!({ "type": "text", "text": format!("/{command}") })]).await.ok()?;
-        asking.prompt = Some(prompt);
-        let mut said = String::new();
-        let answer = collect_command_answer(&session, prompt, waiting, &mut stream, &mut said).await?;
-        (asking.open, asking.prompt) = (false, None);
-        session.detach_quiet(stream).await;
-        match answer {
-            Err(error) => {
-                tracing::warn!("[usage] {}'s server did not answer /{command}: {}", preset.label, error.message);
-                return None;
-            }
-            // What was said before a cancelled answer is not the whole report.
-            Ok(answer) if answer["stopReason"] == "cancelled" => return None,
-            Ok(_) => {}
-        }
+        let said = said_to(preset, &session, command, &mut asking.open, &mut asking.prompt).await?;
         match report_of(&said) {
             Ok(report) => Some(report),
             Err(why) => {
@@ -159,22 +149,34 @@ impl Agents {
         }
     }
 
+    /// [`Self::asked_report`] of a [`ProcessScope::PerSessionServer`] preset, on a server of the read's own: no server
+    /// another session runs on takes a second session. Ending the read ends that server.
+    async fn asked_own_server(self: &Arc<Self>, preset: &AgentPreset, command: &str) -> Option<Value> {
+        let program = self.program(preset);
+        let open = self.quota_open(preset, &program)?;
+        self.await_ephemeral_stops(&preset.id).await;
+        let opening = self.begin_session_open();
+        let files = self.parts.files.clone();
+        let owned = match self.open_own_server(preset, &program, OwnHostOwner::Ephemeral(None), None, files, open, Arc::new(|| {}), Box::new(|| {})).await {
+            Ok(owned) => owned,
+            Err(fault) => {
+                tracing::warn!("[usage] {}'s server opened no session to read the quota on: {fault}", preset.label);
+                return None;
+            }
+        };
+        let session = owned.session().clone();
+        let _live = opening.into_live_ephemeral(preset.id.clone(), session.session_id.clone());
+        if !session.lists_command(command).await {
+            return None;
+        }
+        let said = said_to(preset, &session, command, &mut false, &mut None).await?;
+        report_of(&said).map_err(|why| tracing::warn!("[usage] {}'s server answered /{command} with no quota report ({why})", preset.label)).ok()
+    }
+
     async fn open_quota_session(&self, preset: &AgentPreset, server: &Arc<SharedServer>) -> Option<Arc<AgentSession>> {
         let lease = server.lease()?;
-        let program = lock(&self.slots).get(&preset.id).and_then(|slot| slot.program.clone()).unwrap_or_else(|| Program::at(preset.command.clone()));
-        let cwd = AbsPath::new(self.parts.probe_cwd.clone())?;
-        let open = Open {
-            preset,
-            program: &program,
-            cwd,
-            definitions: &self.parts.definitions,
-            stored: None,
-            rules: None,
-            held: None,
-            grants: Arc::default(),
-            handed: None,
-            temp: None,
-        };
+        let program = self.program(preset);
+        let open = self.quota_open(preset, &program)?;
         match AgentSession::open_on_shared_owned(lease, open, Arc::new(|| {}), Box::new(|| {})).await {
             Ok(owned) => Some(owned.into_parts().0),
             Err(fault) => {
@@ -182,6 +184,44 @@ impl Agents {
                 None
             }
         }
+    }
+
+    /// The quota session's open: no conversation, no tools, no rules, in the folder the agent is checked in.
+    fn quota_open<'a>(&'a self, preset: &'a AgentPreset, program: &'a Program) -> Option<Open<'a>> {
+        Some(Open {
+            preset,
+            program,
+            cwd: AbsPath::new(self.parts.probe_cwd.clone())?,
+            definitions: &self.parts.definitions,
+            stored: None,
+            rules: None,
+            held: None,
+            grants: Arc::default(),
+            handed: None,
+            temp: None,
+        })
+    }
+}
+
+/// What `session`'s server said to `/command`, which it lists; `open` and `prompt` follow the command from the session's
+/// attach to its answer. `None`: no whole answer, a failed or a cancelled one.
+async fn said_to(preset: &AgentPreset, session: &AgentSession, command: &str, open: &mut bool, prompt: &mut Option<u64>) -> Option<String> {
+    let (waiting, mut stream) = session.attach(true);
+    *open = true;
+    let sent = session.prompt(vec![json!({ "type": "text", "text": format!("/{command}") })]).await.ok()?;
+    *prompt = Some(sent);
+    let mut said = String::new();
+    let answer = collect_command_answer(session, sent, waiting, &mut stream, &mut said).await?;
+    (*open, *prompt) = (false, None);
+    session.detach_quiet(stream).await;
+    match answer {
+        Err(error) => {
+            tracing::warn!("[usage] {}'s server did not answer /{command}: {}", preset.label, error.message);
+            None
+        }
+        // What was said before a cancelled answer is not the whole report.
+        Ok(answer) if answer["stopReason"] == "cancelled" => None,
+        Ok(_) => Some(said),
     }
 }
 
@@ -270,9 +310,14 @@ pub(crate) fn report_of(said: &str) -> Result<Value, String> {
     Ok(json!({ "groups": groups }))
 }
 
+/// The number (1-12) of the month `name`, abbreviated as `Jan` … `Dec`.
+pub(crate) fn month_number(name: &str) -> Option<u32> {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    MONTHS.iter().position(|month| *month == name).and_then(|at| u32::try_from(at + 1).ok())
+}
+
 /// `Dec 03, 2026, 09:34 UTC` as `2026-12-03T09:34:00Z`.
 fn reset_time(reset: &str) -> Option<String> {
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let reset = reset.strip_suffix(" UTC")?;
     let mut parts = reset.split(", ");
     let (month, day) = parts.next()?.split_once(' ')?;
@@ -280,7 +325,7 @@ fn reset_time(reset: &str) -> Option<String> {
     if parts.next().is_some() {
         return None;
     }
-    let month = MONTHS.iter().position(|name| *name == month)? + 1;
+    let month = month_number(month)?;
     let (hour, minute) = time.split_once(':')?;
     let number = |text: &str, digits: usize, most: u32| (text.len() == digits).then(|| text.parse::<u32>().ok()).flatten().filter(|value| *value <= most);
     let (day, year, hour, minute) = (number(day, 2, 31)?, number(year, 4, 9999)?, number(hour, 2, 23)?, number(minute, 2, 59)?);

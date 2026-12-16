@@ -12,12 +12,15 @@ use mixdog_core_ports::ports::threads::HeaderUpdate;
 use mixdog_core_ports::ports::threads::HeaderUpdates;
 use mixdog_core_ports::ports::threads::ThreadState;
 use mixdog_core_session::session::RouteExclusions;
+use mixdog_core_session::session::skill_grants;
 use mixdog_mcp::skill_catalog::{SkillCatalog, SkillLoad};
 use mixdog_mcp::skill_deps::SkillToolDependencies;
 use mixdog_mcp::skill_port::DeferredToolArm;
 use mixdog_mcp::skill_port::TranscriptTexts;
+use mixdog_mcp::skill_port::UserInvocations;
 use mixdog_mcp::skill_state::message_text;
 use mixdog_mcp::skills::SkillSource;
+use mixdog_protocol::TurnId;
 use mixdog_store::schema::record::Header;
 use mixdog_store::schema::record::HeaderChange;
 use mixdog_tools::orch::bridge::ToolDoc;
@@ -30,7 +33,6 @@ use serde_json::Map;
 use serde_json::Value;
 
 use super::deferred_select::insert;
-use super::deferred_select::names_value;
 use super::deferred_select::select;
 use super::deferred_select::tool_search_native_payload;
 use super::session_catalog::announce_mcp_servers;
@@ -40,6 +42,7 @@ use super::tool_exposure::is_tool_bridge_enabled;
 use super::tool_surface::SurfaceHost;
 use super::tool_surface::ToolSurface;
 use super::tool_surface::clean;
+use super::tool_surface::names_value;
 use super::tool_surface::truthy;
 
 /// The header keys a skill load can change: `selectDeferredTools` (`session.tools`,
@@ -430,6 +433,19 @@ impl DeferredToolArm for HeaderSkillArm {
             }),
             Err(_) => Err(PortError::Failed { capability: "session".to_owned(), message: "the header update did not run".to_owned() }),
         }
+    }
+}
+
+#[async_trait]
+impl UserInvocations for HeaderSkillArm {
+    async fn invoked(&self, thread: &ThreadId) -> Result<Vec<String>, PortError> {
+        Ok(skill_grants::invoked(&self.threads.header(thread).await?))
+    }
+
+    async fn record(&self, thread: &ThreadId, name: &str, turn: &TurnId) -> Result<(), PortError> {
+        let (name, turn) = (name.to_owned(), turn.as_str().to_owned());
+        let update: HeaderUpdate = Box::new(move |header| skill_grants::recorded(header, &name, &turn));
+        self.updates.update_header(thread, update).await
     }
 }
 

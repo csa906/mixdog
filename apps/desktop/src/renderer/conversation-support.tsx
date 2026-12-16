@@ -27,15 +27,23 @@ import { imageRefusalOf } from './image-refusal';
 import { TranscriptAssistantRow, type TranscriptAssistantRowProps } from './TranscriptAssistantRow';
 import { submissionIdentity, transcriptRowArchived, turnPromptText, type TranscriptRowModel } from './transcript-rows';
 import { showsResponseFooter, TranscriptResponseFooter, TranscriptRow } from './transcript-row';
-import { backgroundWorkCounts, completionActivityKey, hadLiveActivity, LiveActivity } from './transcript-status';
+import { backgroundWorkCounts, completionActivityKey, LiveActivity } from './transcript-status';
 import { dropTranscriptScrollDeviation } from './transcript-follow-rules';
 import { ToolActivityGroup } from './transcript-tool-ui';
-import { AskUserRecord, askUserCardKey, questionCardCallId, splitAskUser, toolCallsOf } from './ask-user-record';
+import { HeightSeat } from './transcript-height-motion';
+import {
+  AskUserRecord,
+  askUserCardKey,
+  isSettledQuestionCard,
+  questionCardCallId,
+  splitAskUser,
+  toolCallsOf,
+} from './ask-user-record';
 import { PreviewedTurnChangesCard, type TurnPreviewContext } from './transcript-visualize-card';
 import { ToolTurnProvider, TurnChangesFooterPill } from './TurnChangesCard';
-import { turnRecordOf } from './turn-changes-model';
+import { turnRecordOf, type TurnChangesRef } from './turn-changes-model';
 import { desktopPromptDisplayText, pendingPromptImages, type PendingPromptItem } from './conversation-prompt-items';
-import { nextComposerSubmissionId } from './composer-draft';
+import { nextComposerSubmissionId, trackSendingPrompt } from './composer-draft';
 
 /** The pane-local actions the composer is handed. They are wired once and
  *  address the pane's own route through refs, so a prop change never
@@ -175,6 +183,23 @@ export type AcceptSnapshotContext = {
   snapshotPreview?: boolean;
 };
 
+export function settlePrompt(
+  current: PendingPromptItem[],
+  prompt: PendingPromptItem,
+  accepted: unknown,
+  context?: AcceptSnapshotContext
+): PendingPromptItem[] {
+  if (!current.includes(prompt)) return current;
+  if (accepted !== true) return current.filter((item) => item !== prompt);
+  const confirmed = {
+    ...prompt,
+    accepted: true,
+    ...(context?.snapshotRevision !== undefined ? { acceptedSnapshotRevision: context.snapshotRevision } : {}),
+    ...(context?.restoring || context?.snapshotPreview ? { acceptedWhileRestoring: true } : {}),
+  };
+  return current.map((item) => (item === prompt ? confirmed : item));
+}
+
 export function useConversationComposerActions({
   acceptSnapshotContextRef,
   armFollowOnSubmitRef,
@@ -246,14 +271,14 @@ export function useConversationComposerActions({
         });
       // An idle refusal belongs to the composer that restores the draft; the
       // global invocation handler would announce it and turn it into a second refusal.
-      accepted =
-        optimistic.queuedBehindTurn || options?.retryFailedTurn
-          ? await composerActions.current.invokeResult(send)
-          : await send();
+      const result =
+        optimistic.queuedBehindTurn || options?.retryFailedTurn ? composerActions.current.invokeResult(send) : send();
+      if (!materializingDraft && !optimistic.queuedBehindTurn) trackSendingPrompt(optimistic, result);
+      accepted = await result;
     } catch (error) {
       rollbackPendingFlags();
       if (optimistic.queuedBehindTurn) return keepFailedSteer();
-      setOptimisticPrompts((current) => current.filter((item) => String(item.id) !== submissionId));
+      setOptimisticPrompts((current) => settlePrompt(current, optimistic, false));
       throw error;
     }
     // A message sent behind a running turn already stands in the transcript:
@@ -262,22 +287,7 @@ export function useConversationComposerActions({
     if (accepted !== true && optimistic.queuedBehindTurn) return keepFailedSteer();
     if (accepted !== true) rollbackPendingFlags();
     const acceptContext = acceptSnapshotContextRef?.current;
-    const acceptedSnapshotRevision = acceptContext?.snapshotRevision;
-    const acceptedWhileRestoring = Boolean(acceptContext?.restoring || acceptContext?.snapshotPreview);
-    setOptimisticPrompts((current) =>
-      current.flatMap((item) => {
-        if (String(item.id) !== submissionId) return [item];
-        if (accepted !== true) return [];
-        return [
-          {
-            ...item,
-            accepted: true,
-            ...(acceptedSnapshotRevision !== undefined ? { acceptedSnapshotRevision } : {}),
-            ...(acceptedWhileRestoring ? { acceptedWhileRestoring: true } : {}),
-          },
-        ];
-      })
-    );
+    setOptimisticPrompts((current) => settlePrompt(current, optimistic, accepted, acceptContext));
     window.mixdogDesktop?.perfLog?.(
       `prompt-submit phase=renderer-host-ack id=${submissionId}` +
         ` accepted=${accepted === true ? 1 : 0}` +
@@ -381,7 +391,7 @@ function focusComposerForTyping(event: ReactKeyboardEvent<HTMLElement>, target: 
   if (event.key.length !== 1 && event.key !== 'Process') return;
   if (!target || typeof target.closest !== 'function') return;
   if (target.closest(EDITABLE_SELECTOR)) return;
-  // Space presses the focused button (the send-way chevron, a menu row); it is not typing.
+  // Space presses the focused button (the send disc, a menu row); it is not typing.
   if (event.key === ' ' && target.closest('button')) return;
   // Structural hook, not the accessible name: the aria-label is
   // localized, so matching its English copy never found the
@@ -450,6 +460,39 @@ function skippedFallbacksLine(item: unknown): { line: string; title: string } | 
   };
 }
 
+function errorRemedy(
+  failureKind: string | undefined,
+  {
+    readOnly,
+    imageRefusal,
+    sessionId,
+    onOpenSettings,
+  }: {
+    readOnly: boolean;
+    imageRefusal: ReturnType<typeof imageRefusalOf>;
+    sessionId: string;
+    onOpenSettings(section?: SettingsSection | null): void;
+  }
+): ReactNode {
+  if (readOnly) return undefined;
+  if (imageRefusal) return <ImageRefusalActions refusal={imageRefusal} sessionId={sessionId} />;
+  if (failureKind === 'reauth' || failureKind === 'authentication') {
+    return (
+      <button type="button" onClick={() => onOpenSettings('providers')}>
+        {t('Sign in again')}
+      </button>
+    );
+  }
+  if (failureKind === 'overloaded') {
+    return (
+      <button type="button" onClick={() => requestOpenModelPicker()}>
+        {t('Switch model')}
+      </button>
+    );
+  }
+  return undefined;
+}
+
 function errorRowNode(
   row: Extract<TranscriptRowModel, { _tag: 'Error' }>,
   {
@@ -492,13 +535,15 @@ function errorRowNode(
     failureNotices.length > 0 && failureNotices.every((entry) => entry != null && !entry.detail)
       ? failureNotices.map((entry) => new WordedError(entry?.text ?? ''))
       : errors;
+  const lastItem = row.failures.at(-1)?.item;
+  const reason = String(lastItem?.detail || '');
   const presentation = describeError(errors.at(-1));
   const failureKind = presentation.kind;
-  const reauth = failureKind === 'reauth' || failureKind === 'authentication';
   // A refused image send names the images and offers the local fixes beside it (never a retry of the same refusal).
-  const imageRefusal = imageRefusalOf(row.failures.at(-1)?.item?.errorKind);
+  const imageRefusal = imageRefusalOf(lastItem?.errorKind);
   const superseded = laterTurnFollows(settledItems, row.item);
   const stopLabel = composerStopLabel(failureKind);
+  const quota = stopQuota(row.item);
   let notice: ReactNode;
   if (superseded) {
     notice = (
@@ -507,11 +552,12 @@ function errorRowNode(
         label={stopLabel ?? t('Turn failed')}
         errors={displayErrors}
         summary={latestFailureNotice?.text}
+        reason={reason}
       />
     );
-  } else if (stopLabel && typeof stopQuota(row.item)?.provider === 'string') {
+  } else if (stopLabel && typeof quota?.provider === 'string') {
     // The composer's stop card owns the remedy; the transcript only marks where the turn stopped.
-    const resetAt = Number(stopQuota(row.item)?.resetAt) || Number(presentation.resetAt) || 0;
+    const resetAt = Number(quota.resetAt) || Number(presentation.resetAt) || 0;
     notice = (
       <ErrorMarker
         className="transcript-error-notice"
@@ -526,33 +572,19 @@ function errorRowNode(
       />
     );
   } else {
-    let action: ReactNode;
-    if (readOnly) action = undefined;
-    else if (imageRefusal) action = <ImageRefusalActions refusal={imageRefusal} sessionId={sessionId} />;
-    else if (reauth) {
-      action = (
-        <button type="button" onClick={() => onOpenSettings('providers')}>
-          {t('Sign in again')}
-        </button>
-      );
-    } else if (failureKind === 'overloaded') {
-      action = (
-        <button type="button" onClick={() => requestOpenModelPicker()}>
-          {t('Switch model')}
-        </button>
-      );
-    }
-    const skipped = skippedFallbacksLine(row.failures.at(-1)?.item);
-    const providerName = (row.failures.at(-1)?.item?.errorKind as { providerName?: unknown } | undefined)?.providerName;
+    const skipped = skippedFallbacksLine(lastItem);
+    const providerName = (lastItem?.errorKind as { providerName?: unknown } | undefined)?.providerName;
     notice = (
       <ErrorNotice
         className="transcript-error-notice"
         errors={displayErrors}
         summary={latestFailureNotice?.text}
+        reason={reason}
+        collapsed
         provider={typeof providerName === 'string' ? providerName : undefined}
         footnote={skipped?.line}
         footnoteTitle={skipped?.title}
-        action={action}
+        action={errorRemedy(failureKind, { readOnly, imageRefusal, sessionId, onOpenSettings })}
         onRetry={
           presentation.retryable && !readOnly && retryKey && !transcriptRowArchived(row)
             ? () => onRetryTurn(retryKey)
@@ -563,21 +595,39 @@ function errorRowNode(
       />
     );
   }
-  const cardsRevealed = turnCards?.revealed !== false;
-  return row.turnChanges || turnCards ? (
+  return seatsTurnEnd(row.turnChanges, turnCards) ? (
     <>
       {notice}
+      {turnEndCards(row.turnChanges, turnCards)}
+    </>
+  ) : (
+    notice
+  );
+}
+
+/** Whether a row holds the seat of its turn's end cards: the row that carries them, shown or still held. Every other
+ *  row holds none. */
+function seatsTurnEnd(turnChanges: TurnChangesRef | undefined, turnCards: TurnCardsSeat | undefined): boolean {
+  return Boolean(turnChanges || turnCards?.carries);
+}
+
+/** A turn's end cards under the row that ends it: its visualize cards, then its changed-files card. They come in one
+ *  frame when the transcript shows the turn ended, and the row eases open to them; a row that arrives live with them
+ *  grows from nothing (transcript-height-motion.tsx). The turn's status line follows the seat, where the working band
+ *  it replaces stood: the row keeps that height through the change. */
+function turnEndCards(turnChanges: TurnChangesRef | undefined, turnCards: TurnCardsSeat | undefined): ReactNode {
+  const cardsRevealed = turnCards?.revealed !== false;
+  return (
+    <HeightSeat motionKey={cardsRevealed} turnEnd>
       {cardsRevealed ? seatTurnCards(turnCards) : null}
-      {row.turnChanges && cardsRevealed ? (
+      {turnChanges && cardsRevealed ? (
         <PreviewedTurnChangesCard
-          turnChanges={row.turnChanges}
+          turnChanges={turnChanges}
           visualized={turnCards?.visualized}
           previewContext={turnCards?.previewContext}
         />
       ) : null}
-    </>
-  ) : (
-    notice
+    </HeightSeat>
   );
 }
 
@@ -587,9 +637,10 @@ function toolActivityPartKey(part: ToolActivityPart, cardKey: string | undefined
     const first = part.tools[0];
     base = `tools:${String(first?.id ?? first?.callId ?? first?.name ?? 'group')}`;
   } else if (part.asked) {
-    base = String(part.asked.id ?? part.asked.callId ?? 'asked');
+    // Keyed by its call as the card's slot is, so the record drawn there from an accepted answer stays mounted.
+    base = `ask:${String(part.asked.callId ?? part.asked.id ?? 'asked')}`;
   } else {
-    base = `waiting:${cardKey ?? 'live'}`;
+    base = `ask:${cardKey ?? 'live'}`;
   }
   const count = seen.get(base) ?? 0;
   seen.set(base, count + 1);
@@ -630,16 +681,22 @@ function toolActivityRowNode(
     typeof snapshot.progressHint?.outputTail === 'string' && snapshot.progressHint.outputTail
       ? snapshot.progressHint.outputTail
       : undefined;
+  // The row's questions as it shows them: a card coming, leaving or turning into its record (drawn from an accepted
+  // answer or brought by the state) eases the row.
+  const settled = isSettledQuestionCard(questionCard);
+  const shape = parts.map((part) => (part.tools ? 't' : part.asked || settled ? 'a' : 'w')).join('');
   if (parts.length === 1 && parts[0]?.tools) {
     return quietTools ? null : (
       <ToolTurnProvider {...record} visualized={turnCards?.visualized}>
-        <ToolActivityGroup
-          items={row.items}
-          disclosureScope={disclosureScope}
-          turnKey={row.turnKey}
-          running={row.open === true}
-          liveOutput={row.open === true ? liveShellOutput : undefined}
-        />
+        <HeightSeat motionKey={shape}>
+          <ToolActivityGroup
+            items={row.items}
+            disclosureScope={disclosureScope}
+            turnKey={row.turnKey}
+            running={row.open === true}
+            liveOutput={row.open === true ? liveShellOutput : undefined}
+          />
+        </HeightSeat>
       </ToolTurnProvider>
     );
   }
@@ -647,23 +704,31 @@ function toolActivityRowNode(
   const seenKeys = new Map<string, number>();
   return (
     <ToolTurnProvider {...record} visualized={turnCards?.visualized}>
-      {parts.map((part) => {
-        const key = toolActivityPartKey(part, cardKey, seenKeys);
-        if (part.tools) {
-          return quietTools ? null : (
-            <ToolActivityGroup
-              key={key}
-              items={part.tools}
-              disclosureScope={disclosureScope}
-              turnKey={row.turnKey}
-              running={row.open === true && part === lastPart}
-              liveOutput={row.open === true && part === lastPart ? liveShellOutput : undefined}
-            />
-          );
-        }
-        if (part.asked) return <AskUserRecord key={key} item={part.asked} />;
-        return <Fragment key={key}>{questionCard}</Fragment>;
-      })}
+      <HeightSeat motionKey={shape}>
+        {parts.map((part) => {
+          const key = toolActivityPartKey(part, cardKey, seenKeys);
+          if (part.tools) {
+            return quietTools ? null : (
+              <ToolActivityGroup
+                key={key}
+                items={part.tools}
+                disclosureScope={disclosureScope}
+                turnKey={row.turnKey}
+                running={row.open === true && part === lastPart}
+                liveOutput={row.open === true && part === lastPart ? liveShellOutput : undefined}
+              />
+            );
+          }
+          if (part.asked) {
+            return (
+              <Fragment key={key}>
+                <AskUserRecord item={part.asked} />
+              </Fragment>
+            );
+          }
+          return <Fragment key={key}>{questionCard}</Fragment>;
+        })}
+      </HeightSeat>
     </ToolTurnProvider>
   );
 }
@@ -677,6 +742,7 @@ function assistantRowNode(
     snapshot,
     quietTools,
     turnCards,
+    dayDividerAt,
   }: {
     disclosureScope: string;
     renderAssistantRow?: (props: TranscriptAssistantRowProps) => ReactNode;
@@ -684,6 +750,7 @@ function assistantRowNode(
     snapshot: Snapshot;
     quietTools: boolean;
     turnCards?: TurnCardsSeat;
+    dayDividerAt?: number;
   }
 ): ReactNode {
   const completionRow = row.completion ?? (row.item?.kind === 'turndone' ? row.item : undefined);
@@ -702,10 +769,12 @@ function assistantRowNode(
     paced: !quietTools,
     completion: row.completion,
     backgroundWork: isLatestCompletion ? backgroundWorkCounts(snapshot) : undefined,
-    animateComplete: hadLiveActivity(sessionId, turnIdentity),
     completionActivityKey: completionActivityKey(sessionId, turnIdentity),
     disclosureScope,
     ...(row.copyText !== undefined ? { responseCopyText: row.copyText } : {}),
+    ...(dayDividerAt ? { dayDividerAt } : {}),
+    // A chat times its own bubbles.
+    showTime: !quietTools,
   };
   // Coding mode: a turn's status line is the last thing of the turn, so with
   // cards the footer follows them instead of sitting inside the message, and
@@ -724,24 +793,16 @@ function assistantRowNode(
     <TranscriptAssistantRow {...assistantProps} />
   );
   const cardsRevealed = turnCards?.revealed !== false;
-  return row.turnChanges || turnCards ? (
+  return seatsTurnEnd(row.turnChanges, turnCards) ? (
     <>
       {assistant}
-      {cardsRevealed ? seatTurnCards(turnCards) : null}
-      {row.turnChanges && cardsRevealed ? (
-        <PreviewedTurnChangesCard
-          turnChanges={row.turnChanges}
-          visualized={turnCards?.visualized}
-          previewContext={turnCards?.previewContext}
-        />
-      ) : null}
-      {footerAfterCards && cardsRevealed && row.item && row.completion && (
+      {turnEndCards(row.turnChanges, turnCards)}
+      {footerAfterCards && cardsRevealed && row.item && row.completion ? (
         <TranscriptResponseFooter
           trailing
           revealKey={assistantProps.revealKey}
           item={row.item}
           completion={row.completion}
-          animateComplete={assistantProps.animateComplete}
           completionActivityKey={assistantProps.completionActivityKey}
           backgroundWork={assistantProps.backgroundWork}
           copyText={row.copyText}
@@ -749,7 +810,7 @@ function assistantRowNode(
             row.turnChanges ? <TurnChangesFooterPill checkpointId={row.turnChanges.checkpointId} /> : undefined
           }
         />
-      )}
+      ) : null}
     </>
   ) : (
     assistant
@@ -776,7 +837,10 @@ export function transcriptRowNode(
     questionCard,
     quietTools = false,
     turnCards,
+    dayDividerAt,
   }: {
+    /** The date shown above the row's message (transcriptDayDividerAt). */
+    dayDividerAt?: number;
     /** Coding mode: the turn's visualize cards, seated above its changed-files card. */
     turnCards?: TurnCardsSeat;
     /** Agent mode: no tool rows; only a question that needs the user shows. */
@@ -827,7 +891,15 @@ export function transcriptRowNode(
     );
   }
   if (row._tag === 'UserMessage') {
-    return <TranscriptRow item={row.item} disclosureScope={disclosureScope} attachedUser={row.attachedUser} />;
+    return (
+      <TranscriptRow
+        item={row.item}
+        disclosureScope={disclosureScope}
+        attachedUser={row.attachedUser}
+        dayDividerAt={dayDividerAt}
+        showTime={!quietTools}
+      />
+    );
   }
   if (row._tag === 'ToolActivity') {
     return toolActivityRowNode(row, {
@@ -848,6 +920,7 @@ export function transcriptRowNode(
     snapshot,
     quietTools,
     turnCards,
+    dayDividerAt,
   });
 }
 

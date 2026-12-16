@@ -16,7 +16,6 @@ use mixdog_agent::agent_tool::host::Registry;
 use mixdog_agent::agent_tool::host::Sessions;
 use mixdog_agent::agent_tool::idle_release::IdleRelease;
 use mixdog_agent::agent_tool::scope::Scope;
-use mixdog_core_api::ThreadHandle;
 use mixdog_core_api::ids::ThreadId;
 use mixdog_tools::orch::agent::ClosedView;
 use mixdog_tools::orch::agent::HideFailed;
@@ -194,11 +193,7 @@ impl AgentSessions {
     /// idle agent row has a deadline a period after its row's time, checked again whenever the worker rows may have
     /// changed; at its deadline the agent is parked, one agent at a time. Node arms a timer per row; this waits for the
     /// earliest deadline on the registry's clock. Ends once the sessions are gone.
-    pub fn keep_idle_release(sessions: std::sync::Weak<Self>, board: JobBoard) -> impl std::future::Future<Output = ()> + Send + 'static {
-        Self::idle_release(sessions, board)
-    }
-
-    async fn idle_release(sessions: std::sync::Weak<Self>, board: JobBoard) {
+    pub async fn keep_idle_release(sessions: std::sync::Weak<Self>, board: JobBoard) {
         // A deadline past the longest wait looks at the rows again.
         const LONGEST_WAIT_MS: f64 = 3_600_000.0;
         let Some(first) = sessions.upgrade() else { return };
@@ -279,18 +274,7 @@ impl AgentSessions {
         });
         let Some(queued) = queued else { return false };
         // Before the abort: an aborted turn that settled first would start the next queued entry.
-        for queued_id in queued {
-            let op = format!("agent-cancel:{queued_id}:drop");
-            let request = mixdog_core_api::CoreRequest {
-                method: mixdog_core_api::ids::Method("thread/queue/delete"),
-                params: serde_json::json!({ "threadId": thread, "opId": op, "queuedId": queued_id, "restore": false }),
-                op: Some(mixdog_core_api::ids::OpId::from(op)),
-                ctx: mixdog_core_api::call::CallContext::internal("agent-cancel"),
-            };
-            if let Err(error) = handle.request(request).await {
-                tracing::warn!(thread = %thread, "a queued entry was not dropped at a job's cancel: {error:?}");
-            }
-        }
+        crate::session::close::drop_queued(&handle, thread, queued, "agent-cancel", "a job's cancel").await;
         handle.cell.abort(turn, &mixdog_agent::cancel::Abort::close_session(thread.as_str(), reason)).is_ok()
     }
 }
@@ -541,23 +525,30 @@ impl Sessions for AgentSessions {
     /// Node releases a runtime that is neither busy nor watched there and then, reaping the background work the session
     /// runs (`keepBackgroundWork: false`). Here a quiet session nobody watches leaves memory by the session's own idle
     /// clock ([`IDLE_EVICT`](crate::session::actor)), which keeps a session whose background work still runs: while the
-    /// session is loaded this answers `false`, and the idle release asks again one period later.
+    /// session is loaded, or its external agent is busy (ended once idle), this answers `false`, and the idle release asks
+    /// again one period later. A parked agent holds no process: the park waits for the tree let go of to exit.
     async fn park_session(&self, session_id: &str) -> bool {
         let Some(session) = self.registry.session_of(session_id).await else { return false };
         if session.get("closed") == Some(&Value::Bool(true)) {
             return false;
         }
         let thread = ThreadId::from(session_id);
-        self.directory
-            .while_idle(&thread, || {
-                if self.directory.handle(&thread).is_some() {
-                    return None;
-                }
-                self.directory.deps().deletion.release_idle_agent_process(session_id);
-                self.registry.set_parked(session_id, true);
-                Some(())
-            })
-            .is_some()
+        let deletion = &self.directory.deps().deletion;
+        let idle = || self.directory.handle(&thread).is_none() && !deletion.has_running_agent_process(session_id);
+        let released = self.directory.while_idle(&thread, || {
+            if self.directory.handle(&thread).is_some() {
+                return None;
+            }
+            deletion.release_idle_agent_process(session_id);
+            // A busy agent is ended once it is idle: until then its process runs, and the agent is not parked.
+            idle().then_some(())
+        });
+        if released.is_none() {
+            return false;
+        }
+        deletion.agent_process_exited(session_id).await;
+        // New work may have come for the agent while its process exited.
+        self.directory.while_idle(&thread, || idle().then(|| self.registry.set_parked(session_id, true))).is_some()
     }
 
     async fn open_sessions(&self) -> Vec<OpenSession> {

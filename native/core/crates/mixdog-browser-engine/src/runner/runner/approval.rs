@@ -20,13 +20,23 @@ use crate::approval::classify::step_kind;
 use crate::approval::classify::step_probes_payment;
 use crate::approval::inspect::InspectPoint;
 use crate::approval::inspect::InspectTarget;
-use crate::approval::inspect::inspect_ref_target;
+use crate::approval::inspect::approval_inspect_ref_function;
 use crate::approval::inspect::inspect_step_targets;
+use crate::approval::inspect::parse_inspected_ref_value;
 use crate::approval::payment::PaymentProbe;
+use crate::approval::payment::PaymentRefReader;
 use crate::approval::payment::PaymentTarget;
+use crate::approval::payment::RefPaymentRead;
 use crate::approval::payment::probe_page_payment;
+use crate::approval::payment::probe_page_payment_with;
+use crate::refs::access::RefError;
 use crate::refs::access::RefTarget;
+use crate::refs::access::call_ref;
+use crate::refs::access::stale_ref_message;
 use crate::refs::ref_set::RefSet;
+use crate::refs::reply_recovery::RecoveryFailure;
+use crate::refs::reply_recovery::RefRecoveryContext;
+use crate::refs::reply_recovery::with_ref_recovery;
 use crate::refs::target_resolve::TargetSpec;
 use crate::types::BrowserApprovalAsk;
 
@@ -293,30 +303,138 @@ fn preceding_focus_target(raw_steps: &[Value], steps: &[StepFacts], index: usize
     None
 }
 
+fn use_effective_ref(ctx: &RefRecoveryContext, ref_id: &mut String) {
+    let effective = ctx.effective_ref(ref_id);
+    if effective != ref_id.as_str() {
+        *ref_id = effective.to_owned();
+    }
+}
+
+/// Rewrites sequence step refs to their uniquely recovered replacements so every step runs against the fresh snapshot
+/// taken during approval and matches the nodes inspected and bound there.
+fn apply_recovered_sequence_refs(command: &mut Value, recovery: Option<&RefRecoveryContext>) {
+    let Some(ctx) = recovery.filter(|ctx| !ctx.replacements.is_empty()) else { return };
+    let Some(steps) = command.get_mut("steps").and_then(Value::as_array_mut) else { return };
+    for step in steps {
+        if let Some(obj) = step.as_object_mut()
+            && let Some(ref_id) = obj.get("ref").and_then(Value::as_str)
+        {
+            let effective = ctx.effective_ref(ref_id);
+            if effective != ref_id {
+                obj.insert("ref".to_owned(), Value::String(effective.to_owned()));
+            }
+        }
+    }
+}
+
+/// Calls a read-only ref function on `source_ref`, recovering a stale ref once through `recovery` when the ref belongs
+/// to the latest snapshot. A definitive recovery refusal (navigation, ambiguity, missing, blocking dialog) or cancel
+/// surfaces as `Err(RunError)`; any other read failure returns `Ok(None)`.
+#[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
+async fn call_ref_with_recovery(
+    page: &PageCtx,
+    mut recovery: Option<&mut RefRecoveryContext>,
+    source_ref: &str,
+    declaration: &str,
+    with_expect: bool,
+) -> Result<Option<Value>, RunError> {
+    let run_once = |candidate: String| {
+        let decl = declaration.to_owned();
+        async move {
+            let expect = with_expect.then(|| page.page_precondition());
+            let ref_target = RefTarget { page_id: &page.page_id, snapshot_id: snapshot_of_ref(&candidate), ref_id: &candidate, expect: expect.as_ref() };
+            match call_ref(page.host(), &ref_target, &decl, Vec::new(), page.token()).await {
+                Ok(value) => {
+                    if value.get("stale") == Some(&Value::Bool(true)) {
+                        Err(HostCallError::Failed { message: stale_ref_message(&candidate) })
+                    } else {
+                        Ok(value)
+                    }
+                }
+                Err(RefError::Host(err)) => Err(err),
+                Err(RefError::Failed(message) | RefError::Refused { message, .. }) => Err(HostCallError::Failed { message }),
+            }
+        }
+    };
+    let can_recover = recovery.as_ref().is_some_and(|ctx| ctx.source.as_ref().is_some_and(|set| set.get(source_ref).is_some()));
+    if can_recover && let Some(ctx) = recovery.as_deref_mut() {
+        return match with_ref_recovery(page.recovery_host(), ctx, source_ref, run_once).await {
+            Ok(value) => Ok(Some(value)),
+            Err(RecoveryFailure::Message(message)) => Err(RunError::Failed(message)),
+            Err(RecoveryFailure::Host(HostCallError::Cancelled)) => Err(RunError::Cancelled(None)),
+            Err(RecoveryFailure::Host(err @ HostCallError::DialogBlocking { .. })) => Err(err.into()),
+            Err(RecoveryFailure::Host(_)) => Ok(None),
+        };
+    }
+    let effective = recovery.as_ref().map_or(source_ref, |ctx| ctx.effective_ref(source_ref)).to_owned();
+    match run_once(effective).await {
+        Ok(value) => Ok(Some(value)),
+        Err(HostCallError::Cancelled) => Err(RunError::Cancelled(None)),
+        Err(err @ HostCallError::DialogBlocking { .. }) => Err(err.into()),
+        Err(_) => Ok(None),
+    }
+}
+
+struct RecoveringRefReader<'a> {
+    page: &'a PageCtx,
+    recovery: Option<&'a mut RefRecoveryContext>,
+    error: Option<RunError>,
+}
+
+#[async_trait]
+impl PaymentRefReader for RecoveringRefReader<'_> {
+    async fn read_ref(&mut self, ref_id: &str, declaration: &str) -> RefPaymentRead {
+        match call_ref_with_recovery(self.page, self.recovery.as_deref_mut(), ref_id, declaration, false).await {
+            Ok(Some(value)) => RefPaymentRead::Value(value),
+            Ok(None) => RefPaymentRead::Failed,
+            Err(err) => {
+                self.error = Some(err);
+                RefPaymentRead::Abort
+            }
+        }
+    }
+}
+
+#[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
+async fn probe_page_payment_recovering(
+    page: &PageCtx,
+    recovery: Option<&mut RefRecoveryContext>,
+    targets: &[PaymentTarget],
+    child_sessions: &[BrowserChildSession],
+) -> Result<PaymentProbe, RunError> {
+    let mut reader = RecoveringRefReader { page, recovery, error: None };
+    match probe_page_payment_with(page.host(), &page.page_id, targets, child_sessions, page.token(), &mut reader).await {
+        Some(probe) => Ok(probe),
+        None => Err(reader.error.unwrap_or_else(|| ApprovalError::PaymentCheckFailed.into())),
+    }
+}
+
 /// Inspects targets on the live page: ref-addressed targets run in their exact frame/realm via `call_ref` (same node
-/// dispatch acts on); `use_active` targets inspect live focus across frames; unresolved targets stay unresolved.
-async fn inspect_targets_on_page(page: &PageCtx, targets: &[InspectTarget]) -> Vec<Option<StepDomFacts>> {
+/// dispatch acts on, recovering stale refs when `recovery` is given); `use_active` targets inspect live focus across
+/// frames; unresolved targets stay unresolved.
+#[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
+async fn inspect_targets_on_page(
+    page: &PageCtx,
+    mut recovery: Option<&mut RefRecoveryContext>,
+    targets: &[InspectTarget],
+) -> Result<Vec<Option<StepDomFacts>>, RunError> {
     let mut out: Vec<Option<StepDomFacts>> = vec![None; targets.len()];
     let mut eval_targets: Vec<InspectTarget> = Vec::new();
     let mut eval_indices: Vec<usize> = Vec::new();
     let grounding = page.visual_grounding();
+    let inspect_decl = approval_inspect_ref_function();
     for (idx, target) in targets.iter().enumerate() {
         if let Some(ref_id) = target.r#ref.as_deref() {
-            let expect = page.page_precondition();
-            let ref_target = RefTarget { page_id: &page.page_id, snapshot_id: snapshot_of_ref(ref_id), ref_id, expect: Some(&expect) };
-            out[idx] = match inspect_ref_target(page.host(), &ref_target, page.token()).await {
+            let value = call_ref_with_recovery(page, recovery.as_deref_mut(), ref_id, &inspect_decl, true).await?;
+            out[idx] = match value.and_then(parse_inspected_ref_value) {
                 Some(dom) => Some(dom),
                 None => Some(StepDomFacts { resolved: false, unresolved: true, ..StepDomFacts::default() }),
             };
         } else if target.use_active || target.point.is_some() || target.selector.is_some() {
             let mut spec = target.clone();
-            if let (Some(pt), Some(g)) = (spec.point, grounding.as_ref())
-                && g.image_width > 0.0
-                && g.image_height > 0.0
-                && g.viewport_width > 0.0
-                && g.viewport_height > 0.0
-            {
-                spec.point = Some(InspectPoint { x: pt.x * (g.viewport_width / g.image_width), y: pt.y * (g.viewport_height / g.image_height) });
+            if let Some(point) = spec.point {
+                let (x, y) = scale_point(point.x, point.y, grounding.as_ref());
+                spec.point = Some(InspectPoint { x, y });
             }
             eval_targets.push(spec);
             eval_indices.push(idx);
@@ -331,7 +449,7 @@ async fn inspect_targets_on_page(page: &PageCtx, targets: &[InspectTarget]) -> V
             out[idx] = slot;
         }
     }
-    out
+    Ok(out)
 }
 
 /// Enriches label/role/sensitivity from the snapshot ref table without claiming live-DOM proof (`resolved`/`non_secret`/opener).
@@ -455,7 +573,114 @@ fn merge_inspected(prev: Option<StepDomFacts>, inspected: Option<StepDomFacts>) 
     }
 }
 
+/// The elements an approval binds: the inspected targets, the key each resolved to (empty when unresolved), the sequence step each
+/// belongs to, and the sequence steps bound to the focus a preceding step left.
+#[derive(Default)]
+struct BoundTargets {
+    targets: Vec<InspectTarget>,
+    element_keys: Vec<String>,
+    step_indices: Vec<Option<usize>>,
+    focus_steps: HashSet<usize>,
+}
+
 impl Inner {
+    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
+    async fn bind_targets(
+        &self,
+        command: &Value,
+        page: &PageCtx,
+        approval: &mut ApprovalCommand,
+        recovery: Option<&mut RefRecoveryContext>,
+    ) -> Result<BoundTargets, RunError> {
+        enum Slot {
+            Top,
+            Step(usize),
+            Field(usize),
+        }
+        let mut bound = BoundTargets::default();
+        let refs = page.latest_refs();
+        if let Some(refs) = refs.as_ref() {
+            enrich_from_ref_set(command, &mut approval.step, refs);
+            if let Some(raw_steps) = command.get("steps").and_then(Value::as_array) {
+                for (raw, step) in raw_steps.iter().zip(approval.steps.iter_mut()) {
+                    enrich_from_ref_set(raw, step, refs);
+                }
+            }
+            if let Some(raw_fields) = command.get("fields").and_then(Value::as_array) {
+                for (raw, field) in raw_fields.iter().zip(approval.fields.iter_mut()) {
+                    enrich_from_ref_set(raw, field, refs);
+                }
+            }
+        }
+        let confirmed = self.ports.approval_policy.confirms_action(&approval.step.action)
+            || approval.steps.iter().any(|step| self.ports.approval_policy.confirms_action(&step.action));
+        if !should_inspect_dom(command, approval, confirmed, refs.is_some()) {
+            return Ok(bound);
+        }
+        let mut slots = Vec::new();
+        let mut targets = Vec::new();
+        if let Some(t) = inspect_target_of(command, &approval.step.action, &approval.step.key) {
+            slots.push(Slot::Top);
+            targets.push(t);
+        } else if approval.step.action == "click" {
+            approval.step.dom = Some(merge_inspected(approval.step.dom.take(), None));
+        }
+        if let Some(raw_steps) = command.get("steps").and_then(Value::as_array) {
+            for idx in 0..raw_steps.len().min(approval.steps.len()) {
+                let raw = &raw_steps[idx];
+                let step_action = approval.steps[idx].action.clone();
+                let step_key = approval.steps[idx].key.clone();
+                let mut spec = inspect_target_of(raw, &step_action, &step_key);
+                // A focus-acting step (Enter/Space after fills/clicks) in a sequence binds to the preceding focused target,
+                // not to whatever happened to hold focus when the card was shown.
+                if spec.as_ref().is_some_and(|s| s.use_active)
+                    && let Some(prev_spec) = preceding_focus_target(raw_steps, &approval.steps, idx)
+                {
+                    spec = Some(prev_spec);
+                    bound.focus_steps.insert(idx);
+                }
+                if let Some(t) = spec {
+                    slots.push(Slot::Step(idx));
+                    targets.push(t);
+                } else if step_action == "click" {
+                    approval.steps[idx].dom = Some(merge_inspected(approval.steps[idx].dom.take(), None));
+                }
+            }
+        }
+        if let Some(raw_fields) = command.get("fields").and_then(Value::as_array) {
+            for (idx, (raw, field)) in raw_fields.iter().zip(approval.fields.iter()).enumerate() {
+                if let Some(t) = inspect_target_of(raw, &field.action, &field.key) {
+                    slots.push(Slot::Field(idx));
+                    targets.push(t);
+                }
+            }
+        }
+        if targets.is_empty() {
+            return Ok(bound);
+        }
+        let inspected = inspect_targets_on_page(page, recovery, &targets).await?;
+        bound.targets = targets;
+        for (slot, dom) in slots.into_iter().zip(inspected) {
+            let step_idx = match slot {
+                Slot::Step(idx) => Some(idx),
+                Slot::Top | Slot::Field(_) => None,
+            };
+            let target_step = match slot {
+                Slot::Top => &mut approval.step,
+                Slot::Step(idx) => &mut approval.steps[idx],
+                Slot::Field(idx) => &mut approval.fields[idx],
+            };
+            let merged = merge_inspected(target_step.dom.take(), dom);
+            bound.step_indices.push(step_idx);
+            bound.element_keys.push(if merged.resolved { merged.element_key.clone() } else { String::new() });
+            if merged.sensitive {
+                target_step.sensitive = true;
+            }
+            target_step.dom = Some(merged);
+        }
+        Ok(bound)
+    }
+
     /// Verifies that an already-approved sequence step still resolves to the exact bound element and has not
     /// escalated to payment right before dispatch, and answers the key its dispatch checks. A step whose target was
     /// not resolved when the person was asked (an empty key) binds no node: it was shown by what the command names.
@@ -475,7 +700,7 @@ impl Inner {
             let Some(target) = inspect_target_of(command, &action, key) else {
                 return Err(ApprovalError::TargetChanged.into());
             };
-            let inspected = inspect_targets_on_page(page, &[target]).await;
+            let inspected = inspect_targets_on_page(page, None, &[target]).await?;
             let dom = inspected.into_iter().next().flatten();
             let current = dom.as_ref().filter(|d| d.resolved).map(|d| d.element_key.as_str()).unwrap_or("");
             if current != expected_key {
@@ -484,7 +709,7 @@ impl Inner {
             live_dom = dom;
         } else if !focus_bound && let Some(target) = inspect_target_of(command, &action, key) {
             // The step named a control that did not exist when the person was asked: it is read now, for the payment check below.
-            live_dom = inspect_targets_on_page(page, &[target]).await.into_iter().next().flatten();
+            live_dom = inspect_targets_on_page(page, None, &[target]).await?.into_iter().next().flatten();
         }
         if approved_payment == Some(false) {
             let mut step = step_facts(command, "");
@@ -506,8 +731,7 @@ impl Inner {
                     return Err(ApprovalError::TargetChanged.into());
                 }
                 if probe.failed {
-                    let unattended = command.get("unattended_run") == Some(&Value::Bool(true));
-                    return Err(if unattended { ApprovalError::PaymentCheckFailed.into() } else { ApprovalError::TargetChanged.into() });
+                    return Err(ApprovalError::PaymentCheckFailed.into());
                 }
             }
         }
@@ -523,6 +747,7 @@ impl Inner {
         thread: &ThreadId,
         command: &mut Value,
         page: Option<&PageCtx>,
+        mut recovery: Option<&mut RefRecoveryContext>,
         cancel: &CancelView,
         user_wait: &UserWait,
     ) -> Result<Option<Binding>, RunError> {
@@ -531,104 +756,21 @@ impl Inner {
         let mut approval = approval_command(thread, command, &identity);
 
         // Enforce deny/invalid policy before touching the page.
-        if let Err(error) = plan(&self.ports.approval_policy, &approval) {
-            return Err(error.into());
-        }
+        plan(&self.ports.approval_policy, &approval)?;
 
-        let mut bound_inspect_targets: Vec<InspectTarget> = Vec::new();
-        let mut bound_element_keys: Vec<String> = Vec::new();
-        let mut bound_step_indices: Vec<Option<usize>> = Vec::new();
-        let mut sequence_focus_steps: HashSet<usize> = HashSet::new();
+        let bound = match page {
+            Some(page) => self.bind_targets(command, page, &mut approval, recovery.as_deref_mut()).await?,
+            None => BoundTargets::default(),
+        };
 
-        if let Some(page) = page {
-            let refs = page.latest_refs();
-            if let Some(refs) = refs.as_ref() {
-                enrich_from_ref_set(command, &mut approval.step, refs);
-                if let Some(raw_steps) = command.get("steps").and_then(Value::as_array) {
-                    for (raw, step) in raw_steps.iter().zip(approval.steps.iter_mut()) {
-                        enrich_from_ref_set(raw, step, refs);
-                    }
-                }
-                if let Some(raw_fields) = command.get("fields").and_then(Value::as_array) {
-                    for (raw, field) in raw_fields.iter().zip(approval.fields.iter_mut()) {
-                        enrich_from_ref_set(raw, field, refs);
-                    }
-                }
-            }
-            let confirmed = self.ports.approval_policy.confirms_action(&approval.step.action)
-                || approval.steps.iter().any(|step| self.ports.approval_policy.confirms_action(&step.action));
-            if should_inspect_dom(command, &approval, confirmed, refs.is_some()) {
-                enum Slot {
-                    Top,
-                    Step(usize),
-                    Field(usize),
-                }
-                let mut slots = Vec::new();
-                let mut targets = Vec::new();
-                if let Some(t) = inspect_target_of(command, &approval.step.action, &approval.step.key) {
-                    slots.push(Slot::Top);
-                    targets.push(t);
-                } else if approval.step.action == "click" {
-                    approval.step.dom = Some(merge_inspected(approval.step.dom.take(), None));
-                }
-                if let Some(raw_steps) = command.get("steps").and_then(Value::as_array) {
-                    for idx in 0..raw_steps.len().min(approval.steps.len()) {
-                        let raw = &raw_steps[idx];
-                        let step_action = approval.steps[idx].action.clone();
-                        let step_key = approval.steps[idx].key.clone();
-                        let mut spec = inspect_target_of(raw, &step_action, &step_key);
-                        // Rule 5: a focus-acting step (Enter/Space after fills/clicks) in a sequence binds to the preceding focused target,
-                        // not to whatever happened to hold focus when the card was shown.
-                        if spec.as_ref().is_some_and(|s| s.use_active)
-                            && let Some(prev_spec) = preceding_focus_target(raw_steps, &approval.steps, idx)
-                        {
-                            spec = Some(prev_spec);
-                            sequence_focus_steps.insert(idx);
-                        }
-                        if let Some(t) = spec {
-                            slots.push(Slot::Step(idx));
-                            targets.push(t);
-                        } else if step_action == "click" {
-                            approval.steps[idx].dom = Some(merge_inspected(approval.steps[idx].dom.take(), None));
-                        }
-                    }
-                }
-                if let Some(raw_fields) = command.get("fields").and_then(Value::as_array) {
-                    for (idx, (raw, field)) in raw_fields.iter().zip(approval.fields.iter()).enumerate() {
-                        if let Some(t) = inspect_target_of(raw, &field.action, &field.key) {
-                            slots.push(Slot::Field(idx));
-                            targets.push(t);
-                        }
-                    }
-                }
-                if !targets.is_empty() {
-                    let inspected = inspect_targets_on_page(page, &targets).await;
-                    bound_inspect_targets = targets;
-                    for (slot, dom) in slots.into_iter().zip(inspected) {
-                        let step_idx = match slot {
-                            Slot::Step(idx) => Some(idx),
-                            Slot::Top | Slot::Field(_) => None,
-                        };
-                        let target_step = match slot {
-                            Slot::Top => &mut approval.step,
-                            Slot::Step(idx) => &mut approval.steps[idx],
-                            Slot::Field(idx) => &mut approval.fields[idx],
-                        };
-                        let merged = merge_inspected(target_step.dom.take(), dom);
-                        bound_step_indices.push(step_idx);
-                        bound_element_keys.push(if merged.resolved { merged.element_key.clone() } else { String::new() });
-                        if merged.sensitive {
-                            target_step.sensitive = true;
-                        }
-                        target_step.dom = Some(merged);
-                    }
-                }
-            }
-        }
-
-        let Some(asked) = plan(&self.ports.approval_policy, &approval)? else { return Ok(None) };
-        let grounding = page.and_then(|page| page.visual_grounding());
         let is_sequence = approval.step.action == "sequence" && !approval.steps.is_empty();
+        let Some(asked) = plan(&self.ports.approval_policy, &approval)? else {
+            if is_sequence {
+                apply_recovered_sequence_refs(command, recovery.as_deref());
+            }
+            return Ok(None);
+        };
+        let grounding = page.and_then(|page| page.visual_grounding());
 
         // Probe payment per step in a sequence so each independently actionable payment step is its own occurrence
         // and its own card, and each step's binding records whether that specific step was approved as payment.
@@ -644,7 +786,7 @@ impl Inner {
                 for idx in 0..approval.steps.len() {
                     let targets = payment_targets_for_sequence_step(raw_steps, &approval.steps, idx, grounding.as_ref());
                     let probe = match page {
-                        Some(page) if !targets.is_empty() => probe_page_payment(page.host(), &page.page_id, &targets, &child_sessions, page.token()).await,
+                        Some(page) if !targets.is_empty() => probe_page_payment_recovering(page, recovery.as_deref_mut(), &targets, &child_sessions).await?,
                         None if !targets.is_empty() => PaymentProbe { payment: false, failed: true },
                         _ => PaymentProbe::default(),
                     };
@@ -656,7 +798,7 @@ impl Inner {
                 single_probe = match page {
                     Some(page) if !single_payment_targets.is_empty() => {
                         let child_sessions = page.page_facts().child_sessions;
-                        probe_page_payment(page.host(), &page.page_id, &single_payment_targets, &child_sessions, page.token()).await
+                        probe_page_payment_recovering(page, recovery.as_deref_mut(), &single_payment_targets, &child_sessions).await?
                     }
                     None if !single_payment_targets.is_empty() => PaymentProbe { payment: false, failed: true },
                     _ => PaymentProbe::default(),
@@ -664,45 +806,36 @@ impl Inner {
             }
         }
 
-        let step_payment_at = |idx: usize| -> bool {
-            let Some(probe) = step_probes.get(idx) else { return false };
-            if probe.payment {
-                return true;
-            }
-            !approval.unattended && approval.steps.get(idx).is_some_and(step_probes_payment) && probe.failed
-        };
+        let step_payment_at = |idx: usize| -> bool { step_probes.get(idx).is_some_and(|probe| probe.payment) };
         let payment_indices: Vec<usize> = (0..approval.steps.len()).filter(|&idx| step_payment_at(idx)).collect();
         let split_sequence = is_sequence && payment_indices.len() > 1;
         let cover_end = if split_sequence { payment_indices[0] } else { approval.steps.len().saturating_sub(1) };
 
-        if approval.unattended {
-            if is_sequence {
-                for (idx, (step, probe)) in approval.steps.iter().zip(step_probes.iter()).enumerate() {
-                    if idx <= cover_end && step_probes_payment(step) && probe.failed && !probe.payment {
-                        return Err(ApprovalError::PaymentCheckFailed.into());
-                    }
+        if is_sequence {
+            for (idx, (step, probe)) in approval.steps.iter().zip(step_probes.iter()).enumerate() {
+                if idx <= cover_end && step_probes_payment(step) && probe.failed && !probe.payment {
+                    return Err(ApprovalError::PaymentCheckFailed.into());
                 }
-            } else if asked.probes_payment() && single_probe.failed && !single_probe.payment {
-                return Err(ApprovalError::PaymentCheckFailed.into());
             }
+        } else if asked.probes_payment() && single_probe.failed && !single_probe.payment {
+            return Err(ApprovalError::PaymentCheckFailed.into());
         }
 
-        let payment = if is_sequence {
-            !payment_indices.is_empty()
-        } else {
-            single_probe.payment || (!approval.unattended && asked.probes_payment() && single_probe.failed)
-        };
+        let payment = if is_sequence { !payment_indices.is_empty() } else { single_probe.payment };
+        if is_sequence {
+            apply_recovered_sequence_refs(command, recovery.as_deref());
+        }
         if !asked.needs_ask(payment) {
             return Ok(None);
         }
 
-        let (card_approval, card_plan, card_bound_targets, card_bound_keys, card_payment_targets) = if split_sequence {
+        let (card_approval, card_plan, mut card_bound_targets, card_bound_keys, mut card_payment_targets) = if split_sequence {
             let mut sliced = approval.clone();
             sliced.steps.truncate(cover_end + 1);
             let sliced_plan = plan(&self.ports.approval_policy, &sliced)?.unwrap_or(asked);
             let mut targets_kept = Vec::new();
             let mut keys_kept = Vec::new();
-            for ((target, key), step_idx) in bound_inspect_targets.into_iter().zip(bound_element_keys).zip(bound_step_indices) {
+            for ((target, key), step_idx) in bound.targets.into_iter().zip(bound.element_keys).zip(bound.step_indices) {
                 if step_idx.is_none_or(|idx| idx <= cover_end) {
                     targets_kept.push(target);
                     keys_kept.push(key);
@@ -712,8 +845,20 @@ impl Inner {
             (sliced, sliced_plan, targets_kept, keys_kept, pay_targets)
         } else {
             let pay_targets = if is_sequence { step_payment_targets.into_iter().flatten().collect() } else { single_payment_targets };
-            (approval.clone(), asked, bound_inspect_targets, bound_element_keys, pay_targets)
+            (approval.clone(), asked, bound.targets, bound.element_keys, pay_targets)
         };
+        if let Some(ctx) = recovery.as_deref() {
+            for target in &mut card_bound_targets {
+                if let Some(ref_id) = target.r#ref.as_mut() {
+                    use_effective_ref(ctx, ref_id);
+                }
+            }
+            for target in &mut card_payment_targets {
+                if let PaymentTarget::Ref { ref_id, .. } = target {
+                    use_effective_ref(ctx, ref_id);
+                }
+            }
+        }
 
         let mut files = Vec::new();
         let mut receiver = upload::Receiver::default();
@@ -795,7 +940,7 @@ impl Inner {
                         let key = step.dom.as_ref().filter(|dom| dom.resolved).map(|dom| dom.element_key.clone()).unwrap_or_default();
                         let mut obj = serde_json::Map::new();
                         obj.insert("key".to_owned(), Value::String(key));
-                        if sequence_focus_steps.contains(&idx) {
+                        if bound.focus_steps.contains(&idx) {
                             obj.insert("focusBound".to_owned(), Value::Bool(true));
                         }
                         obj.insert("payment".to_owned(), Value::Bool(step_payment));
@@ -812,8 +957,6 @@ impl Inner {
         Ok(Some(binding))
     }
 }
-
-// the approval
 
 /// What an approval is bound to read again: the page's document and URL, its inspected target elements, payment state,
 /// and for uploads the frame that would receive the files.
@@ -839,7 +982,9 @@ impl Rebind for PageRebind<'_> {
         if self.inspect_targets.is_empty() {
             return Vec::new();
         }
-        let inspected = inspect_targets_on_page(self.page, self.inspect_targets).await;
+        let Ok(inspected) = inspect_targets_on_page(self.page, None, self.inspect_targets).await else {
+            return Vec::new();
+        };
         inspected.into_iter().map(|slot| slot.filter(|dom| dom.resolved).map(|dom| dom.element_key).unwrap_or_default()).collect()
     }
 

@@ -1,6 +1,11 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import type { RecordValue } from './desktop-types';
-import { cachedModelCatalogRevision, readCachedModelCatalog, subscribeCachedModelCatalog } from './model-catalog-cache';
+import {
+  cachedModelCatalogRevision,
+  cachedModelRow,
+  readCachedModelCatalog,
+  subscribeCachedModelCatalog,
+} from './model-catalog-cache';
 import { readEffortAuto } from './route-auto-effort';
 import { subscribeSetupChanges } from './setup-change-refresh';
 
@@ -133,7 +138,7 @@ export function useAutoEffortRoute(
 ) {
   const hostSupportsRouteAuto = hostRouteAutoEffort();
   const wantsMaster = hostSupportsRouteAuto && (capable || modelKnown);
-  const master = useAutoEffort(wantsMaster);
+  const master = useAutoEffortState(wantsMaster);
   const available = hostSupportsRouteAuto && masterActive(master);
   let autoEffort: { enabled: boolean; pending: boolean; unavailable?: boolean } | null = null;
   if (capable && available) autoEffort = { enabled: routeAutoEffortActive(effortAuto, master), pending: false };
@@ -165,32 +170,25 @@ export function useModelCatalogRevision(): number {
 }
 
 /** Whether the catalog (localStorage cache the composer fills) marks this
- *  provider/model as supporting Auto reasoning. */
+ *  provider/model as supporting Auto reasoning. A route the cache cannot name has the catalog read (cachedModelRow),
+ *  and the revision it writes asks again. */
 export function cachedAutoEffortCapable(provider: string, model: string): boolean {
-  return readCachedModelCatalog().models.some(
+  const capable = readCachedModelCatalog().models.some(
     (entry) => entry.provider === provider && entry.model === model && entry.autoEffortCapable === true
   );
+  if (!capable && provider && model) cachedModelRow(provider, model);
+  return capable;
 }
 
 /** Live `displayEffortLabel` for a route. */
 export function useAutoEffortShown(capable: boolean, savedEffort: string, effortAuto?: boolean | null): boolean {
-  const master = useAutoEffort(capable);
+  const master = useAutoEffortState(capable);
   const autoOn = routeAutoEffortActive(effortAuto, master);
   return displayEffortLabel(savedEffort, { autoOn, capable }) !== null;
 }
 
 /** The Auto reasoning state (judge availability + legacy default); `wanted` triggers the first read. */
 export function useAutoEffortState(wanted: boolean): AutoEffortState | null {
-  return useAutoEffort(wanted);
-}
-
-/** The legacy feature switch is installed, supported and on; `wanted` triggers the first read. */
-export function useAutoEffortMasterOn(wanted: boolean): boolean {
-  return masterActive(useAutoEffort(wanted));
-}
-
-/** The switch state; `wanted` (the model supports it) triggers the first read. */
-function useAutoEffort(wanted: boolean): AutoEffortState | null {
   useEffect(() => {
     if (wanted && current === null) void refreshAutoEffort();
   }, [wanted]);

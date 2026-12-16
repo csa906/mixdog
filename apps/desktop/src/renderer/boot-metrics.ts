@@ -1,17 +1,16 @@
 import type { DesktopBootContext } from '../shared/contract';
 
+/** The desktop updater's state is no prerequisite: its rail slot fills in when it answers. */
 export function desktopBootPrerequisitesReady({
   snapshotHydrated,
   onboardingReady,
-  updaterStateReady,
   startupSettled,
 }: {
   snapshotHydrated: boolean;
   onboardingReady: boolean;
-  updaterStateReady: boolean;
   startupSettled: boolean;
 }): boolean {
-  return snapshotHydrated && onboardingReady && updaterStateReady && startupSettled;
+  return snapshotHydrated && onboardingReady && startupSettled;
 }
 
 interface BootMetricEntry {
@@ -55,6 +54,7 @@ const context: DesktopBootContext =
   typeof window !== 'undefined' && window.mixdogDesktop?.bootContext
     ? window.mixdogDesktop.bootContext
     : browserBootContext();
+const contextFields = { bootId: context.bootId, ...(context.scenario ? { scenario: context.scenario } : {}) };
 const globalStages = new Set<string>();
 const surfaceMetrics = new Map<string, { startedAt: number; stages: Set<string> }>();
 const BOOT_METRIC_ENTRY_LIMIT = 512;
@@ -202,8 +202,7 @@ export function markBootStage(stage: string, details = ''): boolean {
   if (!cleanStage || globalStages.has(cleanStage)) return false;
   globalStages.add(cleanStage);
   append({
-    bootId: context.bootId,
-    ...(context.scenario ? { scenario: context.scenario } : {}),
+    ...contextFields,
     category: 'boot',
     stage: cleanStage,
     totalMs: totalMs(),
@@ -228,8 +227,7 @@ export function beginBootSurface(surface: string, rawKey: string): string {
   pruneSurfaceMetrics();
   queueBarrierRegistration(id);
   append({
-    bootId: context.bootId,
-    ...(context.scenario ? { scenario: context.scenario } : {}),
+    ...contextFields,
     category: 'surface',
     surface: cleanSurface,
     key,
@@ -259,8 +257,7 @@ export function reportBootSurfaceStage(surface: string, rawKey: string, stage: s
   }
   const total = totalMs();
   append({
-    bootId: context.bootId,
-    ...(context.scenario ? { scenario: context.scenario } : {}),
+    ...contextFields,
     category: 'surface',
     surface: cleanToken(surface),
     key: id.slice(id.indexOf(':') + 1),
@@ -311,6 +308,15 @@ export function onFirstConversationPaint(listener: () => void): () => void {
   return () => {
     conversationPaintListeners.delete(listener);
   };
+}
+
+/** Whether the first conversation paint can still come: a conversation surface has begun and is not ready yet. */
+export function conversationPaintAwaited(): boolean {
+  if (conversationPainted) return false;
+  for (const [id, metric] of surfaceMetrics) {
+    if (id.startsWith('conversation:') && !metric.stages.has('ready')) return true;
+  }
+  return false;
 }
 
 export function reportBootSurfaceReady(surface: string, rawKey: string, details = ''): void {

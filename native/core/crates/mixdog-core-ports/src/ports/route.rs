@@ -124,18 +124,15 @@ fn permanent(error: &PortError) -> bool {
     matches!(error, PortError::NotFound { .. } | PortError::Invalid { .. } | PortError::Denied(_) | PortError::Refused { .. })
 }
 
-/// The truthiness of a JS value.
-fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
-        Some(_) => true,
-    }
-}
+use mixdog_js::truthy_opt as truthy;
 
 fn text<'a>(map: &'a Map<String, Value>, key: &str) -> &'a str {
     map.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// Whether two routes (or a route and a session record) name the same provider and model.
+fn same_model(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    text(a, "provider") == text(b, "provider") && text(a, "model") == text(b, "model")
 }
 
 /// Whether the thread has a materialized session: the one query the directory, `contextStatus`, `getSessionUsage` and the
@@ -187,6 +184,9 @@ pub fn held_route_pick(route: &Route) -> Route {
     if let Some(percent) = route.get("contextPercent") {
         put("contextPercent", percent.clone());
     }
+    if let Some(default) = route.get("contextDefaultPercent").filter(|_| text(route, "provider").starts_with("acp-")) {
+        put("contextDefaultPercent", default.clone());
+    }
     if let Some(tokens) = route.get("contextTokens")
         && (truthy(Some(tokens)) || tokens.is_null())
     {
@@ -194,6 +194,9 @@ pub fn held_route_pick(route: &Route) -> Route {
     }
     if truthy(route.get("selectedContextWindow")) {
         put("selectedContextWindow", route["selectedContextWindow"].clone());
+    }
+    if truthy(route.get("account")) {
+        put("account", route["account"].clone());
     }
     for key in ["routeFallbacks", "routeFallbackSource"] {
         if let Some(value) = route.get(key) {
@@ -206,18 +209,17 @@ pub fn held_route_pick(route: &Route) -> Route {
 }
 
 /// `modelSwitchAnchorIndex`: the last message before a trailing unanswered prompt, which a
-/// retry may rewind; else the last non-system message. The developer rows a request of that
-/// prompt carried are rewound with it.
+/// retry may rewind; else the last non-system message.
 pub fn model_switch_anchor_index(messages: &[Value]) -> Option<usize> {
     let role = |m: &Value| m.get("role").and_then(Value::as_str).map(str::to_owned);
     let mut index = messages.len() as isize - 1;
-    while index >= 0 && matches!(role(&messages[index as usize]).as_deref(), Some("user" | "system" | "developer")) {
+    while index >= 0 && matches!(role(&messages[index as usize]).as_deref(), Some("user" | "system")) {
         index -= 1;
     }
     if index >= 0 {
         return Some(index as usize);
     }
-    messages.iter().rposition(|m| !matches!(role(m).as_deref(), Some("system" | "developer")))
+    messages.iter().rposition(|m| role(m).as_deref() != Some("system"))
 }
 
 /// `recordTranscriptBoundary`: appends `boundary` to `meta[field]` of the switch anchor
@@ -276,7 +278,13 @@ impl SessionRoutes {
     pub async fn tuning_pick(&self, thread: &ThreadId) -> Result<Option<Route>, PortError> {
         let header = self.threads.header(thread).await?;
         let selected = header.get("pendingRoute").and_then(Value::as_object).unwrap_or(&header);
-        Ok(header_names_session(selected).then(|| held_route_pick(selected)))
+        Ok(header_names_session(selected).then(|| {
+            let mut pick = held_route_pick(selected);
+            if header.get("pendingRoute").and_then(|held| held.get(PRE_SWITCH_COMPACTION)) == Some(&Value::Bool(true)) {
+                pick.insert(PRE_SWITCH_COMPACTION.into(), Value::Bool(true));
+            }
+            pick
+        }))
     }
 
     /// The route the thread's session runs.
@@ -310,6 +318,9 @@ impl SessionRoutes {
         let mut fields = Route::new();
         if let Some(chain) = self.session.owner_fallbacks(thread, header, text(route, "provider"), text(route, "model")).await? {
             fields.insert("routeFallbacks".into(), Value::Array(chain));
+            if !same_model(route, header) && header.get("routeFallbackSource").and_then(|source| source.get("preset")).is_some() {
+                fields.insert("routeFallbackSource".into(), Value::Null);
+            }
         } else {
             for key in ["routeFallbacks", "routeFallbackSource"] {
                 if let Some(value) = route.get(key) {
@@ -350,8 +361,12 @@ impl SessionRoutes {
         if let Some(percent) = route.get("contextPercent") {
             fields.insert("contextPercent".into(), percent.clone());
         }
+        if let Some(default) = route.get("contextDefaultPercent").filter(|_| text(route, "provider").starts_with("acp-")) {
+            fields.insert("contextDefaultPercent".into(), default.clone());
+        }
         fields.insert("contextTokens".into(), or_null("contextTokens"));
         fields.insert("selectedContextWindow".into(), or_null("selectedContextWindow"));
+        fields.insert("account".into(), or_null("account"));
         fields.extend(self.fallback_fields(thread, header, route).await?);
         if !self.session.update_route(thread, fields.clone(), cross_provider).await? {
             let mut unset = Vec::new();
@@ -382,7 +397,7 @@ impl SessionRoutes {
     }
 
     async fn switch_to(&self, thread: &ThreadId, header: &Header, route: &Route) -> Result<Option<Value>, PortError> {
-        if text(route, "provider") == text(header, "provider") && text(route, "model") == text(header, "model") {
+        if same_model(route, header) {
             self.update_to(thread, header, route, false).await?;
             return Ok(None);
         }
@@ -437,7 +452,7 @@ impl SessionRoutes {
             }
             set.insert("pendingRoute".into(), Value::Object(pick));
         }
-        if text(&header, "provider") != text(&route, "provider") || text(&header, "model") != text(&route, "model") {
+        if !same_model(&header, &route) {
             return if set.is_empty() { Ok(()) } else { self.threads.patch_header(thread, set, Vec::new()).await };
         }
         let mut unset = Vec::new();
@@ -535,7 +550,7 @@ impl SessionRoutes {
             self.threads.patch_header(thread, Map::new(), vec!["pendingRoute".into()]).await?;
         }
         self.pending_lock().remove(&key);
-        let same_model = text(&route, "provider") == text(&header, "provider") && text(&route, "model") == text(&header, "model");
+        let same_model = same_model(&route, &header);
         if self.route_committed(thread).await? {
             if !options.switch_established() {
                 return Ok(Followed::default());
@@ -592,7 +607,7 @@ impl SessionRoutes {
                 if cleared?.is_none() {
                     self.pending_lock().remove(thread.as_str());
                     // A pick restored from disk may not have been installed in this process's chooser.
-                    if text(&selected, "provider") == text(&header, "provider") && text(&selected, "model") == text(&header, "model") {
+                    if same_model(&selected, &header) {
                         self.live.adopt_held_if(thread, &selected, &route);
                     }
                 }
@@ -692,6 +707,8 @@ impl AgentRouteFollow {
                 pick.insert(key.to_owned(), value.clone());
             }
         }
+        // Stated either way: a route that dropped its pin clears the chat's.
+        pick.insert("account".into(), route.get("account").filter(|v| truthy(Some(v))).cloned().unwrap_or(Value::Null));
         pick
     }
 
@@ -944,11 +961,12 @@ mod tests {
             let (routes, _) = routes(
                 json!({
                     "provider": "p", "model": running_model, "effort": "low",
-                    "pendingRoute": { "provider": "p", "model": "next", "effort": "low" }
+                    "pendingRoute": { "provider": "p", "model": "next", "effort": "low", (PRE_SWITCH_COMPACTION): true }
                 }),
                 established(),
                 json!({ "provider": "p", "model": "next", "effort": "ultra", "effectiveEffort": "high", "effortAuto": false }),
             );
+            assert_eq!(routes.tuning_pick(&thread()).await.unwrap().unwrap()[PRE_SWITCH_COMPACTION], true);
             routes.tune(&thread()).await.unwrap();
             let header = routes.threads.header(&thread()).await.unwrap();
             assert_eq!(facade_effort(header["pendingRoute"].as_object().unwrap()), Some(&json!("high")));
@@ -1148,7 +1166,7 @@ mod tests {
     #[tokio::test]
     async fn held_route_pick_defers_and_applies_fallback_fields_to_session_update() {
         let captured = Arc::new(Mutex::new(Vec::<Route>::new()));
-        struct CapturingSession(Arc<Mutex<Vec<Route>>>);
+        struct CapturingSession(Arc<Mutex<Vec<Route>>>, bool);
         #[async_trait]
         impl RouteSession for CapturingSession {
             fn generation(&self, _: &ThreadId) -> u64 {
@@ -1171,11 +1189,20 @@ mod tests {
                 Ok(())
             }
             async fn owner_fallbacks(&self, _: &ThreadId, _: &Header, _: &str, _: &str) -> Result<Option<Vec<Value>>, PortError> {
-                Ok(None)
+                Ok(self.1.then(Vec::new))
             }
             fn write_statusline(&self, _: &ThreadId, _: &Route) {}
             fn invalidate_context_status(&self, _: &ThreadId) {}
         }
+
+        let task = SessionRoutes::new(
+            Arc::new(Threads::new(json!({ "provider": "p", "model": "a", "routeFallbackSource": { "preset": "task" } }), Arc::default())),
+            Arc::new(Messages(established())),
+            Arc::new(CapturingSession(captured.clone(), true)),
+            Arc::new(Live(obj(json!({ "provider": "p", "model": "b" })))),
+        );
+        task.switch_now(&thread()).await.unwrap();
+        assert_eq!(captured.lock().unwrap().pop().unwrap().get("routeFallbackSource"), Some(&Value::Null));
 
         let chain_b = json!([{ "provider": "anthropic", "model": "claude-sonnet", "effort": "low" }]);
         let source_b = json!({ "preset": "preset-b" });
@@ -1200,7 +1227,7 @@ mod tests {
                 calls,
             )),
             Arc::new(Messages(established())),
-            Arc::new(CapturingSession(captured.clone())),
+            Arc::new(CapturingSession(captured.clone(), false)),
             Arc::new(Live(obj(live))),
         );
         let defer = FollowOptions { switch_established: true, defer_until_next_turn: true, lease: Some(3), ..FollowOptions::default() };
@@ -1246,12 +1273,6 @@ mod tests {
         // Nothing but prompts: the last non-system message (`findLastIndex`), not none.
         assert_eq!(model_switch_anchor_index(&[json!({"role": "user"}), json!({"role": "system"})]), Some(0));
         assert_eq!(model_switch_anchor_index(&[json!({"role": "system"})]), None);
-        // An unanswered prompt whose request carried developer rows: the answer before it, and with nothing
-        // answered the prompt itself.
-        let unanswered = |role: &str| json!({"role": role});
-        let with_rows = [unanswered("user"), unanswered("assistant"), unanswered("user"), unanswered("developer"), unanswered("developer")];
-        assert_eq!(model_switch_anchor_index(&with_rows), Some(1));
-        assert_eq!(model_switch_anchor_index(&with_rows[2..]), Some(0));
     }
 
     struct Chats;
@@ -1281,7 +1302,7 @@ mod tests {
         let route = obj(json!({"provider": "openai", "model": "gpt-6", "effort": null, "fast": true, "other": 1}));
         let error = follow.follow("bot", &route).await.unwrap_err();
         assert_eq!(error, PortError::Failed { capability: "agent route".into(), message: "1 chat(s) of bot did not take the route".into() });
-        let pick = "fast,model,provider,sessionOnly \"gpt-6\"";
+        let pick = "account,fast,model,provider,sessionOnly \"gpt-6\"";
         assert_eq!(calls.all(), [format!("home {pick} defer=true"), format!("room {pick} defer=true")]);
         assert!(follow.follow("nobody", &route).await.is_ok());
         assert!(follow.follow("bot", &obj(json!({"provider": "openai"}))).await.is_ok());

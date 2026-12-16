@@ -2,7 +2,8 @@ import { type Dispatch, type SetStateAction, useCallback, useRef, useState } fro
 import { alertAction, confirmAction } from './app-confirm';
 import { t } from './i18n';
 import type { StudioCleanupRequest } from './studio-cleanup';
-import { removeStudioAssetReferences, type StudioReferenceStore } from './studio-draft-cache';
+import type { StudioReferenceStore } from './studio-draft-cache';
+import { mediaJobHostFor, removeHostResults } from './studio-media-job-host';
 import type { StudioMediaJob } from './studio-media-types';
 import { callCapability, type MediaAsset, type MediaKind, type StudioApi } from './studio-support';
 import { rawNotice, type ScreenNotice } from './ErrorNotice';
@@ -76,17 +77,21 @@ export function useStudioSelection({
     epoch.current += 1;
     setCheckedIds(new Set());
   };
+  const previewDeletion = async (filter: Parameters<StudioCleanupRequest>[0]): Promise<string[]> => {
+    const preview = (await callCapability(api, 'deleteMediaAssets', [
+      { ...filter, kind, ...(boardId ? { boardId } : {}), dryRun: true },
+    ])) as { ids?: string[] } | undefined;
+    return Array.isArray(preview?.ids) ? preview.ids : [];
+  };
   /** Select all means the whole tab, not just the pages scrolled in so far:
    *  deleting a loaded-only selection let the next page refill the grid. Its answer counts only for the tab
    *  and board it was asked for, and only while nothing was picked or left since. */
   const selectAll = async () => {
     const asked = ++epoch.current;
     try {
-      const preview = (await callCapability(api, 'deleteMediaAssets', [
-        { all: true, kind, ...(boardId ? { boardId } : {}), dryRun: true },
-      ])) as { ids?: string[] } | undefined;
+      const ids = await previewDeletion({ all: true });
       if (asked !== epoch.current || scope.current.kind !== kind || scope.current.boardId !== boardId) return;
-      setCheckedIds(new Set(Array.isArray(preview?.ids) ? preview.ids : []));
+      setCheckedIds(new Set(ids));
     } catch (reason) {
       setError(rawNotice(reason));
     }
@@ -96,10 +101,7 @@ export function useStudioSelection({
   const cleanUp: StudioCleanupRequest = async (filter, confirmText) => {
     setHoverId('');
     try {
-      const preview = (await callCapability(api, 'deleteMediaAssets', [
-        { ...filter, kind, ...(boardId ? { boardId } : {}), dryRun: true },
-      ])) as { ids?: string[] } | undefined;
-      const ids = Array.isArray(preview?.ids) ? preview.ids : [];
+      const ids = await previewDeletion(filter);
       if (!ids.length) {
         await alertAction(t('No items to delete.'));
         return;
@@ -108,7 +110,7 @@ export function useStudioSelection({
       const result = (await callCapability(api, 'deleteMediaAssets', [{ ids }])) as { ids?: string[] } | undefined;
       const removed = Array.isArray(result?.ids) ? result.ids : [];
       const gone = new Set(removed);
-      await Promise.all(removed.map((id) => removeStudioAssetReferences(id, referenceStore)));
+      if (api) await removeHostResults(mediaJobHostFor(api), removed, referenceStore);
       if (selected && gone.has(selected.id)) setSelected(null);
       setJobs((current) => current.filter((entry) => !(entry.assetId && gone.has(entry.assetId))));
       exitSelection();

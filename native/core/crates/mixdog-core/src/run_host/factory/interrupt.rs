@@ -52,8 +52,9 @@ pub(super) fn stopped_prompt(input: &AgentMessage, reason: mixdog_agent::interru
 /// line, and `sentRequestTail` on the message the request ended with; a user cancel that produced nothing hands the
 /// prompt back (it leaves the context), a kept prompt or a non-user stop keeps it. The new rows are committed and the
 /// model context restarts on the finalized transcript, which also drops the provider's continuation. The transcript is
-/// the context as the turn last left it ([`Base`]: a compaction or another rewrite of it included) and the turn's
-/// messages after it.
+/// the context as the turn last left it ([`Base`]: the context the run started from, the input and the rows the turn
+/// committed after it on an earlier route included, or a compaction or another rewrite of it) and the turn's messages
+/// after it.
 pub(super) async fn close_cancelled(
     port: &RunPort,
     sink: &PortSink,
@@ -68,8 +69,8 @@ pub(super) async fn close_cancelled(
     let seen = std::mem::take(&mut *lock(observed));
     let base = std::mem::take(&mut *lock(&sink.base));
     let mut known: Vec<(ItemId, AgentMessage)> = base.rows.iter().map(|(iid, row)| (iid.clone(), row.message())).collect();
-    for (index, message) in lock(&sink.turn).iter().enumerate().skip(base.held) {
-        known.push((if index == 0 { input_item.clone() } else { sink.iid_of(message) }, AgentMessage::clone(message)));
+    for message in lock(&sink.turn).iter().skip(base.held) {
+        known.push((sink.iid_of(message), AgentMessage::clone(message)));
     }
     let finalized = finalize_interrupted_turn(Interrupted {
         transcript: known.iter().map(|(_, message)| message.clone()).collect(),
@@ -111,11 +112,7 @@ pub(super) async fn close_cancelled(
                 None => new_item_id(),
             };
             rows.record(message, body.clone());
-            let role = match message.role() {
-                Role::Assistant => "assistant",
-                Role::Tool => "tool",
-                _ => "user",
-            };
+            let role = finalized_role(message);
             let item = ItemCommit {
                 iid: iid.clone(),
                 role: Some(role.to_owned()),
@@ -135,6 +132,15 @@ pub(super) async fn close_cancelled(
     }
     if let Err(error) = port.context_rewound(replacement).await {
         tracing::warn!("[session] interrupted turn context save failed: {error:?}");
+    }
+}
+
+/// The role a row the finalized transcript adds is committed under: a partial reply, a closed call's result, or a line of the turn's end.
+fn finalized_role(message: &AgentMessage) -> &'static str {
+    match message.role() {
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+        _ => "user",
     }
 }
 
@@ -255,11 +261,7 @@ pub(super) fn crashed_rows(run: mixdog_core_session::session::CrashedRun) -> mix
             Some((iid, _)) => (iid.clone(), run.context[index].1.clone()),
             None => {
                 let (iid, mut body) = (new_item_id(), row_of(message));
-                let role = match message.role() {
-                    Role::Assistant => "assistant",
-                    Role::Tool => "tool",
-                    _ => "user",
-                };
+                let role = finalized_role(message);
                 // The restart line is classified as a live commit's is (a cancel line shows as the turn's end); it names
                 // no attachment, so no attachment is read.
                 let facts = row_facts(&mut body, &mut UserText::new(&NoAttachments)).unwrap_or(RowFacts { visible: true, prompt: None });

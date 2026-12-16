@@ -31,7 +31,7 @@ pub trait UpdateSettings: Send + Sync {
 }
 
 /// `setQuotaAutoResumeEnabled(enabled)`: the global switch is 1.4.5's `quotaResume.autoResume`, kept equal to the registered
-/// `quotaAutoResume` (`config::quota`); turning it off drops every pending resume.
+/// `quotaAutoResume` (`config::quota`); turning it off drops every automatic resume, not one the user reserved.
 pub struct QuotaAutoResume {
     config: Config,
     store: Arc<QuotaResumeStore>,
@@ -43,7 +43,7 @@ impl QuotaAutoResume {
     }
 
     /// Follows the config for the daemon's life: when `quotaAutoResume` turns `false` (by `config/value/write` or any other
-    /// writer), every pending resume drops, as [`set`](Self::set) does for the setup action (Node's
+    /// writer), every automatic resume drops, as [`set`](Self::set) does for the setup action (Node's
     /// `setQuotaAutoResumeEnabled`).
     pub fn follow(&self, cancel: tokio_util::sync::CancellationToken) -> tokio::task::JoinHandle<()> {
         let config = self.config.clone();
@@ -64,9 +64,9 @@ impl QuotaAutoResume {
                 let now = enabled(&config);
                 if on
                     && !now
-                    && let Err(error) = store.cancel_all().await
+                    && let Err(error) = store.cancel_automatic().await
                 {
-                    tracing::warn!(?error, "[quota] the pending resumes were not dropped when the switch went off");
+                    tracing::warn!(?error, "[quota] the automatic resumes were not dropped when the switch went off");
                 }
                 on = now;
             }
@@ -82,7 +82,7 @@ impl QuotaAutoResume {
             .await
             .map_err(|error| failed(error.to_string()))?;
         if !enabled {
-            self.store.cancel_all().await.map_err(|error| failed(error.to_string()))?;
+            self.store.cancel_automatic().await.map_err(|error| failed(error.to_string()))?;
         }
         Ok(enabled)
     }
@@ -131,14 +131,13 @@ pub(super) fn clean(value: Option<&Value>) -> String {
     }
 }
 
-/// JS truthiness of an argument the tool schema types as a boolean.
-pub(super) fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(flag)) => *flag,
-        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(_) => true,
+pub(super) use mixdog_js::truthy_opt as truthy;
+
+/// `row.<key> || fallback`.
+pub(super) fn or(row: &Value, key: &str, fallback: Value) -> Value {
+    match row.get(key) {
+        Some(value) if truthy(Some(value)) => value.clone(),
+        _ => fallback,
     }
 }
 

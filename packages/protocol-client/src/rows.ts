@@ -46,6 +46,26 @@ const standsAt = <T extends object>(card: T, first: object, last: object): T => 
   cardEdges.set(card, { first, last });
   return card;
 };
+/** The stored records the transcript draws nothing for (a hidden tool call), by the row merged right after them. */
+const hiddenBefore = new WeakMap<object, readonly string[]>();
+/** Those with no row merged after them, by the last row merged before them. */
+const hiddenAfter = new WeakMap<object, readonly string[]>();
+const NO_POSITIONS: readonly string[] = [];
+/** The positions of the stored records the transcript draws nothing for right before `row`, or inside the card `row`
+ *  is: a reader put at one of them stands at `row`. */
+export function hiddenPositionsBefore(row: unknown): readonly string[] {
+  if (!row || typeof row !== 'object') return NO_POSITIONS;
+  const own = hiddenBefore.get(row);
+  if (own) return own;
+  const edges = cardEdges.get(row);
+  return edges ? hiddenPositionsBefore(edges.first) : NO_POSITIONS;
+}
+/** The positions of the stored records the transcript draws nothing for after `row`, the last row of its list: no row
+ *  stands for them, and a reader put at one of them stands at the list's end. */
+export function hiddenPositionsAfter(row: unknown): readonly string[] {
+  if (!row || typeof row !== 'object') return NO_POSITIONS;
+  return hiddenAfter.get(row) ?? NO_POSITIONS;
+}
 export function setHistoryPositions<T extends object>(
   row: T,
   before: string | undefined,
@@ -91,7 +111,8 @@ export function heldInPlace(told: Obj, held: Obj): Obj | null {
 }
 
 /** One `ThreadItem` as its transcript row; `null` for an item that has none (reasoning: today's thinking is the `thinking` state
- * field, never a row; control tools and task waits). */
+ * field, never a row). A control tool's or a task wait's row is one the merge draws nothing for (`isTranscriptHiddenToolRow`), so
+ * the record's position stands with the row merged after it. */
 export function rowOf(item: Obj): Obj | null {
   const m = asObj(item.meta);
   const row = item.type === 'roomRow' ? roomRowItem(item, m) : rowBody(item, m);
@@ -417,7 +438,7 @@ function rowBody(item: Obj, m: Obj): Obj | null {
 
 /** The `turndone` row of a turn end (turn.mjs `turnDoneItem`, restore.mjs `restoredTranscriptItems` for a stored completion): the
  * typed members are the row's own attributes, and what only the live end states (`outputTokens`, `thinkingElapsedMs`, `toolCount`,
- * `attemptId`, `completionVerb`) is `meta.ext`, applied last by `rowOf`. */
+ * `attemptId`, `completionVerb`, `loopStartedAt`, `backgroundRemaining`) is `meta.ext`, applied last by `rowOf`. */
 function turnEndRow(item: Obj, m: Obj): Obj {
   return {
     kind: 'turndone',
@@ -438,8 +459,6 @@ function turnEndRow(item: Obj, m: Obj): Obj {
   };
 }
 
-// ───────────────────────────── tool rows ─────────────────────────────
-
 /** A tool result or argument value as the text the product stores: a string as is, anything else as JSON. */
 function outputText(v: unknown): string | undefined {
   if (v === undefined || v === null) return undefined;
@@ -457,9 +476,9 @@ function toolMetaField(value: unknown): Obj {
   };
 }
 
-/** A tool row the transcript does not show: an uncommitted provisional call, a control tool, a task wait, a pending/unanswered
- * skill call or a built-in skill load, a `call_tool` bridge request judged as the tool it runs. Imported runs carry counts only
- * (never results) and stay shown. */
+/** A tool row the transcript does not show: a control tool, a task wait, a pending/unanswered skill call or a built-in skill
+ * load, a `call_tool` bridge request judged as the tool it runs. An uncommitted provisional call shows as the row its commit
+ * keeps. Imported runs carry counts only (never results) and stay shown. */
 export function isTranscriptHiddenToolRow(row: {
   name?: unknown;
   args?: unknown;
@@ -467,9 +486,7 @@ export function isTranscriptHiddenToolRow(row: {
   count?: unknown;
   completedCount?: unknown;
   imported?: unknown;
-  provisional?: unknown;
 }): boolean {
-  if (row.provisional === true) return true;
   const target = node.toolCallDisplayIdentity(row.name, row.args);
   if (
     node.isTranscriptHiddenControlToolName(target.name) ||
@@ -496,9 +513,6 @@ function toolRow(
   output: string | undefined,
   failed: boolean
 ): Obj | null {
-  const target = node.toolCallDisplayIdentity(name, args);
-  if (node.isTranscriptHiddenControlToolName(target.name) || node.isTaskWaitToolCall(String(target.name), target.args))
-    return null;
   const ext = asObj(m.ext);
   const finished = typeof m.status === 'string' && FINISHED.has(m.status);
   // A live turn's card starts when its call shows and completes when its result lands (turn-tool-cards.mjs `startedAt: Date.now()`,
@@ -554,8 +568,6 @@ function toolRow(
   return row;
 }
 
-// ───────────────────────────── aggregate cards ─────────────────────────────
-
 /** A tool row that can join an aggregate: a finished per-call card (restore.mjs `mergeRestoredToolItems` merges restored cards,
  * which have all finished; a call still running stays its own card until its result arrives). */
 const mergeable = (row: Obj): boolean =>
@@ -578,7 +590,7 @@ const runToEnd = (steps: Generator<void, Obj[], void>): Obj[] => {
 };
 
 /** `mergeToolRows` in steps: yields every `ROWS_PER_STEP` rows so a long transcript merges in budgeted turns. */
-export const ROWS_PER_STEP = 16;
+const ROWS_PER_STEP = 16;
 
 /** The card of a run, by its first row: the run's rows and liveness it was made from. */
 const runCards = new WeakMap<Obj, { live: boolean; rows: readonly Obj[]; card: Obj }>();
@@ -604,7 +616,16 @@ const sealed = (card: Obj, headerFinalized: boolean): Obj => {
     held[at] = out;
     sealedCards.set(card, held);
   }
+  const hidden = hiddenBefore.get(card);
+  if (hidden) hiddenBefore.set(out, hidden);
+  else hiddenBefore.delete(out);
   return out;
+};
+/** A card stands for the records hidden before any of its rows: the run's first row and those between its rows. */
+const holdHiddenOfRun = (card: Obj, members: NonEmptyRunMembers): void => {
+  const hidden = members.flatMap((member) => hiddenBefore.get(member.item) ?? NO_POSITIONS);
+  if (hidden.length > 0) hiddenBefore.set(card, hidden);
+  else hiddenBefore.delete(card);
 };
 /** Where the merge of a list can go on from, by the merged list: pairs of (rows read, merged rows made) after each row that
  *  ends every run before it and is not itself a tool or live-only row. No run, held row or unsealed card reaches across one. */
@@ -675,19 +696,18 @@ export function mergeToolRowsFrom(
     const made = mergeMarks.get(merged);
     const resume = marks[stop + 1];
     // The merge ended on the mark the shared stretch has there: what follows is what `held` made after it.
-    if (made && resume !== undefined && made.at(-2) === end && made.at(-1) === merged.length) {
-      const grew = merged.length - resume;
-      for (let next = stop + 2; next < marks.length; next += 2) {
-        const pos = marks[next];
-        const out = marks[next + 1];
-        if (pos !== undefined && out !== undefined) made.push(pos + same.moved, out + grew);
-      }
-      for (let index = resume; index < held.length; index += 1) {
-        const row = held[index];
-        if (row !== undefined) merged.push(row);
-      }
-    } else {
+    if (!made || resume === undefined || made.at(-2) !== end || made.at(-1) !== merged.length) {
       return mergeToolRowsFrom(held, rows, from);
+    }
+    const grew = merged.length - resume;
+    for (let next = stop + 2; next < marks.length; next += 2) {
+      const pos = marks[next];
+      const out = marks[next + 1];
+      if (pos !== undefined && out !== undefined) made.push(pos + same.moved, out + grew);
+    }
+    for (let index = resume; index < held.length; index += 1) {
+      const row = held[index];
+      if (row !== undefined) merged.push(row);
     }
   }
   if (mergeCount) mergeCount.copied += merged.length;
@@ -739,6 +759,7 @@ export function* mergeToolRowsSteps(
     if (members.length >= 2 || live) {
       const reused = heldRunCard(members, live);
       if (reused) {
+        holdHiddenOfRun(reused, members);
         merged.push(reused);
         return;
       }
@@ -748,6 +769,7 @@ export function* mergeToolRowsSteps(
       const firstMember = members[0].item;
       const lastMember = members.at(-1)?.item ?? firstMember;
       standsAt(shown, firstMember, lastMember);
+      holdHiddenOfRun(shown, members);
       runCards.set(firstMember, { live, rows: members.map((member) => member.item), card: shown });
       merged.push(shown);
     } else for (const member of members) merged.push(member.item);
@@ -759,11 +781,26 @@ export function* mergeToolRowsSteps(
   let seen = 0;
   const end = resume?.end ?? rows.length;
   if (mergeCount) mergeCount.merged += end - (resume?.from ?? 0);
+  let hidden: string[] = [];
   for (let index = resume?.from ?? 0; index < end; index += 1) {
     const item = rows[index];
     if (!item) continue;
     if (++seen % ROWS_PER_STEP === 0) yield;
-    if (item.kind === 'tool' && isTranscriptHiddenToolRow(item)) continue;
+    if (item.kind === 'tool' && isTranscriptHiddenToolRow(item)) {
+      const position = historyPositionOf(item);
+      if (position !== undefined) hidden.push(position);
+      continue;
+    }
+    if (hidden.length > 0) {
+      hiddenBefore.set(item, hidden);
+      hidden = [];
+    } else hiddenBefore.delete(item);
+    // Another session's open this conversation keeps belongs to the launch it names: it joins no run of the calls around it,
+    // and ends none.
+    if (item.kind === 'tool' && item.openedBy !== undefined) {
+      merged.push(item);
+      continue;
+    }
     const live = liveRows.has(item);
     if (!(live ? liveMergeable(item) : mergeable(item))) {
       yield* flushRun();
@@ -811,6 +848,9 @@ export function* mergeToolRowsSteps(
     const card = merged[at];
     if (card) merged[at] = sealed(card, stopped || at < lastOther);
   }
+  const last = merged.at(-1);
+  if (last && hidden.length > 0) hiddenAfter.set(last, hidden);
+  else if (last) hiddenAfter.delete(last);
   mergeMarks.set(merged, marks);
   return merged;
 }
@@ -888,6 +928,20 @@ function aggregateCall(item: Obj, category: string, live: boolean): AggregateCal
   };
 }
 
+/** The member an unfinished card made of a row, by the row. A member is a function of its row alone, so a row that did not
+ *  change (a sibling of the call whose preview grew) keeps the member it had, and what draws it is not drawn again. */
+const unfinishedMembers = new WeakMap<Obj, { live: boolean; member: Obj }>();
+function keptMembers(toolMembers: Obj[], members: NonEmptyRunMembers, live: boolean): Obj[] {
+  return toolMembers.map((member, i) => {
+    const item = members[i]?.item;
+    if (!item) return member;
+    const held = unfinishedMembers.get(item);
+    if (held?.live === live) return held.member;
+    unfinishedMembers.set(item, { live, member });
+    return member;
+  });
+}
+
 function* aggregateRowSteps(members: NonEmptyRunMembers, live: boolean): Generator<void, Obj, void> {
   const header: AggregateHeader = { categories: new Map(), categoryOrder: [] };
   const calls: AggregateCall[] = [];
@@ -908,11 +962,17 @@ function* aggregateRowSteps(members: NonEmptyRunMembers, live: boolean): Generat
   function* restoreMemberMetadata(toolMembers: Obj[]): Generator<void, Obj[], void> {
     for (const [i, member] of toolMembers.entries()) {
       if (i % ROWS_PER_STEP === ROWS_PER_STEP - 1) yield;
-      const meta = members[i]?.item.toolMeta;
-      if (meta !== undefined) member.toolMeta = meta;
-      if (members[i]?.item.stopped === true) member.stopped = true;
       const item = members[i]?.item;
       if (!item) continue;
+      if (item.toolMeta !== undefined) member.toolMeta = item.toolMeta;
+      if (item.stopped === true) member.stopped = true;
+      if (item.provisional === true) member.provisional = true;
+      if (item.inputStreaming === true) member.inputStreaming = true;
+      if (finite(item.inputReadyAt)) member.inputReadyAt = item.inputReadyAt;
+      // The row's own id names the call from its first card to its stored row: the core keeps the card's id when the
+      // provider's id comes late (`run.callId` then changes) and gives the stored call the card's id
+      // (`apply_provisional_tool_identities`). A live member's id is its provider id.
+      if (item.id != null) member.rowId = item.id;
       // What the core said of a member whose output it cut: its length, that the whole is read on request, and the counts its facts
       // read. A live member is named by its call; the core knows the row by its own id.
       for (const field of CORE_CUT_FIELDS) if (item[field] !== undefined) member[field] = item[field];
@@ -930,7 +990,11 @@ function* aggregateRowSteps(members: NonEmptyRunMembers, live: boolean): Generat
       count: calls.length,
       completedCount: resolvedCount,
       categories: Object.fromEntries(header.categories) as unknown as Json,
-      toolMembers: yield* restoreMemberMetadata((yield* node.aggregateToolMembersSteps(calls)) as Obj[]),
+      toolMembers: keptMembers(
+        yield* restoreMemberMetadata((yield* node.aggregateToolMembersSteps(calls)) as Obj[]),
+        members,
+        live
+      ),
       aggregate: true,
       result: null,
       rawResult: null,
@@ -994,29 +1058,31 @@ function* aggregateRowSteps(members: NonEmptyRunMembers, live: boolean): Generat
     ...(last.completedAt != null ? { completedAt: last.completedAt } : {}),
   };
 }
-// ───────────────────────────── user rows and attachments ─────────────────────────────
 
 const ATTACHMENT_ID = /^[a-f0-9]{64}$/;
 const ATTACHMENT_KINDS = new Set(['image', 'file', 'text']);
 const bare = (digest: unknown): string => text(digest).replace(/^sha256:/, '');
 
-/** `normalizeMessageAttachments` (transcript-metadata.mjs): well-formed, de-duplicated records, at most 64, each keyed by the
- * bare content hash and repeating it as `attachmentRef`. */
+/** `normalizeMessageAttachments` (transcript-metadata.mjs): well-formed records, at most 64, each keyed by the bare content
+ * hash and repeating it as `attachmentRef`; one per name the bytes were shown under, as the core records them, so identical
+ * bytes sent under two names stay two attachments. A repeat replaces the earlier record and takes the newest place. */
 function attachmentRecords(value: unknown): Obj[] {
   if (!Array.isArray(value)) return [];
-  const seen = new Set<string>();
   const out: Obj[] = [];
   for (const entry of value) {
     const raw = asObj(entry);
     const id = text(raw.id);
-    if (!ATTACHMENT_ID.test(id) || seen.has(id) || out.length >= 64) continue;
-    seen.add(id);
+    const name = String(raw.name || 'attachment').slice(0, 200);
+    if (!ATTACHMENT_ID.test(id)) continue;
+    const repeat = out.findIndex((kept) => kept.id === id && kept.name === name);
+    if (repeat >= 0) out.splice(repeat, 1);
+    else if (out.length >= 64) continue;
     const original = asObj(raw.original);
     out.push({
       id,
       attachmentRef: id,
       kind: ATTACHMENT_KINDS.has(text(raw.kind)) ? text(raw.kind) : 'file',
-      name: String(raw.name || 'attachment').slice(0, 200),
+      name,
       mimeType: String(raw.mimeType || 'application/octet-stream').slice(0, 100),
       size: finite(Number(raw.size)) && Number(raw.size) >= 0 ? Number(raw.size) : 0,
       ...(ATTACHMENT_ID.test(text(original.attachmentRef))
@@ -1108,11 +1174,11 @@ function handoffFiles(value: unknown): Obj[] {
     .map((f) => ({
       name: String(f.name || 'file').slice(0, 200),
       path: text(f.path).slice(0, 1024),
-      kind: ['image', 'file', 'text'].includes(text(f.kind)) ? text(f.kind) : 'file',
+      kind: ATTACHMENT_KINDS.has(text(f.kind)) ? text(f.kind) : 'file',
       mimeType: String(f.mimeType || 'application/octet-stream').slice(0, 100),
       // biome-ignore lint/complexity/useMathMinMax: a NaN size must become 0, which Math.max would keep as NaN.
       size: Number(f.size) >= 0 ? Number(f.size) : 0,
-      ...(/^[a-f0-9]{64}$/.test(text(f.id)) ? { id: f.id as Json } : {}),
+      ...(ATTACHMENT_ID.test(text(f.id)) ? { id: f.id as Json } : {}),
     }));
 }
 
@@ -1309,8 +1375,6 @@ function userRow(item: Obj, m: Obj): Obj {
       : {}),
   };
 }
-
-// ───────────────────────────── room rows ─────────────────────────────
 
 /** `roomRowTargets` (agent-room.mjs): a row's addressees as `{ id, name }`, from lists or the single strings older rows carry. */
 function roomTargets(row: Obj): { id: string; name: string }[] {

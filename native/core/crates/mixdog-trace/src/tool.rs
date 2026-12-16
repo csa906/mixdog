@@ -41,13 +41,17 @@ fn redact_with(text: &str, re: &JsRegex) -> String {
     re.replace_all_with(text, |c| format!("{}[redacted]", c.get(1).unwrap_or("")))
 }
 
+fn redact_userinfo(text: &str) -> String {
+    URL_USERINFO.replace_all_with(text, |c| format!("{}[redacted]{}", c.get(1).unwrap_or(""), c.get(2).unwrap_or("")))
+}
+
 /// `_redactShellCommand`.
 pub fn redact_shell_command(cmd: &str) -> String {
     let mut out = redact_with(cmd, &SECRET_ASSIGNMENT);
     out = redact_with(&out, &BEARER_HEADER);
     out = redact_with(&out, &SECRET_LONG_FLAG);
     out = redact_with(&out, &SECRET_SHORT_FLAG);
-    out = URL_USERINFO.replace_all_with(&out, |c| format!("{}[redacted]{}", c.get(1).unwrap_or(""), c.get(2).unwrap_or("")));
+    out = redact_userinfo(&out);
     redact_with(&out, &SECRET_QUERY_PARAM)
 }
 
@@ -58,12 +62,8 @@ pub fn redact_log_text(text: &str) -> String {
     out = redact_with(&out, &SECRET_ASSIGNMENT);
     out = redact_with(&out, &SECRET_LONG_FLAG);
     out = redact_with(&out, &SECRET_SHORT_FLAG);
-    URL_USERINFO.replace_all_with(&out, |c| format!("{}[redacted]{}", c.get(1).unwrap_or(""), c.get(2).unwrap_or("")))
+    redact_userinfo(&out)
 }
-
-// ---------------------------------------------------------------------------
-// summarizeToolArgs
-// ---------------------------------------------------------------------------
 
 fn tool_arg_keys(tool: &str) -> Option<&'static [&'static str]> {
     Some(match tool {
@@ -160,10 +160,6 @@ pub fn hash_trace_value(value: &Value) -> String {
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-// ---------------------------------------------------------------------------
-// text helpers
-// ---------------------------------------------------------------------------
-
 /// `toolTraceText`.
 pub fn tool_trace_text(value: &Value) -> String {
     if let Value::String(s) = value {
@@ -236,10 +232,6 @@ fn is_expected_cancellation(raw: &str) -> bool {
 fn is_user_control_cancellation(text: &str) -> bool {
     USER_CONTROL_CANCEL.is_match(mixdog_js::js_trim_start(text))
 }
-
-// ---------------------------------------------------------------------------
-// classifyToolFailure
-// ---------------------------------------------------------------------------
 
 re!(
     PATCH_COMMITTED,
@@ -314,7 +306,7 @@ re!(C_SHELL_RUN, r"^\[shell-run-failed\](?:\s|$)", "i");
 re!(C_TIMEOUT, r"\[timeout:|cause:\s*(?:timeout|cancellation)\b", "i");
 re!(C_RUNTIME_CAUSE, r"cause:\s*(?:output-limit|output-capture-error|background-promotion-failed)\b", "i");
 re!(C_SIGNAL, r"\[signal:\s*[^\]]+", "i");
-re!(C_EDIT_MISS, r"^edit failed \(old_string (?:not found|found \d+ times)\b", "i");
+re!(C_EDIT_MISS, r"^edit (?:failed \(old_string (?:not found|found \d+ times)|by lines rejected)\b", "i");
 re!(C_COMPACTED, r"compacted-history placeholder", "");
 re!(C_VALIDATION, r"\[tool-input-validation\]", "");
 re!(C_SCHEMA_LEADING_A, r"^The arguments provided to `[^`]+` are invalid JSON and could not be parsed:", "i");
@@ -457,10 +449,6 @@ pub fn classify_tool_failure(result: &Value, tool_name: &str) -> String {
     out("runtime/failure")
 }
 
-// ---------------------------------------------------------------------------
-// countJsonNextCalls, parseGrepCoverage
-// ---------------------------------------------------------------------------
-
 re!(NEXT_CALL, r"next_call:\s*([A-Za-z_][\w]*)\(", "g");
 
 /// `parseNextCallArgs(text, start)`: whether a `{...}` JSON object closed by `)` starts at `start`.
@@ -522,6 +510,8 @@ re!(GREP_HEADER, r"^# (.+):(\d+) \[lines (\d+)-(\d+)\]$", "");
 re!(GREP_SECTION, r"^# grep (.+)$", "");
 re!(GREP_DELIM, r"([:-])(\d+)\1", "");
 re!(GREP_OMITTED, r"^(\d+)(?::|-)", "");
+re!(GREP_NUMBERED, r"^(\d+)\t", "");
+re!(GREP_GROUP, r"^(.+?)(?: \(\d+ hits\))?$", "");
 re!(DRIVE_LETTER, r"^[A-Za-z]:", "");
 
 const GREP_COVERAGE_MAX: usize = 512;
@@ -556,6 +546,7 @@ pub fn parse_grep_coverage(result_text: &Value, tool_name: &str, tool_args: Opti
     let mut out: Vec<(String, u64)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut section_path: Option<String> = None;
+    let mut group_path: Option<String> = None;
     let mut raw_remaining = 0_u64;
     let mut add = |path: &str, line_no: u64, out: &mut Vec<(String, u64)>| {
         if path.is_empty() || line_no < 1 || out.len() >= GREP_COVERAGE_MAX {
@@ -583,6 +574,7 @@ pub fn parse_grep_coverage(result_text: &Value, tool_name: &str, tool_args: Opti
                         n += 1;
                     }
                     raw_remaining = e - s + 1;
+                    group_path = None;
                     continue;
                 }
             }
@@ -592,24 +584,24 @@ pub fn parse_grep_coverage(result_text: &Value, tool_name: &str, tool_args: Opti
             if !name.starts_with("pattern:") {
                 section_path = Some(name.to_string());
             }
+            group_path = None;
             continue;
         }
-        let split = split_grep_line_prefix(line);
-        let omitted = if split.is_none() && tool_path.is_some() { GREP_OMITTED.captures(line) } else { None };
-        let section_omitted = if split.is_none() && section_path.is_some() { GREP_OMITTED.captures(line) } else { None };
-        let number = |c: &mixdog_js::Caps| c.get(1).and_then(|s| s.parse::<u64>().ok());
-        let path = split
-            .as_ref()
-            .map(|s| s.path.clone())
-            .filter(|p| !p.is_empty())
-            .or_else(|| omitted.as_ref().and(tool_path).map(str::to_string).filter(|p| !p.is_empty()))
-            .or_else(|| section_omitted.as_ref().and(section_path.clone()).filter(|p| !p.is_empty()));
-        let line_no = split
-            .as_ref()
-            .map(|s| s.line_no)
-            .filter(|n| *n != 0)
-            .or_else(|| omitted.as_ref().and_then(number).filter(|n| *n != 0))
-            .or_else(|| section_omitted.as_ref().and_then(number).filter(|n| *n != 0));
+        // A path never holds a tab, so a `<n>\t` row is one of the file above it even when its text looks like `path:n:`.
+        let numbered = GREP_NUMBERED.captures(line);
+        let split = if numbered.is_none() { split_grep_line_prefix(line) } else { None };
+        let omitted = numbered.or_else(|| if split.is_none() { GREP_OMITTED.captures(line) } else { None });
+        let (path, line_no) = match (split, omitted) {
+            (Some(split), _) => (Some(split.path), Some(split.line_no)),
+            (None, Some(row)) => (
+                [group_path.as_deref(), tool_path, section_path.as_deref()].into_iter().flatten().find(|p| !p.is_empty()).map(str::to_string),
+                row.get(1).and_then(|s| s.parse::<u64>().ok()),
+            ),
+            (None, None) => {
+                group_path = GREP_GROUP.captures(line).and_then(|c| c.get(1)).map(str::to_string);
+                continue;
+            }
+        };
         if let (Some(path), Some(line_no)) = (path, line_no) {
             add(&path, line_no, &mut out);
         }
@@ -630,10 +622,6 @@ pub fn parse_grep_coverage(result_text: &Value, tool_name: &str, tool_args: Opti
         )
     })
 }
-
-// ---------------------------------------------------------------------------
-// the rows
-// ---------------------------------------------------------------------------
 
 /// `MIXDOG_SLOW_TOOL_TRACE_MS` / `_NAMES`.
 #[derive(Debug, Clone)]
@@ -708,9 +696,7 @@ fn put(map: &mut Args, key: &str, value: Value) {
 }
 
 fn copy(map: &mut Args, a: &Args, key: &str) {
-    if let Some(v) = a.get(key) {
-        map.insert(key.into(), v.clone());
-    }
+    copy_as(map, a, key, key);
 }
 
 /// The tool name as `String(toolName || '')` reads it.

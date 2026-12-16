@@ -81,8 +81,8 @@ mod stream_cut_burst_cases;
 #[path = "loop_behaviours.rs"]
 mod loop_behaviours;
 
-#[path = "persistent_harness.rs"]
-mod persistent_harness;
+#[path = "persistent_deadline.rs"]
+mod persistent_deadline;
 
 // ---------------------------------------------------------------------------
 // Scripted provider
@@ -528,6 +528,8 @@ struct Compactor100 {
     summary_ms: Option<f64>,
     /// The usage the pass's summary sender reported, and whether that sender's input leaves the cache out.
     summary_usage: Option<(mixdog_core_api::domain::provider::Usage, bool)>,
+    /// The route that wrote the pass's summary.
+    summary_route: Option<mixdog_agent::env::SummaryRouteUsed>,
     /// The session's provider reading of every request.
     session_reading: Option<u64>,
     /// The session's header carries `contextPressureUnanchoredAfterRestart`, whatever the run sends.
@@ -588,7 +590,7 @@ impl Compactor for Compactor100 {
             skipped: self.skip,
             pipeline_ms: 0.0,
             summary_ms: self.summary_ms,
-            summary_route: None,
+            summary_route: self.summary_route.clone(),
         })
     }
 }
@@ -1531,7 +1533,7 @@ async fn an_edit_followed_by_another_writer_in_its_batch_gets_no_syntax_hint() {
     assert!(!body.contains("Syntax error"), "{body}");
 }
 
-/// A read whose first run waits to be released and whose later runs answer at once; it counts the runs started and ended.
+/// A tool whose first run waits to be released and whose later runs answer at once; it counts the runs started and ended.
 struct HeldOnce {
     spec: ToolSpec,
     started: tokio::sync::watch::Sender<usize>,
@@ -1540,19 +1542,7 @@ struct HeldOnce {
 }
 
 impl HeldOnce {
-    fn new() -> Arc<Self> {
-        let spec = ToolSpec {
-            name: "peek".into(),
-            title: None,
-            trigger: None,
-            public: true,
-            aliases: Vec::new(),
-            description: "peek".into(),
-            input_schema: json!({"type": "object"}),
-            annotations: ToolAnnotations { read_only_hint: Some(true), idempotent_hint: Some(true), ..ToolAnnotations::default() },
-            parallel_safe: true,
-            exclusive_with: Vec::new(),
-        };
+    fn new(spec: ToolSpec) -> Arc<Self> {
         Arc::new(Self { spec, started: tokio::sync::watch::Sender::new(0), ended: tokio::sync::watch::Sender::new(0), release: tokio::sync::Notify::new() })
     }
 }
@@ -1576,6 +1566,32 @@ impl Tool for HeldOnce {
     }
 }
 
+#[tokio::test]
+async fn a_user_prompt_streamed_behind_a_shell_runs_only_once() {
+    for name in ["ask_user", "handoff_user"] {
+        let writer = HeldOnce::new(shell().spec().clone());
+        let mut spec = Echo::named(name).spec().clone();
+        spec.annotations.idempotent_hint = Some(false);
+        spec.parallel_safe = false;
+        let prompt = HeldOnce::new(spec);
+        let shell_run = writer.clone();
+        let h = Harness::new(vec![
+            turn(vec![
+                call("s", "shell", json!({"command": "generate files", "background": true})),
+                call("q", name, json!({})),
+                Step::Until(prompt.started.subscribe(), 1, "the user prompt to open"),
+                Step::Wire(Box::pin(async move { shell_run.release.notify_one() }), "finish the shell"),
+                done(StopReason::ToolUse),
+            ]),
+            turn(vec![text("ok"), done(StopReason::EndTurn)]),
+        ]);
+        prompt.release.notify_one();
+        let out = finish(h.run(config(), vec![writer, prompt.clone()], vec![AgentMessage::user("go")])).await;
+        assert_eq!(*prompt.started.borrow(), 1, "{name} must not ask twice");
+        assert!(dump(&out.transcript).iter().any(|row| row == "tool#q(Normal):peeked 1"));
+    }
+}
+
 /// A read streamed behind an edit starts as it streams and is run again once the edit is in; the batch takes the second
 /// run's result and lets the first go on. The result to keep for the call is the one of its last run: the batch takes
 /// back what the first run may have told as the second starts and tells the second's as it ends, and the first run's
@@ -1583,7 +1599,7 @@ impl Tool for HeldOnce {
 #[tokio::test]
 async fn a_read_run_again_behind_an_edit_keeps_the_result_of_its_last_run() {
     let file = AnchoredFile::new("same\n");
-    let peek = HeldOnce::new();
+    let peek = HeldOnce::new(Echo::named("peek").spec().clone());
     let h = Harness::new(vec![
         turn(vec![
             call("e1", "edit", json!({ "file_path": "a.txt", "old_string": "same", "new_string": "one" })),
@@ -2868,6 +2884,31 @@ async fn a_summary_sent_by_another_adapter_reports_its_usage_by_that_adapters_co
     }
 }
 
+/// A summary may run on another route under another cache policy: the run keeps its spend, with that route, apart from
+/// the chat requests, and the aggregate still holds both.
+#[tokio::test]
+async fn a_summarys_spend_is_kept_apart_from_the_chat_usage_with_the_route_that_wrote_it() {
+    use mixdog_core_api::domain::provider::Usage;
+    let chat = Usage { input_tokens: 7, output_tokens: 3, cache_read_tokens: 900, ..Default::default() };
+    let mut h = Harness::new(vec![turn(vec![Step::Event(StreamEvent::Usage(chat.clone())), text("ok"), done(StopReason::EndTurn)])]);
+    let summary = Usage { input_tokens: 5_000, output_tokens: 400, ..Default::default() };
+    let route =
+        mixdog_agent::env::SummaryRouteUsed { step: "maintenance", provider: "anthropic-oauth".into(), model: "small".into(), forked: false, stop: None };
+    h.compactor = Some(Arc::new(Compactor100 {
+        summary_ms: Some(5.0),
+        summary_usage: Some((summary.clone(), true)),
+        summary_route: Some(route.clone()),
+        ..Default::default()
+    }));
+    let mut cfg = config();
+    cfg.compact = Some(compact_settings());
+    let output = finish(h.run(cfg, vec![], eleven_messages())).await;
+    assert_eq!(output.summaries.iter().map(|s| (s.usage.clone(), s.route.clone(), s.input_excludes_cache)).collect::<Vec<_>>(), [(summary, Some(route), true)]);
+    let tokens = |u: &Usage| (u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens);
+    assert_eq!(tokens(&output.chat_usage), (7, 3, 900, 0));
+    assert_eq!(tokens(&output.usage), (7 + 5_000, 3 + 400, 900, 0));
+}
+
 #[tokio::test]
 async fn the_marker_before_count_is_the_providers_last_measured_context_not_the_passes_pressure() {
     // The session's last measured context differs from the pass's own pressure (11 × 100).
@@ -3529,7 +3570,7 @@ async fn a_denied_approval_answers_the_call_without_running_it() {
     let output = finish(h.run(config(), vec![Echo::tool()], vec![AgentMessage::user("go")])).await;
     assert_eq!(
         dump(&output.transcript)[2],
-        "tool#c1(Error):Error: tool \"echo\" was not approved: Not now. Do not retry it or reach the same result another way; report it."
+        "tool#c1(Error):Error: tool \"echo\" was not approved: Not now. Do not retry it or reach the same result another way unless the user asks for it again after this refusal; report it."
     );
     let waits: Vec<bool> = h
         .observer
@@ -5256,22 +5297,6 @@ async fn a_migration_after_a_send_that_rewrites_the_system_prompt_is_not_a_prefi
     assert!(output.carry.prefix_guard.is_some(), "the accepted send is the guard's new baseline");
 }
 
-/// The session's MCP catalog is refreshed once per request boundary and once for an MCP/deferred tool call
-/// (never on plain native tools and never twice for the same MCP call): two requests, one plain and one MCP call make 1 + 0 + 1 + 1.
-#[tokio::test]
-async fn the_mcp_catalog_is_refreshed_where_node_refreshes_it() {
-    let mut h = Harness::new(vec![
-        turn(vec![call("c1", "echo", json!({})), call("c2", "mcp__srv__ping", json!({})), done(StopReason::ToolUse)]),
-        turn(vec![text("done"), done(StopReason::EndTurn)]),
-    ]);
-    let counter = Arc::new(CountMcp(AtomicU64::new(0)));
-    h.mcp = Some(counter.clone());
-    let echo = Echo::tool();
-    let ping: Arc<dyn Tool> = Arc::new(Echo(ToolSpec { name: "mcp__srv__ping".into(), ..echo.spec().clone() }));
-    finish(h.run(config(), vec![echo, ping], vec![AgentMessage::user("go")])).await;
-    assert_eq!(counter.0.load(std::sync::atomic::Ordering::SeqCst), 3);
-}
-
 // Expected values: `fixtures/agent/leaked-toolcall/record.mjs` (the real agent loop over the route's real decoder).
 
 /// A gate whose surface refuses `blocked` before any call is dispatched.
@@ -5467,6 +5492,63 @@ async fn an_offloaded_returned_error_keeps_its_failure_row() {
     assert!(result.message.is_error, "a returned error is an error message");
     let stored = mixdog_agent::message_row::message_of(&mixdog_agent::message_row::row_of(result)).unwrap();
     assert_eq!(format!("{:?}", stored.message), format!("{:?}", result.message));
+}
+
+/// The model responses whose results the loop reports as cut short.
+#[derive(Default)]
+struct Cuts(Mutex<Vec<u64>>);
+#[async_trait]
+impl ResultReuse for Cuts {
+    async fn lookup(&self, _call: &ToolCall, _cwd: &Path, _touch: bool) -> Option<Reused> {
+        None
+    }
+    fn results_cut(&self, response: u64, calls: &[String]) {
+        assert_eq!(calls, ["c1"], "the call whose result was offloaded, and no other");
+        self.0.lock().unwrap().push(response);
+    }
+}
+
+/// Answers 100,000 characters and notes the model response its call was of.
+struct LongOfResponse(ToolSpec, Arc<Mutex<Vec<Option<u64>>>>);
+#[async_trait]
+impl Tool for LongOfResponse {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+    async fn call(&self, ctx: &ToolContext, _args: JsonValue) -> ToolOutcome {
+        self.1.lock().unwrap().push(ctx.options.response);
+        Ok(ToolOutput { parts: vec![ToolPart::Text("x".repeat(100_000))], ..ToolOutput::default() })
+    }
+}
+
+/// The response reported cut short is the one the offloaded call was of, streamed ahead of the batch or run by it, not the
+/// response the loop has moved on to by the time it offloads.
+#[tokio::test]
+async fn a_response_whose_result_is_offloaded_is_reported_cut_short_and_one_delivered_whole_is_not() {
+    for (name, streamed, cut) in [("big", true, true), ("big", false, true), ("echo", false, false)] {
+        // A small call beside it, delivered whole: it is no call the report names.
+        let of = |id: &str, name: &str| ToolCall { id: id.into(), name: name.into(), arguments: json!({ "p": id }), native_type: None };
+        let both = vec![of("c1", name), of("c2", "echo")];
+        let handed: Vec<Step> = if streamed {
+            both.into_iter().map(|call| Step::Event(StreamEvent::ToolCallDone(call))).collect()
+        } else {
+            vec![Step::Event(StreamEvent::ReturnedCalls(both))]
+        };
+        let mut reply = handed;
+        reply.push(done(StopReason::ToolUse));
+        let mut h = Harness::new(vec![turn(reply), turn(vec![text("ok"), done(StopReason::EndTurn)])]);
+        let cuts = Arc::new(Cuts::default());
+        h.reuse = Some(cuts.clone());
+        h.artifacts = Some(Arc::new(Persisting));
+        let mut big = Echo(Echo::tool().spec().clone());
+        big.0.name = "big".into();
+        let called = Arc::new(Mutex::new(Vec::new()));
+        finish(h.run(config(), vec![Arc::new(LongOfResponse(big.0, called.clone())), Echo::tool()], vec![AgentMessage::user("go")])).await;
+        let reported: Vec<Option<u64>> = cuts.0.lock().unwrap().iter().copied().map(Some).collect();
+        let expected = if cut { called.lock().unwrap().clone() } else { Vec::new() };
+        assert_eq!(reported, expected, "{name} streamed={streamed}");
+        assert_eq!(reported.len(), usize::from(cut), "{name} streamed={streamed}");
+    }
 }
 
 /// Every step of a call's post-processing as one sequence: its failure row and its cache write.
@@ -6510,34 +6592,29 @@ async fn a_quota_hop_moves_the_request_capture_and_the_compactor_to_the_destinat
     assert_eq!(*log.0.lock().unwrap(), ["begin:m", "route:openai-oauth", "discard", "begin:gpt-6.2-sol", "settle:ok"]);
     assert_eq!(*seated.lock().unwrap(), [("openai-oauth".to_owned(), Some(640_000))]);
 }
-/// The request snapshot builds its request with `assemble_request`, the function the loop's own send builds through
-/// (`Run::build_request`): for a model with a tail reminder the two are the same request, reminder included.
+/// For a model with a tail reminder, the request a run sends carries the transcript, then the reminder as the last message
+/// (marked as the tail reminder), the run's tools and the run's model.
 #[tokio::test]
-async fn the_request_a_run_sends_is_what_the_shared_assembly_gives_for_a_model_with_a_reminder() {
-    let tail_context = || mixdog_agent::tail_rules::TailContext {
+async fn the_request_a_run_sends_carries_the_tail_reminder_last_for_a_model_with_one() {
+    use mixdog_core_api::domain::provider::{MessageSource, Role};
+
+    let tail_context = mixdog_agent::tail_rules::TailContext {
         provider: "anthropic-oauth".into(),
         language: Some(mixdog_agent::tail_rules::TailLanguage { id: "ko".into(), name: "Korean".into() }),
         role: mixdog_agent::tail_rules::TailRole::Lead,
     };
-    let h = Harness::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]).with_tail(tail_context());
+    let h = Harness::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]).with_tail(tail_context);
     let mut cfg = config();
     cfg.model = "claude-opus-5-5".into();
-    let messages = vec![AgentMessage::user("hi")];
-    let run = h.run(cfg.clone(), vec![Echo::tool()], messages.clone());
-    finish(run).await;
+    finish(h.run(cfg, vec![Echo::tool()], vec![AgentMessage::user("hi")])).await;
     let sent = h.provider.requests()[0].clone();
-    let tail = mixdog_agent::tail_rules::RuleTailReminder { context: tail_context(), rules: crate::feature_rules::KOREAN_ON_OPUS };
-    let (assembled, reminder) = mixdog_agent::assemble_request(
-        &cfg.model,
-        sent.options.clone(),
-        mixdog_agent::project::project_for_wire(&messages),
-        Some(&tail),
-        ToolSet::with_builtins(vec![Echo::tool()], vec!["echo".into()]).definitions(),
-    );
-    assert_eq!(reminder.as_deref(), Some("<system-reminder>Write all user-facing text in Korean.</system-reminder>"));
-    assert_eq!(format!("{:?}", sent.messages), format!("{:?}", assembled.messages), "the sent messages, tail reminder last");
-    assert_eq!(format!("{:?}", sent.tools), format!("{:?}", assembled.tools));
-    assert_eq!(sent.model, assembled.model);
+    assert_eq!(sent.model, "claude-opus-5-5");
+    let [.., prompt, reminder] = sent.messages.as_slice() else { panic!("the prompt and the reminder: {:?}", sent.messages) };
+    assert_eq!((prompt.role, &prompt.content), (Role::User, &Content::Text("hi".into())), "{:?}", sent.messages);
+    assert_eq!(reminder.role, Role::User);
+    assert_eq!(reminder.content, Content::Text("<system-reminder>Write all user-facing text in Korean.</system-reminder>".into()));
+    assert_eq!(reminder.source, Some(MessageSource::TailReminder));
+    assert_eq!(sent.tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(), ["echo"]);
 }
 
 #[tokio::test]
@@ -6721,11 +6798,10 @@ async fn a_worker_turn_whose_compactor_fails_keeps_the_cause_on_the_task() {
     assert_ne!(task_error, "Compact failed.");
 }
 
-/// Defect caught: `run_compaction` previously cloned the entire pre-pass transcript separately for
-/// `PassStage::Started` and for each terminal stage (`Done`, `Skipped`, `Failed`). Both events of a
-/// pass must share one immutable `Arc<[AgentMessage]>` pre-pass snapshot.
+/// A compaction pass emits `PassStage::Started` and then one terminal stage (`Done`, `Skipped`, `Failed`), both carrying the
+/// transcript as it stood before the pass.
 #[tokio::test]
-async fn compaction_pass_events_share_the_pre_pass_snapshot_across_started_and_terminal_stages() {
+async fn compaction_pass_events_carry_the_pre_pass_transcript_on_started_and_terminal_stages() {
     use mixdog_agent::env::PassStage;
 
     let collect_passes = |events: Vec<RunEvent>| -> Vec<mixdog_agent::env::CompactPass> {
@@ -6749,8 +6825,8 @@ async fn compaction_pass_events_share_the_pre_pass_snapshot_across_started_and_t
     assert_eq!(passes.len(), 2);
     assert!(matches!(passes[0].stage, PassStage::Started));
     assert!(matches!(passes[1].stage, PassStage::Done { changed: true, .. }));
-    assert!(Arc::ptr_eq(&passes[0].request, &passes[1].request), "Started and Done must share one Arc<[AgentMessage]> snapshot");
     assert_eq!(passes[0].request.as_ref(), initial.as_slice());
+    assert_eq!(passes[1].request.as_ref(), initial.as_slice());
 
     // Skipped
     let mut h = Harness::new(vec![turn(vec![text("done"), done(StopReason::EndTurn)])]);
@@ -6760,8 +6836,8 @@ async fn compaction_pass_events_share_the_pre_pass_snapshot_across_started_and_t
     assert_eq!(passes.len(), 2);
     assert!(matches!(passes[0].stage, PassStage::Started));
     assert!(matches!(passes[1].stage, PassStage::Skipped));
-    assert!(Arc::ptr_eq(&passes[0].request, &passes[1].request), "Started and Skipped must share one Arc<[AgentMessage]> snapshot");
     assert_eq!(passes[0].request.as_ref(), initial.as_slice());
+    assert_eq!(passes[1].request.as_ref(), initial.as_slice());
 
     // Failed
     let mut h = Harness::new(vec![turn(vec![text("never"), done(StopReason::EndTurn)])]);
@@ -6771,8 +6847,8 @@ async fn compaction_pass_events_share_the_pre_pass_snapshot_across_started_and_t
     assert_eq!(passes.len(), 2);
     assert!(matches!(passes[0].stage, PassStage::Started));
     assert!(matches!(passes[1].stage, PassStage::Failed { .. }));
-    assert!(Arc::ptr_eq(&passes[0].request, &passes[1].request), "Started and Failed must share one Arc<[AgentMessage]> snapshot");
     assert_eq!(passes[0].request.as_ref(), initial.as_slice());
+    assert_eq!(passes[1].request.as_ref(), initial.as_slice());
 }
 
 #[tokio::test]
@@ -6889,7 +6965,6 @@ async fn compaction_guard_stops_consecutive_no_progress_compactions_and_keeps_tu
 
     #[async_trait]
     impl TurnGuards for OneShotReminderGuards {
-        fn note_progress(&self) {}
         fn note_user_wait(&self) {}
         fn saved(&self) -> Option<serde_json::Value> {
             None

@@ -190,7 +190,7 @@ async fn an_attached_download_is_returned_inline_and_is_refused_when_it_is_no_re
     assert_eq!(error.message_for_model, "no completed download is available to attach");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn downloads_with_wait_polls_until_the_newest_download_completes_then_lists_it() {
     let saved = "/dl/report.pdf";
     let host = Arc::new(FakeHost::scripted(vec![
@@ -488,6 +488,55 @@ async fn a_navigate_reload_and_back_name_the_document_alone_on_a_page_with_an_ad
         host.finish().expect(kind);
         assert_eq!(sent(&host, "host/browser/page/navigate")[0]["expect"], json!({"documentId": "p1:1"}), "{kind}");
     }
+}
+
+/// The person typed into p1 after the agent's snapshot and went quiet: reloading p1 or moving it elsewhere would discard their
+/// input, so neither is sent until p1 is observed again.
+#[tokio::test]
+async fn a_reload_or_navigate_of_the_page_the_person_used_since_it_was_observed_is_not_sent_until_it_is_observed() {
+    for (input, kind) in [(json!({"reload": true}), "reload"), (json!({"url": "https://b.test/app"}), "url")] {
+        let host = Arc::new(FakeHost::scripted(vec![
+            resolved("p1"),
+            snapshot_answer(),
+            no_downloads(),
+            resolved("p1"),
+            resolved("p1"),
+            snapshot_answer(),
+            no_downloads(),
+            resolved("p1"),
+            Expect::ok("host/browser/page/navigate", json!({"facts": facts_with_dialog("p1", 3, "p1:2")})).with_params(json!({"pageId": "p1", "kind": kind})),
+        ]));
+        let engine = engine(&host, None);
+        let hold = engine.inner.ports.hold.clone();
+        run(&engine, "snapshot", json!({})).await.expect("snapshot");
+        hold.on_user_input(person("p1", true));
+        hold.on_user_input(person("p1", false));
+        let refused = run(&engine, "navigate", input.clone()).await.expect_err(kind);
+        assert!(refused.message_for_model.contains(USER_CHANGED_PAGE), "{kind}: {}", refused.message_for_model);
+        assert!(sent(&host, "host/browser/page/navigate").is_empty(), "{kind}: nothing was sent");
+        run(&engine, "snapshot", json!({})).await.expect("observed again");
+        run(&engine, "navigate", input).await.expect(kind);
+        host.finish().expect(kind);
+    }
+}
+
+/// The person's input on p1 holds back nothing that opens another page: a navigation in a tab it opens is sent.
+#[tokio::test]
+async fn a_navigate_into_a_page_the_person_never_used_is_sent_after_they_used_another() {
+    let host = Arc::new(FakeHost::scripted(vec![
+        resolved("p1"),
+        snapshot_answer(),
+        no_downloads(),
+        resolved_blank("p2", "live").with_params(json!({"background": true, "tab": {"pageId": "live"}, "open": {"reveal": false}})),
+        Expect::ok("host/browser/page/navigate", json!({"facts": facts_with_dialog("p2", 2, "p2:2")})).with_params(json!({"pageId": "p2", "kind": "url"})),
+    ]));
+    let engine = engine(&host, None);
+    let hold = engine.inner.ports.hold.clone();
+    run(&engine, "snapshot", json!({})).await.expect("snapshot");
+    hold.on_user_input(person("p1", true));
+    hold.on_user_input(person("p1", false));
+    run(&engine, "navigate", json!({"url": "https://b.test/app", "background": true, "tab": "live"})).await.expect("sent");
+    host.finish().expect("resolve, navigate");
 }
 
 fn refused_document(document: &str, seq: u64) -> Expect {
@@ -1126,10 +1175,199 @@ async fn releasing_a_session_ends_the_persons_hold_on_its_pages() {
     let hold = engine.inner.ports.hold.clone();
     hold.on_user_input(UserInputParams { page_id: "p1".into(), seq: 1, held: true, until: None, reason: BrowserUserInputReason::Pointer });
     let key = QueueKey::new("session:s1:foreground", Some("p1".into()));
-    assert!(hold.takeover_error(&key).is_err());
+    assert!(hold.holds(&key));
     engine.forget_session(&thread()).await;
-    assert_eq!(hold.takeover_error(&key), Ok(()));
+    assert!(!hold.holds(&key));
     assert!(locked(&engine.inner.directory).sessions.is_empty());
+}
+
+fn person(page: &str, held: bool) -> crate::queue::user_hold::UserInputParams {
+    crate::queue::user_hold::UserInputParams { page_id: page.into(), seq: 1, held, until: None, reason: BrowserUserInputReason::Pointer }
+}
+
+fn listed(pages: &[&str], active: &str) -> Expect {
+    let rows: Vec<Value> = pages.iter().enumerate().map(|(index, page)| page_row(page, &format!("v{}", index + 1))).collect();
+    Expect::ok("host/browser/pages/list", json!({"pages": rows, "activePageId": active}))
+}
+
+async fn settle_tasks() {
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Runs `action` while the person holds p1 (the page the session's last command used), then lets go of it.
+async fn after_the_person_let_go(engine: &BrowserEngine, host: &FakeHost, action: &str, input: Value) -> Result<ToolReply, ToolError> {
+    let hold = engine.inner.ports.hold.clone();
+    hold.on_user_input(person("p1", true));
+    let before = host.calls().len();
+    let letting_go = async {
+        settle_tasks().await;
+        assert_eq!(host.calls().len(), before, "nothing is sent while the person holds the page");
+        hold.on_user_input(person("p1", false));
+    };
+    let (outcome, ()) = tokio::join!(run(engine, action, input), letting_go);
+    outcome
+}
+
+#[tokio::test]
+async fn a_state_changing_command_that_waited_for_the_person_is_not_sent() {
+    let host = Arc::new(FakeHost::scripted(vec![resolved("p1"), snapshot_answer(), no_downloads(), listed(&["p1"], "p1")]));
+    let engine = engine(&host, None);
+    run(&engine, "snapshot", json!({})).await.expect("snapshot");
+    let error = after_the_person_let_go(&engine, &host, "click", json!({"ref": "p1-s1-e1"})).await.expect_err("not sent");
+    assert!(error.message_for_model.contains(USER_CHANGED_PAGE), "{}", error.message_for_model);
+    host.finish().expect("only the list after the wait");
+    assert_eq!(sent(&host, "host/browser/pages/resolve").len(), 1, "the click never resolved its page");
+}
+
+#[tokio::test]
+async fn an_observation_that_waited_runs_on_the_page_it_waited_on() {
+    let host = Arc::new(FakeHost::scripted(vec![
+        resolved("p1"),
+        snapshot_answer(),
+        no_downloads(),
+        listed(&["p2", "p1"], "p1"),
+        resolved("p1").with_params(json!({"tab": {"pageId": "p1"}})),
+        snapshot_answer(),
+        no_downloads(),
+    ]));
+    let engine = engine(&host, None);
+    run(&engine, "snapshot", json!({})).await.expect("snapshot");
+    let reply = after_the_person_let_go(&engine, &host, "snapshot", json!({})).await.expect("observed");
+    assert!(reply.text.contains("Go"), "{}", reply.text);
+    host.finish().expect("list, then the waited-on page");
+}
+
+/// The person moved to another tab while a command for "the tab shown" waited: it is not sent, so they are not taken back.
+#[tokio::test]
+async fn an_observation_for_the_tab_shown_is_not_sent_once_the_person_is_on_another() {
+    let host = Arc::new(FakeHost::scripted(vec![resolved("p1"), snapshot_answer(), no_downloads(), listed(&["p2", "p1"], "p2")]));
+    let engine = engine(&host, None);
+    run(&engine, "snapshot", json!({})).await.expect("snapshot");
+    let error = after_the_person_let_go(&engine, &host, "snapshot", json!({})).await.expect_err("not sent");
+    assert!(error.message_for_model.contains(USER_CHANGED_PAGE), "{}", error.message_for_model);
+    host.finish().expect("nothing after the list");
+}
+
+#[tokio::test]
+async fn a_command_whose_page_closed_while_it_waited_ends_unsent() {
+    let host = Arc::new(FakeHost::scripted(vec![resolved("p1"), snapshot_answer(), no_downloads(), listed(&["p2"], "p2")]));
+    let engine = engine(&host, None);
+    run(&engine, "snapshot", json!({})).await.expect("snapshot");
+    let error = after_the_person_let_go(&engine, &host, "snapshot", json!({})).await.expect_err("closed");
+    assert!(error.message_for_model.contains(PAGE_CLOSED_WAITING), "{}", error.message_for_model);
+    host.finish().expect("nothing after the list");
+}
+
+#[tokio::test]
+async fn a_command_keyed_before_its_page_was_known_meets_the_hold_of_the_page_it_resolved_to() {
+    use crate::fake::Push;
+    let host = Arc::new(FakeHost::scripted(vec![resolved("p3").push(Push::UserInput(person("p3", true)))]));
+    let engine = engine(&host, None);
+    host.attach_sink(Arc::new(crate::lane::sink::EngineSinkImpl::new(engine.inner.ports.mirror.clone(), engine.inner.ports.hold.clone())));
+    let error = run(&engine, "click", json!({"ref": "p3-s1-e1"})).await.expect_err("taken over");
+    assert!(error.message_for_model.contains(LOCAL_INPUT_TAKEOVER), "{}", error.message_for_model);
+    host.finish().expect("nothing after the resolve");
+}
+
+/// A host of the pages p1 and p2: a command resolves to the page `shown` names, and every call answers as its page would.
+fn two_page_host(shown: Arc<Mutex<&'static str>>) -> Arc<DynamicHost> {
+    let seq = AtomicU64::new(1);
+    DynamicHost::new(move |method, params| {
+        let page = match params.get("pageId").and_then(Value::as_str) {
+            Some(page) => page.to_owned(),
+            None => (*shown.lock().unwrap_or_else(|p| p.into_inner())).to_owned(),
+        };
+        let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let facts = page_facts(&page, n);
+        match method {
+            "host/browser/pages/resolve" => Ok(json!({"page": page_row(&page, "v1"), "leaseId": "lease-1"})),
+            "host/browser/snapshot" => {
+                let sid = format!("{page}-s{n}");
+                let body = payload(&sid, vec![element(&format!("{sid}-e1"), "button", "Go")], "https://a.test/");
+                Ok(json!({
+                    "snapshotId": sid,
+                    "documentId": format!("{page}:1"),
+                    "revision": 1,
+                    "payload": serde_json::to_value(body).expect("payload"),
+                    "warnings": [],
+                    "facts": facts,
+                }))
+            }
+            "host/browser/page/eval" => {
+                if params.get("expression").and_then(Value::as_str).is_some_and(|s| s.contains("cc-(number|exp")) {
+                    return Ok(json!({"value": {"pageCardEvidence": false, "resolved": []}, "facts": facts}));
+                }
+                Ok(json!({"value": [], "facts": facts}))
+            }
+            "host/browser/input/batch" => Ok(json!({
+                "outcome": "completed",
+                "completedSteps": 1,
+                "timing": {"inputMs": 1.0, "keyEvents": 1, "mouseEvents": 0},
+                "facts": facts,
+            })),
+            "host/browser/page/renderCheckpoint" => Ok(json!({"reached": true, "facts": facts})),
+            "host/browser/page/domQuiet" => Ok(json!({"quiet": true, "mutations": 0, "facts": facts})),
+            "host/browser/downloads" => Ok(json!({"items": []})),
+            other => panic!("unexpected RPC: {other}"),
+        }
+    })
+}
+
+fn inputs_sent(host: &DynamicHost) -> usize {
+    host.calls().iter().filter(|(method, _)| method == "host/browser/input/batch").count()
+}
+
+/// The person clicked into p1 and went quiet before the agent's next command came: nothing waited, yet the agent's last
+/// observation of p1 is older than their input.
+#[tokio::test(start_paused = true)]
+async fn a_state_changing_command_after_the_persons_input_ended_is_not_sent_until_that_page_is_observed() {
+    let shown = Arc::new(Mutex::new("p1"));
+    let host = two_page_host(shown.clone());
+    let engine = engine_for_host(host.clone());
+    let hold = engine.inner.ports.hold.clone();
+    run(&engine, "snapshot", json!({})).await.expect("snapshot of p1");
+    hold.on_user_input(person("p1", true));
+    hold.on_user_input(person("p1", false));
+
+    let refused = run(&engine, "press", json!({"key": "Enter"})).await.expect_err("not sent");
+    assert!(refused.message_for_model.contains(USER_CHANGED_PAGE), "{}", refused.message_for_model);
+    assert_eq!(inputs_sent(&host), 0, "nothing was dispatched");
+
+    *shown.lock().unwrap_or_else(|p| p.into_inner()) = "p2";
+    run(&engine, "snapshot", json!({})).await.expect("snapshot of p2");
+    *shown.lock().unwrap_or_else(|p| p.into_inner()) = "p1";
+    let still = run(&engine, "press", json!({"key": "Enter"})).await.expect_err("another page's snapshot does not count");
+    assert!(still.message_for_model.contains(USER_CHANGED_PAGE), "{}", still.message_for_model);
+    assert_eq!(inputs_sent(&host), 0);
+
+    run(&engine, "snapshot", json!({})).await.expect("snapshot of p1");
+    run(&engine, "press", json!({"key": "Enter"})).await.expect("sent once p1 was observed");
+    assert_eq!(inputs_sent(&host), 1);
+}
+
+/// Guards against counting the agent's own dispatched input as the person's.
+#[tokio::test(start_paused = true)]
+async fn the_agents_own_input_does_not_hold_back_its_next_command() {
+    let host = two_page_host(Arc::new(Mutex::new("p1")));
+    let engine = engine_for_host(host.clone());
+    run(&engine, "snapshot", json!({})).await.expect("snapshot");
+    run(&engine, "press", json!({"key": "Enter"})).await.expect("first press");
+    run(&engine, "press", json!({"key": "Tab"})).await.expect("second press");
+    assert_eq!(inputs_sent(&host), 2);
+}
+
+#[tokio::test]
+async fn a_visible_position_keys_the_page_the_host_numbered_there() {
+    use crate::queue::key::KeyInput;
+    use crate::queue::key::QueueKey;
+    let host = Arc::new(FakeHost::scripted(vec![listed(&["p1", "p2"], "p1")]));
+    let engine = engine(&host, None);
+    run(&engine, "list_tabs", json!({})).await.expect("lists");
+    let directory = locked(&engine.inner.directory);
+    let key = QueueKey::for_command(&*directory, &KeyInput { session: Some("s1"), action: "click", tab: "v2", background: false }).expect("a key");
+    assert_eq!(key.page(), Some("p2"), "v2 is held by the page at that position, not the selected p1");
 }
 
 #[tokio::test]
@@ -1693,7 +1931,7 @@ async fn space_press_on_focused_pay_button_raises_payment_card_and_two_payments_
     assert_eq!(prompts[0].steps[0].label, "Pay $10");
     host.finish().expect("two-payment sequence script");
 
-    // 3. Failed payment check: attended send step fails closed as payment; unattended send step refuses with PaymentCheckFailed.
+    // 3. Failed payment check: refuses with PaymentCheckFailed (read failure, not a payment prompt) in both attended and unattended runs.
     let inspect_sub = || {
         Expect::ok(
             "host/browser/ref/call",
@@ -1706,28 +1944,26 @@ async fn space_press_on_focused_pay_button_raises_payment_card_and_two_payments_
             Expect::err("host/browser/ref/call", HostCallError::Failed { message: "ref failed".into() }),
         ]
     };
-    // Attended: fails closed as payment: true.
+    // Attended: refuses before asking and reports the page-read failure instead of asking as payment.
     let mut att_script = vec![resolved_on_loopback(session), inspect_sub()];
     att_script.extend(failed_probe());
     let host = Arc::new(FakeHost::scripted(att_script));
     let approvals = Asked::answering(false);
     let engine = engine_asking(&host, &approvals, ActionPolicy::from_env(None, None, None, is_action));
-    let denied = run_in(&engine, session, "click", json!({"ref": "p1-s1-e1"})).await.expect_err("denied");
-    assert_eq!(denied.code, ToolErrorCode::PermissionDenied);
-    assert_eq!(approvals.prompts().len(), 1);
-    assert!(approvals.prompts()[0].payment, "attended failed check fails closed as payment");
+    let refused = run_in(&engine, session, "click", json!({"ref": "p1-s1-e1"})).await.expect_err("refused");
+    assert!(refused.message_for_model.contains("payment check failed: could not read the page"), "{}", refused.message_for_model);
+    assert!(approvals.prompts().is_empty(), "must report read failure instead of raising a payment prompt");
     host.finish().expect("attended failed probe");
 
-    // Attended with confirm_submit off: failed payment probe on a sending step still asks as payment.
+    // Attended with confirm_submit off: failed payment probe on a sending step still refuses with read failure.
     let mut att_off_script = vec![resolved_on_loopback(session), inspect_sub()];
     att_off_script.extend(failed_probe());
     let host = Arc::new(FakeHost::scripted(att_off_script));
     let approvals = Asked::answering(false);
     let engine = engine_asking(&host, &approvals, ActionPolicy::from_env(None, None, Some("0"), is_action));
-    let denied = run_in(&engine, session, "click", json!({"ref": "p1-s1-e1"})).await.expect_err("denied");
-    assert_eq!(denied.code, ToolErrorCode::PermissionDenied);
-    assert_eq!(approvals.prompts().len(), 1);
-    assert!(approvals.prompts()[0].payment, "confirm_submit off must still ask as payment when probe fails");
+    let refused = run_in(&engine, session, "click", json!({"ref": "p1-s1-e1"})).await.expect_err("refused");
+    assert!(refused.message_for_model.contains("payment check failed: could not read the page"), "{}", refused.message_for_model);
+    assert!(approvals.prompts().is_empty(), "confirm_submit off must still refuse with read failure when probe fails");
     host.finish().expect("attended confirm_submit off failed probe");
 
     // Unattended send step: refused with PaymentCheckFailed BEFORE asking (even with confirm_submit off).
@@ -1737,7 +1973,7 @@ async fn space_press_on_focused_pay_button_raises_payment_card_and_two_payments_
     let approvals = Asked::answering(true);
     let engine = engine_asking(&host, &approvals, ActionPolicy::from_env(None, None, Some("0"), is_action));
     let refused = run_in(&engine, session, "click", json!({"ref": "p1-s1-e1", "unattended_run": true})).await.expect_err("must refuse unattended");
-    assert!(refused.message_for_model.contains("payment check failed in an unattended run"), "{}", refused.message_for_model);
+    assert!(refused.message_for_model.contains("payment check failed: could not read the page"), "{}", refused.message_for_model);
     assert!(approvals.prompts().is_empty(), "must refuse before asking");
     host.finish().expect("unattended failed probe");
 }
@@ -1998,16 +2234,15 @@ async fn failed_payment_read_fails_closed_on_non_sending_button_click_attended_a
         ]
     };
 
-    // Attended: non-sending JS button with failed payment check must ask as payment (never dispatch unasked).
+    // Attended: non-sending JS button with failed payment check refuses with read failure (never dispatches or asks as payment).
     let mut script = vec![resolved_on_loopback(session), inspect_js_pay_btn()];
     script.extend(failed_probe());
     let host = Arc::new(FakeHost::scripted(script));
     let approvals = Asked::answering(false);
     let engine = engine_asking(&host, &approvals, ActionPolicy::from_env(None, None, None, is_action));
-    let denied = run_in(&engine, session, "click", json!({"ref": "p1-s1-e7"})).await.expect_err("denied");
-    assert_eq!(denied.code, ToolErrorCode::PermissionDenied);
-    assert_eq!(approvals.prompts().len(), 1);
-    assert!(approvals.prompts()[0].payment);
+    let refused = run_in(&engine, session, "click", json!({"ref": "p1-s1-e7"})).await.expect_err("refused");
+    assert!(refused.message_for_model.contains("payment check failed: could not read the page"), "{}", refused.message_for_model);
+    assert!(approvals.prompts().is_empty());
     host.finish().expect("non-sending failed probe attended");
 
     // Unattended: non-sending JS button with failed payment check must refuse with PaymentCheckFailed.
@@ -2017,7 +2252,7 @@ async fn failed_payment_read_fails_closed_on_non_sending_button_click_attended_a
     let approvals = Asked::answering(true);
     let engine = engine_asking(&host, &approvals, ActionPolicy::from_env(None, None, None, is_action));
     let refused = run_in(&engine, session, "click", json!({"ref": "p1-s1-e7", "unattended_run": true})).await.expect_err("refused");
-    assert!(refused.message_for_model.contains("payment check failed in an unattended run"), "{}", refused.message_for_model);
+    assert!(refused.message_for_model.contains("payment check failed: could not read the page"), "{}", refused.message_for_model);
     assert!(approvals.prompts().is_empty());
     host.finish().expect("non-sending failed probe unattended");
 }
@@ -2037,4 +2272,518 @@ async fn right_click_on_commit_control_does_not_probe_payment_or_ask() {
     let _ = run_in(&engine, session, "click", json!({"ref": "p1-s1-e1", "button": "right", "target": {"name": "Place your order", "role": "button"}})).await;
     assert!(approvals.prompts().is_empty(), "right click on commit control must never ask");
     assert!(host.calls().iter().all(|c| c.method != "host/browser/page/eval"), "right click must not run payment or approval page evals");
+}
+
+#[tokio::test]
+async fn stale_ref_recovers_for_payment_check_on_ordinary_button_and_still_refuses_real_payment() {
+    // Regression for #531: a toggle button detached by an innerHTML re-render recovers its ref during inspection/payment check
+    // and dispatches unasked, whereas a recovered real payment button still raises a payment prompt and refuses when denied.
+    let run_case = |label: &'static str, commit_label: bool| async move {
+        let snapshots = AtomicU64::new(0);
+        let host = DynamicHost::new(move |method, params| match method {
+            "host/browser/pages/resolve" => Ok(json!({"page": page_row("p1", "v1"), "leaseId": "lease-1"})),
+            "host/browser/snapshot" => {
+                let n = snapshots.fetch_add(1, Ordering::SeqCst) + 1;
+                let sid = format!("p1-s{n}");
+                let body = payload(&sid, vec![element(&format!("{sid}-e5"), "button", label)], "https://a.test/");
+                Ok(json!({
+                    "snapshotId": sid,
+                    "documentId": "p1:1",
+                    "revision": n as u32,
+                    "payload": serde_json::to_value(body).expect("payload"),
+                    "warnings": [],
+                    "facts": page_facts("p1", n + 1),
+                }))
+            }
+            "host/browser/page/eval" => Ok(json!({"value": {"pageCardEvidence": false, "resolved": []}, "facts": page_facts("p1", 10)})),
+            "host/browser/ref/call" => {
+                let ref_id = params.get("ref").and_then(Value::as_str).unwrap_or("");
+                let decl = params.get("functionDeclaration").and_then(Value::as_str).unwrap_or("");
+                if ref_id == "p1-s1-e5" {
+                    if decl.contains("cc-(number|exp") {
+                        return Ok(
+                            json!({"value": {"payment": false, "pageCardEvidence": false, "resolved": [], "stale": true}, "facts": page_facts("p1", 11)}),
+                        );
+                    }
+                    return Ok(json!({"value": {"resolved": false, "stale": true}, "facts": page_facts("p1", 11)}));
+                }
+                if decl.contains("cc-(number|exp") {
+                    return Ok(json!({
+                        "value": {"pageCardEvidence": false, "resolved": [{"index": 0, "commitLabel": commit_label, "payLabel": commit_label}]},
+                        "facts": page_facts("p1", 12),
+                    }));
+                }
+                if decl.contains("mixdog.approval.nodes") {
+                    if decl.contains("isSubmitControl") {
+                        return Ok(json!({
+                            "value": {"resolved": true, "elementKey": "k-recovered", "label": label, "text": label, "role": "button", "isSubmitControl": false, "isButtonLike": true},
+                            "facts": page_facts("p1", 12),
+                        }));
+                    }
+                    return Ok(json!({"value": "k-recovered", "facts": page_facts("p1", 12)}));
+                }
+                Ok(json!({"value": {"x": 40, "y": 20, "via": "control"}, "facts": page_facts("p1", 13)}))
+            }
+            "host/browser/input/batch" => Ok(json!({
+                "outcome": "completed",
+                "completedSteps": 1,
+                "timing": {"inputMs": 1.0, "keyEvents": 0, "mouseEvents": 3},
+                "facts": page_facts("p1", 14),
+            })),
+            "host/browser/page/renderCheckpoint" => Ok(json!({"reached": true, "facts": page_facts("p1", 15)})),
+            "host/browser/page/domQuiet" => Ok(json!({"quiet": true, "mutations": 0, "facts": page_facts("p1", 16)})),
+            "host/browser/downloads" => Ok(json!({"items": []})),
+            other => panic!("unexpected RPC: {other}"),
+        });
+        let approvals = Asked::answering(false);
+        let engine = BrowserEngine::new(
+            host.clone(),
+            EnginePorts {
+                mirror: Arc::new(Mirror::new()),
+                hold: Arc::new(UserHold::new()),
+                approvals: approvals.clone(),
+                takeover: Arc::new(Takeovers(None)),
+                blobs: Arc::new(NoBlobs),
+                files: Arc::new(NoFiles),
+                secrets: Arc::new(Masks),
+                approval_policy: ActionPolicy::from_env(None, None, None, is_action),
+                urls: UrlPolicy::default(),
+                frame_dir: PathBuf::from("frames"),
+            },
+        );
+        run(&engine, "snapshot", json!({})).await.expect("initial snapshot");
+        let outcome = run(&engine, "click", json!({"ref": "p1-s1-e5"})).await;
+        (outcome, approvals.prompts(), host.calls())
+    };
+
+    let (ordinary, ordinary_prompts, ordinary_calls) = run_case("시계열", false).await;
+    let reply = ordinary.expect("ordinary toggle button click should recover and succeed");
+    assert!(ordinary_prompts.is_empty(), "ordinary toggle button must not ask for payment or approval");
+    assert!(reply.text.contains("p1-s1-e5 -> p1-s2-e5"), "{}", reply.text);
+    assert!(ordinary_calls.iter().any(|(m, _)| m == "host/browser/input/batch"), "click was dispatched");
+
+    let (payment, payment_prompts, payment_calls) = run_case("결제하기", true).await;
+    let denied = payment.expect_err("real payment button must still be refused when denied");
+    assert_eq!(denied.code, ToolErrorCode::PermissionDenied);
+    assert_eq!(payment_prompts.len(), 1);
+    assert!(payment_prompts[0].payment, "recovered real payment button must ask as payment");
+    assert!(payment_calls.iter().all(|(m, _)| m != "host/browser/input/batch"), "denied payment must not dispatch");
+}
+
+#[tokio::test]
+async fn fill_submit_with_target_selector_preresolves_ref_so_ordinary_textarea_is_not_payment_while_real_payment_still_asks() {
+    // Regression for #533: fill with submit:true and target {role:"textbox", selector:"textarea"} on a page with two
+    // <textarea> nodes (one visible textbox, one hidden fallback) must pre-resolve to the single ref before approval so
+    // the payment probe reads that ref instead of failing on ambiguous CSS selector matches.
+    let run_case = |commit_label: bool| async move {
+        let snapshots = AtomicU64::new(0);
+        let host = DynamicHost::new(move |method, params| match method {
+            "host/browser/pages/resolve" => Ok(json!({"page": page_row("p1", "v1"), "leaseId": "lease-1"})),
+            "host/browser/snapshot" => {
+                let n = snapshots.fetch_add(1, Ordering::SeqCst) + 1;
+                let sid = format!("p1-s{n}");
+                let body = payload(&sid, vec![element(&format!("{sid}-e3"), "textbox", "Message")], "https://a.test/");
+                Ok(json!({
+                    "snapshotId": sid,
+                    "documentId": "p1:1",
+                    "revision": n as u32,
+                    "payload": serde_json::to_value(body).expect("payload"),
+                    "warnings": [],
+                    "facts": page_facts("p1", n + 1),
+                }))
+            }
+            "host/browser/page/eval" => {
+                let expr = params.get("expression").and_then(Value::as_str).unwrap_or("");
+                if expr.contains("querySelectorAll") {
+                    // Two <textarea> elements in DOM: one listed in the snapshot as role="textbox", one hidden fallback.
+                    return Ok(json!({
+                        "value": {
+                            "count": 2,
+                            "table": true,
+                            "matches": [
+                                {"ref": "p1-s1-e3", "role": "textarea", "name": "Message"},
+                                {"ref": "p1-s1-t1", "role": "textarea", "name": ""}
+                            ]
+                        },
+                        "facts": page_facts("p1", 5),
+                    }));
+                }
+                if expr.contains("cc-(number|exp") {
+                    return Ok(json!({"value": {"pageCardEvidence": false, "resolved": []}, "facts": page_facts("p1", 6)}));
+                }
+                Ok(json!({"value": [], "facts": page_facts("p1", 6)}))
+            }
+            "host/browser/ref/call" => {
+                let ref_id = params.get("ref").and_then(Value::as_str).unwrap_or("");
+                assert_eq!(ref_id, "p1-s1-e3", "approval and payment probe must run on the pre-resolved ref");
+                let decl = params.get("functionDeclaration").and_then(Value::as_str).unwrap_or("");
+                if decl.contains("cc-(number|exp") {
+                    return Ok(json!({
+                        "value": {"pageCardEvidence": false, "resolved": [{"index": 0, "commitLabel": commit_label, "payLabel": commit_label}]},
+                        "facts": page_facts("p1", 7),
+                    }));
+                }
+                Ok(json!({
+                    "value": {
+                        "resolved": true,
+                        "elementKey": "k-textarea",
+                        "label": "Message",
+                        "text": "Message",
+                        "role": "textbox",
+                        "nonSecret": true,
+                        "isSubmitControl": false,
+                        "isButtonLike": false
+                    },
+                    "facts": page_facts("p1", 7),
+                }))
+            }
+            other => panic!("unexpected RPC: {other}"),
+        });
+        let approvals = Asked::answering(false);
+        let engine = BrowserEngine::new(
+            host.clone(),
+            EnginePorts {
+                mirror: Arc::new(Mirror::new()),
+                hold: Arc::new(UserHold::new()),
+                approvals: approvals.clone(),
+                takeover: Arc::new(Takeovers(None)),
+                blobs: Arc::new(NoBlobs),
+                files: Arc::new(NoFiles),
+                secrets: Arc::new(Masks),
+                approval_policy: ActionPolicy::from_env(None, None, None, is_action),
+                urls: UrlPolicy::default(),
+                frame_dir: PathBuf::from("frames"),
+            },
+        );
+        let outcome = run(
+            &engine,
+            "fill",
+            json!({
+                "submit": true,
+                "target": {"role": "textbox", "selector": "textarea"},
+                "text": "generate pixel art icon sheet"
+            }),
+        )
+        .await;
+        (outcome, approvals.prompts())
+    };
+
+    let (ordinary, ordinary_prompts) = run_case(false).await;
+    assert_eq!(ordinary.expect_err("denied by test approval port").code, ToolErrorCode::PermissionDenied);
+    assert_eq!(ordinary_prompts.len(), 1);
+    assert!(!ordinary_prompts[0].payment, "ordinary textarea fill+submit must not be classified as payment");
+
+    let (payment, payment_prompts) = run_case(true).await;
+    assert_eq!(payment.expect_err("denied by test approval port").code, ToolErrorCode::PermissionDenied);
+    assert_eq!(payment_prompts.len(), 1);
+    assert!(payment_prompts[0].payment, "fill+submit whose form submits a commit control must still ask as payment");
+}
+
+#[tokio::test]
+async fn sequence_with_stale_step_ref_recovers_consistently_and_preserves_approval_and_failure_semantics() {
+    let run_case = |step2_label: &'static str, commit_label: bool, allow_approval: bool, step2_missing_in_s2: bool, detach_step2_after_step1: bool| async move {
+        let snapshots = Arc::new(AtomicU64::new(0));
+        let batches = Arc::new(AtomicU64::new(0));
+        let snapshots_host = snapshots.clone();
+        let batches_host = batches.clone();
+        let host = DynamicHost::new(move |method, params| match method {
+            "host/browser/pages/resolve" => Ok(json!({"page": page_row("p1", "v1"), "leaseId": "lease-1"})),
+            "host/browser/snapshot" => {
+                let n = snapshots_host.fetch_add(1, Ordering::SeqCst) + 1;
+                let sid = format!("p1-s{n}");
+                let mut elements = vec![element(&format!("{sid}-e4"), "button", "Filter")];
+                let omit_step2 = (n >= 2 && step2_missing_in_s2) || (n >= 3 && detach_step2_after_step1);
+                if !omit_step2 {
+                    elements.push(element(&format!("{sid}-e5"), "button", step2_label));
+                }
+                let body = payload(&sid, elements, "https://a.test/");
+                Ok(json!({
+                    "snapshotId": sid,
+                    "documentId": "p1:1",
+                    "revision": n as u32,
+                    "payload": serde_json::to_value(body).expect("payload"),
+                    "warnings": [],
+                    "facts": page_facts("p1", n + 1),
+                }))
+            }
+            "host/browser/page/eval" => Ok(json!({"value": {"pageCardEvidence": false, "resolved": []}, "facts": page_facts("p1", 10)})),
+            "host/browser/ref/call" => {
+                let ref_id = params.get("ref").and_then(Value::as_str).unwrap_or("");
+                let decl = params.get("functionDeclaration").and_then(Value::as_str).unwrap_or("");
+                let snap_n = snapshots_host.load(Ordering::SeqCst);
+                let step1_done = batches_host.load(Ordering::SeqCst) >= 1;
+                let is_stale =
+                    ref_id == "p1-s1-e5" || (snap_n >= 2 && ref_id.starts_with("p1-s1-")) || (detach_step2_after_step1 && step1_done && ref_id == "p1-s2-e5");
+                if is_stale {
+                    if decl.contains("cc-(number|exp") {
+                        return Ok(
+                            json!({"value": {"payment": false, "pageCardEvidence": false, "resolved": [], "stale": true}, "facts": page_facts("p1", 11)}),
+                        );
+                    }
+                    if decl.contains("mixdog.approval.nodes") {
+                        return Ok(json!({"value": {"resolved": false, "stale": true}, "facts": page_facts("p1", 11)}));
+                    }
+                    return Err(HostCallError::Failed { message: format!("ref {ref_id} is stale; element is detached") });
+                }
+                let is_step2 = ref_id.ends_with("-e5");
+                let (label, key, commit) = if is_step2 { (step2_label, "k-step2-recovered", commit_label) } else { ("Filter", "k-filter", false) };
+                if decl.contains("cc-(number|exp") {
+                    return Ok(json!({
+                        "value": {"pageCardEvidence": false, "resolved": [{"index": 0, "commitLabel": commit, "payLabel": commit}]},
+                        "facts": page_facts("p1", 12),
+                    }));
+                }
+                if decl.contains("mixdog.approval.nodes") {
+                    if decl.contains("isSubmitControl") {
+                        return Ok(json!({
+                            "value": {"resolved": true, "elementKey": key, "label": label, "text": label, "role": "button", "isSubmitControl": false, "isButtonLike": true},
+                            "facts": page_facts("p1", 12),
+                        }));
+                    }
+                    return Ok(json!({"value": key, "facts": page_facts("p1", 12)}));
+                }
+                Ok(json!({"value": {"x": 40, "y": 20, "via": "control"}, "facts": page_facts("p1", 13)}))
+            }
+            "host/browser/input/batch" => {
+                batches_host.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({
+                    "outcome": "completed",
+                    "completedSteps": 1,
+                    "timing": {"inputMs": 1.0, "keyEvents": 0, "mouseEvents": 3},
+                    "facts": page_facts("p1", 14),
+                }))
+            }
+            "host/browser/page/renderCheckpoint" => Ok(json!({"reached": true, "facts": page_facts("p1", 15)})),
+            "host/browser/page/domQuiet" => Ok(json!({"quiet": true, "mutations": 0, "facts": page_facts("p1", 16)})),
+            "host/browser/downloads" => Ok(json!({"items": []})),
+            other => panic!("unexpected RPC: {other}"),
+        });
+        let approvals = Asked::answering(allow_approval);
+        let engine = BrowserEngine::new(
+            host.clone(),
+            EnginePorts {
+                mirror: Arc::new(Mirror::new()),
+                hold: Arc::new(UserHold::new()),
+                approvals: approvals.clone(),
+                takeover: Arc::new(Takeovers(None)),
+                blobs: Arc::new(NoBlobs),
+                files: Arc::new(NoFiles),
+                secrets: Arc::new(Masks),
+                approval_policy: ActionPolicy::from_env(None, None, None, is_action),
+                urls: UrlPolicy::default(),
+                frame_dir: PathBuf::from("frames"),
+            },
+        );
+        run(&engine, "snapshot", json!({})).await.expect("initial snapshot");
+        let outcome = run(
+            &engine,
+            "sequence",
+            json!({
+                "steps": [
+                    {"action": "click", "ref": "p1-s1-e4"},
+                    {"action": "click", "ref": "p1-s1-e5"},
+                ]
+            }),
+        )
+        .await;
+        (outcome, approvals.prompts(), host.calls(), snapshots.load(Ordering::SeqCst), batches.load(Ordering::SeqCst))
+    };
+
+    // 1. Ordinary sequence with stale step 2 recovers both steps to p1-s2 and completes unasked.
+    let (ordinary, ordinary_prompts, ordinary_calls, ordinary_snaps, ordinary_batches) = run_case("시계열", false, false, false, false).await;
+    let reply = ordinary.expect("ordinary sequence with stale step ref should recover and complete");
+    assert!(ordinary_prompts.is_empty(), "ordinary sequence must not ask for approval");
+    assert!(reply.text.contains("Sequence completed 2 steps (1:click, 2:click)"), "{}", reply.text);
+    assert_eq!(ordinary_batches, 2, "both sequence steps must dispatch");
+    assert_eq!(ordinary_snaps, 3, "initial p1-s1, pre-approval recovery p1-s2, final post-sequence p1-s3");
+    let click_refs: Vec<&str> = ordinary_calls
+        .iter()
+        .filter(|(m, p)| {
+            m == "host/browser/ref/call"
+                && !p.get("functionDeclaration").and_then(Value::as_str).unwrap_or("").contains("cc-(number|exp")
+                && !p.get("functionDeclaration").and_then(Value::as_str).unwrap_or("").contains("mixdog.approval.nodes")
+        })
+        .filter_map(|(_, p)| p.get("ref").and_then(Value::as_str))
+        .collect();
+    assert!(click_refs.contains(&"p1-s2-e4") && click_refs.contains(&"p1-s2-e5"), "clicks ran on recovered refs: {click_refs:?}");
+
+    // 2. Approved payment sequence: approval inspects recovered node, post-approval recheck and step-2 dispatch use p1-s2-e5 with recovery off.
+    let (payment, payment_prompts, _payment_calls, payment_snaps, payment_batches) = run_case("결제하기", true, true, false, false).await;
+    let pay_reply = payment.expect("approved payment sequence with stale step ref should complete");
+    assert_eq!(payment_prompts.len(), 1);
+    assert!(payment_prompts[0].payment, "recovered payment step must ask as payment");
+    assert!(payment_prompts[0].steps.iter().any(|s| s.label == "결제하기"), "{:?}", payment_prompts[0].steps);
+    assert!(pay_reply.text.contains("Sequence completed 2 steps (1:click, 2:click)"), "{}", pay_reply.text);
+    assert_eq!(payment_batches, 2, "both steps must dispatch after approval");
+    assert_eq!(payment_snaps, 3, "no extra recovery snapshot during post-approval recheck or step dispatch");
+
+    // 3. Truly unrecoverable payment-probed step stops before step 1 so nothing a payment check gates runs without it.
+    let (missing_before, missing_prompts, _missing_calls, _missing_snaps, missing_batches) = run_case("결제하기", true, true, true, false).await;
+    let missing_err = missing_before.expect_err("unrecoverable stale step must stop before dispatch");
+    assert!(missing_err.message_for_model.contains("ref p1-s1-e5 became stale; automatic recovery stopped because"), "{}", missing_err.message_for_model);
+    assert!(missing_prompts.is_empty());
+    assert_eq!(missing_batches, 0, "step 1 must not dispatch when step 2 fails recovery before payment check");
+
+    // 4. Ordinary step 2 that disappears after step 1 runs stops the sequence at step 2 with the existing message.
+    let (lost_mid_seq, lost_prompts, _lost_calls, _lost_snaps, lost_batches) = run_case("시계열", false, false, false, true).await;
+    let lost_err = lost_mid_seq.expect_err("step 2 disappearing after step 1 must stop at step 2");
+    assert!(lost_prompts.is_empty());
+    assert_eq!(lost_batches, 1, "only step 1 should have dispatched");
+    assert!(
+        lost_err.message_for_model.contains("Sequence stopped at step 2 (click); completed 1:click.")
+            && lost_err.message_for_model.contains("became stale; automatic recovery stopped because"),
+        "{}",
+        lost_err.message_for_model
+    );
+}
+
+#[tokio::test]
+async fn sequence_and_single_click_refuse_ambiguous_source_recovery_when_duplicate_sibling_disappears() {
+    // Regression: s1 has e4 "Follow" (User A) and e7 "Follow" (User B), plus a unique e1 "Filter".
+    // User B disappears so s2 contains only e4 "Follow" (User A) and e1 "Filter". Neither e4 nor e7 may
+    // collapse onto User A's surviving "Follow" button, while two steps naming the same unique ref e1 still map together.
+    let run_case = |action: &'static str, command: Value, e1_stale: bool| async move {
+        let snapshots = Arc::new(AtomicU64::new(0));
+        let batches = Arc::new(AtomicU64::new(0));
+        let snapshots_host = snapshots.clone();
+        let batches_host = batches.clone();
+        let host = DynamicHost::new(move |method, params| match method {
+            "host/browser/pages/resolve" => Ok(json!({"page": page_row("p1", "v1"), "leaseId": "lease-1"})),
+            "host/browser/snapshot" => {
+                let n = snapshots_host.fetch_add(1, Ordering::SeqCst) + 1;
+                let sid = format!("p1-s{n}");
+                let mut elements = vec![element(&format!("{sid}-e1"), "button", "Filter"), element(&format!("{sid}-e4"), "button", "Follow")];
+                if n == 1 {
+                    elements.push(element(&format!("{sid}-e7"), "button", "Follow"));
+                }
+                let body = payload(&sid, elements, "https://a.test/");
+                Ok(json!({
+                    "snapshotId": sid,
+                    "documentId": "p1:1",
+                    "revision": n as u32,
+                    "payload": serde_json::to_value(body).expect("payload"),
+                    "warnings": [],
+                    "facts": page_facts("p1", n + 1),
+                }))
+            }
+            "host/browser/page/eval" => Ok(json!({"value": {"pageCardEvidence": false, "resolved": []}, "facts": page_facts("p1", 10)})),
+            "host/browser/ref/call" => {
+                let ref_id = params.get("ref").and_then(Value::as_str).unwrap_or("");
+                let decl = params.get("functionDeclaration").and_then(Value::as_str).unwrap_or("");
+                let snap_n = snapshots_host.load(Ordering::SeqCst);
+                let is_stale = ref_id == "p1-s1-e7" || (e1_stale && ref_id == "p1-s1-e1") || (snap_n >= 2 && ref_id.starts_with("p1-s1-"));
+                if is_stale {
+                    if decl.contains("cc-(number|exp") {
+                        return Ok(
+                            json!({"value": {"payment": false, "pageCardEvidence": false, "resolved": [], "stale": true}, "facts": page_facts("p1", 11)}),
+                        );
+                    }
+                    if decl.contains("mixdog.approval.nodes") {
+                        return Ok(json!({"value": {"resolved": false, "stale": true}, "facts": page_facts("p1", 11)}));
+                    }
+                    return Err(HostCallError::Failed { message: format!("ref {ref_id} is stale; element is detached") });
+                }
+                let (label, key) = if ref_id.ends_with("-e1") { ("Filter", "k-filter") } else { ("Follow", "k-user-a") };
+                if decl.contains("cc-(number|exp") {
+                    return Ok(json!({
+                        "value": {"pageCardEvidence": false, "resolved": [{"index": 0, "commitLabel": false, "payLabel": false}]},
+                        "facts": page_facts("p1", 12),
+                    }));
+                }
+                if decl.contains("mixdog.approval.nodes") {
+                    if decl.contains("isSubmitControl") {
+                        return Ok(json!({
+                            "value": {"resolved": true, "elementKey": key, "label": label, "text": label, "role": "button", "isSubmitControl": false, "isButtonLike": true},
+                            "facts": page_facts("p1", 12),
+                        }));
+                    }
+                    return Ok(json!({"value": key, "facts": page_facts("p1", 12)}));
+                }
+                Ok(json!({"value": {"x": 40, "y": 20, "via": "control"}, "facts": page_facts("p1", 13)}))
+            }
+            "host/browser/input/batch" => {
+                batches_host.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({
+                    "outcome": "completed",
+                    "completedSteps": 1,
+                    "timing": {"inputMs": 1.0, "keyEvents": 0, "mouseEvents": 3},
+                    "facts": page_facts("p1", 14),
+                }))
+            }
+            "host/browser/page/renderCheckpoint" => Ok(json!({"reached": true, "facts": page_facts("p1", 15)})),
+            "host/browser/page/domQuiet" => Ok(json!({"quiet": true, "mutations": 0, "facts": page_facts("p1", 16)})),
+            "host/browser/downloads" => Ok(json!({"items": []})),
+            other => panic!("unexpected RPC: {other}"),
+        });
+        let approvals = Asked::answering(false);
+        let engine = BrowserEngine::new(
+            host.clone(),
+            EnginePorts {
+                mirror: Arc::new(Mirror::new()),
+                hold: Arc::new(UserHold::new()),
+                approvals: approvals.clone(),
+                takeover: Arc::new(Takeovers(None)),
+                blobs: Arc::new(NoBlobs),
+                files: Arc::new(NoFiles),
+                secrets: Arc::new(Masks),
+                approval_policy: ActionPolicy::from_env(None, None, None, is_action),
+                urls: UrlPolicy::default(),
+                frame_dir: PathBuf::from("frames"),
+            },
+        );
+        run(&engine, "snapshot", json!({})).await.expect("initial snapshot");
+        let outcome = run(&engine, action, command).await;
+        (outcome, host.calls(), batches.load(Ordering::SeqCst))
+    };
+
+    // 1. Sequence [click e4 (User A Follow), click e7 (User B Follow, gone)]: must refuse, never clicking User A twice.
+    let (seq_dup, _calls, seq_batches) =
+        run_case("sequence", json!({"steps": [{"action": "click", "ref": "p1-s1-e4"}, {"action": "click", "ref": "p1-s1-e7"}]}), false).await;
+    let seq_err = seq_dup.expect_err("duplicate-fingerprint sequence must refuse when User B disappears");
+    assert!(
+        seq_err.message_for_model.contains("ref p1-s1-e7 became stale; automatic recovery stopped because") && seq_err.message_for_model.contains("ambiguous"),
+        "{}",
+        seq_err.message_for_model
+    );
+    assert_eq!(seq_batches, 0, "no click may be dispatched when sequence recovery is ambiguous");
+
+    // 2. When a later unique ref (e1) triggers recovery, an earlier ambiguous ref (e4) is left unrewritten and fails as not-latest.
+    let (mixed, _calls, mixed_batches) =
+        run_case("sequence", json!({"steps": [{"action": "hover", "ref": "p1-s1-e4"}, {"action": "click", "ref": "p1-s1-e1"}]}), true).await;
+    let mixed_err = mixed.expect_err("unrewritten ambiguous ref must stop at step 1");
+    assert!(
+        mixed_err.message_for_model.contains("Sequence stopped at step 1 (hover); no step completed.")
+            && mixed_err.message_for_model.contains("ref p1-s1-e4 is not from the latest snapshot"),
+        "{}",
+        mixed_err.message_for_model
+    );
+    assert_eq!(mixed_batches, 0, "ambiguous step 1 must not dispatch");
+
+    // 3. Single-ref click on User B's disappeared Follow button also refuses instead of clicking User A.
+    let (single_dup, _calls, single_batches) = run_case("click", json!({"ref": "p1-s1-e7"}), false).await;
+    let single_err = single_dup.expect_err("single click on disappeared duplicate sibling must refuse");
+    assert!(
+        single_err.message_for_model.contains("ref p1-s1-e7 became stale; automatic recovery stopped because")
+            && single_err.message_for_model.contains("ambiguous"),
+        "{}",
+        single_err.message_for_model
+    );
+    assert_eq!(single_batches, 0, "User A must not be clicked");
+
+    // 4. Two steps naming the same unique stale ref (e1) still map together to p1-s2-e1 and complete.
+    let (same_ref, same_calls, same_batches) =
+        run_case("sequence", json!({"steps": [{"action": "click", "ref": "p1-s1-e1"}, {"action": "click", "ref": "p1-s1-e1"}]}), true).await;
+    let same_reply = same_ref.expect("two steps targeting the same unique stale ref should both recover");
+    assert!(same_reply.text.contains("Sequence completed 2 steps (1:click, 2:click)"), "{}", same_reply.text);
+    assert_eq!(same_batches, 2);
+    let dispatched_refs: Vec<&str> = same_calls
+        .iter()
+        .filter(|(m, p)| {
+            m == "host/browser/ref/call"
+                && !p.get("functionDeclaration").and_then(Value::as_str).unwrap_or("").contains("cc-(number|exp")
+                && !p.get("functionDeclaration").and_then(Value::as_str).unwrap_or("").contains("mixdog.approval.nodes")
+        })
+        .filter_map(|(_, p)| p.get("ref").and_then(Value::as_str))
+        .collect();
+    assert!(dispatched_refs.iter().all(|r| *r == "p1-s2-e1") && !dispatched_refs.is_empty(), "{dispatched_refs:?}");
 }

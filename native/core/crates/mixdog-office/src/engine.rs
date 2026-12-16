@@ -54,6 +54,7 @@ use serde_json::{Value, json};
 use crate::actions::{Host, Machine};
 use crate::author::SystemAuthor;
 use crate::batch::{BatchContext, BatchHost};
+use crate::dispatch::sessionless::{catalog_query, describe_catalog};
 use crate::inspect::{InspectContext, ReviewSnapshots};
 use crate::render::SystemRender;
 use crate::session::SessionHandle;
@@ -179,33 +180,6 @@ pub struct Engine<P: Platform> {
     pins: Mutex<ThreadPins>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Pending once, after waking its own task.
-    struct Yield(bool);
-
-    impl Future for Yield {
-        type Output = u32;
-
-        fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
-            if self.0 {
-                return Poll::Ready(7);
-            }
-            self.0 = true;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-    }
-
-    #[test]
-    fn a_call_waits_for_the_wake_of_what_it_awaits() {
-        assert_eq!(drive(Yield(false)), 7);
-        assert_eq!(drive(async { Yield(false).await + 1 }), 8);
-    }
-}
-
 /// `MIXDOG_OFFICE_TRACE`: one line per call (`<action>\t<ms>\t<path or session>`) so a slow run maps itself. `1` writes to stderr, any
 /// other value names a file.
 fn trace(proof: &impl WriteProof, args: &Value, started: Instant) {
@@ -228,6 +202,7 @@ fn trace(proof: &impl WriteProof, args: &Value, started: Instant) {
         let _ = file.write_all(line.as_bytes());
     }
 }
+
 impl<P: Platform> Drop for Engine<P> {
     fn drop(&mut self) {
         self.registry.clear_all_picture_dirs();
@@ -303,8 +278,23 @@ impl<P: Platform> Engine<P> {
         ledger: Option<Arc<CallLedger>>,
         cancel: CancellationToken,
     ) -> (Value, Vec<FileChange>) {
+        let ready = std::future::ready(Ok::<_, std::convert::Infallible>(Arc::clone(self)));
+        let Ok(answer) = Self::execute_with(ready, args, cwd, data_dir, ledger, cancel).await;
+        answer
+    }
+
+    /// A catalog query needs neither a document session nor the platform that discovers system fonts.
+    pub async fn execute_with<E>(
+        engine: impl Future<Output = Result<Arc<Self>, E>>,
+        args: Value,
+        cwd: PathBuf,
+        data_dir: Option<PathBuf>,
+        ledger: Option<Arc<CallLedger>>,
+        cancel: CancellationToken,
+    ) -> Result<(Value, Vec<FileChange>), E> {
+        let engine = if catalog_query(&args) { None } else { Some(engine.await?) };
         let started = Instant::now();
-        let failed = |message: String| (tool_result(&Value::String(format!("Error: {message}")), true, &[]), Vec::new());
+        let failed = |message: String| Ok((tool_result(&Value::String(format!("Error: {message}")), true, &[]), Vec::new()));
         let cwd = if cwd.as_os_str().is_empty() {
             match std::env::current_dir() {
                 Ok(folder) => folder,
@@ -322,9 +312,9 @@ impl<P: Platform> Engine<P> {
         };
         if cancel.is_cancelled() {
             trace(&Unlaned, &args, started);
-            return (cancelled_result(), Vec::new());
+            return Ok((cancelled_result(), Vec::new()));
         }
-        let (engine, runtime) = (Arc::clone(self), tokio::runtime::Handle::current());
+        let runtime = tokio::runtime::Handle::current();
         let (call_cancel, call_ledger) = (cancel.clone(), ledger.clone());
         let (answer, done) = tokio::sync::oneshot::channel();
         let call = move || {
@@ -333,7 +323,15 @@ impl<P: Platform> Engine<P> {
                 Some(ledger) => ledger,
                 None => Arc::new(NoWriteNote),
             };
-            let result = engine.run_call(&args, &cwd.to_string_lossy(), &data_dir, &note, &call_cancel, &runtime, started);
+            let result = match engine {
+                Some(engine) => engine.run_call(&args, &cwd.to_string_lossy(), &data_dir, &note, &call_cancel, &runtime),
+                None if call_cancel.is_cancelled() => cancelled_result(),
+                None => match describe_catalog(&args) {
+                    Ok(value) => tool_result(&value, false, &[]),
+                    Err(message) => crate::dispatch::failure(message, Some(&call_cancel), || {}),
+                },
+            };
+            trace(&Unlaned, &args, started);
             let changes = call_ledger.map(|ledger| ledger.changes(&Unlaned)).unwrap_or_default();
             let _ = answer.send((result, changes));
         };
@@ -341,14 +339,12 @@ impl<P: Platform> Engine<P> {
             return failed(format!("cannot start a thread: {error}"));
         }
         match done.await {
-            Ok(done) => done,
+            Ok(done) => Ok(done),
             Err(_) => failed("the Office call ended without an answer".to_owned()),
         }
     }
 
-    /// One call, on the call's own thread: the contexts of the call built from the platform and the engine's sessions, and the call
-    /// run. `started` is when the call reached the engine, so the traced time includes the wait for its thread.
-    #[allow(clippy::too_many_arguments)]
+    /// One call on its own thread, with the platform and the engine's sessions.
     fn run_call(
         &self,
         args: &Value,
@@ -357,7 +353,6 @@ impl<P: Platform> Engine<P> {
         note: &Arc<dyn WriteNote>,
         cancel: &CancellationToken,
         runtime: &tokio::runtime::Handle,
-        started: Instant,
     ) -> Value {
         let lane = &Unlaned;
         let platform = &self.platform;
@@ -409,7 +404,33 @@ impl<P: Platform> Engine<P> {
         remembered.retain(|id, _| self.registry.get(id).is_some());
         self.deliveries.lock().unwrap_or_else(PoisonError::into_inner).extend(remembered);
         watcher.abort();
-        trace(lane, args, started);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pending once, after waking its own task.
+    struct Yield(bool);
+
+    impl Future for Yield {
+        type Output = u32;
+
+        fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
+            if self.0 {
+                return Poll::Ready(7);
+            }
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+
+    #[test]
+    fn a_call_waits_for_the_wake_of_what_it_awaits() {
+        assert_eq!(drive(Yield(false)), 7);
+        assert_eq!(drive(async { Yield(false).await + 1 }), 8);
     }
 }

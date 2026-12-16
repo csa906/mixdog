@@ -3,6 +3,8 @@ export interface TerminalDataEvent {
   data: string;
   /** The data is the screen to draw anew, not a continuation of what was sent. */
   reset?: true;
+  /** A reset's grids, as the core answered them (`terminalReplayGrids` reads them). */
+  replayGrids?: unknown;
 }
 
 interface PendingTerminalData {
@@ -87,19 +89,13 @@ export class TerminalDataBufferer {
   flush(id: string, force = false): void {
     const buffered = this.pending.get(id);
     if (!buffered) return;
-    if (!this.canDeliver(id)) {
-      if (buffered.timer) clearTimeout(buffered.timer);
-      buffered.timer = null;
-      return;
-    }
     const inFlight = this.inFlightChars.get(id) || 0;
     const available = this.highWatermarkChars - inFlight;
-    if (!force && available <= 0) {
-      if (buffered.timer) clearTimeout(buffered.timer);
+    if (buffered.timer) clearTimeout(buffered.timer);
+    if (!this.canDeliver(id) || (!force && available <= 0)) {
       buffered.timer = null;
       return;
     }
-    if (buffered.timer) clearTimeout(buffered.timer);
     const joined = buffered.chunks.join('');
     const data = force ? joined : joined.slice(0, available);
     const remainder = force ? '' : joined.slice(data.length);
@@ -139,8 +135,8 @@ export class TerminalDataBufferer {
   }
 
   /** Replaces what the window shows of the tab: the output not yet sent is dropped, and `data` goes out at once as a reset
-   * when a consumer is subscribed, counted as in flight until acknowledged. */
-  reset(id: string, data: string): void {
+   * when a consumer is subscribed, with the grids it was written at, counted as in flight until acknowledged. */
+  reset(id: string, data: string, replayGrids?: unknown): void {
     const terminalId = String(id || '');
     if (!terminalId) return;
     const buffered = this.pending.get(terminalId);
@@ -157,7 +153,7 @@ export class TerminalDataBufferer {
     if (data) this.inFlightChars.set(terminalId, data.length);
     else this.inFlightChars.delete(terminalId);
     if (this.leadingEdge) this.lastDeliveredAt.set(terminalId, performance.now());
-    this.deliver({ id: terminalId, data, reset: true }, gen);
+    this.deliver({ id: terminalId, data, reset: true, ...(replayGrids !== undefined ? { replayGrids } : {}) }, gen);
     this.updateProducerFlow(terminalId);
   }
 

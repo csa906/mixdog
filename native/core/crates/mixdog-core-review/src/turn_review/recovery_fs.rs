@@ -178,6 +178,29 @@ fn dir_has_nested_git(dir_path: &Path) -> bool {
     std::fs::symlink_metadata(&marker).is_ok()
 }
 
+/// Why removing `rel_path` under `root` now would remove the file that `other`, another spelling
+/// of the same path, names; `None` when it would not: `other` resolves to nothing, or the directory
+/// where the two spellings first differ lists both as separate entries. A lookup or listing that
+/// fails is a reason too.
+pub(super) fn live_case_alias(root: &Path, rel_path: &str, other: &str) -> Option<String> {
+    let native = |comps: &[&str]| comps.iter().fold(root.to_path_buf(), |path, comp| path.join(comp));
+    let (ours, theirs): (Vec<&str>, Vec<&str>) = (rel_path.split('/').collect(), other.split('/').collect());
+    match std::fs::symlink_metadata(to_long_path(&native(&theirs))) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(format!("cannot look up {other}, which existed at turn start, before removing {rel_path}: {e}")),
+        Ok(_) => {}
+    }
+    let differ = ours.iter().zip(&theirs).position(|(a, b)| a != b)?;
+    let listed: HashSet<std::ffi::OsString> = match std::fs::read_dir(to_long_path(&native(&theirs[..differ]))) {
+        Ok(entries) => entries.flatten().map(|e| e.file_name()).collect(),
+        Err(e) => return Some(format!("cannot list the folder of {other}, which existed at turn start, before removing {rel_path}: {e}")),
+    };
+    if listed.contains(std::ffi::OsStr::new(ours[differ])) && listed.contains(std::ffi::OsStr::new(theirs[differ])) {
+        return None;
+    }
+    Some(format!("{other} existed at turn start and still names the same file as {rel_path}"))
+}
+
 /// Verify exact component casing inside `parent_dir` on Windows via directory enumeration so a
 /// case-insensitive alias (`foo.txt` vs `Foo.txt`) is reported as a conflict rather than a match.
 #[cfg(windows)]
@@ -188,9 +211,6 @@ fn exact_case_entry_name(parent_dir: &Path, expected_name: &str) -> Result<Optio
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == expected_name {
-            return Ok(Some(name));
-        }
         if name.to_lowercase() == expected_lower {
             return Ok(Some(name));
         }
@@ -1017,35 +1037,9 @@ fn remove_verified_temp_file(parent_dir: &Path, name: &str, expected_file_id: Op
 
 #[cfg(windows)]
 fn rename_noreplace_in_dir(parent_dir: &Path, from_name: &str, to_name: &str, mode: u32) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO;
-    use windows_sys::Win32::Storage::FileSystem::FileRenameInfo;
-    use windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle;
-
     let from_path = to_long_path(&parent_dir.join(from_name));
     let file = open_win_for_rename(&from_path)?;
-    let dst_path = to_long_path(&parent_dir.join(to_name));
-    let wide: Vec<u16> = dst_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let header_size = std::mem::size_of::<FILE_RENAME_INFO>();
-    let total_size = header_size + wide.len() * std::mem::size_of::<u16>();
-    let mut buf = vec![0u8; total_size];
-    unsafe {
-        let info = buf.as_mut_ptr() as *mut FILE_RENAME_INFO;
-        (*info).Anonymous.ReplaceIfExists = false;
-        (*info).RootDirectory = std::ptr::null_mut();
-        (*info).FileNameLength = ((wide.len() - 1) * std::mem::size_of::<u16>()) as u32;
-        std::ptr::copy_nonoverlapping(wide.as_ptr(), (*info).FileName.as_mut_ptr(), wide.len());
-        let ok = SetFileInformationByHandle(file.as_raw_handle() as HANDLE, FileRenameInfo, buf.as_ptr() as *const _, total_size as u32);
-        if ok == 0 {
-            let err = io::Error::last_os_error();
-            if matches!(err.raw_os_error(), Some(80 | 183)) {
-                return Err(io::Error::new(io::ErrorKind::AlreadyExists, err));
-            }
-            return Err(err);
-        }
-    }
+    rename_handle_noreplace(&file, &to_long_path(&parent_dir.join(to_name)))?;
     if (mode & 0o222) == 0 {
         let _ = set_win_readonly_handle(&file, true);
     }

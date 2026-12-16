@@ -9,6 +9,7 @@ import type { StartCall } from '../blank-snapshot';
 import type { SessionSnapshot } from '../contract';
 import { DESKTOP_TRANSCRIPT_TAIL_ITEMS } from '../desktop-transcript-limits';
 import { requiredVisibleSessionVersion } from '../desktop-state';
+import type { TranscriptReadDetails, TranscriptReadDiagnostic } from '../transcript-read-diagnostics';
 import { coreErrorForWindow } from './core-error';
 
 export interface ServiceRequest {
@@ -361,35 +362,12 @@ export type ServiceProtocolEvent =
   | { readonly type: 'serverRequestResolved'; readonly params: { readonly requestId?: string | number } }
   | { readonly type: string };
 
-/** `snapshot` is the shell snapshot this process holds, as in the capability lane. */
-export function createServiceLane({
-  protocol,
-  snapshot,
-  onAttached,
-  schedule = scheduleTimer,
-  sweep = scheduleSweep,
-  report = (line) => console.error(line),
-}: {
-  protocol: ServiceProtocol;
-  snapshot(): SessionSnapshot;
-  /** A wanted thread has converged, including adoption of a subscription restored at its current cursor. */
-  onAttached?(threadId: string): void;
-  schedule?: ScheduleRetry;
-  /** The stray follows' sweep timer, apart from the retries' (`STRAY_FOLLOW_RELEASE_MS`). */
-  sweep?: ScheduleRetry;
-  report?: FollowReport;
-}): ServiceLane {
-  const answered = (reply: Promise<unknown>, threadId: unknown): Promise<unknown> =>
-    reply.catch((error: unknown) => {
-      // A thread the core does not have is Node's `session <id> is not available` (session-views.mjs, session-action.mjs).
-      const reason = (error as { detail?: { kind?: unknown; data?: { reason?: unknown } } } | null)?.detail;
-      if (reason?.kind === 'rpc' && reason.data?.reason === 'threadNotFound' && typeof threadId === 'string') {
-        throw new Error(`session ${threadId} is not available`);
-      }
-      throw coreErrorForWindow(error);
-    });
-  const send = ({ method, params }: ServiceRequest): Promise<unknown> =>
-    answered(protocol.call(method, params), params.threadId);
+/** `searchProjectFiles(root, query, limit, includeIgnored, includeDirectories, consumer)`: one search session per consumer,
+ *  started on its root and re-queried: `search/start` once, `search/update` after. */
+function createFileSearch(
+  protocol: Pick<ServiceProtocol, 'onEvent'>,
+  send: (request: ServiceRequest) => Promise<unknown>
+): (args: readonly unknown[]) => Promise<string[]> {
   const searching = new Map<string, string>();
   const searchTransitions = new Map<string, Promise<void>>();
   // The newest request of each consumer's session: an older one that is retried late must not take the session from it.
@@ -428,6 +406,91 @@ export function createServiceLane({
     }
     return files;
   };
+  return async (args) => {
+    const [root, query, limit, includeIgnored, includeDirectories, consumer] = args as [
+      string,
+      string,
+      number,
+      boolean,
+      boolean,
+      string | undefined,
+    ];
+    const sessionId = `search:${consumer ?? 'default'}`;
+    // The core refuses a second start of an id in use, so a session of another root is stopped first. The stop and the start
+    // of one consumer's session are one transition at a time: a keystroke that arrives meanwhile waits for it.
+    const transition = (needed: () => boolean): Promise<void> => {
+      const step = (searchTransitions.get(sessionId) ?? Promise.resolve()).then(async () => {
+        if (!needed()) return;
+        if (searching.has(sessionId)) {
+          await send({ method: 'search/stop', params: { sessionId } }).catch(() => undefined);
+          searching.delete(sessionId);
+        }
+        await send({
+          method: 'search/start',
+          params: given({ sessionId, roots: [root], limit, includeIgnored, includeDirectories, consumer }),
+        });
+        searching.set(sessionId, root);
+      });
+      const settled = step.catch(() => undefined);
+      searchTransitions.set(sessionId, settled);
+      void settled.then(() => {
+        if (searchTransitions.get(sessionId) === settled) searchTransitions.delete(sessionId);
+      });
+      return step;
+    };
+    const mine = ++searchRequests;
+    searchLatest.set(sessionId, mine);
+    await transition(() => searching.get(sessionId) !== root);
+    try {
+      return await searchAnswer(sessionId, query);
+    } catch (error) {
+      // A core that was replaced or reconnected no longer holds the session this lane believes is open.
+      if (searching.get(sessionId) !== root) throw error;
+      // A newer keystroke owns the session now: this one answers nothing instead of restarting it for a stale query.
+      if (searchLatest.get(sessionId) !== mine) return [];
+      await transition(() => searching.get(sessionId) === root && searchLatest.get(sessionId) === mine);
+      if (searchLatest.get(sessionId) !== mine) return [];
+      return await searchAnswer(sessionId, query);
+    }
+  };
+}
+
+/** `snapshot` is the shell snapshot this process holds, as in the capability lane. */
+export function createServiceLane({
+  protocol,
+  snapshot,
+  onAttached,
+  onFollow,
+  schedule = scheduleTimer,
+  sweep = scheduleSweep,
+  report = (line) => console.error(line),
+}: {
+  protocol: ServiceProtocol;
+  snapshot(): SessionSnapshot;
+  /** A wanted thread has converged, including adoption of a subscription restored at its current cursor. */
+  onAttached?(threadId: string): void;
+  onFollow?(
+    threadId: string,
+    stage: Extract<TranscriptReadDiagnostic['stage'], `follow-${string}`>,
+    details?: TranscriptReadDetails
+  ): void;
+  schedule?: ScheduleRetry;
+  /** The stray follows' sweep timer, apart from the retries' (`STRAY_FOLLOW_RELEASE_MS`). */
+  sweep?: ScheduleRetry;
+  report?: FollowReport;
+}): ServiceLane {
+  const answered = (reply: Promise<unknown>, threadId: unknown): Promise<unknown> =>
+    reply.catch((error: unknown) => {
+      // A thread the core does not have is Node's `session <id> is not available` (session-views.mjs, session-action.mjs).
+      const reason = (error as { detail?: { kind?: unknown; data?: { reason?: unknown } } } | null)?.detail;
+      if (reason?.kind === 'rpc' && reason.data?.reason === 'threadNotFound' && typeof threadId === 'string') {
+        throw new Error(`session ${threadId} is not available`);
+      }
+      throw coreErrorForWindow(error);
+    });
+  const send = ({ method, params }: ServiceRequest): Promise<unknown> =>
+    answered(protocol.call(method, params), params.threadId);
+  const searchFiles = createFileSearch(protocol, send);
   /** Node's `readAttachmentImage` (session-host.ts): the stored blob as base64; null for no reference, for a blob the store
    *  no longer has or that fails its content check, and for one over the caller's bound. Read a page at a time. */
   const readAttachment = async (ref: unknown, maxBytes: unknown): Promise<string | null> => {
@@ -508,6 +571,7 @@ export function createServiceLane({
       if (wanted && seen === 'attached') {
         follow.mine = now;
         follow.failures = 0;
+        onFollow?.(threadId, 'follow-attached', { attempt: follow.attempt });
         onAttached?.(threadId);
         return;
       }
@@ -520,7 +584,10 @@ export function createServiceLane({
         return;
       }
       // The client's restore decides first; its end (restored or lost) wakes the thread.
-      if (seen === 'restoring') return;
+      if (seen === 'restoring') {
+        if (wanted) onFollow?.(threadId, 'follow-restoring');
+        return;
+      }
       const attempt = ++follow.attempt;
       follow.running = attempt;
       follow.releasing = !wanted;
@@ -528,8 +595,10 @@ export function createServiceLane({
       // Read before the request can go out (the connection may hand it to the client later), compared after its answer.
       const restoreBefore = now.client?.threadSubscription?.(threadId);
       try {
-        if (wanted) await protocol.resumeThread(threadId, tail(undefined));
-        else {
+        if (wanted) {
+          onFollow?.(threadId, 'follow-start', { attempt });
+          await protocol.resumeThread(threadId, tail(undefined));
+        } else {
           // The client stops following before its request goes out.
           follow.mine = undefined;
           await protocol.unsubscribeThread(threadId);
@@ -583,6 +652,7 @@ export function createServiceLane({
       // Woken while the request was in flight: only a changed need acts now (the generation is the same here); the same
       // request again waits out its backoff.
       if (follow.dirty && desired.has(threadId) !== wanted) continue;
+      if (wanted) onFollow?.(threadId, 'follow-failed', { attempt, retryMs: delay });
       retryLater(threadId, follow, delay, { wanted, generation: now });
       return;
     }
@@ -609,7 +679,12 @@ export function createServiceLane({
     follow.cancelRetry = undefined;
     follow.backoff = undefined;
     if (follow.running === 0) void reconcile(threadId, follow);
-    else follow.dirty = true;
+    else {
+      follow.dirty = true;
+      if (desired.has(threadId)) {
+        onFollow?.(threadId, follow.releasing ? 'follow-release' : 'follow-joined', { attempt: follow.running });
+      }
+    }
   };
   const wakeAll = (): void => {
     for (const threadId of new Set([...desired, ...follows.keys()])) wake(threadId);
@@ -632,6 +707,7 @@ export function createServiceLane({
     else if (event.type === 'subscriptionLost') {
       const threadId = (event as { threadId?: unknown }).threadId;
       if (typeof threadId !== 'string') return;
+      if (desired.has(threadId)) onFollow?.(threadId, 'follow-lost');
       const follow = follows.get(threadId);
       if (follow) follow.mine = undefined;
       wake(threadId);
@@ -711,54 +787,7 @@ export function createServiceLane({
         return true as T;
       }
       if (method === 'readAttachmentImage') return (await readAttachment(args[0], args[1])) as T;
-      if (method === 'searchProjectFiles') {
-        // One search session per consumer, started on its root and re-queried: `search/start` once, `search/update` after.
-        const [root, query, limit, includeIgnored, includeDirectories, consumer] = args as [
-          string,
-          string,
-          number,
-          boolean,
-          boolean,
-          string | undefined,
-        ];
-        const sessionId = `search:${consumer ?? 'default'}`;
-        // The core refuses a second start of an id in use, so a session of another root is stopped first. The stop and the start
-        // of one consumer's session are one transition at a time: a keystroke that arrives meanwhile waits for it.
-        const transition = (needed: () => boolean): Promise<void> => {
-          const step = (searchTransitions.get(sessionId) ?? Promise.resolve()).then(async () => {
-            if (!needed()) return;
-            if (searching.has(sessionId)) {
-              await send({ method: 'search/stop', params: { sessionId } }).catch(() => undefined);
-              searching.delete(sessionId);
-            }
-            await send({
-              method: 'search/start',
-              params: given({ sessionId, roots: [root], limit, includeIgnored, includeDirectories, consumer }),
-            });
-            searching.set(sessionId, root);
-          });
-          const settled = step.catch(() => undefined);
-          searchTransitions.set(sessionId, settled);
-          void settled.then(() => {
-            if (searchTransitions.get(sessionId) === settled) searchTransitions.delete(sessionId);
-          });
-          return step;
-        };
-        const mine = ++searchRequests;
-        searchLatest.set(sessionId, mine);
-        await transition(() => searching.get(sessionId) !== root);
-        try {
-          return (await searchAnswer(sessionId, query)) as T;
-        } catch (error) {
-          // A core that was replaced or reconnected no longer holds the session this lane believes is open.
-          if (searching.get(sessionId) !== root) throw error;
-          // A newer keystroke owns the session now: this one answers nothing instead of restarting it for a stale query.
-          if (searchLatest.get(sessionId) !== mine) return [] as T;
-          await transition(() => searching.get(sessionId) === root && searchLatest.get(sessionId) === mine);
-          if (searchLatest.get(sessionId) !== mine) return [] as T;
-          return (await searchAnswer(sessionId, query)) as T;
-        }
-      }
+      if (method === 'searchProjectFiles') return (await searchFiles(args)) as T;
       if (START_CALLS.has(method)) {
         // No thread: Node's blank snapshot, composed from the project methods (shared/blank-snapshot.ts).
         const { cwd, projectPath } = await startFolder(send, method as StartCall, args[0] as string | undefined);

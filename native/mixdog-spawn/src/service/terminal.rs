@@ -129,7 +129,8 @@ pub fn terminal_json(terminal: &TerminalId) -> Value {
 /// The answer to an ensure or attach: Node's `{id, replay, sizeOwner}`, the asking connection's key and the `terminal` it is
 /// ([`terminal_json`]). A replay window that starts inside a non-BMP character carries the lone low surrogate Node's string starts with
 /// as `replayLeadUnit`, which the adapter puts back in front of `replay` (JSON text from the core cannot hold a lone surrogate); the
-/// field is absent otherwise.
+/// field is absent otherwise. `replayGrids` (`[{at, cols, rows}]`, `at` in UTF-16 units of the replay with its lead unit) are the grids
+/// the replay was written at, the last the PTY's size now; `spawned` is true when this ensure started the shell.
 pub fn attached_reply(attached: &Attached, client: &str) -> Value {
     let mut reply = json!({
         "id": attached.id,
@@ -137,9 +138,14 @@ pub fn attached_reply(attached: &Attached, client: &str) -> Value {
         "sizeOwner": client_owner(attached.size_owner.as_ref(), client),
         "client": client,
         "terminal": terminal_json(&attached.terminal),
+        "spawned": attached.spawned,
     });
     if let Some(lead) = attached.replay_lead {
         reply["replayLeadUnit"] = json!(lead);
+    }
+    if !attached.replay_grids.is_empty() {
+        reply["replayGrids"] =
+            attached.replay_grids.iter().map(|grid| json!({ "at": grid.at, "cols": grid.cols, "rows": grid.rows })).collect::<Vec<_>>().into();
     }
     reply
 }
@@ -221,6 +227,7 @@ async fn publish_sections(mut changes: mpsc::UnboundedReceiver<Change>, tabs: Ar
         }
     }
 }
+
 impl TerminalService {
     pub fn new(manager: LocalProcessManager, feeds: Arc<ProcessFeeds>, publisher: Arc<dyn StatePublisher>, config: TerminalServiceConfig) -> Arc<Self> {
         let (changes, queue) = mpsc::unbounded_channel();
@@ -356,6 +363,27 @@ impl TerminalService {
         req.ctx.after_answer.keep(held);
         Ok(Reply::Value(json!({})))
     }
+
+    fn resize(&self, size: TerminalResizeParams, from: ConnectionId) {
+        // Only a claiming view is a size owner; any other view's resize has no client.
+        let client = if size.claim == Some(true) { connection_key(from) } else { String::new() };
+        // Node resized and announced the owner in one call (terminal-manager.ts:485-488): output the shell writes from
+        // here, relay flushes and the exit wait for the announcement; output already in the feed does not.
+        let deadline = tokio::time::Instant::now() + PUBLISH_DEADLINE;
+        let release = self.feeds.hold_new_output(size.tab_id.as_str()).map(|held| {
+            let (published, done) = tokio::sync::oneshot::channel();
+            mixdog_rt::spawn("terminal-owner-first", TaskClass::Work, async move {
+                let _ = tokio::time::timeout_at(deadline, done).await;
+                drop(held);
+            });
+            published
+        });
+        self.tabs.resize(size.tab_id.as_str(), u32::from(size.cols), u32::from(size.rows), &client);
+        if let Some(published) = release {
+            // A worker that is gone drops `published`, which ends the hold.
+            let _ = self.changes.send(Change::Barrier(published));
+        }
+    }
 }
 
 #[async_trait]
@@ -415,24 +443,7 @@ impl DomainService for TerminalService {
             }
             "terminal/resize" => {
                 if let Ok(size) = serde_json::from_value::<TerminalResizeParams>(params) {
-                    // Only a claiming view is a size owner; any other view's resize has no client.
-                    let client = if size.claim == Some(true) { connection_key(from) } else { String::new() };
-                    // Node resized and announced the owner in one call (terminal-manager.ts:485-488): output the shell writes from
-                    // here, relay flushes and the exit wait for the announcement; output already in the feed does not.
-                    let deadline = tokio::time::Instant::now() + PUBLISH_DEADLINE;
-                    let release = self.feeds.hold_new_output(size.tab_id.as_str()).map(|held| {
-                        let (published, done) = tokio::sync::oneshot::channel();
-                        mixdog_rt::spawn("terminal-owner-first", TaskClass::Work, async move {
-                            let _ = tokio::time::timeout_at(deadline, done).await;
-                            drop(held);
-                        });
-                        published
-                    });
-                    self.tabs.resize(size.tab_id.as_str(), u32::from(size.cols), u32::from(size.rows), &client);
-                    if let Some(published) = release {
-                        // A worker that is gone drops `published`, which ends the hold.
-                        let _ = self.changes.send(Change::Barrier(published));
-                    }
+                    self.resize(size, from);
                 }
             }
             _ => {}

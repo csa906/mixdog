@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import React, { act } from 'react';
-import { createRoot } from 'react-dom/client';
 import { installTestDom } from './test-support/test-dom.mjs';
 import { _runIdleReclaimForTest } from './idle-reclaim.ts';
 import { ProviderAccountsList } from './ProviderAccountsList.tsx';
@@ -62,17 +62,17 @@ test('SSH provider settings display PC availability without account or credentia
 });
 
 function harness(t) {
-  const { dom } = installTestDom(null, {
-    html: '<!doctype html><html><body><main></main></body></html>',
+  const { dom, root } = installTestDom(null, {
+    html: '<!doctype html><html><body><main id="root"></main></body></html>',
     jsdom: { url: 'https://mixdog.test/' },
     expose: ['HTMLElement'],
     actEnvironment: false,
+    rootId: 'root',
   });
   globalThis.ResizeObserver = class {
     observe() {}
     disconnect() {}
   };
-  const root = createRoot(document.querySelector('main'));
   t.after(async () => {
     await act(async () => root.unmount());
     dom.window.close();
@@ -802,6 +802,21 @@ test('settings show only removal for healthy accounts, reconnect for expired acc
   assert.equal(document.querySelector('[aria-expanded="true"]'), null);
 });
 
+test('Antigravity settings keep the reported plan beside its own account identity', async (t) => {
+  const render = harness(t);
+  const accounts = [
+    { id: 'a', label: 'Work', email: 'work@example.test', plan: 'Google AI Ultra' },
+    { id: 'b', label: 'other@example.test', email: 'other@example.test', plan: 'Google AI Pro' },
+    { id: 'c', label: 'Third', identity: 'third@example.test' },
+  ].map((account) => ({ ...account, authenticated: true, reauthRequired: false }));
+  const api = { invokeCapability: async () => ({ value: { selectedId: 'a', accounts, auto: true } }) };
+  await render(React.createElement(ProviderAccountsList, { api, provider: 'acp-antigravity' }));
+  const meta = (id) => document.querySelector(`[data-account-id="${id}"] .provider-account-meta`).textContent;
+  assert.equal(meta('a'), 'work@example.test · Google AI Ultra');
+  assert.equal(meta('b'), 'Google AI Pro');
+  assert.equal(meta('c'), 'third@example.test');
+});
+
 test('account rows show every usage window, the limit holding them and the switching policy', async (t) => {
   const render = harness(t);
   const now = Date.now();
@@ -856,11 +871,11 @@ test('account rows show every usage window, the limit holding them and the switc
       line.querySelector('em').textContent,
       line.querySelector('b').textContent,
     ]);
-  assert.deepEqual(meters('codex'), [['', '7D', 'Resets in 3d 2h', '61%']]);
+  assert.deepEqual(meters('codex'), [['', '7D', 'Resets in 3d 02h', '61%']]);
   assert.deepEqual(meters('claude'), [
     ['tone-danger', '5H', 'Resets in 1h 12m', '92%'],
-    ['tone-warning', '7D', 'Resets in 2d 2h', '75%'],
-    ['tone-danger', '7D FABLE', 'Resets in 2d 2h', '100%'],
+    ['tone-warning', '7D', 'Resets in 2d 02h', '75%'],
+    ['tone-danger', '7D FABLE', 'Resets in 2d 02h', '100%'],
   ]);
   assert.equal(row('claude').querySelector('.provider-account-usage i > i').style.width, '92%');
   assert.deepEqual(meters('fresh'), []);
@@ -918,7 +933,7 @@ test('the switching policy menu shows the current policy, survives a programmati
       ['headroom', 'false'],
     ]
   );
-  assert.match(menu.querySelector('[role="menuitem"]').textContent, /^Refresh usage/);
+  assert.equal(menu.querySelector('[role="menuitem"]'), null, 'the menu chooses a policy and nothing else');
   // A streaming turn pins the transcript on every token: a programmatic scroll
   // elsewhere must not close the open menu.
   await act(async () => document.body.dispatchEvent(new window.Event('scroll')));
@@ -950,7 +965,6 @@ test('refreshing usage re-measures through the dashboard; a single account keeps
   await render(React.createElement(ProviderAccountsList, { api, provider: 'openai-oauth', title: 'OpenAI' }));
   const button = document.querySelector('.provider-accounts-refresh');
   assert.ok(button, 'one account has a refresh action');
-  assert.equal(button.classList.contains('is-in-menu'), false, 'not hidden by the narrow-card rule');
   dashboardArgs.length = 0;
   await act(async () => button.click());
   assert.deepEqual(dashboardArgs, [{ refresh: true, refreshSetup: false, refreshProviders: ['openai-oauth'] }]);
@@ -1037,6 +1051,115 @@ test('account names are edited inline and persisted through the account API', as
   );
   assert.deepEqual(changes, [{ rename: { id: 'a', label: 'Work' } }]);
   assert.equal(document.querySelector('.provider-account-name').textContent, 'Work');
+});
+
+test('an account has one usage cap: every window’s handle moves together, the far right clears it, and the cap shows where reached', async (t) => {
+  const render = harness(t);
+  const changes = [];
+  const pool = {
+    selectedId: 'a',
+    auto: true,
+    accounts: [
+      {
+        id: 'a',
+        label: 'Work',
+        authenticated: true,
+        usage: { windows: [{ label: '5H', usedPct: 47 }, { label: '7D', usedPct: 61 }] },
+      },
+      {
+        id: 'b',
+        label: 'Personal',
+        authenticated: true,
+        usageCap: 80,
+        capReached: true,
+        limit: { scope: 'account' },
+        usage: { windows: [{ label: '5H', usedPct: 82 }] },
+      },
+    ],
+  };
+  const api = {
+    async invokeCapability({ capability, args }) {
+      if (capability === 'getUsageDashboard') return { value: { rows: [] } };
+      if (capability === 'updateProviderAccounts') {
+        changes.push(args[1]);
+        pool.accounts[0].usageCap = args[1].usageCap.percent;
+      }
+      return { value: structuredClone(pool) };
+    },
+  };
+  await render(React.createElement(ProviderAccountsList, { api, provider: 'openai-oauth', title: 'OpenAI' }));
+  const row = (id) => document.querySelector(`[data-account-id="${id}"]`);
+  const handles = (id) => [...row(id).querySelectorAll('.provider-account-cap input[type="range"]')];
+  assert.deepEqual(
+    handles('a').map((handle) => handle.value),
+    ['100', '100'],
+    'no cap: every handle at the far right'
+  );
+  assert.equal(document.querySelector('.provider-accounts-cap-note').textContent.length > 0, true);
+  // The capped account: a warning in place of the provider's limit, its window marked at the cap.
+  assert.deepEqual(
+    [...row('b').querySelectorAll('.settings-status')].map((pill) => pill.textContent),
+    ['Usage cap reached']
+  );
+  assert.ok(row('b').querySelector('.provider-account-usage > span[data-at-cap]'));
+
+  const drag = async (handle, value) => {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(handle, String(value));
+      handle.dispatchEvent(new window.Event('input', { bubbles: true }));
+      handle.dispatchEvent(new window.Event('change', { bubbles: true }));
+    });
+  };
+  await drag(handles('a')[0], 70);
+  assert.deepEqual(
+    handles('a').map((handle) => handle.value),
+    ['70', '70'],
+    'one cap per account'
+  );
+  assert.deepEqual(changes, [], 'nothing is saved while dragging');
+  await act(async () => handles('a')[0].dispatchEvent(new window.Event('pointerup', { bubbles: true })));
+  assert.deepEqual(changes, [{ usageCap: { id: 'a', percent: 70 } }]);
+
+  await drag(handles('a')[1], 100);
+  await act(async () => handles('a')[1].dispatchEvent(new window.KeyboardEvent('keyup', { bubbles: true })));
+  assert.deepEqual(changes.at(-1), { usageCap: { id: 'a', percent: null } }, 'the far right is no cap');
+});
+
+test('the usage-cap handle, its hatch and its label sit at the stored cap of the meter, in RTL too', async (t) => {
+  const render = harness(t);
+  const style = document.createElement('style');
+  style.textContent = readFileSync(new URL('./provider-accounts.css', import.meta.url), 'utf8');
+  document.head.append(style);
+  document.documentElement.dir = 'rtl';
+  const pool = {
+    selectedId: 'a',
+    auto: true,
+    accounts: [
+      { id: 'a', label: 'Work', authenticated: true, usageCap: 50, usage: { windows: [{ label: '7D', usedPct: 20 }] } },
+    ],
+  };
+  const api = {
+    async invokeCapability({ capability }) {
+      if (capability === 'getUsageDashboard') return { value: { rows: [] } };
+      return { value: structuredClone(pool) };
+    },
+  };
+  await render(React.createElement(ProviderAccountsList, { api, provider: 'openai-oauth', title: 'OpenAI' }));
+  const handle = document.querySelector('.provider-account-cap input[type="range"]');
+  // A native range puts its thumb at (value - min) / (max - min) of the track, which spans the meter.
+  const thumbAt = () =>
+    ((Number(handle.value) - Number(handle.min)) / (Number(handle.max) - Number(handle.min))) * 100;
+  assert.equal(thumbAt(), 50, 'the thumb at 50% of the meter');
+  const cap = document.querySelector('.provider-account-cap');
+  assert.equal(cap.style.getPropertyValue('--cap'), '50', 'the hatch and the label are placed at --cap% of the meter');
+  assert.equal(window.getComputedStyle(handle).direction, 'ltr', 'the handle runs left to right like the meter in RTL');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(handle, '0');
+    handle.dispatchEvent(new window.Event('input', { bubbles: true }));
+    handle.dispatchEvent(new window.Event('change', { bubbles: true }));
+  });
+  assert.equal(handle.value, '10', 'the least cap is 10%');
+  assert.equal(thumbAt(), 10);
 });
 
 test('credit line renders only with credits, formats Codex count vs Claude USD, and the switch persists', async (t) => {

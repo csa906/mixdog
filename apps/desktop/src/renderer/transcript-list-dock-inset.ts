@@ -1,4 +1,5 @@
 import { type MutableRefObject, type RefObject, useCallback, useLayoutEffect, useRef } from 'react';
+import { roundToDevicePixel } from './transcript-list-geometry';
 
 /** The viewport's own custom property for its inset: its scrollbar track,
  *  scroll-padding-bottom, clip-path, fade strip, and jump control stay clear
@@ -6,15 +7,11 @@ import { type MutableRefObject, type RefObject, useCallback, useLayoutEffect, us
 export const TRANSCRIPT_DOCK_INSET = '--transcript-dock-inset';
 /** The viewports 12-transcript.css runs on under a dock; any other has nothing covering it. */
 const DOCKED_VIEWPORT = '.conversation > .transcript-shell > .transcript';
-const DOCK_SIBLING = ':scope > .composer-region, :scope > .conversation-deleted-notice';
+const DOCK_SIBLING = ':scope > .composer-region, :scope > .composer-tray, :scope > .conversation-deleted-notice';
 
 function quantizeDockPx(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
-  const dpr =
-    typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
-      ? window.devicePixelRatio
-      : 1;
-  return Math.round(value * dpr) / dpr;
+  return roundToDevicePixel(value);
 }
 
 /** The height of a viewport's bottom the dock covers now, as the list last laid it out. */
@@ -55,6 +52,20 @@ export function dockInsetMatches(viewport: HTMLElement): boolean {
   if (!shell || !viewport.matches(DOCKED_VIEWPORT)) return true;
   const expected = measureDockInset(viewport, shell);
   return expected < 0 || Math.abs(transcriptDockInset(viewport) - expected) < 1;
+}
+
+const insetLaidOut = new WeakMap<HTMLElement, Set<() => void>>();
+
+/** Calls `listener` each time the list lays `viewport`'s inset out from the dock's height of that layout pass, after it
+ *  has re-pinned its end or kept its anchor. */
+export function onDockInsetLaidOut(viewport: HTMLElement, listener: () => void): () => void {
+  let listeners = insetLaidOut.get(viewport);
+  if (!listeners) {
+    listeners = new Set();
+    insetLaidOut.set(viewport, listeners);
+  }
+  listeners.add(listener);
+  return () => listeners.delete(listener);
 }
 
 /** Keeps the tail above the composer dock directly by observing `.composer-region`
@@ -111,7 +122,9 @@ export function useDockInset({
     if (watched.current?.element === element && watched.current?.dock === dock) return;
     watched.current?.stop();
     const apply = () => {
-      if (watched.current?.element === element && sync()) latest.current();
+      if (watched.current?.element !== element) return;
+      if (sync()) latest.current();
+      for (const listener of [...(insetLaidOut.get(element) ?? [])]) listener();
     };
     // Measure synchronously in layout effect so first paint already carries the dock inset,
     // and once more in a microtask after later sibling layout effects (composer textarea sizing).

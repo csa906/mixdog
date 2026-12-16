@@ -66,7 +66,6 @@ use crate::session::launch;
 const DOMAIN: &str = "account";
 const BEGIN: &str = "account/beginOAuthProviderLogin";
 const FORGET: &str = "account/forgetProviderAuth";
-const QUOTA_HISTORY: &str = "account/getQuotaHistory";
 
 /// The helper subcommand Python's `webbrowser` invokes as `BROWSER` during ACP runs.
 pub const BROWSER_HELPER_SUBCOMMAND: &str = "acp-browser";
@@ -125,11 +124,8 @@ pub struct BrowserEnv {
     pub fallback_reason: Option<BrowserFallbackReason>,
 }
 
-/// Quotes one argument for Python's POSIX `shlex.split(entry, posix=True)`, keeping backslashes, spaces,
-/// double quotes, `$` and `%` verbatim while escaping embedded `'`.
-fn shlex_quote(raw: &str) -> String {
-    format!("'{}'", raw.replace('\'', r"'\''"))
-}
+// Python's POSIX `shlex.split` reads a POSIX single-quoted word the way a POSIX shell does.
+use mixdog_core_api::domain::command::posix_quote as shlex_quote;
 
 /// Formats `BROWSER` for Python's `webbrowser` (`os.environ["BROWSER"].split(os.pathsep)` then
 /// `shlex.split(entry, posix=True)`) so it invokes `exe` with [`BROWSER_HELPER_SUBCOMMAND`] and `%s`.
@@ -685,7 +681,7 @@ impl Authenticate {
             self.agents.sign_in_told(&self.preset, *sign_in, *epoch, probed).await;
         }
         if told.is_some() {
-            connection.close_gracefully(crate::shared::grace(0)).await;
+            connection.close_gracefully(self.agents.server_grace(0)).await;
         } else {
             connection.kill();
             connection.exited().cancelled().await;
@@ -849,7 +845,7 @@ impl Agents {
         let program_path = installed.program.path.clone();
         let version = installed.version.clone();
         let home = self.home(preset);
-        let staging = home.with_file_name(format!("{}{}{}", preset.id, crate::registry::LOGIN_HOME, uuid::Uuid::new_v4().simple()));
+        let staging = home.with_file_name(format!("{}{}pid-{}-{}", preset.id, crate::registry::LOGIN_HOME, std::process::id(), uuid::Uuid::new_v4().simple()));
         let staging = AbsPath::new(&staging).ok_or_else(|| format!("{} is not an absolute folder", staging.display()))?;
         let files = self.parts.files.clone();
         files.make_folder(staging.clone()).await?;
@@ -955,13 +951,6 @@ impl DomainService for AgentLogins {
     }
 
     async fn call(&self, req: CoreRequest) -> Result<Reply, CoreError> {
-        // The account service knows the providers' rosters only: a pooled agent's accounts are named here.
-        if req.method.as_str() == QUOTA_HISTORY {
-            return Ok(match self.inner.call(req).await? {
-                Reply::Value(history) => Reply::Value(self.agents.label_quota_history(history).await),
-                other => other,
-            });
-        }
         let provider = req.params.get("providerId").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
         // Forgetting an agent's sign-in is the agent's own sign-out: Mixdog holds no credential of it to remove.
         if req.method.as_str() == FORGET

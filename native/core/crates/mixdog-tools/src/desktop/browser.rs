@@ -2,9 +2,10 @@
 //! The page is driven by Electron; approvals and grants for submit/post/upload are decided by
 //! the core's browser policy (`item/browser/requestApproval`), not here.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
 
 use async_trait::async_trait;
 use mixdog_browser_engine::limits::MAX_CONCURRENT;
@@ -145,10 +146,6 @@ fn has_value(input: &Map<String, Value>, name: &str) -> bool {
     input.get(name).is_some_and(|v| !v.is_null())
 }
 
-fn utf16_len(s: &str) -> usize {
-    mixdog_js::utf16_len(s)
-}
-
 /// A parsed `browser` call: the action and its input object.
 #[derive(Clone, PartialEq, Debug)]
 pub struct BrowserCall {
@@ -235,13 +232,13 @@ fn bounded_fields(action: &str, input: &Map<String, Value>, schema: &Map<String,
         let Some(max) = def.get("maxLength").and_then(Value::as_u64) else { continue };
         let Some(value) = input.get(name) else { continue };
         let limit = if name == "script" && action == "init_script" { 20_000 } else { max as usize };
-        if !value.as_str().is_some_and(|s| utf16_len(s) <= limit) {
+        if !value.as_str().is_some_and(|s| mixdog_js::utf16_len(s) <= limit) {
             return Err(format!("browser action \"{action}\" input.{name} must be a string of at most {limit} characters"));
         }
     }
     for (name, count, item) in [("modifiers", 4, 20), ("paths", 10, 32_767), ("resourceTypes", 20, 40), ("values", 100, 4_096), ("tabs", 24, 64)] {
         let Some(value) = input.get(name) else { continue };
-        let ok = value.as_array().is_some_and(|a| a.len() <= count && a.iter().all(|v| v.as_str().is_some_and(|s| utf16_len(s) <= item)));
+        let ok = value.as_array().is_some_and(|a| a.len() <= count && a.iter().all(|v| v.as_str().is_some_and(|s| mixdog_js::utf16_len(s) <= item)));
         if !ok {
             return Err(format!("browser action \"{action}\" input.{name} requires at most {count} strings of at most {item} characters"));
         }
@@ -292,10 +289,6 @@ const RULES: [Rule; 17] = [
 
 fn action_rules(action: &str, input: &Map<String, Value>) -> Result<(), String> {
     RULES.iter().try_for_each(|rule| rule(action, input))
-}
-
-fn string_len(value: &str) -> usize {
-    mixdog_js::utf16_len(value)
 }
 
 fn navigate_rule(action: &str, input: &Map<String, Value>) -> Result<(), String> {
@@ -386,7 +379,7 @@ fn target_spec(spec: &Value, at: &str) -> Result<(), String> {
     }
     for (name, limit) in [("role", 60), ("name", 500), ("selector", 4_096)] {
         if let Some(v) = spec.get(name)
-            && !v.as_str().is_some_and(|s| string_len(s) <= limit)
+            && !v.as_str().is_some_and(|s| mixdog_js::utf16_len(s) <= limit)
         {
             return Err(format!("{at}.{name} must be a string of at most {limit} characters"));
         }
@@ -451,7 +444,7 @@ fn fill_field_verdict(field: &Value, index: usize) -> Result<bool, String> {
     if payloads != 1 || (has_text && has_value) {
         return Err(format!("{at} requires exactly one of text/value, values, or checked"));
     }
-    let long = |v: Option<&Value>, max: usize| v.and_then(Value::as_str).is_some_and(|s| string_len(s) > max);
+    let long = |v: Option<&Value>, max: usize| v.and_then(Value::as_str).is_some_and(|s| mixdog_js::utf16_len(s) > max);
     if (has_ref && long(field.get("ref"), 128))
         || long(field.get("text"), 100_000)
         || long(field.get("value"), 100_000)
@@ -562,9 +555,9 @@ fn extract_rule(action: &str, input: &Map<String, Value>) -> Result<(), String> 
         return Err("browser action \"extract\" requires a non-empty input.selector".to_owned());
     }
     if let Some(names) = input.get("attributes") {
-        let ok = names
-            .as_array()
-            .is_some_and(|a| !a.is_empty() && a.len() <= 12 && a.iter().all(|n| n.as_str().is_some_and(|n| !n.js_trim().is_empty() && string_len(n) <= 60)));
+        let ok = names.as_array().is_some_and(|a| {
+            !a.is_empty() && a.len() <= 12 && a.iter().all(|n| n.as_str().is_some_and(|n| !n.js_trim().is_empty() && mixdog_js::utf16_len(n) <= 60))
+        });
         if !ok {
             return Err("browser action \"extract\" input.attributes requires 1 to 12 attribute names".to_owned());
         }
@@ -595,7 +588,7 @@ fn expect_rule(action: &str, input: &Map<String, Value>) -> Result<(), String> {
     let Some(expected) = input.get("expect") else { return Ok(()) };
     let ok = expected.as_object().is_some_and(|e| {
         e.keys().all(|k| ["text", "textGone", "url", "timeoutMs"].contains(&k.as_str()))
-            && ["text", "textGone", "url"].iter().all(|n| e.get(*n).is_none_or(|v| v.as_str().is_some_and(|s| string_len(s) <= 10_000)))
+            && ["text", "textGone", "url"].iter().all(|n| e.get(*n).is_none_or(|v| v.as_str().is_some_and(|s| mixdog_js::utf16_len(s) <= 10_000)))
     });
     if ok { Ok(()) } else { Err(format!("browser action \"{action}\" input.expect is invalid or too large")) }
 }
@@ -669,12 +662,12 @@ fn sequence_steps(steps: Option<&Value>) -> Result<(), String> {
         }
         for (name, limit) in [("ref", 128), ("text", 100_000), ("textGone", 10_000), ("url", 8_192), ("key", 100)] {
             if let Some(v) = step.get(name)
-                && !v.as_str().is_some_and(|s| string_len(s) <= limit)
+                && !v.as_str().is_some_and(|s| mixdog_js::utf16_len(s) <= limit)
             {
                 return Err(format!("{at}.{name} must be a string of at most {limit} characters"));
             }
         }
-        if step.get("values").and_then(Value::as_array).is_some_and(|v| v.iter().any(|s| s.as_str().is_some_and(|s| string_len(s) > 4_096))) {
+        if step.get("values").and_then(Value::as_array).is_some_and(|v| v.iter().any(|s| s.as_str().is_some_and(|s| mixdog_js::utf16_len(s) > 4_096))) {
             return Err(format!("{at}.values entries are limited to 4096 characters"));
         }
     }
@@ -728,22 +721,56 @@ fn rule_operation(action: &str, input: &Map<String, Value>) -> Result<(), String
     Ok(())
 }
 
-/// The browser commands of both tools running now, in this process: the allowance of `MAX_CONCURRENT_BROWSER_COMMANDS`.
-static RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// The browser commands of both tools running now in this process, per session: each session's allowance of
+/// `MAX_CONCURRENT_BROWSER_COMMANDS`. A command waiting for a person to let go of a page holds its place for that long, so one
+/// session's waiting commands never refuse another session's.
+struct Running(Mutex<BTreeMap<String, usize>>);
 
-/// A place among the commands running at once; given back when dropped.
-struct Slot(&'static AtomicUsize);
+impl Running {
+    const fn new() -> Self {
+        Self(Mutex::new(BTreeMap::new()))
+    }
+
+    fn counts(&self) -> MutexGuard<'_, BTreeMap<String, usize>> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(test)]
+    fn of(&self, session: &str) -> usize {
+        self.counts().get(session).copied().unwrap_or(0)
+    }
+}
+
+static RUNNING: Running = Running::new();
+
+/// A place among the commands of a session running at once; given back when dropped.
+struct Slot {
+    running: &'static Running,
+    session: String,
+}
 
 impl Slot {
-    /// `None` when [`MAX_CONCURRENT`] commands already run.
-    fn take(running: &'static AtomicUsize) -> Option<Self> {
-        running.try_update(Ordering::SeqCst, Ordering::SeqCst, |now| (now < MAX_CONCURRENT).then_some(now + 1)).ok().map(|_| Self(running))
+    /// `None` when [`MAX_CONCURRENT`] commands of `session` already run.
+    fn take(running: &'static Running, session: &str) -> Option<Self> {
+        let mut counts = running.counts();
+        let now = counts.entry(session.to_owned()).or_default();
+        if *now >= MAX_CONCURRENT {
+            return None;
+        }
+        *now += 1;
+        Some(Self { running, session: session.to_owned() })
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut counts = self.running.counts();
+        if let Some(now) = counts.get_mut(&self.session) {
+            *now -= 1;
+            if *now == 0 {
+                counts.remove(&self.session);
+            }
+        }
     }
 }
 
@@ -751,7 +778,7 @@ pub struct BrowserTool {
     spec: ToolSpec,
     host: Arc<dyn HostCommands>,
     schema_fields: Map<String, Value>,
-    running: &'static AtomicUsize,
+    running: &'static Running,
 }
 
 impl BrowserTool {
@@ -772,6 +799,9 @@ impl BrowserTool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
     use serde_json::json;
 
     use super::*;
@@ -995,11 +1025,11 @@ mod tests {
         }
     }
 
-    /// The agent tool path holds at most `MAX_CONCURRENT` commands at once: the next is refused with the bridge's words and never
-    /// reaches the host, and a finished command gives its place back.
+    /// The agent tool path holds at most `MAX_CONCURRENT` commands of a session at once: the next is refused with the bridge's
+    /// words and never reaches the host, another session's still goes through, and a finished command gives its place back.
     #[tokio::test]
     async fn a_thirty_third_browser_command_is_refused_and_a_finished_one_frees_its_place() {
-        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        static COUNT: Running = Running::new();
         let host = Arc::new(Held::default());
         let mut tool = BrowserTool::browser(host.clone());
         tool.running = &COUNT;
@@ -1019,17 +1049,32 @@ mod tests {
         let refused = tool.call(&crate::orch::tests::ctx(), json!({ "action": "list_tabs" })).await.expect_err("the 33rd is refused");
         assert_eq!(refused.message_for_model, "Error: too many concurrent browser commands");
         assert_eq!(host.reached.load(Ordering::SeqCst), MAX_CONCURRENT, "the refused command was not sent");
+        // Those 32 may be waiting for a person to let go of a page: another session's command is not refused for them.
+        let mut other = crate::orch::tests::ctx();
+        other.thread_id = mixdog_protocol::ThreadId::from("sess_other");
+        let elsewhere = tokio::spawn({
+            let tool = tool.clone();
+            async move { tool.call(&other, json!({ "action": "list_tabs" })).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while host.reached.load(Ordering::SeqCst) <= MAX_CONCURRENT {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("another session's command reached the host");
         host.release.notify_waiters();
         for task in running {
             assert!(task.await.unwrap().is_ok());
         }
-        assert_eq!(COUNT.load(Ordering::SeqCst), 0);
+        assert!(elsewhere.await.unwrap().is_ok());
+        assert_eq!(COUNT.of("sess_lead1"), 0);
         let again = tokio::spawn({
             let tool = tool.clone();
             async move { tool.call(&crate::orch::tests::ctx(), json!({ "action": "list_tabs" })).await }
         });
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while host.reached.load(Ordering::SeqCst) <= MAX_CONCURRENT {
+            while host.reached.load(Ordering::SeqCst) <= MAX_CONCURRENT + 1 {
                 tokio::task::yield_now().await;
             }
         })
@@ -1040,7 +1085,7 @@ mod tests {
     }
     #[tokio::test]
     async fn an_aborted_browser_call_releases_its_admission_slot() {
-        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        static COUNT: Running = Running::new();
         let host = Arc::new(Held::default());
         let mut tool = BrowserTool::browser(host.clone());
         tool.running = &COUNT;
@@ -1052,10 +1097,10 @@ mod tests {
         })
         .await
         .expect("the command reached the host");
-        assert_eq!(COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(COUNT.of("sess_lead1"), 1);
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        assert_eq!(COUNT.load(Ordering::SeqCst), 0);
+        assert_eq!(COUNT.of("sess_lead1"), 0);
     }
 
     /// What the model reads when a browser call is malformed: the exact refusal for each rule.
@@ -1118,7 +1163,6 @@ mod tests {
         let browser_spec = spec_from_def(include_str!("defs/browser.json"), false, &[]);
         let browser = browser_spec.input_schema["properties"]["input"]["properties"].as_object().cloned().unwrap_or_default();
 
-        // Finding #4, #10, #11: opt-in snapshot control on mutations, evaluate, and wait.
         for args in [
             json!({"action": "click", "input": {"ref": "p1-s1-e1", "snapshot": "none"}}),
             json!({"action": "click", "input": {"ref": "p1-s1-e1", "snapshot": "brief"}}),
@@ -1138,7 +1182,6 @@ mod tests {
             "browser action \"click\" cannot combine input.snapshot=\"none\" with input.brief=true"
         );
 
-        // Finding #8: close_tab accepts single tab, tabs array, or all:true, and rejects contradictions.
         for args in [
             json!({"action": "close_tab", "input": {"tab": "alpha"}}),
             json!({"action": "close_tab", "input": {"tabs": ["alpha", "beta"]}}),
@@ -1150,7 +1193,6 @@ mod tests {
         assert!(validate("browser", &json!({"action": "close_tab", "input": {"tabs": []}}), &browser).is_err());
         assert!(validate("browser", &json!({"action": "close_tab", "input": {"all": true, "tab": "alpha"}}), &browser).is_err());
 
-        // Finding #9: navigate rejects mode and accepts includeScreenshot; wait requires a condition; scroll accepts text.
         assert_eq!(
             validate("browser", &json!({"action": "navigate", "input": {"url": "https://example.test", "mode": "visual"}}), &browser).unwrap_err(),
             "browser action \"navigate\" does not accept input field(s): mode"
@@ -1189,8 +1231,8 @@ impl Tool for BrowserTool {
         if input.to_string().len() > MAX_REQUEST_BYTES {
             return Err(invalid("input", format!("browser command exceeds {MAX_REQUEST_BYTES} bytes")));
         }
-        // The 33rd command at once is refused as the bridge refuses it (its 429), before anything is sent.
-        let Some(_slot) = Slot::take(self.running) else {
+        // A session's 33rd command at once is refused as the bridge refuses it (its 429), before anything is sent.
+        let Some(_slot) = Slot::take(self.running, ctx.thread_id.as_str()) else {
             return Err(ToolError::new(ToolErrorCode::Failed { reason: CAPACITY_REFUSAL.to_owned() }, format!("Error: {CAPACITY_REFUSAL}")));
         };
         // A Browser Use card the engine raises for this call asks through the call's own gate (s4-tool-adapter).

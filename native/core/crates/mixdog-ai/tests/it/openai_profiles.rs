@@ -516,7 +516,8 @@ fn effort_updates_ride_as_items_and_the_initial_effort_leads() {
     let effort = EffortProjection::from_session("low", [(0, "low".to_owned()), (2, "high".to_owned()), (3, "high".to_owned())], &wire).unwrap();
     assert_eq!(effort.updates.len(), 1, "an unchanged effort is not an update");
     let mut profile = gateway("custom", false);
-    profile.reasoning = Some(mixdog_ai::providers::openai::profile::ReasoningSpec { summary: false, default_effort: None, effort_aliases: vec![] });
+    profile.reasoning =
+        Some(mixdog_ai::providers::openai::profile::ReasoningSpec { summary: false, default_effort: None, effort_aliases: vec![], persistent: false });
     let req = request("m", history, vec![], None);
     let body = body_of(&profile, &BuildInputs { effort: Some(&effort), ..BuildInputs::new(&req) });
     assert_eq!(body["reasoning"], json!({"effort": "low"}));
@@ -527,55 +528,6 @@ fn effort_updates_ride_as_items_and_the_initial_effort_leads() {
 
     let none = |e: &str| (e != "ultra").then(|| e.to_owned());
     assert!(EffortProjection::from_session("low", [(1, "ultra".to_owned())], &none).is_none());
-}
-
-#[test]
-fn the_subscription_route_sends_the_persistent_effort_under_its_wire_name() {
-    let codex = first_party_configs().into_iter().nth(1).unwrap().1;
-    let mut req = request("gpt-6.3-astra", vec![text(Role::User, "a"), text(Role::Assistant, "ok"), text(Role::User, "b")], vec![], None);
-    req.options.effort = Some("persistent".into());
-    assert_eq!(build(&codex, &req).map["reasoning"]["effort"], json!("disabled"));
-
-    // A conversation that switched to it keeps its first effort and carries the switch as an update.
-    let wire = |e: &str| Some(mixdog_ai::effort::persistent_wire(e).to_owned());
-    let effort = EffortProjection::from_session("high", [(2, "persistent".to_owned())], &wire).unwrap();
-    let body = mixdog_ai::providers::openai::body::build_with(&codex, &req, Some(&effort)).map;
-    assert_eq!(body["reasoning"]["effort"], json!("high"));
-    let updates: Vec<&Value> = body["input"].as_array().unwrap().iter().filter(|i| i["type"] == "configuration_update").collect();
-    assert_eq!(updates, [&json!({"type": "configuration_update", "reasoning": {"effort": "disabled"}})]);
-}
-
-/// A developer message is the model's `developer` item where it stands in the history, not a user message; an effort
-/// update of the tool batch before it still follows that batch.
-#[test]
-fn a_developer_message_is_a_developer_item_between_the_rows_it_stands_between() {
-    let mode = "<persistent_mode>\nKeep going.\n</persistent_mode>";
-    let clock = "<current_time_reminder>It is 2026-12-07 14:20:00 UTC.</current_time_reminder>";
-    let history = vec![
-        text(Role::User, "a"),
-        text(Role::Developer, mode),
-        assistant_calls("", vec![call("c1", "Read", json!({}))]),
-        tool("c1", "r"),
-        text(Role::Developer, clock),
-    ];
-    let wire = |e: &str| Some(e.to_owned());
-    let effort = EffortProjection::from_session("low", [(0, "low".to_owned()), (3, "high".to_owned())], &wire).unwrap();
-    let mut profile = gateway("custom", false);
-    profile.reasoning = Some(mixdog_ai::providers::openai::profile::ReasoningSpec { summary: false, default_effort: None, effort_aliases: vec![] });
-    let req = request("m", history, vec![], None);
-    let body = body_of(&profile, &BuildInputs { effort: Some(&effort), ..BuildInputs::new(&req) });
-    let kinds: Vec<_> = body["input"].as_array().unwrap().iter().map(|i| i["type"].as_str().or(i["role"].as_str()).unwrap()).collect();
-    assert_eq!(kinds, ["user", "developer", "function_call", "function_call_output", "configuration_update", "developer"]);
-    assert_eq!(body["input"][1], json!({"role": "developer", "content": [{"type": "input_text", "text": mode}]}));
-
-    // The subscription route sends it in the reference client's message form.
-    let codex = first_party_configs().into_iter().nth(1).unwrap().1;
-    let sent = build(&codex, &request("gpt-6.3-astra", req.messages.clone(), vec![], None)).map;
-    let item = sent["input"].as_array().unwrap().iter().find(|item| item["content"][0]["text"] == clock).expect("the clock line");
-    assert_eq!(
-        item,
-        &json!({"type": "message", "role": "developer", "content": [{"type": "input_text", "text": clock}], "internal_chat_message_metadata_passthrough": {}})
-    );
 }
 
 #[test]

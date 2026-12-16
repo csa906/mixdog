@@ -46,6 +46,70 @@ fn steer_row_body(input: &SteerInput, stage: DrainStage, now_ms: i64) -> Option<
     Some(mixdog_agent::message_row::row_of(&message))
 }
 
+impl SteerAttempt {
+    /// The ids a delivery of queue entry `qid` names (`deliveryIds`): its own id when the attempt recorded none.
+    fn delivery_ids_of(&self, qid: &str) -> Vec<String> {
+        self.delivery_ids.get(qid).cloned().unwrap_or_else(|| vec![qid.to_owned()])
+    }
+}
+
+/// The facts of a steer delivery's rows as read off the actor: the deferred reply that goes first, then each input's row.
+type PreparedSteerRows = Result<(Option<Box<(ItemCommit, RowFacts)>>, Vec<(Vec<QueuedId>, Value, RowFacts)>), CoreError>;
+
+/// The rows a steer delivery stores, before their facts are read: each with the card it names when that card left the view.
+struct SteerRows {
+    rows: Vec<(Vec<QueuedId>, Value, Option<String>)>,
+    before: Option<(ItemCommit, Option<String>)>,
+}
+
+/// A steer attempt's finish is answered `inputs` once the records it wrote are durable (`durable`), or at once when it wrote
+/// none to wait for.
+fn answer_steer_finish(reply: SteerFinishReply, durable: Option<oneshot::Receiver<Result<(), RunError>>>, inputs: Vec<SteerInput>) {
+    match durable {
+        Some(ack_rx) => {
+            tokio::spawn(async move {
+                let res = match ack_rx.await {
+                    Ok(Ok(())) => Ok(inputs),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(RunError::Closed),
+                };
+                let _ = reply.send(res);
+            });
+        }
+        None => {
+            let _ = reply.send(Ok(inputs));
+        }
+    }
+}
+
+/// A user prompt whose delivery is uncertain stays queued and held: its dispatch intent (`deliveryIds`), held by a Stop, at
+/// `later`. True when the entry changed.
+pub(super) fn hold_uncertain_prompt(entry: &mut Value, delivery_ids: impl FnOnce() -> Vec<String>) -> bool {
+    let mut changed = false;
+    if !super::super::control::is_delivery_uncertain(entry) {
+        entry[super::super::control::DISPATCH_INTENT] = json!({ "deliveryIds": delivery_ids() });
+        changed = true;
+    }
+    if !super::super::control::is_held_by_stop(entry) {
+        entry[super::super::control::HELD_BY_STOP] = json!(true);
+        changed = true;
+    }
+    if entry.get("priority").and_then(Value::as_str) != Some("later") {
+        entry["priority"] = json!("later");
+        changed = true;
+    }
+    changed
+}
+
+/// An entry that is no user prompt (a task notification) is never held: it returns to the ordinary queue, its dispatch intent
+/// and hold dropped. True when the entry changed.
+pub(super) fn release_held_entry(entry: &mut Value) -> bool {
+    let Some(obj) = entry.as_object_mut() else { return false };
+    let intent = obj.shift_remove(super::super::control::DISPATCH_INTENT).is_some();
+    let held = obj.shift_remove(super::super::control::HELD_BY_STOP).is_some();
+    intent || held
+}
+
 impl SessionActor {
     /// Answers `tx` once everything accepted so far is on disk (`Ok`; a write a failed save held goes again with it), or
     /// once that write fails (`Err`).
@@ -193,6 +257,7 @@ impl SessionActor {
                     self.patch_spinner([("liveCall", figure)]);
                 }
             }
+            ProducerMsg::ToolArgs { turn, item, preview } => self.on_tool_args(&turn, item, preview),
             ProducerMsg::Shown { turn, shown } => {
                 if self.active(&turn) {
                     self.run_shown(turn, shown);
@@ -342,6 +407,7 @@ impl SessionActor {
                 // A hidden prompt with no shown row after it takes no row from the screen: Node's store never held one, so its
                 // rows are not replaced (no `structureRevision`).
                 let note = cut.map(|cut| self.history_reset(HistoryResetReason::Rewind, self.before_rewind(cut)));
+                let taken = self.turns_from(ordinal);
                 let record = Record::Rewind(RewindRecord { to_ordinal: ordinal, reason: RewindReason::Rewind, op: None });
                 self.transcript_rewritten = true;
                 self.deps.side.forget(&self.id, crate::session::turn_ops::SideEnd::Transcript);
@@ -355,6 +421,8 @@ impl SessionActor {
                 if let Some(reset) = self.agent_session_reset() {
                     trailing.push(reset);
                 }
+                // The rewind and the loop the run's own turn opened, which leaves with that turn, are one unit.
+                self.outbox.begin_unit(false);
                 if trailing.is_empty() {
                     self.accept_record(record, Class::Normal, Display::None, notes, vec![Effect::ItemAck(ack)]);
                 } else {
@@ -366,6 +434,9 @@ impl SessionActor {
                         self.accept_record(reset, Class::Normal, Display::None, Vec::new(), effects);
                     }
                 }
+                self.remove_turns_loop(&|turn| taken.contains(turn));
+                self.outbox.end_unit();
+                self.reshow_owner_opens(ordinal, &|turn| turn.is_some_and(|turn| taken.contains(turn)));
             }
             ProducerMsg::TakeSteers { turn, request, reply } => {
                 self.take_steers(turn, request, reply, std::collections::HashMap::new());
@@ -373,8 +444,8 @@ impl SessionActor {
             ProducerMsg::PeekSteers { turn, request, reply } => {
                 self.peek_steers(turn, request, reply);
             }
-            ProducerMsg::CanSendNow { turn, qid, reply } => {
-                self.can_send_now(turn, &qid, reply);
+            ProducerMsg::CanSendNow { turn, qid, interrupt, reply } => {
+                self.can_send_now(turn, &qid, interrupt, reply);
             }
             ProducerMsg::ReserveSteers { turn, request, only_qid, expected, now_ms, before, cancel, reply } => {
                 self.prepare_reserve_steers(turn, request, only_qid, expected, now_ms, before, cancel, reply);
@@ -456,7 +527,7 @@ impl SessionActor {
             }
             // `raiseTurnHop(opts.session, merged.transcriptMeta)` (`steering.mjs:145`): a
             // bot's message at a higher hop makes the running turn bot-descended at that hop.
-            self.cell.turn_chain.raise(pending::steered_meta(&entry));
+            self.cell.turn_chain.raise(pending::steered_meta(&entry).as_ref());
             let entry = delivered;
             out.push(pending::steered(qid.clone(), &entry));
             taken.push(qid);
@@ -497,7 +568,7 @@ impl SessionActor {
                 // Nothing that carries content is released back to the queue.
                 if !groups.is_empty() {
                     for meta in pending::group_metas(&deliver) {
-                        self.cell.turn_chain.raise(Some(meta));
+                        self.cell.turn_chain.raise(Some(&meta));
                     }
                     self.sync_turn_chain();
                     taken.extend(deliver.into_iter().map(|(qid, _)| qid));
@@ -608,7 +679,7 @@ impl SessionActor {
         let _ = reply.send(preview);
     }
 
-    fn can_send_now(&self, turn: TurnId, qid: &QueuedId, reply: oneshot::Sender<bool>) {
+    fn can_send_now(&mut self, turn: TurnId, qid: &QueuedId, interrupt: bool, reply: oneshot::Sender<bool>) {
         let valid = self.active(&turn)
             && !self.run.as_ref().is_some_and(|run| run.token.is_cancelled())
             && self.projected.queue.iter().find(|q| q.qid == qid.as_str()).is_some_and(|q| {
@@ -619,7 +690,8 @@ impl SessionActor {
                     && q.entry.get("priority").and_then(Value::as_str) == Some("now")
                     && self.can_claim_steer(q.qid.as_str(), &q.entry)
             });
-        let _ = reply.send(valid);
+        let accepted = valid && (!interrupt || (!reply.is_closed() && self.interrupt_for_priority(&turn, qid)));
+        let _ = reply.send(accepted);
     }
 
     fn matches_expected_groups(actual: &[SteerInput], expected: &[ExpectedSteerGroup]) -> bool {
@@ -631,6 +703,17 @@ impl SessionActor {
     /// armed writer for `turn` to finish or abort. Never settles an armed attempt directly.
     pub(super) fn signal_attempts_stop_or_end(&mut self, turn: &TurnId) {
         let ids: Vec<AttemptId> = self.steer_attempts.iter().filter_map(|(&id, a)| (a.turn == *turn).then_some(id)).collect();
+        self.revoke_unarmed(ids);
+    }
+
+    /// Revokes every unarmed permit and signals every armed writer on session shutdown.
+    pub(super) fn signal_all_attempts_stop_or_end(&mut self) {
+        let ids: Vec<AttemptId> = self.steer_attempts.keys().copied().collect();
+        self.revoke_unarmed(ids);
+    }
+
+    /// Each attempt of `ids` whose permit is not armed yet is revoked and settles `NotSent`; an armed one finishes by itself.
+    fn revoke_unarmed(&mut self, ids: Vec<AttemptId>) {
         for id in ids {
             let revoked = self.steer_attempts.get(&id).is_some_and(|a| a.control.try_revoke_unarmed());
             if revoked {
@@ -639,15 +722,79 @@ impl SessionActor {
         }
     }
 
-    /// Revokes every unarmed permit and signals every armed writer on session shutdown.
-    pub(super) fn signal_all_attempts_stop_or_end(&mut self) {
-        let ids: Vec<AttemptId> = self.steer_attempts.keys().copied().collect();
-        for id in ids {
-            let revoked = self.steer_attempts.get(&id).is_some_and(|a| a.control.try_revoke_unarmed());
-            if revoked {
-                self.finish_steer_attempt(id, DeliveryOutcome::NotSent, None);
-            }
-        }
+    /// The rows a steer delivery of `preview` stores, and the reply `before` it, for their facts to be read.
+    fn steer_rows(&self, preview: Vec<SteerInput>, stage: DrainStage, now_ms: i64, before: Option<Box<ItemCommit>>) -> SteerRows {
+        let unseen_card = |body: &Value| {
+            body.pointer(CARD_ID)
+                .and_then(Value::as_str)
+                .filter(|card| !self.projected.window.iter().any(|row| row.item.id().as_str() == *card))
+                .map(str::to_owned)
+        };
+        let rows = preview
+            .into_iter()
+            .filter_map(|input| {
+                let body = steer_row_body(&input, stage, now_ms)?;
+                let card = unseen_card(&body);
+                Some((input.queued_ids, body, card))
+            })
+            .collect();
+        let before = before.map(|item| {
+            let card = unseen_card(&item.body);
+            (*item, card)
+        });
+        SteerRows { rows, before }
+    }
+
+    /// Reads the facts of a steer delivery's rows on the io lane (`job`), then hands them to the actor in the run's line as
+    /// `done(read)` (`task` waits for room when the line is full). A row whose card is gone from the stored history too shows itself.
+    fn read_steer_facts(
+        &self,
+        job: &'static str,
+        task: &'static str,
+        rows: SteerRows,
+        cancel: &CancellationToken,
+        done: impl FnOnce(PreparedSteerRows) -> ProducerMsg + Send + 'static,
+    ) {
+        let SteerRows { rows, before } = rows;
+        let (store, records, thread, prod_tx) = (self.deps.attachments.clone(), self.deps.store.clone(), self.id.clone(), self.ch.prod_tx.clone());
+        mixdog_core_base::support::lane_job(
+            self.deps.lanes.io,
+            job,
+            cancel,
+            move |lane| {
+                let cut_gone_card = |body: &mut Value, card: Option<String>| {
+                    if let Some(card) = card
+                        && !matches!(records.history_row(lane, &thread, &card), Ok(Some(_)))
+                        && let Some(transcript) = body.pointer_mut("/meta/transcript").and_then(Value::as_object_mut)
+                    {
+                        transcript.shift_remove("cardId");
+                        transcript.insert("cardCut".into(), Value::Bool(true));
+                    }
+                };
+                let before_prepared = before.map(|(mut item, card)| {
+                    let facts = store.facts(lane, &mut item.body);
+                    cut_gone_card(&mut item.body, card);
+                    Box::new((item, facts))
+                });
+                let rows = rows
+                    .into_iter()
+                    .map(|(queued_ids, mut body, card)| {
+                        let facts = store.facts(lane, &mut body);
+                        cut_gone_card(&mut body, card);
+                        (queued_ids, body, facts)
+                    })
+                    .collect::<Vec<_>>();
+                (before_prepared, rows)
+            },
+            move |read| {
+                let msg = done(read);
+                if let Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) = prod_tx.try_send(msg) {
+                    drop(mixdog_rt::spawn(task, mixdog_rt::TaskClass::Work, async move {
+                        let _ = prod_tx.send(msg).await;
+                    }));
+                }
+            },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -685,74 +832,22 @@ impl SessionActor {
             let _ = reply.send(Ok(None));
             return;
         }
-        let work: Vec<(Vec<QueuedId>, Value, Option<String>)> = preview
-            .into_iter()
-            .filter_map(|input| {
-                let body = steer_row_body(&input, request.stage, now_ms)?;
-                let unseen_card = body
-                    .pointer(CARD_ID)
-                    .and_then(Value::as_str)
-                    .filter(|card| !self.projected.window.iter().any(|row| row.item.id().as_str() == *card))
-                    .map(str::to_owned);
-                Some((input.queued_ids, body, unseen_card))
-            })
-            .collect();
-        let before_work = before.map(|item| {
-            let unseen_card = item
-                .body
-                .pointer(CARD_ID)
-                .and_then(Value::as_str)
-                .filter(|card| !self.projected.window.iter().any(|row| row.item.id().as_str() == *card))
-                .map(str::to_owned);
-            (*item, unseen_card)
-        });
-        if work.is_empty() && before_work.is_none() {
+        let rows = self.steer_rows(preview, request.stage, now_ms, before);
+        if rows.rows.is_empty() && rows.before.is_none() {
             self.complete_reserve_steers(turn, request, only_qid, expected, now_ms, cancel, Ok((None, Vec::new())), reply);
             return;
         }
-        let (store, records, thread, prod_tx) = (self.deps.attachments.clone(), self.deps.store.clone(), self.id.clone(), self.ch.prod_tx.clone());
         let job_cancel = cancel.clone();
-        mixdog_core_base::support::lane_job(
-            self.deps.lanes.io,
-            "steer-reserve-facts",
-            &job_cancel,
-            move |lane| {
-                let before_prepared = before_work.map(|(mut item, unseen_card)| {
-                    let facts = store.facts(lane, &mut item.body);
-                    if let Some(card) = unseen_card
-                        && !matches!(records.history_row(lane, &thread, &card), Ok(Some(_)))
-                        && let Some(transcript) = item.body.pointer_mut("/meta/transcript").and_then(Value::as_object_mut)
-                    {
-                        transcript.shift_remove("cardId");
-                        transcript.insert("cardCut".into(), Value::Bool(true));
-                    }
-                    Box::new((item, facts))
-                });
-                let rows = work
-                    .into_iter()
-                    .map(|(queued_ids, mut body, unseen_card)| {
-                        let facts = store.facts(lane, &mut body);
-                        if let Some(card) = unseen_card
-                            && !matches!(records.history_row(lane, &thread, &card), Ok(Some(_)))
-                            && let Some(transcript) = body.pointer_mut("/meta/transcript").and_then(Value::as_object_mut)
-                        {
-                            transcript.shift_remove("cardId");
-                            transcript.insert("cardCut".into(), Value::Bool(true));
-                        }
-                        (queued_ids, body, facts)
-                    })
-                    .collect::<Vec<_>>();
-                (before_prepared, rows)
-            },
-            move |read| {
-                let msg = ProducerMsg::CompleteReserveSteers { turn, request, only_qid, expected, now_ms, cancel, prepared: read, reply };
-                if let Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) = prod_tx.try_send(msg) {
-                    drop(mixdog_rt::spawn("session.reserve-steers", mixdog_rt::TaskClass::Work, async move {
-                        let _ = prod_tx.send(msg).await;
-                    }));
-                }
-            },
-        );
+        self.read_steer_facts("steer-reserve-facts", "session.reserve-steers", rows, &job_cancel, move |read| ProducerMsg::CompleteReserveSteers {
+            turn,
+            request,
+            only_qid,
+            expected,
+            now_ms,
+            cancel,
+            prepared: read,
+            reply,
+        });
     }
 
     /// Single atomic reservation transition: validates turn, cancel, route, Stop latches, and exact groups,
@@ -863,7 +958,7 @@ impl SessionActor {
                     previously_uncertain.insert(qid.as_str().to_owned());
                 }
                 if let Some(meta) = pending::steered_meta(entry) {
-                    chain_metas.push(meta.clone());
+                    chain_metas.push(meta);
                 }
                 out.push(steered.clone());
             } else {
@@ -878,7 +973,7 @@ impl SessionActor {
             }
         }
         if !rest_pairs.is_empty() {
-            chain_metas.extend(pending::group_metas(&rest_pairs).into_iter().cloned());
+            chain_metas.extend(pending::group_metas(&rest_pairs));
             out.extend(pending::groups(&rest_pairs));
         }
         let stale = out.is_empty() || expected.as_deref().is_some_and(|exp| !Self::matches_expected_groups(&out, exp));
@@ -942,8 +1037,7 @@ impl SessionActor {
                 && super::super::control::is_user_prompt_entry(&q.entry)
             {
                 let mut entry = q.entry.clone();
-                let ids = attempt.delivery_ids.get(qid.as_str()).cloned().unwrap_or_else(|| vec![qid.as_str().to_owned()]);
-                entry[super::super::control::DISPATCH_INTENT] = json!({ "deliveryIds": ids });
+                entry[super::super::control::DISPATCH_INTENT] = json!({ "deliveryIds": attempt.delivery_ids_of(qid.as_str()) });
                 updates.push((qid.as_str().to_owned(), entry));
             }
         }
@@ -952,6 +1046,13 @@ impl SessionActor {
             let _ = reply.send(Ok(None));
             return;
         }
+        let durable = self.write_queue_updates(updates, true);
+        let _ = reply.send(Ok(durable));
+    }
+
+    /// The queue entries `updates` rewrites, as one unit of control records; with `ack`, the receiver the unit's last durable
+    /// record answers once written.
+    pub(super) fn write_queue_updates(&mut self, updates: Vec<(String, Value)>, ack: bool) -> Option<oneshot::Receiver<Result<(), RunError>>> {
         let first = self.outbox.next_id();
         self.outbox.begin_unit(false);
         for (qid, entry) in updates {
@@ -959,7 +1060,7 @@ impl SessionActor {
             let record = Record::Queue(QueueRecord { qid: id(&qid), action: QueueAction::Update, reason: None, op: None, entry: Some(Slot::Inline(entry)) });
             self.accept_record(record, Class::Control, display, Vec::new(), Vec::new());
         }
-        let durable = if let Some(entry) = self.outbox.last_durable_mut(first) {
+        let durable = if ack && let Some(entry) = self.outbox.last_durable_mut(first) {
             let (ack_tx, ack_rx) = oneshot::channel();
             entry.effects.push(Effect::MarkAck(ack_tx));
             Some(ack_rx)
@@ -967,7 +1068,55 @@ impl SessionActor {
             None
         };
         self.outbox.end_unit();
-        let _ = reply.send(Ok(durable));
+        durable
+    }
+
+    /// The reply a steer delivery commits ahead of its rows, as the run's own commit of it would be.
+    fn commit_steer_before(&mut self, turn: &TurnId, before: (ItemCommit, RowFacts)) {
+        let (mut item, facts) = before;
+        let is_assistant = item.role.as_deref() == Some("assistant");
+        if is_assistant {
+            self.stamp_provisional_tool_identities(&mut item.body);
+        }
+        let display = self.row_display(item.role.as_deref(), &item.body);
+        if item.model
+            && matches!(item.role.as_deref(), Some("user" | "assistant"))
+            && self.active(turn)
+            && let Some(active) = self.cell.run.load().as_ref()
+        {
+            active.unsaved_messages.fetch_add(1, SeqCst);
+        }
+        if let Ok(record) = self.item_record(turn, item, facts, None) {
+            if let (Record::Item(row), Some(run)) = (&record, self.run.as_mut().filter(|r| &r.turn == turn))
+                && row.model
+            {
+                run.last_model = Some(row.clone());
+            }
+            self.accept_record(record, Class::Normal, display, Vec::new(), Vec::new());
+            if is_assistant && self.active(turn) {
+                self.withdraw_live_tool_calls(turn);
+            }
+        }
+    }
+
+    /// A steered input's user row, committed to `turn`.
+    fn commit_steer_row(&mut self, turn: &TurnId, body: Value, facts: RowFacts) {
+        let item =
+            ItemCommit { iid: mixdog_core_api::ids::ItemId::from(new_id()), role: Some("user".to_owned()), model: true, visible: true, body, prompt: None };
+        let display = self.row_display(item.role.as_deref(), &item.body);
+        if self.active(turn)
+            && let Some(active) = self.cell.run.load().as_ref()
+        {
+            active.unsaved_messages.fetch_add(1, SeqCst);
+        }
+        if let Ok(record) = self.item_record(turn, item, facts, None) {
+            if let (Record::Item(row), Some(run)) = (&record, self.run.as_mut().filter(|r| &r.turn == turn))
+                && row.model
+            {
+                run.last_model = Some(row.clone());
+            }
+            self.accept_record(record, Class::Normal, display, Vec::new(), Vec::new());
+        }
     }
 
     /// Single terminal transition for a steer reservation. A stale or duplicate finish is a no-op and
@@ -988,70 +1137,25 @@ impl SessionActor {
             DeliveryOutcome::Flushed => {
                 // Commit exactly the frozen qids, rows, and optional deferred assistant reply to the original turn
                 // regardless of current route (`pendingRoute`) or whether the turn is still running.
+                let chain_before = self.cell.turn_chain.snapshot();
                 for meta in &attempt.chain_metas {
                     self.cell.turn_chain.raise(Some(meta));
                 }
                 self.steer_marked.retain(|qid| !attempt.qids.contains(qid));
-                self.sync_turn_chain();
                 if let Some(before) = attempt.before.as_ref() {
-                    let segments = before.0.body.pointer("/meta/segments").and_then(Value::as_array).into_iter().flatten();
-                    let named = segments.filter_map(|segment| segment.get("id").and_then(Value::as_str)).map(mixdog_core_api::ids::ItemId::from);
-                    self.committed_texts.extend(std::iter::once(before.0.iid.clone()).chain(named));
+                    self.note_committed_texts(&before.0);
                     self.mark_committing(&attempt.turn, &before.0);
                 }
                 let first = self.outbox.next_id();
                 self.outbox.begin_unit(false);
                 if let Some(before) = attempt.before {
-                    let (mut before_item, before_facts) = *before;
-                    let is_assistant = before_item.role.as_deref() == Some("assistant");
-                    if is_assistant {
-                        self.stamp_provisional_tool_identities(&mut before_item.body);
-                    }
-                    let display = self.row_display(before_item.role.as_deref(), &before_item.body);
-                    if before_item.model
-                        && matches!(before_item.role.as_deref(), Some("user" | "assistant"))
-                        && self.active(&attempt.turn)
-                        && let Some(active) = self.cell.run.load().as_ref()
-                    {
-                        active.unsaved_messages.fetch_add(1, SeqCst);
-                    }
-                    if let Ok(record) = self.item_record(&attempt.turn, before_item, before_facts, None) {
-                        if let (Record::Item(row), Some(run)) = (&record, self.run.as_mut().filter(|r| r.turn == attempt.turn))
-                            && row.model
-                        {
-                            run.last_model = Some(row.clone());
-                        }
-                        self.accept_record(record, Class::Normal, display, Vec::new(), Vec::new());
-                        if is_assistant && self.active(&attempt.turn) {
-                            self.withdraw_live_tool_calls(&attempt.turn);
-                        }
-                    }
+                    self.commit_steer_before(&attempt.turn, *before);
                 }
                 self.finish_steers(&attempt.turn, &attempt.qids, &[]);
                 for (_, body, facts) in attempt.frozen_rows {
-                    let item = ItemCommit {
-                        iid: mixdog_core_api::ids::ItemId::from(new_id()),
-                        role: Some("user".to_owned()),
-                        model: true,
-                        visible: true,
-                        body,
-                        prompt: None,
-                    };
-                    let display = self.row_display(item.role.as_deref(), &item.body);
-                    if self.active(&attempt.turn)
-                        && let Some(active) = self.cell.run.load().as_ref()
-                    {
-                        active.unsaved_messages.fetch_add(1, SeqCst);
-                    }
-                    if let Ok(record) = self.item_record(&attempt.turn, item, facts, None) {
-                        if let (Record::Item(row), Some(run)) = (&record, self.run.as_mut().filter(|r| r.turn == attempt.turn))
-                            && row.model
-                        {
-                            run.last_model = Some(row.clone());
-                        }
-                        self.accept_record(record, Class::Normal, display, Vec::new(), Vec::new());
-                    }
+                    self.commit_steer_row(&attempt.turn, body, facts);
                 }
+                self.commit_turn_chain(first, chain_before);
                 let durable = if reply.is_some()
                     && let Some(entry) = self.outbox.last_durable_mut(first)
                 {
@@ -1066,22 +1170,7 @@ impl SessionActor {
                     self.try_unload();
                 }
                 if let Some(reply) = reply {
-                    let inputs = attempt.inputs;
-                    match durable {
-                        Some(ack_rx) => {
-                            tokio::spawn(async move {
-                                let res = match ack_rx.await {
-                                    Ok(Ok(())) => Ok(inputs),
-                                    Ok(Err(err)) => Err(err),
-                                    Err(_) => Err(RunError::Closed),
-                                };
-                                let _ = reply.send(res);
-                            });
-                        }
-                        None => {
-                            let _ = reply.send(Ok(inputs));
-                        }
-                    }
+                    answer_steer_finish(reply, durable, attempt.inputs);
                 }
             }
             DeliveryOutcome::NotSent => {
@@ -1089,7 +1178,6 @@ impl SessionActor {
                 // Proven pre-exposure failure: clear any dispatch intent written by THIS attempt for ordinary
                 // entries, and re-hold previously-uncertain user prompts so a failed resend never leaves them
                 // unheld at priority `now`.
-                let mut durable = None;
                 let updates: Vec<(String, Value)> = attempt
                     .qids
                     .iter()
@@ -1097,21 +1185,7 @@ impl SessionActor {
                         let q = self.projected.queue.iter().find(|q| q.qid == qid.as_str())?;
                         if attempt.previously_uncertain.contains(qid.as_str()) && super::super::control::is_user_prompt_entry(&q.entry) {
                             let mut entry = q.entry.clone();
-                            let mut changed = false;
-                            if !super::super::control::is_delivery_uncertain(&entry) {
-                                let ids = attempt.delivery_ids.get(qid.as_str()).cloned().unwrap_or_else(|| vec![qid.as_str().to_owned()]);
-                                entry[super::super::control::DISPATCH_INTENT] = json!({ "deliveryIds": ids });
-                                changed = true;
-                            }
-                            if !super::super::control::is_held_by_stop(&entry) {
-                                entry[super::super::control::HELD_BY_STOP] = json!(true);
-                                changed = true;
-                            }
-                            if entry.get("priority").and_then(Value::as_str) != Some("later") {
-                                entry["priority"] = json!("later");
-                                changed = true;
-                            }
-                            changed.then(|| (qid.as_str().to_owned(), entry))
+                            hold_uncertain_prompt(&mut entry, || attempt.delivery_ids_of(qid.as_str())).then(|| (qid.as_str().to_owned(), entry))
                         } else if attempt.intent_journaled && super::super::control::is_delivery_uncertain(&q.entry) {
                             let mut entry = q.entry.clone();
                             if let Some(obj) = entry.as_object_mut() {
@@ -1123,24 +1197,7 @@ impl SessionActor {
                         }
                     })
                     .collect();
-                if !updates.is_empty() {
-                    let first = self.outbox.next_id();
-                    self.outbox.begin_unit(false);
-                    for (qid, entry) in updates {
-                        let display = Display::Queued(self.deps.transcript.queued(&qid, &entry));
-                        let record =
-                            Record::Queue(QueueRecord { qid: id(&qid), action: QueueAction::Update, reason: None, op: None, entry: Some(Slot::Inline(entry)) });
-                        self.accept_record(record, Class::Control, display, Vec::new(), Vec::new());
-                    }
-                    if reply.is_some()
-                        && let Some(entry) = self.outbox.last_durable_mut(first)
-                    {
-                        let (ack_tx, ack_rx) = oneshot::channel();
-                        entry.effects.push(Effect::MarkAck(ack_tx));
-                        durable = Some(ack_rx);
-                    }
-                    self.outbox.end_unit();
-                }
+                let durable = if updates.is_empty() { None } else { self.write_queue_updates(updates, reply.is_some()) };
                 let active = self.active(&attempt.turn);
                 self.steer_marked
                     .retain(|qid| !attempt.previously_uncertain.contains(qid.as_str()) && (active || self.sending_steers.contains_key(qid.as_str())));
@@ -1150,21 +1207,7 @@ impl SessionActor {
                     self.try_unload();
                 }
                 if let Some(reply) = reply {
-                    match durable {
-                        Some(ack_rx) => {
-                            tokio::spawn(async move {
-                                let res = match ack_rx.await {
-                                    Ok(Ok(())) => Ok(Vec::new()),
-                                    Ok(Err(err)) => Err(err),
-                                    Err(_) => Err(RunError::Closed),
-                                };
-                                let _ = reply.send(res);
-                            });
-                        }
-                        None => {
-                            let _ = reply.send(Ok(Vec::new()));
-                        }
-                    }
+                    answer_steer_finish(reply, durable, Vec::new());
                 }
             }
             DeliveryOutcome::PossiblySent => {
@@ -1173,57 +1216,21 @@ impl SessionActor {
                 // so they are neither dequeued as delivered nor auto-resent on turn end, restart, or reconnect; the
                 // user may send them again (preserving deliveryIds) or remove them. Non-user entries (task
                 // notifications) are never held and return to the ordinary queue.
-                let mut durable = None;
                 let ensures: Vec<(String, Value)> = attempt
                     .qids
                     .iter()
                     .filter_map(|qid| {
                         let q = self.projected.queue.iter().find(|q| q.qid == qid.as_str())?;
                         let mut entry = q.entry.clone();
-                        let mut changed = false;
-                        if super::super::control::is_user_prompt_entry(&entry) {
-                            if !super::super::control::is_delivery_uncertain(&entry) {
-                                let ids = attempt.delivery_ids.get(qid.as_str()).cloned().unwrap_or_else(|| vec![qid.as_str().to_owned()]);
-                                entry[super::super::control::DISPATCH_INTENT] = json!({ "deliveryIds": ids });
-                                changed = true;
-                            }
-                            if !super::super::control::is_held_by_stop(&entry) {
-                                entry[super::super::control::HELD_BY_STOP] = json!(true);
-                                changed = true;
-                            }
-                            if entry.get("priority").and_then(Value::as_str) != Some("later") {
-                                entry["priority"] = json!("later");
-                                changed = true;
-                            }
-                        } else if let Some(obj) = entry.as_object_mut() {
-                            if obj.shift_remove(super::super::control::DISPATCH_INTENT).is_some() {
-                                changed = true;
-                            }
-                            if obj.shift_remove(super::super::control::HELD_BY_STOP).is_some() {
-                                changed = true;
-                            }
-                        }
+                        let changed = if super::super::control::is_user_prompt_entry(&entry) {
+                            hold_uncertain_prompt(&mut entry, || attempt.delivery_ids_of(qid.as_str()))
+                        } else {
+                            release_held_entry(&mut entry)
+                        };
                         changed.then(|| (qid.as_str().to_owned(), entry))
                     })
                     .collect();
-                if !ensures.is_empty() {
-                    let first = self.outbox.next_id();
-                    self.outbox.begin_unit(false);
-                    for (qid, entry) in ensures {
-                        let display = Display::Queued(self.deps.transcript.queued(&qid, &entry));
-                        let record =
-                            Record::Queue(QueueRecord { qid: id(&qid), action: QueueAction::Update, reason: None, op: None, entry: Some(Slot::Inline(entry)) });
-                        self.accept_record(record, Class::Control, display, Vec::new(), Vec::new());
-                    }
-                    if reply.is_some()
-                        && let Some(entry) = self.outbox.last_durable_mut(first)
-                    {
-                        let (ack_tx, ack_rx) = oneshot::channel();
-                        entry.effects.push(Effect::MarkAck(ack_tx));
-                        durable = Some(ack_rx);
-                    }
-                    self.outbox.end_unit();
-                }
+                let durable = if ensures.is_empty() { None } else { self.write_queue_updates(ensures, reply.is_some()) };
                 let active = self.active(&attempt.turn);
                 self.steer_marked.retain(|qid| !attempt.qids.contains(qid) && (active || self.sending_steers.contains_key(qid.as_str())));
                 self.sync_wake_pending();
@@ -1232,21 +1239,7 @@ impl SessionActor {
                     self.try_unload();
                 }
                 if let Some(reply) = reply {
-                    match durable {
-                        Some(ack_rx) => {
-                            tokio::spawn(async move {
-                                let res = match ack_rx.await {
-                                    Ok(Ok(())) => Ok(Vec::new()),
-                                    Ok(Err(err)) => Err(err),
-                                    Err(_) => Err(RunError::Closed),
-                                };
-                                let _ = reply.send(res);
-                            });
-                        }
-                        None => {
-                            let _ = reply.send(Ok(Vec::new()));
-                        }
-                    }
+                    answer_steer_finish(reply, durable, Vec::new());
                 }
             }
         }
@@ -1283,74 +1276,22 @@ impl SessionActor {
             let _ = reply.send(Ok((Vec::new(), None)));
             return;
         }
-        let work: Vec<(Vec<QueuedId>, Value, Option<String>)> = preview
-            .into_iter()
-            .filter_map(|input| {
-                let body = steer_row_body(&input, request.stage, now_ms)?;
-                let unseen_card = body
-                    .pointer(CARD_ID)
-                    .and_then(Value::as_str)
-                    .filter(|card| !self.projected.window.iter().any(|row| row.item.id().as_str() == *card))
-                    .map(str::to_owned);
-                Some((input.queued_ids, body, unseen_card))
-            })
-            .collect();
-        let before_work = before.map(|item| {
-            let unseen_card = item
-                .body
-                .pointer(CARD_ID)
-                .and_then(Value::as_str)
-                .filter(|card| !self.projected.window.iter().any(|row| row.item.id().as_str() == *card))
-                .map(str::to_owned);
-            (*item, unseen_card)
-        });
-        if work.is_empty() && before_work.is_none() {
+        let rows = self.steer_rows(preview, request.stage, now_ms, before);
+        if rows.rows.is_empty() && rows.before.is_none() {
             self.finish_consume_steers(turn, request, qids, now_ms, cancel, gate, Ok((None, Vec::new())), reply);
             return;
         }
-        let (store, records, thread, prod_tx) = (self.deps.attachments.clone(), self.deps.store.clone(), self.id.clone(), self.ch.prod_tx.clone());
         let job_cancel = cancel.clone();
-        mixdog_core_base::support::lane_job(
-            self.deps.lanes.io,
-            "steer-facts",
-            &job_cancel,
-            move |lane| {
-                let before_prepared = before_work.map(|(mut item, unseen_card)| {
-                    let facts = store.facts(lane, &mut item.body);
-                    if let Some(card) = unseen_card
-                        && !matches!(records.history_row(lane, &thread, &card), Ok(Some(_)))
-                        && let Some(transcript) = item.body.pointer_mut("/meta/transcript").and_then(Value::as_object_mut)
-                    {
-                        transcript.shift_remove("cardId");
-                        transcript.insert("cardCut".into(), Value::Bool(true));
-                    }
-                    Box::new((item, facts))
-                });
-                let rows = work
-                    .into_iter()
-                    .map(|(queued_ids, mut body, unseen_card)| {
-                        let facts = store.facts(lane, &mut body);
-                        if let Some(card) = unseen_card
-                            && !matches!(records.history_row(lane, &thread, &card), Ok(Some(_)))
-                            && let Some(transcript) = body.pointer_mut("/meta/transcript").and_then(Value::as_object_mut)
-                        {
-                            transcript.shift_remove("cardId");
-                            transcript.insert("cardCut".into(), Value::Bool(true));
-                        }
-                        (queued_ids, body, facts)
-                    })
-                    .collect::<Vec<_>>();
-                (before_prepared, rows)
-            },
-            move |read| {
-                let msg = ProducerMsg::FinishConsumeSteers { turn, request, qids, now_ms, cancel, gate, prepared: read, reply };
-                if let Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) = prod_tx.try_send(msg) {
-                    drop(mixdog_rt::spawn("session.consume-steers", mixdog_rt::TaskClass::Work, async move {
-                        let _ = prod_tx.send(msg).await;
-                    }));
-                }
-            },
-        );
+        self.read_steer_facts("steer-facts", "session.consume-steers", rows, &job_cancel, move |read| ProducerMsg::FinishConsumeSteers {
+            turn,
+            request,
+            qids,
+            now_ms,
+            cancel,
+            gate,
+            prepared: read,
+            reply,
+        });
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1488,81 +1429,42 @@ impl SessionActor {
             let _ = reply.send(Ok((Vec::new(), None)));
             return;
         }
+        let chain_before = self.cell.turn_chain.snapshot();
         let mut taken: Vec<QueuedId> = Vec::new();
         for &idx in &surviving {
             if idx < steered_count {
                 let (_, qid, entry, _) = &candidate_steered[idx];
-                self.cell.turn_chain.raise(pending::steered_meta(entry));
+                self.cell.turn_chain.raise(pending::steered_meta(entry).as_ref());
                 taken.push(qid.clone());
             }
         }
         self.steer_marked.retain(|qid| !taken.contains(qid));
         if !delivered_rest.is_empty() {
             for meta in pending::group_metas(&delivered_rest) {
-                self.cell.turn_chain.raise(Some(meta));
+                self.cell.turn_chain.raise(Some(&meta));
             }
             taken.extend(delivered_rest.into_iter().map(|(qid, _)| qid));
         }
-        self.sync_turn_chain();
         let out = delivered_out;
         if let Some(before) = prepared_before.as_ref() {
-            let segments = before.0.body.pointer("/meta/segments").and_then(Value::as_array).into_iter().flatten();
-            let named = segments.filter_map(|segment| segment.get("id").and_then(Value::as_str)).map(mixdog_core_api::ids::ItemId::from);
-            self.committed_texts.extend(std::iter::once(before.0.iid.clone()).chain(named));
+            self.note_committed_texts(&before.0);
             self.mark_committing(&turn, &before.0);
         }
-        // Commit any deferred assistant reply, all dequeue records, and steer transcript rows in one atomic outbox unit
-        // so a crash can never leave a submission dequeued without its transcript row or out of order with the reply.
+        // Commit any deferred assistant reply, all dequeue records, steer transcript rows and the turn chain they move in one
+        // atomic outbox unit so a crash can never leave a submission dequeued without its transcript row or out of order with the reply.
         let first = self.outbox.next_id();
         self.outbox.begin_unit(false);
         if let Some(before) = prepared_before {
-            let (mut before_item, before_facts) = *before;
-            let is_assistant = before_item.role.as_deref() == Some("assistant");
-            if is_assistant {
-                self.stamp_provisional_tool_identities(&mut before_item.body);
-            }
-            let display = self.row_display(before_item.role.as_deref(), &before_item.body);
-            if before_item.model
-                && matches!(before_item.role.as_deref(), Some("user" | "assistant"))
-                && self.active(&turn)
-                && let Some(active) = self.cell.run.load().as_ref()
-            {
-                active.unsaved_messages.fetch_add(1, SeqCst);
-            }
-            if let Ok(record) = self.item_record(&turn, before_item, before_facts, None) {
-                if let (Record::Item(row), Some(run)) = (&record, self.run.as_mut().filter(|r| r.turn == turn))
-                    && row.model
-                {
-                    run.last_model = Some(row.clone());
-                }
-                self.accept_record(record, Class::Normal, display, Vec::new(), Vec::new());
-                if is_assistant && self.active(&turn) {
-                    self.withdraw_live_tool_calls(&turn);
-                }
-            }
+            self.commit_steer_before(&turn, *before);
         }
         self.finish_steers(&turn, &taken, &[]);
         for input in &out {
             let Some((body, facts)) = prepared.remove(&input.queued_ids) else {
                 continue;
             };
-            let item =
-                ItemCommit { iid: mixdog_core_api::ids::ItemId::from(new_id()), role: Some("user".to_owned()), model: true, visible: true, body, prompt: None };
-            let display = self.row_display(item.role.as_deref(), &item.body);
-            if self.active(&turn)
-                && let Some(active) = self.cell.run.load().as_ref()
-            {
-                active.unsaved_messages.fetch_add(1, SeqCst);
-            }
-            if let Ok(record) = self.item_record(&turn, item, facts, None) {
-                if let (Record::Item(row), Some(run)) = (&record, self.run.as_mut().filter(|r| r.turn == turn))
-                    && row.model
-                {
-                    run.last_model = Some(row.clone());
-                }
-                self.accept_record(record, Class::Normal, display, Vec::new(), Vec::new());
-            }
+            self.commit_steer_row(&turn, body, facts);
         }
+        self.commit_turn_chain(first, chain_before);
         let (ack_tx, ack_rx) = oneshot::channel();
         let durable = if let Some(entry) = self.outbox.last_durable_mut(first) {
             // Use `MarkAck` (a client-answering durability effect) so recoverable journal write failures
@@ -1577,6 +1479,18 @@ impl SessionActor {
             self.try_unload();
         }
         let _ = reply.send(Ok((out, durable)));
+    }
+
+    /// The turn's hop and bot chain, moved from `before` by the messages of the unit begun at `first`, go with them: the header's
+    /// record of them is in that unit, and a failure that withdraws the unit puts them back ([`Effect::ChainUndo`]).
+    fn commit_turn_chain(&mut self, first: u64, before: super::super::delegation::TurnChain) {
+        self.sync_turn_chain();
+        let after = self.cell.turn_chain.snapshot();
+        if after != before
+            && let Some(entry) = self.outbox.last_durable_mut(first)
+        {
+            entry.effects.push(Effect::ChainUndo { before, after });
+        }
     }
 
     fn finish_steers(&mut self, turn: &TurnId, taken: &[QueuedId], dropped: &[QueuedId]) {
@@ -1706,27 +1620,20 @@ impl SessionActor {
     }
 
     fn signal_notification_wake(&self, qid: &str, task_id: Option<&str>) {
-        let skip = {
-            let wake = self.cell.wake.lock().unwrap_or_else(|e| e.into_inner());
-            wake.user_pending || wake.broadcasted.contains(qid) || task_id.is_some_and(|id| wake.acknowledged_tasks.contains(id))
-        };
-        if skip {
-            return;
+        {
+            let mut wake = self.cell.wake.lock().unwrap_or_else(|e| e.into_inner());
+            if task_id.is_some_and(|id| wake.acknowledged_tasks.contains(id)) || !wake.broadcasted.insert(qid.to_owned()) {
+                return;
+            }
         }
-        let released = self.deps.wakes.notification(&self.id, task_id);
-        let mut wake = self.cell.wake.lock().unwrap_or_else(|e| e.into_inner());
-        wake.broadcasted.insert(qid.to_owned());
-        if released > 0 {
-            wake.consumed.insert(qid.to_owned());
+        if self.deps.wakes.notification(&self.id, task_id) > 0 {
+            self.cell.wake.lock().unwrap_or_else(|e| e.into_inner()).consumed.insert(qid.to_owned());
         }
     }
 
     /// Releases passive waits of the running turn once a queued completion notification is durable and deliverable to it.
     pub(super) fn wake_queued_notification(&self, qid: &str, _task_id: Option<&str>) {
-        let (user_pending, deliverable) = self.refresh_wake_state();
-        if user_pending {
-            return;
-        }
+        let (_user_pending, deliverable) = self.refresh_wake_state();
         if let Some((_, task_id)) = deliverable.iter().find(|(id, _)| id == qid) {
             self.signal_notification_wake(qid, task_id.as_deref());
         }
@@ -1737,11 +1644,9 @@ impl SessionActor {
     /// non-user entries (meta prompts and completion notifications) are kept in sync with the queue and signal active
     /// waits whenever a newly deliverable entry can now be taken by `PreSend`.
     pub(super) fn sync_wake_pending(&self) {
-        let (user_pending, deliverable) = self.refresh_wake_state();
-        if !user_pending {
-            for (qid, task_id) in &deliverable {
-                self.signal_notification_wake(qid, task_id.as_deref());
-            }
+        let (_user_pending, deliverable) = self.refresh_wake_state();
+        for (qid, task_id) in &deliverable {
+            self.signal_notification_wake(qid, task_id.as_deref());
         }
     }
 

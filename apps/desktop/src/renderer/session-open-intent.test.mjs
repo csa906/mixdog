@@ -13,6 +13,7 @@ const { createRoot } = await import('react-dom/client');
 const { confirmSessionOpen, prepareSessionOpen, finalizeSessionOpen, currentOpenToken, rowsMountedAtEnd } =
   await import('./session-open-intent.ts');
 const { defaultSessionLaneStore } = await import('./session-lane-store.ts');
+const { useVisibleSessions } = await import('./use-visible-sessions.ts');
 const { useTurnChanges, resetTurnChangesCache, bumpTurnChangesEpoch } = await import('./turn-changes-model.ts');
 const { leadReviewSnapshotKindCache } = await import('./turn-review-cache.ts');
 const { transcriptRowHeightStore } = await import('./transcript-row-estimates.ts');
@@ -218,6 +219,138 @@ test('core-direct speculative hover without finalize never leaves a dangling sto
   );
 });
 
+test('closing a confirmed uncached session before first delivery releases its store subscription without a new intent', async (t) => {
+  resetTurnChangesCache();
+  defaultSessionLaneStore.clear();
+  const calls = [];
+  const items = turns(2);
+  let subscribed = 0;
+  let released = 0;
+  const subscribe = defaultSessionLaneStore.subscribe;
+  defaultSessionLaneStore.subscribe = (sessionId, listener) => {
+    subscribed += 1;
+    const stop = subscribe.call(defaultSessionLaneStore, sessionId, listener);
+    return () => {
+      released += 1;
+      stop();
+    };
+  };
+  window.mixdogDesktop = {
+    previewSession: async () => null,
+    setVisibleSessions: async () => true,
+    invokeCapability: async (request) => {
+      calls.push(['capability', request.capability, request.args?.[0]?.checkpointId ?? '']);
+      if (request.capability === 'getTurnReviewDiff') {
+        return { value: { authoritative: true, snapshotKind: 'turn', checkpointId: '', files: [{ path: 'a.txt' }] } };
+      }
+      return {
+        value: { status: 'none', checkpointId: request.args[0].checkpointId, revision: 1, root: '', files: [] },
+      };
+    },
+  };
+  function Visible({ ids }) {
+    useVisibleSessions(ids);
+    return null;
+  }
+  const root = createRoot(document.querySelector('main'));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    defaultSessionLaneStore.subscribe = subscribe;
+    finalizeSessionOpen(currentOpenToken('closed-cold'));
+    defaultSessionLaneStore.clear();
+    resetTurnChangesCache();
+    delete window.mixdogDesktop;
+  });
+
+  await act(async () => root.render(React.createElement(Visible, { ids: ['prev'] })));
+  assert.equal(await prepareSessionOpen('closed-cold'), true);
+  confirmSessionOpen('closed-cold');
+  finalizeSessionOpen(currentOpenToken('closed-cold'));
+  assert.equal(subscribed - released, 1, 'confirmed uncached open attaches one lane wait');
+  await act(async () => root.render(React.createElement(Visible, { ids: ['closed-cold'] })));
+  assert.equal(subscribed - released, 1, 'becoming visible keeps the wait active');
+
+  await act(async () => root.render(React.createElement(Visible, { ids: [] })));
+  assert.equal(subscribed - released, 0, 'closing without first delivery releases the store subscription');
+  assert.deepEqual(defaultSessionLaneStore.subscribedSessionIds(), []);
+
+  defaultSessionLaneStore.apply({
+    sessionId: 'closed-cold',
+    frameSource: 'live',
+    snapshot: { sessionId: 'closed-cold', items, transcriptPositioned: true, transcriptWindowVersion: 1 },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(calls, [], 'late delivery after close triggers no row preparation');
+});
+
+test('same-frame navigation after confirmSessionOpen preserves warmup when the target becomes visible before delivery', async (t) => {
+  resetTurnChangesCache();
+  defaultSessionLaneStore.clear();
+  const calls = [];
+  const items = turns(2);
+  let subscribed = 0;
+  let released = 0;
+  const subscribe = defaultSessionLaneStore.subscribe;
+  defaultSessionLaneStore.subscribe = (sessionId, listener) => {
+    subscribed += 1;
+    const stop = subscribe.call(defaultSessionLaneStore, sessionId, listener);
+    return () => {
+      released += 1;
+      stop();
+    };
+  };
+  window.mixdogDesktop = {
+    previewSession: async () => null,
+    setVisibleSessions: async () => true,
+    invokeCapability: async (request) => {
+      calls.push(['capability', request.capability, request.args?.[0]?.checkpointId ?? '']);
+      if (request.capability === 'getTurnReviewDiff') {
+        return { value: { authoritative: true, snapshotKind: 'turn', checkpointId: '', files: [{ path: 'a.txt' }] } };
+      }
+      return {
+        value: { status: 'none', checkpointId: request.args[0].checkpointId, revision: 1, root: '', files: [] },
+      };
+    },
+  };
+  function Visible({ ids }) {
+    useVisibleSessions(ids);
+    return null;
+  }
+  const root = createRoot(document.querySelector('main'));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    defaultSessionLaneStore.subscribe = subscribe;
+    finalizeSessionOpen(currentOpenToken('same-frame'));
+    defaultSessionLaneStore.clear();
+    resetTurnChangesCache();
+    delete window.mixdogDesktop;
+  });
+
+  await act(async () => root.render(React.createElement(Visible, { ids: ['prev'] })));
+  assert.equal(await prepareSessionOpen('same-frame'), true);
+  confirmSessionOpen('same-frame');
+  finalizeSessionOpen(currentOpenToken('same-frame'));
+  assert.equal(subscribed - released, 1, 'confirmed wait survives before React commits the new visible set');
+  await act(async () => root.render(React.createElement(Visible, { ids: ['same-frame'] })));
+  assert.equal(subscribed - released, 1, 'same-frame navigation keeps the confirmed wait active');
+
+  defaultSessionLaneStore.apply({
+    sessionId: 'same-frame',
+    frameSource: 'live',
+    snapshot: { sessionId: 'same-frame', items, transcriptPositioned: true, transcriptWindowVersion: 1 },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(subscribed - released, 0, 'lane delivery unsubscribes cleanly');
+  assert.deepEqual(
+    calls
+      .filter(([, cap]) => cap === 'getTurnChanges')
+      .map(([, , cp]) => cp)
+      .sort(),
+    ['cp0', 'cp1']
+  );
+  assert.equal(calls.filter(([, cap]) => cap === 'getTurnReviewDiff').length, 1);
+});
+
 test('the intent to open a session reads its rows changed-files cards once, before the click commits', async (t) => {
   resetTurnChangesCache();
   const reads = install(turns(3));
@@ -276,6 +409,29 @@ test('a card mounting while the intent read is in flight joins it under the card
   await act(async () => root.unmount());
   assert.equal(seen.at(-1), false, 'the mounted card took the prefetched answer');
   assert.equal(reads.filter((read) => read[0] === 'getTurnChanges').length, 1);
+});
+
+test('deleting a session forgets both settled and outstanding changes card reads', async (t) => {
+  const { prefetchTurnChanges, releaseTurnChangesEpoch } = await import('./turn-changes-model.ts');
+  const gate = Promise.withResolvers();
+  const reads = install(turns(1));
+  hold = gate.promise;
+  t.after(() => {
+    hold = null;
+    delete window.mixdogDesktop;
+    resetTurnChangesCache();
+  });
+  const card = ['s-deleted', 'cp0', 't0'];
+  await act(async () => {
+    prefetchTurnChanges(...card);
+    releaseTurnChangesEpoch(card[0]);
+    gate.resolve();
+  });
+  assert.equal(await firstCommit(...card), true, 'the late prefetch did not seed the new card');
+  assert.equal(await firstCommit(...card), false, 'the new read is reused while the session lives');
+  releaseTurnChangesEpoch(card[0]);
+  assert.equal(await firstCommit(...card), true, 'the settled reply left with the session');
+  assert.equal(reads.length, 3);
 });
 
 test('the intent also reads the island entry review once, caching it so the island mounts undecided no more', async (t) => {

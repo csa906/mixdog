@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState, type RefObject } from 'react';
+import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
 
 /** Free width the one-line layout needs beyond its items before the card gives
  *  the line back; without it a width on the boundary would flip every resize. */
@@ -26,18 +26,24 @@ function modelControlsWidth(controls: Element | null | undefined): number {
   return total + Math.max(0, (modelLabel?.scrollWidth ?? 0) - (modelLabel?.clientWidth ?? 0));
 }
 
-function oneLineItemsWidth(form: HTMLElement, line: HTMLElement): number {
+/** The one-line layout's items: the model controls apart from the rest. */
+function oneLineItemsWidth(
+  form: HTMLElement,
+  line: HTMLElement
+): { shownControls: Element | null; controls: number; others: number } {
   const readout = line.querySelector<HTMLElement>(':scope > .composer-usage-readout');
   const pickers = line.querySelector(':scope > .composer-model-line-context');
   const label = line.querySelector('.composer-route-label');
   const controls =
     form.querySelector('.composer-model-line-controls') ?? line.querySelector('.composer-model-line-controls');
-  return (
-    Number(readout?.dataset.fullWidth ?? 0) +
-    (pickers?.scrollWidth ?? 0) +
-    (label ? width(label) + ROUTE_DIVIDER : 0) +
-    modelControlsWidth(controls)
-  );
+  return {
+    shownControls: controls,
+    controls: modelControlsWidth(controls),
+    others:
+      Number(readout?.dataset.fullWidth ?? 0) +
+      (pickers?.scrollWidth ?? 0) +
+      (label ? width(label) + ROUTE_DIVIDER : 0),
+  };
 }
 
 // The line's side padding (`.composer-model-line`), for the card of the "simple"
@@ -63,6 +69,11 @@ export function useOneLineOverflow(
   observe = active
 ): boolean {
   const [overflow, setOverflow] = useState(false);
+  // Each layout makes its own model controls, and new ones can read narrower in the card's row (a picker still
+  // loading) than the line's did, so the card would hand back a line that overflows again at once. The card counts
+  // them as wide as the line read them only while they render what they did at the card's first measure; any change
+  // of what they render (route, parameters, badge, gauge, a loaded label) ends it and their own width counts.
+  const lineControls = useRef<{ width: number; cardContent: string | null } | null>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: overflow and layoutKey re-bind observers and re-measure synchronously on handoff/reveal
   useLayoutEffect(() => {
     if (!active) {
@@ -95,7 +106,17 @@ export function useOneLineOverflow(
         const style = window.getComputedStyle(line);
         available = line.clientWidth - Number.parseFloat(style.paddingLeft) - Number.parseFloat(style.paddingRight);
       }
-      setOverflow((card) => wantsCard(oneLineItemsWidth(element, line ?? element), available, card));
+      const items = oneLineItemsWidth(element, line ?? element);
+      let controls = items.controls;
+      const inLine = lineControls.current;
+      if (!overflow) lineControls.current = { width: controls, cardContent: null };
+      else if (inLine) {
+        const content = items.shownControls?.innerHTML ?? '';
+        inLine.cardContent ??= content;
+        if (inLine.cardContent === content) controls = Math.max(controls, inLine.width);
+        else lineControls.current = null;
+      }
+      setOverflow(wantsCard(items.others + controls, available, overflow));
     };
     // The form exists in every layout and is as wide as the line, so a line
     // that comes or goes never orphans the resize observation.

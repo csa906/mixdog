@@ -1,6 +1,6 @@
 [package]
 name = "mixdog-ai"
-version.workspace = true
+version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
 autotests = false
@@ -62,13 +62,12 @@ hyper-util = { workspace = true }
 tokio-rustls = { workspace = true, features = ["ring"] }
 serde = { workspace = true }
 # preserve_order: wire bodies keep insertion order (prompt-cache prefixes are byte prefixes).
-indexmap = { workspace = true }
 serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 sha2 = { workspace = true }
 socket2 = { workspace = true }
 thiserror = { workspace = true }
 tiktoken = { workspace = true }
-tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time", "io-util"] }
+tokio = { workspace = true, features = ["macros", "net", "process", "rt", "sync", "time", "io-util"] }
 tokio-tungstenite = { workspace = true, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
@@ -78,10 +77,11 @@ mixdog-secrets = { workspace = true, optional = true }
 zstd = { workspace = true }
 mixdog-workspace-hack = { version = "0.1", path = "../mixdog-workspace-hack" }
 
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6.1"
+
 [dev-dependencies]
 mixdog-testkit = { workspace = true }
-# The pinned test clients and the loopback server (`transport::loopback`) exist behind this feature only.
-mixdog-ai = { path = ".", features = ["count-work", "replay-bytes", "test-support", "virtual-clock"] }
 mixdog-js = { workspace = true, features = ["prefilter-probe"] }
 mixdog-core-api = { workspace = true, features = ["mock"] }
 mixdog-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
@@ -101,3 +101,6 @@ mixdog-fsio = { workspace = true, features = ["elide-syncs"] }
 mixdog-image-egress = { workspace = true, features = ["test-support"] }
 mixdog-imaging = { workspace = true, features = ["test-support"] }
 fancy-regex = { workspace = true, features = ["probe"] }
+
+[package.metadata.mixdog]
+test-features = ["count-work", "replay-bytes", "test-support", "virtual-clock"]

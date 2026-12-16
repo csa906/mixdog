@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
-import puppeteer from 'puppeteer-core';
+import { build } from './test-support/cached-build.mjs';
 import { usageSnapshot } from './test-support/usage-stats-fixture.mjs';
+import { freshPage } from './test-support/shared-chrome.mjs';
 
 // Vite gives every dynamic import its own chunk, so a surface only loads what
 // it opens. esbuild cannot code-split an `iife` bundle, so it inlines those
@@ -214,12 +214,7 @@ function buildSurface() {
 
 async function openSurface(t) {
   const [bundle, styles] = await buildSurface();
-  const browser = await puppeteer.launch({
-    ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
-    headless: true,
-  });
-  t.after(() => browser.close());
-  const page = await browser.newPage();
+  const page = await freshPage(t);
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await page.setContent('<!doctype html><html><head></head><body><div id="root"></div></body></html>');
@@ -281,7 +276,6 @@ test('TOK/S, Share and every kept column fit 375px and 390px in both usage table
         viewport: window.innerWidth,
       };
     });
-  const widths = {};
   const tables = [
     { kind: 'token usage', render: () => window.renderStats(), rowCount: 3, speeds: ['93', '148', '93'] },
     { kind: 'subscription', render: (value) => window.renderQuota(value), rowCount: 3, arg: quota },
@@ -307,12 +301,6 @@ test('TOK/S, Share and every kept column fit 375px and 390px in both usage table
       const layout = await measure();
       const label = `${kind} at ${width}px`;
       assert.ok(layout.fontLoaded, `the shipped UI font is loaded ${label}`);
-      widths[label] = {
-        table: layout.tableWidth,
-        wrap: layout.wrapClientWidth,
-        scroll: layout.wrapScrollWidth,
-        names: layout.rows.map((row) => row.nameWidth),
-      };
       const fastRows = layout.rows.filter((row) => row.fastText !== null);
       assert.ok(fastRows.length >= 2, `Fast rows are listed ${label}`);
       for (const row of fastRows) {
@@ -397,7 +385,6 @@ test('TOK/S, Share and every kept column fit 375px and 390px in both usage table
       }
     }
   }
-  console.log('measured widths', JSON.stringify(widths));
   assert.deepEqual(errors, [], 'no renderer errors');
 });
 

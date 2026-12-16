@@ -219,6 +219,14 @@ html[data-mixdog-mobile-tabs] .send-button > svg {
   width: calc(36px * 16 / 28);
   height: calc(36px * 16 / 28);
 }
+html[data-mixdog-mobile-tabs] .send-button > .send-wave {
+  width: calc(36px * 16 / 28);
+  height: calc(36px * 16 / 28);
+}
+html[data-mixdog-mobile-tabs] .send-wave > span {
+  width: calc(36px * 2 / 28);
+  height: calc(36px * 14 / 28);
+}
 /* The mic glyph is one step larger (18 on desktop) so it reads as big as the
    send arrow beside it; the recording stop square keeps its own measure. */
 html[data-mixdog-mobile-tabs] .composer-mic:not(.is-recording) > svg.lucide {
@@ -253,33 +261,6 @@ html[data-mixdog-mobile-tabs] .composer-mic.is-recording > svg {
   height: calc(36px * 12 / 28);
   stroke: none;
 }
-/* The recording overlay stops at the footer band, so the stop/send discs stay
-   tappable underneath it. */
-html[data-mixdog-mobile-tabs] .composer-dictation-overlay {
-  inset: 0 0 44px;
-  gap: 12px;
-  padding-inline: 16px;
-}
-html[data-mixdog-mobile-tabs] .composer-dictation-meter {
-  height: 24px;
-  gap: 3px;
-}
-html[data-mixdog-mobile-tabs] .composer-dictation-meter > span {
-  width: 3px;
-  height: 24px;
-}
-html[data-mixdog-mobile-tabs] .composer-dictation-elapsed {
-  font-size: 14px;
-}
-/* Discard is a real touch target here, not the desktop 24px affordance. */
-html[data-mixdog-mobile-tabs] .composer-dictation-cancel {
-  width: 36px;
-  height: 36px;
-}
-html[data-mixdog-mobile-tabs] .composer-dictation-cancel > svg {
-  width: 20px;
-  height: 20px;
-}
 /* ── Context gauge ── seated right after the model trigger exactly like the
    desktop footer. The hit box takes the bar's 44 touch
    measure while the ring keeps the desktop 15px-over-28 proportion so it
@@ -290,6 +271,15 @@ html[data-mixdog-mobile-tabs] .composer-footer > .composer-tool {
   width: var(--mx-touch-row-main);
   min-width: var(--mx-touch-row-main);
   flex-basis: var(--mx-touch-row-main);
+}
+/* A take's discard is a full 44 touch target beside the mic, 2 apart as the
+   mic and send are. */
+html[data-mixdog-mobile-tabs] form.composer.composer[data-card] > .composer-footer > .composer-tool.composer-dictation-discard {
+  width: 44px;
+  min-width: 44px;
+  flex-basis: 44px;
+  height: 44px;
+  margin-right: 2px;
 }
 /* A phone never hovers, but a tap leaves :hover armed until the next touch
    lands elsewhere, so the wash stayed on after the press. Rest state carries no hover wash here; the
@@ -611,7 +601,6 @@ html[data-mixdog-mobile-tabs] {
 }
 html[data-mixdog-mobile-tabs] .sidebar-drawer-frame {
   position: fixed;
-  z-index: 150;
   top: 0;
   bottom: auto;
   left: 0;
@@ -693,6 +682,15 @@ html[data-mixdog-mobile-tabs] .sidebar-drawer-frame::after {
   border-radius: inherit;
   box-shadow: inset 0 0 0 1px var(--mx-border-muted);
   pointer-events: none;
+}
+/* From the moment a close begins until an open begins (data-drawer-shut,
+   session-sidebar-drawer-inert.ts) the outline layer covers the drawer and
+   takes every tap and scroll on it, whatever its content's own pointer-events.
+   Only this pseudo-element restyles; the content takes `inert` once the slide
+   runs. */
+html[data-mixdog-mobile-tabs] .sidebar-drawer-frame[data-drawer-shut]::after {
+  z-index: 2147483647;
+  pointer-events: auto;
 }
 /* Remote phone drawer: the PC card spans the full width above the rail and the
    active side panel; its menu overlays the content below. The frame carries
@@ -792,7 +790,6 @@ html[data-mixdog-mobile-tabs] .sidebar-backdrop {
   display: block;
   position: fixed;
   inset: 0;
-  z-index: 149;
   border: 0;
   padding: 0;
   /* Plain neutral scrim and outside-tap catcher: one even dim over the page,
@@ -826,13 +823,9 @@ html[data-mixdog-mobile-tabs][data-drawer-intent="open"] .sidebar-drawer-frame {
 /* A closing panel (WorkbenchSidePanel marks `data-closing` on the close commit
    and clears it when the frame's transform transition ends) stays displayed
    while the sheet slides out, so the content leaves with it. Closed otherwise:
-   the panel is display:none and costs no layout. It is aria-hidden during the
-   slide, and inert once it ends. */
+   the panel is display:none and costs no layout. */
 html[data-mixdog-mobile-tabs] .sidebar-drawer-frame > .workbench-side-panel[hidden][data-closing="true"] {
   display: flex;
-  /* Not clickable at once; `inert` follows when the slide ends
-     (session-sidebar-drawer-inert.ts). */
-  pointer-events: none;
 }
 html[data-mixdog-mobile-tabs][data-drawer-intent="open"] .sidebar-drawer-frame > .workbench-side-panel[hidden],
 html[data-mixdog-mobile-tabs] .sidebar-drawer-frame[data-drawer-live] > .workbench-side-panel[hidden] {
@@ -872,12 +865,6 @@ html[data-mixdog-mobile-tabs]
 html[data-mixdog-mobile-tabs] .session-sidebar-resize {
   display: none;
 }
-/* A closing phone drawer is not clickable at once; `inert` follows when the
-   slide ends (session-sidebar-drawer-inert.ts), as flipping it mid-slide
-   restyles the whole sidebar. */
-html[data-mixdog-mobile-tabs] .session-sidebar[data-state="closed"] {
-  pointer-events: none;
-}
 /* The drawer frame alone slides. The narrow-viewport `.sidebar` slide
    (styles.css) otherwise ran a second 0.18s slide inside the frame from the
    open commit, so the rows trailed the sheet that follows the finger: the
@@ -907,7 +894,8 @@ html[data-mixdog-mobile-tabs] .sidebar-drawer-frame .workbench-side-panel {
 html[data-mixdog-mobile-tabs] .sidebar-drawer-frame .session-sidebar {
   --mx-rail-pin-bg: var(--mx-workspace-sheet);
 }
-html[data-mixdog-mobile-tabs] .session-sidebar-sessions .sidebar-recent > .session-list {
+html[data-mixdog-mobile-tabs] .session-sidebar-sessions .sidebar-recent > .session-list,
+html[data-mixdog-mobile-tabs] .studio-panel .sidebar-recent > .session-list {
   margin-inline: calc(-1 * var(--mx-drawer-bleed));
   --mx-rail-trailing-center: calc(20px + var(--mx-drawer-bleed));
 }
@@ -1625,6 +1613,28 @@ html[data-mixdog-mobile-tabs]
   flex: 1 1 0;
   min-width: max-content;
 }
+/* An editor's Delete leads the row at its label's width, as it stands apart on the desktop footer: a third of the
+   floor gave it Save's weight. A danger that ends the row is that dialog's answer and keeps its share. */
+html[data-mixdog-mobile-tabs] [role="dialog"]:has(> header .dialog-close-back) > footer > button.danger:not(:last-child),
+html[data-mixdog-mobile-tabs]
+  [role="dialog"]:has(> header .dialog-close-back)
+  > form
+  > footer
+  > button.danger:not(:last-child) {
+  flex: none;
+}
+/* Stretched over its share of the floor, the ghost Cancel read as a stray word: it takes the ladder's quiet plate,
+   which a tap's stuck hover leaves alone; the press itself still washes through the ladder's rules. */
+html[data-mixdog-mobile-tabs] [role="dialog"]:has(> header .dialog-close-back) > footer > button.secondary:not(:active),
+html[data-mixdog-mobile-tabs]
+  [role="dialog"]:has(> header .dialog-close-back)
+  > form
+  > footer
+  > button.secondary:not(:active) {
+  color: var(--mx-text);
+  background: var(--mx-popup-action-bg);
+  box-shadow: var(--mx-popup-action-ring);
+}
 /* The editors' scrolling form stacks as a column so its footer can rest on the floor. */
 html[data-mixdog-mobile-tabs] .schedules-dialog:has(> header .dialog-close-back) > form {
   display: flex;
@@ -1688,8 +1698,7 @@ html[data-mixdog-mobile-tabs] .dialog-back-button {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  html[data-mixdog-mobile-tabs] :is(.sidebar-drawer-frame, .pane-side-dock, .sidebar-backdrop),
-  html[data-mixdog-mobile-tabs] .pane-side-dock[data-open="false"] {
+  html[data-mixdog-mobile-tabs] :is(.sidebar-drawer-frame, .pane-side-dock, .sidebar-backdrop), html[data-mixdog-mobile-tabs] .pane-side-dock[data-open="false"] {
     transition: none;
   }
 }
@@ -1786,6 +1795,14 @@ html[data-mixdog-mobile-tabs] .turn-review-revert {
   width: var(--mx-touch-fixed-main);
   height: var(--mx-touch-fixed-main);
   flex-basis: var(--mx-touch-fixed-main);
+}
+/* A sent message's Copy and Undo rest under its bubble beside the time, not inside a line of text, so they take the
+   row tier the spec names for copy: 36dp boxes, the 14px glyph kept. The foot line stays 24px; the boxes hang 6px past
+   it (12-transcript.css), and a bot chat's time makes room for them (agent-chat.css). */
+html[data-mixdog-mobile-tabs] .message.user .message-user-actions .message-actions {
+  width: var(--mx-touch-row-main);
+  height: var(--mx-touch-row-main);
+  flex-basis: var(--mx-touch-row-main);
 }
 html[data-mixdog-mobile-tabs] .message .response-footer,
 html[data-mixdog-mobile-tabs] .message.assistant .response-footer:has(.turn-status),
@@ -2134,7 +2151,9 @@ html[data-mixdog-mobile-tabs] :is(.studio-detail-stage-close, .studio-detail-nav
 html[data-mixdog-mobile-tabs] .editor-breadcrumb-actions button.editor-breadcrumb-download,
 html[data-mixdog-mobile-tabs] .file-download-button,
 html[data-mixdog-mobile-tabs] .editor-pane-notice button,
-html[data-mixdog-mobile-tabs] .editor-pane-preview-error button {
+html[data-mixdog-mobile-tabs] .editor-pane-preview-error button,
+html[data-mixdog-mobile-tabs] .preview-download-status > button,
+html[data-mixdog-mobile-tabs] :is(.visualize-empty, .visualize-resource-failures) > button {
   min-width: var(--mx-touch-row-main);
   min-height: var(--mx-touch-row-main);
   border-radius: var(--mx-radius-md);
@@ -2156,11 +2175,10 @@ html[data-mixdog-mobile-tabs] .dock-file-menu button {
    One bar system, measured from the real main bar: 60px band, centre y 30,
    logo slot 44 at x 8 (centre 30), 44px pill from x 56, the last right icon
    centred 26.5 from the edge, no dividers. The session main keeps its
-   structure; its pill, user block and tool card share one step-up tone and
+   structure; its pill and tool card share one step-up tone and
    the composer lifts slightly. */
 :root[data-mixdog-mobile-tabs]:not([data-mixdog-theme="light"]) {
   --mx-d1-step: #1d1d21;
-  --mx-user-bubble: var(--mx-d1-step);
   /* The composer keeps the PC surface, outline and lift tokens: a phone-only
      #1d1d22 plate with a 4% top highlight matched the user bubble and drew no
      edge, so the bar read as an unframed, off-tone strip. */

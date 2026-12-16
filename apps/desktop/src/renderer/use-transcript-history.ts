@@ -1,24 +1,28 @@
 import { useCallback, useEffect, useReducer, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
-import { historyPositionOf } from '../../../../packages/protocol-client/src/rows.ts';
+import {
+  hiddenPositionsAfter,
+  hiddenPositionsBefore,
+  historyPositionOf,
+} from '../../../../packages/protocol-client/src/rows.ts';
 import { WINDOW_LEAD_ROWS } from '../../../../packages/protocol-client/src/transcript-window.ts';
 import type { DesktopTranscriptMove } from '../shared/contract-session';
 import type { TranscriptItem } from './desktop-types';
-import { usePaneKey } from './pane-key-context';
 import { transcriptTurnKeys } from './renderer-logic.mjs';
 import { useSurfaceActive } from './surface-activity';
 import { createSettledProjector } from './transcript-rows';
 import { prefetchTurnChanges, type TurnChangesRef } from './turn-changes-model';
 import { defaultSessionLaneStore } from './session-lane-store';
 import { noteHistoryPageRequest } from './tool-output-prefetch';
-import { parseStreamingMarkdownAst, readCachedStreamingMarkdownAst } from './markdown-worker-client';
 import {
   pendingReaderPlace,
   readerPlace,
   rowOfPlace,
   type ReaderPlace,
+  useReaderPane,
   useReaderPlaceVersion,
   voidReaderPlace,
 } from './transcript-list-reader-place';
+import { requestTranscriptJump } from './transcript-jump';
 import { TRANSCRIPT_MIN_ROW_PX } from './transcript-virtual-cache';
 import {
   nextTranscriptHistoryLimit,
@@ -336,75 +340,13 @@ function shows(items: readonly unknown[] | null, position: string): boolean {
       const after = historyPositionOf(item, 'after');
       if (before !== undefined) positions.add(before);
       if (after !== undefined) positions.add(after);
+      for (const hidden of hiddenPositionsBefore(item)) positions.add(hidden);
+      for (const hidden of hiddenPositionsAfter(item)) positions.add(hidden);
     }
     shownPositions.set(items, positions);
   }
   return positions.has(position);
 }
-
-const positionIn = (items: readonly unknown[], position: string): number =>
-  items.findIndex((item) => historyPositionOf(item) === position || historyPositionOf(item, 'after') === position);
-
-/** The texts of the settled replies among the items a view opened at `place` mounts: from the place's item as far as a
- *  viewport reaches at the shortest row the list paints, on both sides (the list mounts a viewport past the view, and a
- *  place may stand anywhere in it). */
-function repliesAround(items: readonly unknown[], place: ReaderPlace): string[] {
-  let at = positionIn(items, place.position);
-  if (at < 0 && place.next !== undefined) at = positionIn(items, place.next);
-  if (at < 0) return [];
-  const reach = Math.ceil((typeof window === 'undefined' ? 0 : window.innerHeight) / TRANSCRIPT_MIN_ROW_PX);
-  const texts: string[] = [];
-  for (let index = Math.max(0, at - reach); index < items.length && index <= at + reach; index += 1) {
-    const item = items[index] as { kind?: unknown; streaming?: unknown; text?: unknown } | null;
-    if (item?.kind !== 'assistant' || item.streaming) continue;
-    const text = String(item.text || '');
-    if (text) texts.push(text);
-  }
-  return texts;
-}
-
-/** Whether the replies around `place` in `items` are parsed, so that the list that mounts them shows each at its own
- *  size in its first frame (MarkdownResponse.tsx parses a reply read from history within a frame's allowance, and the
- *  rest when the worker answers). The parses are asked for here, and the caller is rendered again as they end. With
- *  no `items` to open (null) or no place, there is nothing to wait for. */
-function usePlaceBodies(sessionId: string, items: readonly unknown[] | null, place: ReaderPlace | null): boolean {
-  const [, landed] = useReducer((count: number) => count + 1, 0);
-  // The texts whose parse ended, for the place they were asked for: one too long to be kept parsed is not asked twice.
-  const ended = useRef<{ sessionId: string; position: string; texts: Set<string> }>({
-    sessionId,
-    position: '',
-    texts: new Set(),
-  });
-  const position = place?.position ?? '';
-  if (ended.current.sessionId !== sessionId || ended.current.position !== position) {
-    ended.current = { sessionId, position, texts: new Set() };
-  }
-  const waiting =
-    items && place
-      ? repliesAround(items, place).filter(
-          (text) => !ended.current.texts.has(text) && readCachedStreamingMarkdownAst(text) === null
-        )
-      : NO_TEXTS;
-  const asked = useRef(new Set<string>());
-  const signature = waiting.join('\u0000');
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the signature is the content of `waiting`
-  useEffect(() => {
-    const record = ended.current;
-    for (const text of waiting) {
-      if (asked.current.has(text)) continue;
-      asked.current.add(text);
-      const end = (): void => {
-        asked.current.delete(text);
-        record.texts.add(text);
-        landed();
-      };
-      void parseStreamingMarkdownAst(text).then(end, end);
-    }
-  }, [signature]);
-  return waiting.length === 0;
-}
-
-const NO_TEXTS: readonly string[] = [];
 
 /** The changed-files cards of the rows around `place` in `items`, as the list will draw them
  *  (transcript-rows.ts places a turn's card on the row that ends it). */
@@ -436,16 +378,32 @@ const NO_TURNS: ReadonlySet<string> = new Set();
 /** The changed-files cards of the rows around `place` in `items` are asked for as the rows arrive, so that a row
  *  mounts with the reply held where the core has answered by then (TurnChangesCard.tsx starts from it). Only the cards
  *  a view mounts hold its reveal for their reads; nothing waits for these. */
-function usePlaceCards(sessionId: string, items: readonly unknown[] | null, place: ReaderPlace | null): void {
+function usePlaceCards(
+  sessionId: string,
+  items: readonly unknown[] | null,
+  place: ReaderPlace | null,
+  shownItems: readonly unknown[] | null,
+  release: boolean
+): void {
   const projector = useRef<ReturnType<typeof createSettledProjector> | null>(null);
-  projector.current ??= createSettledProjector();
-  const settled = projector.current;
   const position = place?.position ?? '';
-  const asked = useRef<{ items: readonly unknown[] | null; position: string }>({ items: null, position: '' });
+  const asked = useRef<{ sessionId: string; items: readonly unknown[]; position: string } | null>(null);
   useEffect(() => {
-    if (!items || !place || (asked.current.items === items && asked.current.position === position)) return;
-    asked.current = { items, position };
-    for (const card of cardsAround(settled.project, sessionId, items, place))
+    if (release || !sessionId) {
+      asked.current = null;
+      projector.current = null;
+      return;
+    }
+    const staleSession = asked.current !== null && asked.current.sessionId !== sessionId;
+    const staleItems = !place && asked.current !== null && asked.current.items !== shownItems;
+    if (staleSession || staleItems) {
+      asked.current = null;
+      projector.current = null;
+    }
+    if (!items || !place || (asked.current?.items === items && asked.current.position === position)) return;
+    asked.current = { sessionId, items, position };
+    projector.current ??= createSettledProjector();
+    for (const card of cardsAround(projector.current.project, sessionId, items, place))
       prefetchTurnChanges(sessionId, card.checkpointId, card.boundary);
   });
 }
@@ -470,7 +428,7 @@ function usePositionedTranscriptWindow<T extends { readonly id?: unknown }>(
   facts: PositionedFacts<T> | undefined,
   agentMode = false
 ) {
-  const pane = usePaneKey();
+  const pane = useReaderPane();
   useReaderPlaceVersion();
   const live = useSyncExternalStore(
     subscribeLive,
@@ -480,8 +438,10 @@ function usePositionedTranscriptWindow<T extends { readonly id?: unknown }>(
   // A move belongs to the session it was asked for (the pane outlives the sessions it shows), and each goes out as
   // it is asked: the window knows where this reader is now, also while an earlier move of it is out. The window
   // takes one at a time, the latest asked replacing the one waiting, but for a record to open (`at`: always read).
+  // `done` is told whether the move was served, or null when its request failed or went unanswered (protocol-client
+  // `TRANSCRIPT_WINDOW_TIMEOUT_MS`).
   const move = useCallback(
-    (asked: DesktopTranscriptMove, done?: (served: boolean) => void): Promise<void> | undefined => {
+    (asked: DesktopTranscriptMove, done?: (served: boolean | null) => void): Promise<void> | undefined => {
       const ask = window.mixdogDesktop?.moveTranscriptWindow;
       if (!sessionId || !ask) return undefined;
       // The window is one for every pane of the session: each move says whose it is.
@@ -489,14 +449,25 @@ function usePositionedTranscriptWindow<T extends { readonly id?: unknown }>(
       const release = to.kind === 'follow' ? () => undefined : noteHistoryPageRequest();
       return Promise.resolve()
         .then(() => ask(sessionId, to))
-        .catch(() => false)
+        .then(
+          (served) => served === true,
+          () => null
+        )
         .then((served) => {
           release();
-          done?.(served === true);
+          done?.(served);
         });
     },
     [pane, sessionId]
   );
+  // A read the visit waited on that failed: the place it was to open at (null: the page above a tail that fills nothing),
+  // and the window it was asked of. The rows in hand are shown meanwhile; Retry asks again.
+  const [failed, setFailed] = useState<{
+    sessionId: string;
+    place: ReaderPlace | null;
+    version: number | undefined;
+  } | null>(null);
+  const [retries, setRetries] = useState(0);
   // The pane reads the session's window while it shows the session: closed, hidden or showing another, it withdraws,
   // and the window lets go of what only this pane held (protocol-client `moveTranscriptWindow`: a `follow` is a
   // reader that stands nowhere apart). Back on the session, it opens its place again like any return.
@@ -531,14 +502,13 @@ function usePositionedTranscriptWindow<T extends { readonly id?: unknown }>(
     ? (apart(on) ?? inLive(on) ?? apart(holds) ?? inLive(holds) ?? null)
     : liveItems;
   const detached = held === null;
-  // Rows the pane is to open at are shown once the replies its view will mount are parsed: mounted before, a reply is
-  // laid out at the size the list holds for it and takes its own a frame later, under the reader.
+  // Rows the pane is to open at are shown as they arrive: a reply not parsed yet is drawn as tall as its parse, and the
+  // list keeps its reader on the row as bodies land (TranscriptList.tsx).
   const arriving = held !== null && held !== shown.current.items ? held : null;
-  const bodies = usePlaceBodies(sessionId, arriving, opening);
-  usePlaceCards(sessionId, arriving, opening);
-  if (held === null || !bodies) items = shown.current.items ?? (EMPTY_ITEMS as readonly T[]);
-  else items = held;
-  if (held !== null && bodies) shown.current.items = items;
+  items = held ?? shown.current.items ?? (EMPTY_ITEMS as readonly T[]);
+  if (held !== null) shown.current.items = items;
+  const historyActive = items !== liveItems;
+  usePlaceCards(sessionId, arriving, opening, items, !opening && !historyActive);
   const inView = views.find((view) => view.items === items);
   // A reader back on the tail lets go of the stretch it read apart from it; the window keeps the ones other panes
   // stand in (protocol-client `windowWant`). The tail itself is kept as it grows: following asks for nothing while
@@ -548,8 +518,9 @@ function usePositionedTranscriptWindow<T extends { readonly id?: unknown }>(
   useEffect(() => {
     if (loose) move({ kind: 'follow' });
   }, [loose, move, facts?.version]);
-  const historyActive = items !== liveItems;
   const hasOlder = inView ? inView.older : !historyActive && liveHasOlder;
+  // Rows kept on screen while their stretch is away are of no stretch held: what lies above them is not known.
+  const atStart = inView ? inView.older === false : !historyActive && liveHasOlder === false;
   const lastId = items.at(-1)?.id;
   // A tail with no row names none: an id the window does not hold reads at the tail's newest end (protocol-client
   // transcript-window.ts `reading`).
@@ -587,7 +558,8 @@ function usePositionedTranscriptWindow<T extends { readonly id?: unknown }>(
   );
   // The backfill this render owes and has not asked yet counts as a read out from this render on: the pane is not
   // revealed in the frames before its effect asks.
-  const backfill = initialBackfillId !== null ? `${sessionId}\n${initialBackfillId}\n${live}\n${facts?.version}` : '';
+  const backfill =
+    initialBackfillId !== null ? `${sessionId}\n${initialBackfillId}\n${live}\n${facts?.version}\n${retries}` : '';
   const backfillAsked = useRef('');
   const backfillOwed =
     backfill !== '' &&
@@ -603,7 +575,10 @@ function usePositionedTranscriptWindow<T extends { readonly id?: unknown }>(
     backfillAsked.current = backfill;
     // Only an explicit `older: true` read consumes `olderAsked` for this version: a plain tail probe can be a no-op
     // when collapsed tool rows already exceed WINDOW_LEAD_ROWS, leaving visible-only fill to ask with `older: true`.
-    const read = move({ kind: 'read', first: initialBackfillId, last: initialBackfillId, end: true });
+    const askedVersion = facts?.version;
+    const read = move({ kind: 'read', first: initialBackfillId, last: initialBackfillId, end: true }, (served) => {
+      if (served === null) setFailed({ sessionId, place: null, version: askedVersion });
+    });
     if (read) {
       if (agentMode) trackOlderRead(read);
       else trackOlder(read);
@@ -621,16 +596,16 @@ function usePositionedTranscriptWindow<T extends { readonly id?: unknown }>(
     trackOlderRead,
     versionKey,
   ]);
-  // The window around a record the pane is to open at and has no rows of.
-  const wanted = opening && detached && live && facts ? opening.position : '';
+  // The window around a record the pane is to open at and has no rows of, asked whether or not the session is followed
+  // now: a place nothing asks for would hold the pane's entry for good.
+  const wanted = opening && detached && facts ? opening.position : '';
   const version = facts?.version;
   const asked = useRef({ sessionId, version });
   asked.current = { sessionId, version };
   // The one read around the record, as it was answered: the window it was asked of. Every answer ends the wait for the
   // record. Served, its rows are in the window the session's next state shows; a state of another window that still
-  // shows none of them, or a refusal over the window asked, says the history does not hold the record here, and the
-  // reader is at the end. An answer for a session no longer followed (let go, lost) ends nothing: the pane asks again
-  // when it is followed again, and until then shows what any session not followed shows.
+  // shows none of them, or a refusal over the window asked (a session not followed is refused), says the record is not
+  // to be reached here, and the reader is at the end. Unanswered, the reader is at the end with a Retry.
   const answered = useRef<{ sessionId: string; position: string; version: number | undefined } | null>(null);
   useEffect(() => {
     if (!wanted) {
@@ -645,9 +620,14 @@ function usePositionedTranscriptWindow<T extends { readonly id?: unknown }>(
     }
     move({ kind: 'at', position: wanted }, (served) => {
       const now = asked.current;
-      if (now.sessionId !== sessionId || !defaultSessionLaneStore.liveSessionIds().has(sessionId)) return;
-      if (pendingReaderPlace(pane, sessionId)?.position !== wanted) return;
-      if (!served && now.version === version) voidReaderPlace(pane, sessionId);
+      if (now.sessionId !== sessionId) return;
+      const place = pendingReaderPlace(pane, sessionId);
+      if (place?.position !== wanted) return;
+      // Unanswered: the reader is at the end of the rows in hand until Retry opens the place again.
+      if (served === null) {
+        setFailed({ sessionId, place, version: now.version });
+        voidReaderPlace(pane, sessionId);
+      } else if (!served && now.version === version) voidReaderPlace(pane, sessionId);
       else answered.current = { sessionId, position: wanted, version };
     });
   }, [move, pane, sessionId, version, wanted]);
@@ -664,8 +644,12 @@ function usePositionedTranscriptWindow<T extends { readonly id?: unknown }>(
   const [olderCappedKey, setOlderCappedKey] = useState('');
   const latestRef = useRef({ sessionId, versionKey, hasOlder });
   latestRef.current = { sessionId, versionKey, hasOlder };
-  const noteOlderSettled = useCallback((served: boolean, askedKey: string, askedVersion: number | undefined) => {
+  const noteOlderSettled = useCallback((served: boolean | null, askedKey: string, askedVersion: number | undefined) => {
     const now = latestRef.current;
+    if (served === null) {
+      setFailed({ sessionId: now.sessionId, place: null, version: askedVersion });
+      return;
+    }
     if (!served || now.versionKey !== askedKey || now.hasOlder !== true) return;
     const latestStoreVersion = (
       defaultSessionLaneStore.get(now.sessionId) as { transcriptWindowVersion?: unknown } | null
@@ -775,19 +759,40 @@ function usePositionedTranscriptWindow<T extends { readonly id?: unknown }>(
   );
   const resetToLive = useCallback(() => void move({ kind: 'follow' }), [move]);
   const readingOlder = olderReading || backfillOwed || windowVersionPending;
+  // A failed page above the tail is over once another window came (its late answer, or any change).
+  const failure =
+    failed?.sessionId === sessionId && (failed.place !== null || failed.version === facts?.version) ? failed : null;
+  const retryHistory = useCallback(() => {
+    if (!failure) return;
+    setFailed(null);
+    // The record is opened again as a jump opens one: the pane leaves the end it was shown at.
+    if (failure.place) requestTranscriptJump(sessionId, failure.place.position);
+    else {
+      // The page above is asked anew: the next check of the pane's fill (`revision`) asks it.
+      olderAsked.current = '';
+      setRetries((count) => count + 1);
+    }
+  }, [failure, sessionId]);
   return {
     items,
     hasOlder,
+    /** The rows shown begin with the conversation's first item. */
+    atStart,
     // A read's end is a change too: a pane that still does not fill asks again once the read it waited on is answered.
-    revision: `${facts?.version ?? 0}:${items.length}:${String(hasOlder)}:${String(historyActive)}:${String(readingOlder)}`,
+    revision: `${facts?.version ?? 0}:${items.length}:${String(hasOlder)}:${String(historyActive)}:${String(readingOlder)}:${retries}`,
     historyActive,
     /** A read of older rows is out and unanswered: its page would land above the rows shown. */
     olderReading: readingOlder,
+    /** The rows around a record the pane is to open at are read: the window holds none of them yet. */
+    aroundReading: wanted !== '',
     olderCapped: agentMode && hasOlder === true && olderCappedKey === versionKey,
     requestEarlier: agentMode ? requestEarlier : noRequest,
     requestLater: noRequest,
     readerAt,
     resetToLive,
+    /** A read the visit waited on failed or went unanswered: the rows in hand are shown, and `retryHistory` asks again. */
+    historyFailed: failure !== null,
+    retryHistory,
   };
 }
 
@@ -896,18 +901,22 @@ function useLegacyTranscriptWindow<T extends { readonly id?: unknown }>(
   return {
     items,
     hasOlder,
+    atStart: hasOlder === false,
     /** Changes whenever what a paging decision reads does: the rows shown, where the live window begins, whether older rows
      *  exist, a positional page (useTranscriptHistoryFill decides again at each). */
     revision: `${paged}:${items.length}:${liveItems.length}:${liveWindowStart ?? ''}:${liveGeneration ?? ''}:${String(hasOlder)}`,
     historyActive: held !== null,
     /** A read of older rows is out and unanswered: its page would land above the rows shown. */
     olderReading: olderReading || (held === null && (emptyOwed || emptyLanding)),
+    aroundReading: false,
     olderCapped: false,
     requestEarlier,
     requestLater,
     /** A window read by scroll offsets has no reader's position to follow. */
     readerAt: null,
     resetToLive,
+    historyFailed: false,
+    retryHistory: noRequest,
   };
 }
 

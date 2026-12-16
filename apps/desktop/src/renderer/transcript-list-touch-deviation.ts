@@ -1,4 +1,5 @@
 import { type MutableRefObject, type RefObject, useEffect, useMemo } from 'react';
+import { roundToDevicePixel } from './transcript-list-geometry';
 import { logTranscriptScroll, transcriptScrollDiagnosticsEnabled } from './transcript-scroll-diagnostics';
 
 /** Measured-size corrections held while a wheel ramp or a touch scroll owns
@@ -30,14 +31,6 @@ export type TouchScrollDeviation = {
 
 const DISCLOSURE_CLICK_SELECTOR =
   '.tool-activity-header, .tool-activity-item-header[data-disclosure="true"], .tool-card > .tool-header, .tool-activity-preview-more, [aria-expanded]';
-
-function quantizeToDevicePixel(value: number): number {
-  const dpr =
-    typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
-      ? window.devicePixelRatio
-      : 1;
-  return Math.round(value * dpr) / dpr;
-}
 
 function isDisclosureClickTarget(target: EventTarget | null): boolean {
   if (!target || typeof target !== 'object') return false;
@@ -82,7 +75,7 @@ export function createTouchScrollDeviation({
   const paint = () => {
     const space = getSpacer();
     if (!space) return;
-    const painted = amount ? quantizeToDevicePixel(amount) : 0;
+    const painted = amount ? roundToDevicePixel(amount) : 0;
     space.style.transform = painted ? `translateY(${-painted}px)` : '';
     // A transform leaves the in-flow extent unchanged; the negative margin
     // keeps the native end on the lifted rows' end.
@@ -110,14 +103,21 @@ export function createTouchScrollDeviation({
     return true;
   };
   /** A wheel ramp blocked by a native scroll edge with held offset beyond it:
-   *  no native travel remains in that direction, so land immediately. A positive
-   *  hold at the bottom already aligns the visual end via negative marginBottom
-   *  and waits for the wheel ramp to settle. */
+   *  no native travel remains in that direction, so land immediately. A negative
+   *  hold also lands once the wheel carries the logical offset past the top:
+   *  the rows would stand below the list's top. A positive hold at the bottom
+   *  already aligns the visual end via negative marginBottom and waits for the
+   *  wheel ramp to settle. */
   const wheelAtEdge = (): boolean => {
     const element = getViewport();
     if (!element || clampAtEdge()) return false;
     if (amount > 0) return element.scrollTop <= TOP_EDGE_PX;
-    if (amount < 0) return element.scrollTop >= element.scrollHeight - element.clientHeight - TOP_EDGE_PX;
+    if (amount < 0) {
+      return (
+        element.scrollTop + amount < 0 ||
+        element.scrollTop >= element.scrollHeight - element.clientHeight - TOP_EDGE_PX
+      );
+    }
     return false;
   };
   const settle = () => {
@@ -133,7 +133,7 @@ export function createTouchScrollDeviation({
       const native = element.scrollTop;
       if (clampAtEdge() && atTopEdge(target)) return false;
       const next = target - native;
-      amount = Math.abs(next) < 0.5 ? 0 : quantizeToDevicePixel(next);
+      amount = Math.abs(next) < 0.5 ? 0 : roundToDevicePixel(next);
       paint();
       if (amount && !frame) frame = window.requestAnimationFrame(settle);
       return true;

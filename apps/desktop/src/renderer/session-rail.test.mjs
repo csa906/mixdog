@@ -661,7 +661,7 @@ test("the Agents section is the island's list: a fold a kind, a line an agent wi
   assert.equal(fold('Worker').getAttribute('aria-label'), 'Worker: 7 agents, 6 not finished');
   // A row, as a to-do row: its ring where a to-do's state circle stands (a step list or none), the dot of a step in
   // hand at its centre while the agent is not finished, the agent's own name, then its step
-  // figure and its state (a running clock in minutes past a minute) in their own columns.
+  // figure and its state (a running clock in the narrow `m:ss` form) in their own columns.
   const rows = [...list.querySelectorAll(':scope > .composer-island-agent-item > [role="treeitem"]')];
   const read = (row) => ({
     name: row.querySelector('.agent-pool-name').textContent,
@@ -673,9 +673,9 @@ test("the Agents section is the island's list: a fold a kind, a line an agent wi
     working: row.hasAttribute('data-working'),
   });
   assert.deepEqual(rows.map(read), [
-    { name: 'fold-rules', ring: true, dot: true, step: '2/8', sep: true, time: '11m', working: true },
-    { name: 'no-step', ring: true, dot: true, step: '', sep: false, time: '1h 16m', working: true },
-    { name: 'tasks', ring: true, dot: true, step: '', sep: false, time: '30s', working: true },
+    { name: 'fold-rules', ring: true, dot: true, step: '2/8', sep: true, time: '11:52', working: true },
+    { name: 'no-step', ring: true, dot: true, step: '', sep: false, time: '1:16:05', working: true },
+    { name: 'tasks', ring: true, dot: true, step: '', sep: false, time: '0:30', working: true },
     { name: 'unconfirmed', ring: true, dot: true, step: '', sep: false, time: 'Cancel unconfirmed', working: false },
     { name: 'queued', ring: true, dot: true, step: '', sep: false, time: 'Queued', working: false },
     { name: 'ask', ring: true, dot: true, step: '', sep: false, time: 'Waiting for approval', working: false },
@@ -711,7 +711,7 @@ test("the Agents section is the island's list: a fold a kind, a line an agent wi
   const [model, step] = rows[0].title.split('\n');
   assert.match(model, /\S/);
   assert.equal(step, 'To-do 2 of 8 done: Rewrite the fold rules');
-  assert.deepEqual(described(rows[0]), ['2/8·11m', rows[0].title]);
+  assert.deepEqual(described(rows[0]), ['2/8·11:52', rows[0].title]);
   const [auditModel, worked] = rows[6].title.split('\n');
   assert.notEqual(auditModel, model, 'each its own model');
   assert.equal(worked, 'Worked 11m 53s');
@@ -742,7 +742,10 @@ test("the Agents section is the island's list: a fold a kind, a line an agent wi
   const rowsAgain = [...list.querySelectorAll(':scope > .composer-island-agent-item > [role="treeitem"]')];
   rows.splice(0, rows.length, ...rowsAgain);
   // A row is described by its trailing meta cluster first.
-  assert.equal(document.getElementById(rows[0].getAttribute('aria-describedby').split(' ')[0]).textContent, '2/8·11m');
+  assert.equal(
+    document.getElementById(rows[0].getAttribute('aria-describedby').split(' ')[0]).textContent,
+    '2/8·11:52'
+  );
 
   // A second's tick moves the working rows' clocks; their model lines do not read the catalog again.
   const storage = Object.getPrototypeOf(window.localStorage);
@@ -760,8 +763,8 @@ test("the Agents section is the island's list: a fold a kind, a line an agent wi
     for (const run of intervals) run();
   });
   storage.getItem = getItem;
-  assert.equal(read(rows[2]).time, '31s', 'the clock ticked');
-  assert.equal(read(rows[0]).time, '11m', 'past a minute, minutes alone');
+  assert.equal(read(rows[2]).time, '0:31', 'the clock ticked');
+  assert.equal(read(rows[0]).time, '11:53', 'past a minute, still minutes and seconds');
   assert.equal(catalogReads, 0, 'a tick reads the catalog zero times');
   assert.equal(read(rows[6]).time, 'Idle');
 
@@ -809,7 +812,9 @@ test('one kind on several routes is one fold, above a kind started after its fir
   const heavy = run('heavy', now - 80_000, 'anthropic', 'claude-opus-4-5', 'heavy-worker');
   const gpt = run('gpt', now - 70_000, 'openai', 'gpt-5.5');
   const unknown = run('unknown', now - 60_000, null, null);
-  const { document, root } = await mount(t, element([opus, heavy, gpt, unknown]));
+  // Mounted first, so every row is listed under the window's own host, which remembers the routes.
+  const { document, root } = await mount(t, null);
+  await act(async () => root.render(element([opus, heavy, gpt, unknown])));
   await openKinds(document);
   assert.deepEqual(outline(), ['Worker 3', 'opus', 'gpt', 'unknown', 'Heavy Worker 1', 'heavy']);
   assert.equal(worker().title, '', 'two routes: none on the line');
@@ -859,7 +864,7 @@ test('kinds stand in the order their first agent started: work starting or endin
   assert.deepEqual(folds(), ['Reviewer', 'Worker'], 'the finished reviewer started first');
   await act(async () => root.render(element([review('running'), build('completed')])));
   assert.deepEqual(folds(), ['Reviewer', 'Worker']);
-  // Kinds with no start time stand by name, whichever of them works.
+  // Kinds already listed keep their places, whichever of them works.
   const timeless = (id, kind, working) =>
     working
       ? { ...agent(id, 'running', 'streaming'), agent: kind }
@@ -935,6 +940,131 @@ test('restarting agents moves no row and folds no kind: a follow-up, a stop, a c
   const respawned = restarted({ ...heavy, sessionId: 'keep-h-2', createdAt: now, startedAt: now });
   await act(async () => root.render(element([{ ...heavy, released: true }, first, second, respawned])));
   assert.deepEqual(outline(), settled);
+});
+
+test('the list keeps the order its rows and kinds were first listed in: a kind whose first agent leaves and a row whose start time lands late move nothing', async (t) => {
+  const { AgentsSection } = await import('./session-rail-jobs.tsx');
+  const now = Date.now();
+  const element = (pool) =>
+    React.createElement(AgentsSection, {
+      sessionId: LEAD,
+      agents: islandAgentRows(pool, LEAD),
+      poolRows: pool,
+      busy: false,
+      shellKeys: null,
+      open: true,
+      onToggle() {},
+    });
+  const run = (id, startedAt, kind = 'worker') => ({
+    ...agent(id, 'running', 'streaming'),
+    agent: kind,
+    createdAt: startedAt,
+    startedAt,
+    turnStartedAt: startedAt,
+  });
+  const outline = () =>
+    [...document.querySelectorAll('[data-category="agents"] [role="tree"] > *')]
+      .map(
+        (child) =>
+          child.querySelector('.composer-island-agent-fold-name')?.textContent ??
+          child.querySelector('.agent-pool-row')?.dataset.agentTag
+      )
+      .filter(Boolean);
+  const w1 = run('order-w1', now - 300_000);
+  const r2 = run('order-r2', now - 200_000, 'reviewer');
+  const w3 = run('order-w3', now - 100_000);
+  // Mounted first, so every row is listed under the window's own host.
+  const { document, root } = await mount(t, null);
+  await act(async () => root.render(element([w1, r2, w3])));
+  await openKinds(document);
+  assert.deepEqual(outline(), ['Worker', 'order-w1', 'order-w3', 'Reviewer', 'order-r2']);
+  // The first worker finishes and is cleared: the Worker kind keeps its place above the reviewer.
+  await act(async () => root.render(element([r2, w3])));
+  assert.deepEqual(outline(), ['Worker', 'order-w3', 'Reviewer', 'order-r2'], 'a kind whose first agent left');
+  // The Lead sends it a follow-up: it comes back in its own place, and no kind moves.
+  await act(async () => root.render(element([r2, w3, w1])));
+  assert.deepEqual(outline(), ['Worker', 'order-w1', 'order-w3', 'Reviewer', 'order-r2'], 'its follow-up');
+  // A queued agent is listed before the pool knows when it was created; when that lands, it stays where it was
+  // first listed, under the rows listed before it.
+  const queued = { ...agent('order-q', 'queued'), createdAt: null, startedAt: null };
+  await act(async () => root.render(element([r2, w3, w1, queued])));
+  const listed = ['Worker', 'order-w1', 'order-w3', 'order-q', 'Reviewer', 'order-r2'];
+  assert.deepEqual(outline(), listed, 'listed without a start time');
+  await act(async () => root.render(element([r2, w3, w1, run('order-q', now - 400_000)])));
+  assert.deepEqual(outline(), listed, 'its start time landed');
+});
+
+test("a cleared conversation's list orders from scratch: kinds keep their places while it continues, and a reset gives them up", async (t) => {
+  const { useSessionJobs } = await import('./ComposerIsland.tsx');
+  const { AgentsSection } = await import('./session-rail-jobs.tsx');
+  const { defaultSessionLaneStore } = await import('./session-lane-store.ts');
+  const { sectionStoreFor } = await import('./section-store.ts');
+  // A bot's home: one fixed id whose conversation a reset clears in place.
+  const home = 'sess_home_order-reset';
+  let listener = () => {};
+  let revision = 1;
+  const entry = (value) => ({ section: 'agentPool', key: null, revision: ++revision, value });
+  const host = {
+    sections: {
+      snapshot: async () => ({ status: 'ready', entries: [entry([])] }),
+      subscribe: (next) => {
+        listener = next;
+        return () => {};
+      },
+    },
+  };
+  const { document, root } = await mount(t, null, host);
+  await sectionStoreFor(window.mixdogDesktop).ready();
+  const lane = (snapshot) =>
+    act(async () =>
+      defaultSessionLaneStore.apply({
+        sessionId: home,
+        frameSource: 'live',
+        snapshot: { sessionId: home, ...snapshot },
+      })
+    );
+  await lane({});
+  function Panel() {
+    const jobs = useSessionJobs(home);
+    return React.createElement(AgentsSection, {
+      sessionId: home,
+      agents: jobs.agentRows,
+      poolRows: jobs.poolRows,
+      busy: false,
+      open: true,
+      onToggle() {},
+    });
+  }
+  await act(async () => root.render(React.createElement(Panel)));
+  const now = Date.now();
+  const run = (id, startedAt, kind) => ({
+    ...agent(id, 'running', 'streaming'),
+    ownerSessionId: home,
+    parentSessionId: home,
+    agent: kind,
+    createdAt: startedAt,
+    startedAt,
+    turnStartedAt: startedAt,
+  });
+  const push = (rows) =>
+    act(async () => listener({ kind: 'sections', changes: [{ section: 'agentPool', key: null, entry: entry(rows) }] }));
+  const folds = () =>
+    [...document.querySelectorAll('[data-category="agents"] .composer-island-agent-fold-name')].map(
+      (name) => name.textContent
+    );
+  await push([run('reset-r1', now - 300_000, 'reviewer')]);
+  assert.deepEqual(folds(), ['Reviewer']);
+  // Its work is cleared; a worker starts, then another reviewer: the conversation goes on, so Reviewer keeps its place.
+  await push([]);
+  await push([run('reset-w1', now - 200_000, 'worker')]);
+  await push([run('reset-w1', now - 200_000, 'worker'), run('reset-r2', now - 100_000, 'reviewer')]);
+  assert.deepEqual(folds(), ['Reviewer', 'Worker'], 'a kind whose agents all left and came back');
+  // The conversation is reset: its history begins again, and so does the list's order.
+  await push([]);
+  await lane({ transcriptClears: 1 });
+  await push([run('reset-w2', now - 50_000, 'worker')]);
+  await push([run('reset-w2', now - 50_000, 'worker'), run('reset-r3', now - 10_000, 'reviewer')]);
+  assert.deepEqual(folds(), ['Worker', 'Reviewer'], 'the new conversation lists its kinds as they started');
 });
 
 test("a kind's line carries the route its agents with a known route share as its tooltip, not on the line; one whose route is not known yet changes nothing", async (t) => {
@@ -1521,13 +1651,13 @@ test("a category's head is its name, the fold's chevron right after it, then its
   assert.equal(chevron.getAttribute('width'), '12');
   assert.equal(chevron.getAttribute('aria-hidden'), 'true');
   assert.equal(head.getAttribute('aria-expanded'), 'true');
-  // The count is the island's figure: its progress ring and n/m, tinted by the Goal's state as on the island.
+  // The list has work left, even with its Goal paused.
   const figure = head.querySelector(':scope > .session-rail-ct > .session-rail-todo-figure');
   assert.ok(figure.querySelector(':scope > .session-goal-state svg'), "the island's ring");
   assert.equal(figure.textContent, '1/2');
   const goalState = document.querySelector('[data-category="goal"] .session-rail-goal-state');
-  assert.equal(figure.dataset.state, 'paused');
-  assert.equal(figure.dataset.state, goalState.dataset.state, "the Goal's state");
+  assert.equal(goalState.dataset.state, 'paused');
+  assert.equal(figure.dataset.state, 'active');
   // The head holds its fold control alone: no Clean up, no "…" menu.
   for (const hd of document.querySelectorAll('.session-rail-hd')) {
     assert.deepEqual(
@@ -1619,7 +1749,7 @@ test("Info's usage row opens usage; a bot's home thread or a room reads its rout
   const opened = [];
   const settings = [];
   const noop = () => {};
-  const element = (sessionId, extra = {}) =>
+  const element = (sessionId, extra = {}, stats = { usageReadout: { input: 1200, output: 300 }, costUsd: 1.25 }) =>
     React.createElement(InfoSection, {
       ...extra,
       open: true,
@@ -1628,7 +1758,7 @@ test("Info's usage row opens usage; a bot's home thread or a room reads its rout
         sessionId,
         contextPercent: 40,
         contextTokens: 200000,
-        stats: { usageReadout: { input: 1200, output: 300 }, costUsd: 1.25 },
+        stats,
       },
       sessionId,
       workspace: null,
@@ -1655,7 +1785,9 @@ test("Info's usage row opens usage; a bot's home thread or a room reads its rout
       onFlash: noop,
       onOpenCommandSurface: (surface) => opened.push(surface),
     });
-  const { document, root } = await mount(t, element(LEAD));
+  const { document, root } = await mount(t, element(LEAD, {}, {}));
+  assertUsageIconOnly(document);
+  await act(async () => root.render(element(LEAD)));
   // A session that cannot be moved shows its project on a plain row.
   const project = document.querySelector('[data-category="info"] .session-rail-row[title="Project"]');
   assert.equal(project.tagName, 'DIV');
@@ -1710,6 +1842,7 @@ const optionNamed = (document, label) =>
 test("a session's Project row is the composer's project select: a pick moves the session; a pending move stands in it with Cancel beside it, a failed one under it", async (t) => {
   const { InfoSection } = await import('./session-rail-info.tsx');
   const calls = [];
+  const moving = Promise.withResolvers();
   const noop = () => {};
   const element = (workspace) =>
     React.createElement(InfoSection, {
@@ -1742,6 +1875,7 @@ test("a session's Project row is the composer's project select: a pick moves the
       onOpenCommandSurface: noop,
       onMoveSessionToProject: async (sessionId, path) => {
         calls.push(['move', sessionId, path]);
+        if (path === 'C:/work/other') await moving.promise;
       },
       onAddProject: (onAdded) => {
         calls.push(['add']);
@@ -1780,6 +1914,12 @@ test("a session's Project row is the composer's project select: a pick moves the
   assert.equal(options.at(-1).previousElementSibling?.getAttribute('role'), 'separator');
   assert.equal(document.querySelector('[role="menu"]'), null, 'no move menu');
   await act(async () => optionNamed(document, 'other').click());
+  await act(async () => root.render(element({ pendingProjectMove: { projectPath: 'C:/work/other', requestedAt: 1 } })));
+  assert.equal(trigger().querySelector('[data-pending]'), null, 'an immediate move is not queued for another turn');
+  assert.equal(document.querySelector('[aria-label="Cancel move"]'), null);
+  await act(async () => moving.resolve());
+  assert.ok(trigger().querySelector('[data-pending]'), 'a move still queued after the call is visible');
+  await act(async () => root.render(element(null)));
   await pick('No project');
   await pick('New project…');
   assert.deepEqual(calls.splice(0), [
@@ -2235,15 +2375,18 @@ test('Context ties breakdown to reading, avoids cross-session guesses, and dedup
   });
   assert.equal(asked.length, 2);
   const drawn = () =>
-    [...document.querySelectorAll('[data-category="context"] .session-rail-part .session-rail-num:not(.session-rail-share)')].map(
-      (cell) => cell.textContent
-    );
+    [
+      ...document.querySelectorAll(
+        '[data-category="context"] .session-rail-part .session-rail-num:not(.session-rail-share)'
+      ),
+    ].map((cell) => cell.textContent);
   assert.equal(drawn().length, 3, 'the rows stay while the new reading is read');
-  assert.deepEqual(drawn().sort(), ['10k', '15k', '50k'], 'the last proportions (10:3:2) divide the new reading of 75k');
-  assert.ok(
-    document.querySelector('[data-category="context"] .session-rail-meter-held'),
-    'the bar keeps its kinds'
+  assert.deepEqual(
+    drawn().sort(),
+    ['10k', '15k', '50k'],
+    'the last proportions (10:3:2) divide the new reading of 75k'
   );
+  assert.ok(document.querySelector('[data-category="context"] .session-rail-meter-held'), 'the bar keeps its kinds');
   assert.equal(body().style.minHeight, '', 'no space is reserved for rows that are drawn');
   // A failed refresh clears the space and never falls back to stale cached figures.
   await act(async () => {
@@ -2286,8 +2429,9 @@ test('Context ties breakdown to reading, avoids cross-session guesses, and dedup
     await Promise.resolve();
   });
   assert.equal(
-    document.querySelector('[data-category="context"] .session-rail-part[data-context-key="messages"] .session-rail-num')
-      ?.textContent,
+    document.querySelector(
+      '[data-category="context"] .session-rail-part[data-context-key="messages"] .session-rail-num'
+    )?.textContent,
     '50k'
   );
 
@@ -2337,7 +2481,11 @@ test('Context ties breakdown to reading, avoids cross-session guesses, and dedup
       })
     );
   });
-  assert.equal(asked.length, 5, 'expanding Context later fires a fresh contextStatus IPC instead of reusing entry prefetch');
+  assert.equal(
+    asked.length,
+    5,
+    'expanding Context later fires a fresh contextStatus IPC instead of reusing entry prefetch'
+  );
   await act(async () => {
     resolveExpanded({
       value: { messages: { semantic: { chat: { tokens: 20000 } } } },
@@ -2398,8 +2546,9 @@ test('Context ties breakdown to reading, avoids cross-session guesses, and dedup
     await Promise.resolve();
   });
   assert.equal(
-    document.querySelector('[data-category="context"] .session-rail-part[data-context-key="messages"] .session-rail-num')
-      ?.textContent,
+    document.querySelector(
+      '[data-category="context"] .session-rail-part[data-context-key="messages"] .session-rail-num'
+    )?.textContent,
     '40k',
     'late stale in-flight prefetch cannot overwrite the fresh reading breakdown'
   );
@@ -2469,9 +2618,11 @@ test('Context keeps cached breakdown drawn when usage advances across remount or
     invokeCapability: () => new Promise((resolve) => resolvers.push(resolve)),
   });
   const drawn = () =>
-    [...document.querySelectorAll('[data-category="context"] .session-rail-part .session-rail-num:not(.session-rail-share)')].map(
-      (cell) => cell.textContent
-    );
+    [
+      ...document.querySelectorAll(
+        '[data-category="context"] .session-rail-part .session-rail-num:not(.session-rail-share)'
+      ),
+    ].map((cell) => cell.textContent);
   await act(async () => {
     resolvers.shift()({
       value: {
@@ -2520,7 +2671,10 @@ test('Context keeps cached breakdown drawn when usage advances across remount or
     0,
     'post-compaction reading arriving before pending IPC settles does not resurrect pre-compaction rows'
   );
-  assert.equal(document.querySelector('[data-category="context"] .session-rail-context')?.getAttribute('aria-busy'), 'true');
+  assert.equal(
+    document.querySelector('[data-category="context"] .session-rail-context')?.getAttribute('aria-busy'),
+    'true'
+  );
   // Drain the superseded remount/pending resolvers with pre-compaction payloads (must not leak)
   // and settle the latest 12k request.
   while (resolvers.length > 1) {
@@ -2540,7 +2694,10 @@ test('Context keeps cached breakdown drawn when usage advances across remount or
     await Promise.resolve();
   });
   assert.deepEqual(drawn().sort(), ['6.0k', '6.0k']);
-  assert.equal(document.querySelector('[data-category="context"] .session-rail-context')?.getAttribute('aria-busy'), null);
+  assert.equal(
+    document.querySelector('[data-category="context"] .session-rail-context')?.getAttribute('aria-busy'),
+    null
+  );
 
   // An ordinary post-compaction advance keeps rows drawn as refreshing and replaces them when the fresh IPC settles.
   await act(async () => root.render(element(24000, 'last_api_request')));
@@ -2585,9 +2742,11 @@ test('Context fences background compaction, session switches, timestamp updates,
     },
   });
   const drawn = () =>
-    [...document.querySelectorAll('[data-category="context"] .session-rail-part .session-rail-num:not(.session-rail-share)')].map(
-      (cell) => cell.textContent
-    );
+    [
+      ...document.querySelectorAll(
+        '[data-category="context"] .session-rail-part .session-rail-num:not(.session-rail-share)'
+      ),
+    ].map((cell) => cell.textContent);
   const contextBox = () => document.querySelector('[data-category="context"] .session-rail-context');
 
   // 1. Background compaction while unmounted evicts pre-compaction cache so revisit never scales old ratios.
@@ -2597,7 +2756,11 @@ test('Context fences background compaction, session switches, timestamp updates,
     root.render(
       renderSection({
         sessionId: bgSid,
-        stats: { currentContextTokens: 150000, currentContextSource: 'last_api_request', currentContextUpdatedAt: 1000 },
+        stats: {
+          currentContextTokens: 150000,
+          currentContextSource: 'last_api_request',
+          currentContextUpdatedAt: 1000,
+        },
       })
     )
   );
@@ -2645,7 +2808,11 @@ test('Context fences background compaction, session switches, timestamp updates,
   await act(async () => {
     publishSessionGlances([{ id: bgSid, title: 'A', preview: '', working: false, compactCount: 2 }]);
   });
-  assert.equal(asked.length, askedBeforeCatchup, 'catalog catch-up to an already-reflected compactCount does not refetch');
+  assert.equal(
+    asked.length,
+    askedBeforeCatchup,
+    'catalog catch-up to an already-reflected compactCount does not refetch'
+  );
   assert.deepEqual(drawn().sort(), ['10k', '10k']);
 
   // 2. Switching sessions in the same mount never leaks the previous session's settled breakdown.
@@ -2909,9 +3076,11 @@ test('Context handles unavailable null-reading refreshes, consecutive advances, 
     },
   });
   const drawn = () =>
-    [...document.querySelectorAll('[data-category="context"] .session-rail-part .session-rail-num:not(.session-rail-share)')].map(
-      (cell) => cell.textContent
-    );
+    [
+      ...document.querySelectorAll(
+        '[data-category="context"] .session-rail-part .session-rail-num:not(.session-rail-share)'
+      ),
+    ].map((cell) => cell.textContent);
   const contextBox = () => document.querySelector('[data-category="context"] .session-rail-context');
 
   // 1. Unavailable (null-reading) session: advancing updatedAt keeps rows drawn as refreshing without blinking.
@@ -2951,7 +3120,11 @@ test('Context handles unavailable null-reading refreshes, consecutive advances, 
     )
   );
   assert.equal(asked.length, askedBeforeUnavailRefresh + 1);
-  assert.deepEqual(drawn().sort(), ['10k', '20k'], 'unavailable null-reading refresh keeps rows drawn without blinking');
+  assert.deepEqual(
+    drawn().sort(),
+    ['10k', '20k'],
+    'unavailable null-reading refresh keeps rows drawn without blinking'
+  );
   assert.ok(document.querySelector('[data-category="context"] .session-rail-meter-held'));
   assert.equal(contextBox()?.getAttribute('data-refreshing'), 'true');
   await act(async () => {
@@ -3206,7 +3379,11 @@ test('Context handles unavailable null-reading refreshes, consecutive advances, 
     await Promise.resolve();
   });
   assert.equal(drawn().length, 0, 'wrong-route direct reply is never drawn');
-  assert.equal(contextBox()?.getAttribute('aria-busy'), null, 'wrong-route direct reply does not leave aria-busy stuck');
+  assert.equal(
+    contextBox()?.getAttribute('aria-busy'),
+    null,
+    'wrong-route direct reply does not leave aria-busy stuck'
+  );
   assert.equal(asked.length, askedBeforeWrongRoute, 'wrong-route reply does not trigger an infinite retry loop');
 
   // 6. Header remembered usage (contextMetrics) uses effective sessionProvider/sessionModel and fences compaction.
@@ -3239,7 +3416,11 @@ test('Context handles unavailable null-reading refreshes, consecutive advances, 
     sessionProvider: 'anthropic',
     sessionModel: 'claude-4',
   });
-  assert.equal(otherRoute.used, null, 'stats-less frame on a different sessionProvider/sessionModel does not reuse old total');
+  assert.equal(
+    otherRoute.used,
+    null,
+    'stats-less frame on a different sessionProvider/sessionModel does not reuse old total'
+  );
   publishSessionGlances([{ id: headerSid, title: 'H', preview: '', working: false, compactCount: 1 }]);
   // Even if the mounted rail re-renders with the unchanged pre-compaction stats right after epoch advance,
   // a subsequent stats-less frame must not restore the invalidated 150k total.
@@ -3260,7 +3441,11 @@ test('Context handles unavailable null-reading refreshes, consecutive advances, 
     sessionProvider: 'openai',
     sessionModel: 'gpt-5',
   });
-  assert.equal(afterCompact.used, null, 'unchanged pre-compaction rerender after epoch advance does not re-arm invalidated total');
+  assert.equal(
+    afterCompact.used,
+    null,
+    'unchanged pre-compaction rerender after epoch advance does not re-arm invalidated total'
+  );
   contextMetrics({
     sessionId: headerSid,
     contextTokens: 200000,
@@ -3278,7 +3463,11 @@ test('Context handles unavailable null-reading refreshes, consecutive advances, 
     sessionProvider: 'openai',
     sessionModel: 'gpt-5',
   });
-  assert.equal(bridgedPostCompact.used, 25000, 'a genuinely new post-compaction measurement bridges subsequent stats-less frames');
+  assert.equal(
+    bridgedPostCompact.used,
+    25000,
+    'a genuinely new post-compaction measurement bridges subsequent stats-less frames'
+  );
 });
 
 test('Context isolates prefetched replies per generation, keeps compaction fences monotonic, avoids split-pane catch-up stranding, and preserves targeted dispatch timestamps', async (t) => {
@@ -3303,8 +3492,8 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
     },
   });
   const partKeys = (container = document) =>
-    [...container.querySelectorAll('[data-category="context"] .session-rail-part')].map(
-      (row) => row.getAttribute('data-context-key')
+    [...container.querySelectorAll('[data-category="context"] .session-rail-part')].map((row) =>
+      row.getAttribute('data-context-key')
     );
 
   // 1. Two owners share a route-A prefetch; one pane switches to route B and writes a route-less direct reply.
@@ -3349,7 +3538,11 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
           sessionId: genSid,
           provider: 'anthropic',
           model: 'claude-4',
-          stats: { currentContextTokens: 40000, currentContextSource: 'last_api_request', currentContextUpdatedAt: 100 },
+          stats: {
+            currentContextTokens: 40000,
+            currentContextSource: 'last_api_request',
+            currentContextUpdatedAt: 100,
+          },
         },
         'pane-b'
       )
@@ -3373,13 +3566,21 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
           sessionId: genSid,
           provider: 'openai',
           model: 'gpt-5',
-          stats: { currentContextTokens: 40000, currentContextSource: 'last_api_request', currentContextUpdatedAt: 100 },
+          stats: {
+            currentContextTokens: 40000,
+            currentContextSource: 'last_api_request',
+            currentContextUpdatedAt: 100,
+          },
         },
         'pane-a'
       )
     )
   );
-  assert.equal(asked.length, askedBeforePaneA, 'second route-A pane consumes its own generation prefetch with 0 extra IPCs');
+  assert.equal(
+    asked.length,
+    askedBeforePaneA,
+    'second route-A pane consumes its own generation prefetch with 0 extra IPCs'
+  );
   assert.deepEqual(partKeys(), ['messages'], 'second route-A pane draws route A Messages, never route B System');
 
   // 2. Observed status compaction epoch never moves backward while catalog epoch lags behind.
@@ -3481,13 +3682,23 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
       })
     )
   );
-  assert.deepEqual(partKeys(), [], 'crossing 40k -> null before 40k settles does not resurrect the first post-compact estimate');
+  assert.deepEqual(
+    partKeys(),
+    [],
+    'crossing 40k -> null before 40k settles does not resurrect the first post-compact estimate'
+  );
   assert.equal(
     document.querySelector('[data-category="context"] .session-rail-context')?.getAttribute('aria-busy'),
     'true'
   );
   // Drain superseded 40k IPC and settle the second post-compact IPC.
-  pending.shift().resolve({ value: { usedTokens: 40000, usedSource: 'last_api_request', messages: { semantic: { system: { tokens: 40000 } } } } });
+  pending.shift().resolve({
+    value: {
+      usedTokens: 40000,
+      usedSource: 'last_api_request',
+      messages: { semantic: { system: { tokens: 40000 } } },
+    },
+  });
   await act(async () => {
     pending.shift().resolve({
       value: {
@@ -3724,7 +3935,11 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
               sessionId: reactiveEpochSid,
               provider: 'openai',
               model: 'gpt-5',
-              stats: { currentContextTokens: 40000, currentContextSource: 'last_api_request', currentContextUpdatedAt: 1 },
+              stats: {
+                currentContextTokens: 40000,
+                currentContextSource: 'last_api_request',
+                currentContextUpdatedAt: 1,
+              },
             },
             'obs-1'
           )
@@ -3737,7 +3952,11 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
               sessionId: reactiveEpochSid,
               provider: 'openai',
               model: 'gpt-5',
-              stats: { currentContextTokens: 40000, currentContextSource: 'last_api_request', currentContextUpdatedAt: 1 },
+              stats: {
+                currentContextTokens: 40000,
+                currentContextSource: 'last_api_request',
+                currentContextUpdatedAt: 1,
+              },
             },
             'obs-2'
           )
@@ -3782,7 +4001,11 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
     await Promise.resolve();
   });
   assert.deepEqual(partKeys(obsPane2()), ['messages']);
-  assert.deepEqual(partKeys(obsPane1()), ['messages'], 'sibling pane reactively adopts epoch-1 status without waiting for catalog');
+  assert.deepEqual(
+    partKeys(obsPane1()),
+    ['messages'],
+    'sibling pane reactively adopts epoch-1 status without waiting for catalog'
+  );
   // Advance 135 other sessions in the catalog to exercise eviction; active session must retain its observed epoch-1 fence.
   const churnGlances = [{ id: reactiveEpochSid, title: 'R', preview: '', working: false, compactCount: 0 }];
   for (let i = 0; i < 135; i += 1) {
@@ -3816,7 +4039,11 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
     });
     await Promise.resolve();
   });
-  assert.deepEqual(partKeys(), [], 'active session retains its observed epoch fence even after >128 other sessions advance');
+  assert.deepEqual(
+    partKeys(),
+    [],
+    'active session retains its observed epoch fence even after >128 other sessions advance'
+  );
 
   // 8. Concurrent route-specific prefetch leases settle independently without clobbering each other.
   await act(async () => root.render(null));
@@ -3837,12 +4064,22 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
   t.after(relRouteB);
   let settledA = 0;
   let settledB = 0;
-  onContextStatusPrefetchSettled(dualRouteSid, (reason) => {
-    if (reason === 'settled') settledA += 1;
-  }, 40000, { source: 'last_api_request', routeKey: routeA });
-  onContextStatusPrefetchSettled(dualRouteSid, (reason) => {
-    if (reason === 'settled') settledB += 1;
-  }, 40000, { source: 'last_api_request', routeKey: routeB });
+  onContextStatusPrefetchSettled(
+    dualRouteSid,
+    (reason) => {
+      if (reason === 'settled') settledA += 1;
+    },
+    40000,
+    { source: 'last_api_request', routeKey: routeA }
+  );
+  onContextStatusPrefetchSettled(
+    dualRouteSid,
+    (reason) => {
+      if (reason === 'settled') settledB += 1;
+    },
+    40000,
+    { source: 'last_api_request', routeKey: routeB }
+  );
   const reqA = pending.shift();
   const reqB = pending.shift();
   await act(async () => {
@@ -3990,7 +4227,11 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
   await act(async () => root.render(null));
   const zeroExactSid = 'zero-measured-no-positive-exact';
   const askedBeforeZeroExact = asked.length;
-  const relZeroExact = prefetchContextStatus(zeroExactSid, 40000, { source: 'last_api_request', updatedAt: 50, owner: {} });
+  const relZeroExact = prefetchContextStatus(zeroExactSid, 40000, {
+    source: 'last_api_request',
+    updatedAt: 50,
+    owner: {},
+  });
   t.after(relZeroExact);
   await act(async () => {
     pending.shift().resolve({
@@ -4069,7 +4310,11 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
     });
     await Promise.resolve();
   });
-  assert.deepEqual(selfEpochReasons, ['settled'], 'newer-epoch reply settles its own waiter instead of self-cancelling');
+  assert.deepEqual(
+    selfEpochReasons,
+    ['settled'],
+    'newer-epoch reply settles its own waiter instead of self-cancelling'
+  );
   assert.equal(
     hasDrawableContextStatus(selfEpochSid, 40000, { source: 'last_api_request', routeKey: routeA }),
     true,
@@ -4197,7 +4442,10 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
     });
     await Promise.resolve();
   });
-  assert.equal(hasDrawableContextStatus(peerPreserveSid, 40000, { source: 'last_api_request', routeKey: routeA }), true);
+  assert.equal(
+    hasDrawableContextStatus(peerPreserveSid, 40000, { source: 'last_api_request', routeKey: routeA }),
+    true
+  );
   // Pane B mounts for route B 50k and runs its fallback scan; Pane A's leased route A entry must remain drawable.
   await act(async () =>
     root.render(
@@ -4889,10 +5137,26 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
   const peerWinSid = 'peer-preboundary-cannot-win-mount';
   const ownerMountA = {};
   const ownerMountB = {};
-  const relWinA1 = prefetchContextStatus(peerWinSid, 40000, { source: 'last_api_request', routeKey: routeA, owner: ownerMountA });
-  const relWinB1 = prefetchContextStatus(peerWinSid, 40000, { source: 'last_api_request', routeKey: routeA, owner: ownerMountB });
-  const relWinANull = prefetchContextStatus(peerWinSid, null, { source: 'pending', routeKey: routeA, owner: ownerMountA });
-  const relWinA2 = prefetchContextStatus(peerWinSid, 40000, { source: 'last_api_request', routeKey: routeA, owner: ownerMountA });
+  const relWinA1 = prefetchContextStatus(peerWinSid, 40000, {
+    source: 'last_api_request',
+    routeKey: routeA,
+    owner: ownerMountA,
+  });
+  const relWinB1 = prefetchContextStatus(peerWinSid, 40000, {
+    source: 'last_api_request',
+    routeKey: routeA,
+    owner: ownerMountB,
+  });
+  const relWinANull = prefetchContextStatus(peerWinSid, null, {
+    source: 'pending',
+    routeKey: routeA,
+    owner: ownerMountA,
+  });
+  const relWinA2 = prefetchContextStatus(peerWinSid, 40000, {
+    source: 'last_api_request',
+    routeKey: routeA,
+    owner: ownerMountA,
+  });
   t.after(() => {
     relWinA1();
     relWinB1();
@@ -5088,8 +5352,14 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
     await Promise.resolve();
   });
   assert.deepEqual(wrongRouteReasons, ['cancelled'], 'wrong-route reply does not report settled for route A waiter');
-  assert.equal(hasDrawableContextStatus(wrongRouteWaiterSid, 40000, { source: 'last_api_request', routeKey: routeA }), false);
-  assert.equal(hasDrawableContextStatus(wrongRouteWaiterSid, 40000, { source: 'last_api_request', routeKey: routeB }), false);
+  assert.equal(
+    hasDrawableContextStatus(wrongRouteWaiterSid, 40000, { source: 'last_api_request', routeKey: routeA }),
+    false
+  );
+  assert.equal(
+    hasDrawableContextStatus(wrongRouteWaiterSid, 40000, { source: 'last_api_request', routeKey: routeB }),
+    false
+  );
   await act(async () =>
     root.render(
       renderSection({
@@ -5164,7 +5434,11 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
       })
     )
   );
-  assert.deepEqual(partKeys(), ['messages'], 'warm remount after releasing prefetch lease still draws Messages @200, not System @100');
+  assert.deepEqual(
+    partKeys(),
+    ['messages'],
+    'warm remount after releasing prefetch lease still draws Messages @200, not System @100'
+  );
   while (pending.length > 0) pending.shift().resolve({ value: null });
 
   // 30. Header multi-compaction fences keep prior undated signatures blocked while never fencing pending frames.
@@ -5354,7 +5628,11 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
       })
     )
   );
-  assert.deepEqual(partKeys(), ['messages'], 'warm remount keeps newer post-boundary Messages after older peer consumed System');
+  assert.deepEqual(
+    partKeys(),
+    ['messages'],
+    'warm remount keeps newer post-boundary Messages after older peer consumed System'
+  );
 
   // 32. Header contextMetrics: stale complete replay after a newer post-compaction reading displays the newer reading,
   // route A -> B -> A stats-less never resurrects visit 1 total, and unlisted session baseline observed compactCount
@@ -5395,7 +5673,11 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
     sessionModel: 'gpt-5',
     stats: { currentContextTokens: 40000, currentContextSource: 'last_api_request', currentContextUpdatedAt: 20 },
   });
-  assert.equal(staleAfterPost.used, 25000, 'stale pre-compaction complete replay after 25k@30 displays 25k instead of flickering 40k');
+  assert.equal(
+    staleAfterPost.used,
+    25000,
+    'stale pre-compaction complete replay after 25k@30 displays 25k instead of flickering 40k'
+  );
   assert.equal(
     contextMetrics({
       sessionId: displayFenceSid,
@@ -5574,9 +5856,7 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
     sessionModel: 'gpt-5',
     stats: { currentContextTokens: 40000, currentContextSource: 'last_api_request', currentContextUpdatedAt: 20 },
   };
-  await act(async () =>
-    root.render(React.createElement(ContextUsageIndicator, { snapshot: catalogFirstSnapshot }))
-  );
+  await act(async () => root.render(React.createElement(ContextUsageIndicator, { snapshot: catalogFirstSnapshot })));
   const indicatorDash = () =>
     document.querySelector('.session-context-indicator .context-usage-value')?.getAttribute('stroke-dasharray') ?? '';
   assert.equal(indicatorDash(), '20 100', 'mounted complete indicator initially shows 20%');
@@ -5616,12 +5896,8 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
 });
 
 test('Context preserves entry prefetch while usage limit hydrates and notifies handover waiters accurately', async (t) => {
-  const {
-    ContextSection,
-    prefetchContextStatus,
-    isContextStatusPrefetchSettled,
-    onContextStatusPrefetchSettled,
-  } = await import('./session-rail-info.tsx');
+  const { ContextSection, prefetchContextStatus, isContextStatusPrefetchSettled, onContextStatusPrefetchSettled } =
+    await import('./session-rail-info.tsx');
   const asked = [];
   const resolvers = [];
   const { document, root } = await mount(
@@ -5727,12 +6003,8 @@ test('Context preserves entry prefetch while usage limit hydrates and notifies h
 });
 
 test('Context prefetch scopes leases/waiters per request, caches null replies, and revalidates mismatched readings', async (t) => {
-  const {
-    ContextSection,
-    prefetchContextStatus,
-    isContextStatusPrefetchSettled,
-    onContextStatusPrefetchSettled,
-  } = await import('./session-rail-info.tsx');
+  const { ContextSection, prefetchContextStatus, isContextStatusPrefetchSettled, onContextStatusPrefetchSettled } =
+    await import('./session-rail-info.tsx');
   const asked = [];
   const resolvers = [];
   const { document, root } = await mount(t, null, {
@@ -5921,8 +6193,9 @@ test('Context prefetch scopes leases/waiters per request, caches null replies, a
     await Promise.resolve();
   });
   assert.equal(
-    document.querySelector('[data-category="context"] .session-rail-part[data-context-key="messages"] .session-rail-num')
-      ?.textContent,
+    document.querySelector(
+      '[data-category="context"] .session-rail-part[data-context-key="messages"] .session-rail-num'
+    )?.textContent,
     '12k'
   );
 
@@ -6045,8 +6318,12 @@ test('Context prefetch scopes leases/waiters per request, caches null replies, a
   // Drain both pending IPCs cleanly.
   assert.equal(asked.length, askedBeforePeer + 3);
   await act(async () => {
-    resolvers.shift()({ value: { usedTokens: 10000, usedSource: 'post_compact', messages: { semantic: { chat: { tokens: 10000 } } } } });
-    resolvers.shift()({ value: { usedTokens: 25000, usedSource: 'last_api_request', messages: { semantic: { chat: { tokens: 25000 } } } } });
+    resolvers.shift()({
+      value: { usedTokens: 10000, usedSource: 'post_compact', messages: { semantic: { chat: { tokens: 10000 } } } },
+    });
+    resolvers.shift()({
+      value: { usedTokens: 25000, usedSource: 'last_api_request', messages: { semantic: { chat: { tokens: 25000 } } } },
+    });
     await Promise.resolve();
   });
   assert.equal(peerSettled, 1, 'peer prefetch settles on its own IPC completion');
@@ -6466,7 +6743,7 @@ const RAIL_PROJECT_MENU = {
 
 /** Panes of a cell each: the session panel and the pane's conversation (the composer dock), with a retained one behind
  *  it when asked. `calls` records what the draft's controls staged. */
-async function railPanes(t) {
+async function railPanes(t, projectMenu = () => RAIL_PROJECT_MENU) {
   const { ConversationComposerDock } = await import('./conversation-pane-composer-dock.tsx');
   const { SessionRailCard } = await import('./SessionRailCard.tsx');
   const { SurfaceActiveContext } = await import('./surface-activity.ts');
@@ -6486,7 +6763,7 @@ async function railPanes(t) {
       invokeCapability: async (request) => {
         if (request.capability === 'getProviderSetup')
           return { value: { api: [{ id: 'openai', authenticated: true }] } };
-        if (request.capability === 'getProjectBranchMenu') return { value: RAIL_PROJECT_MENU };
+        if (request.capability === 'getProjectBranchMenu') return { value: await projectMenu() };
         return { value: null };
       },
     },
@@ -6538,16 +6815,17 @@ async function railPanes(t) {
   };
   const conversation = (selection, leafId) => {
     const draft = selection.kind === 'new';
-    const snapshot = draft ? {} : { sessionId: selection.id };
+    const snapshot = draft ? {} : { sessionId: selection.id, ...selection.route };
     return React.createElement(ConversationComposerDock, {
       snapshot,
       routeSnapshot: snapshot,
       sessionAddress: draft ? '' : selection.id,
+      promotedDraftId: selection.promotedDraftId,
       transitioning: false,
       composerFocusRequest: 0,
       projects: RAIL_PROJECTS,
       showProjectSelector: draft,
-      activeProjectPath: 'C:/work/app',
+      activeProjectPath: selection.projectPath ?? 'C:/work/app',
       activeProjectLabel: 'app',
       onClearProject: () => calls.push(['clear']),
       onSelectProject: (path) => calls.push(['project', path]),
@@ -6573,7 +6851,7 @@ async function railPanes(t) {
       agentMode: false,
       reviewActive: true,
       dropTargetRef: { current: null },
-      routeProject: 'C:/work/app',
+      routeProject: snapshot.currentProject ?? 'C:/work/app',
       island,
       submission,
       settledItems: [],
@@ -6618,6 +6896,14 @@ async function railPanes(t) {
   return { ...mounted, calls, pane, render, settle, cell, body };
 }
 
+function assertUsageIconOnly(container) {
+  const row = container.querySelector('[data-category="info"] .session-rail-usage');
+  assert.ok(row?.querySelector('svg.lucide-activity'), 'reserve the usage row with its activity icon');
+  assert.equal(row.querySelector('.sr-only')?.textContent, 'Usage');
+  assert.equal(row.textContent, 'Usage', 'no visible placeholder or numbers before the first reading');
+  assert.equal(row.tagName, 'DIV');
+}
+
 const menuItemNamed = (document, label) =>
   [...document.querySelectorAll('[role^="menuitem"]')].find((item) => item.textContent.trim() === label);
 
@@ -6637,9 +6923,9 @@ test("a New Task's panel holds its Info alone, each row the draft's own; its com
   assert.deepEqual(
     [...rail.querySelectorAll('[data-category]')].map((section) => section.dataset.category),
     ['info'],
-    'Info alone: no usage, Context, Goal, To-do, Agents, Shells, Changes or Git'
+    'Info alone: no Context, Goal, To-do, Agents, Shells, Changes or Git'
   );
-  assert.equal(rail.querySelector('.session-rail-usage'), null);
+  assertUsageIconOnly(rail);
   const row = (title) => rail.querySelector(`button.session-rail-row.session-rail-pick[title="${title}"]`);
   for (const title of ['Branch and worktree', 'Workflow', 'Delegation mode']) {
     assert.ok(row(title), `the ${title} row`);
@@ -6716,11 +7002,42 @@ test("a New Task's panel holds its Info alone, each row the draft's own; its com
   await act(async () => view.root.render(null));
 });
 
+test('a draft changing projects keeps its Branch row while the new menu is loading', async (t) => {
+  const next = Promise.withResolvers();
+  let menu = RAIL_PROJECT_MENU;
+  const view = await railPanes(t, () => menu);
+  const draft = { kind: 'new', draftId: 'd-branch' };
+  const show = (projectPath) => view.render({ leafId: 'branch', selection: { ...draft, projectPath } });
+  await show('C:/work/app');
+  const row = () => view.body('branch').querySelector('.session-rail-row:has(.lucide-git-branch)');
+  assert.match(row().textContent, /main/);
+  menu = next.promise;
+  await show('C:/work/other');
+  assert.ok(row(), 'loading the new project keeps the slot');
+  assert.doesNotMatch(row().textContent, /main/);
+  await act(async () => next.resolve({ ...RAIL_PROJECT_MENU, workspace: worktreeWorkspace({ branch: 'dev' }) }));
+  assert.match(row().textContent, /dev/);
+  await show('');
+  assert.equal(row(), null);
+});
+
+test('the panel follows the live project before the session list catches up, including a move to no project', async (t) => {
+  const view = await railPanes(t);
+  const show = (route) => view.render({ leafId: 'move', selection: { kind: 'session', id: 'moving', route } });
+  const project = () => view.body('move').querySelector('.session-rail-project .mx-select-value').textContent;
+  await show({ currentProject: 'C:/work/other' });
+  assert.equal(project(), 'other');
+  await show({ currentProject: 'C:/task-workspace' });
+  assert.equal(project(), 'No project');
+  assert.equal(view.body('move').querySelector('.lucide-git-branch'), null);
+});
+
 test("a draft's first message keeps its panel: the same element, width and reserve, its Info now the session's", async (t) => {
   const { flushSync } = await import('react-dom');
   const view = await railPanes(t);
   await view.render({ leafId: 'promote', selection: { kind: 'new', draftId: 'd-send' } });
   const aside = view.cell('promote').querySelector('.session-rail');
+  const content = aside.querySelector('.session-rail-content');
   const width = aside.style.width;
   const reserve = view.cell('promote').style.getPropertyValue('--session-rail-reserve');
   assert.ok(view.body('promote').querySelector('[data-category="info"] .session-rail-select'), "the draft's Info");
@@ -6728,7 +7045,9 @@ test("a draft's first message keeps its panel: the same element, width and reser
   let firstFrame;
   await act(async () => {
     flushSync(() =>
-      view.root.render(view.pane({ leafId: 'promote', selection: { kind: 'session', id: 'sent-session' } }))
+      view.root.render(
+        view.pane({ leafId: 'promote', selection: { kind: 'session', id: 'sent-session', promotedDraftId: 'd-send' } })
+      )
     );
     // What the commit paints: the panel with its Info, never an empty one.
     firstFrame = {
@@ -6738,6 +7057,7 @@ test("a draft's first message keeps its panel: the same element, width and reser
   });
   await view.settle();
   assert.equal(firstFrame.aside, aside, 'the panel element is not remounted');
+  assert.ok(aside.querySelector('.session-rail-content') === content, 'the section motion host survives promotion');
   assert.equal(firstFrame.info, true, 'no frame without its Info');
   assert.equal(view.cell('promote').querySelector('.session-rail'), aside);
   assert.equal(aside.style.width, width);
@@ -7157,4 +7477,634 @@ test('useSessionRailOpen flips false when a rail slot becomes covered or closes'
   });
   assert.equal(states.at(-1), false, 'flips false directly from open when closed');
   await act(async () => root.render(null));
+});
+
+test('Context persists per-session row height across restarts without guessing for unseen sessions', async (t) => {
+  const { ContextSection, SESSION_RAIL_CONTEXT_PARTS_KEY } = await import('./session-rail-info.tsx');
+  let resolveStatus;
+  const { document, root } = await mount(
+    t,
+    React.createElement(ContextSection, {
+      open: true,
+      onToggle() {},
+      snapshot: {
+        sessionId: 'reopen-known-session',
+        contextTokens: 200000,
+        stats: { currentContextTokens: 40000, currentContextSource: 'last_api_request' },
+      },
+      onViewDetails() {},
+    }),
+    {
+      invokeCapability: () =>
+        new Promise((resolve) => {
+          resolveStatus = resolve;
+        }),
+    },
+    (win) => {
+      win.localStorage.setItem(SESSION_RAIL_CONTEXT_PARTS_KEY, JSON.stringify({ 'reopen-known-session': 5 }));
+    }
+  );
+  const body = () => document.querySelector('[data-category="context"] .session-rail-context');
+  assert.equal(body().style.minHeight, '144px', 'known session reserves 14 + 5 * 26 px immediately after restart');
+
+  await act(async () => {
+    resolveStatus({
+      value: {
+        messages: { semantic: { system: { tokens: 2000 }, chat: { tokens: 10000 } } },
+        request: { toolSchemaBreakdown: { code: { tokens: 3000 } } },
+      },
+    });
+    await Promise.resolve();
+  });
+  assert.equal(body().style.minHeight, '', 'minHeight clears once rows render');
+  assert.equal(
+    JSON.parse(window.localStorage.getItem(SESSION_RAIL_CONTEXT_PARTS_KEY))['reopen-known-session'],
+    3,
+    'persisted row count updates to latest category count'
+  );
+
+  // Truly unseen session still never borrows height from persisted sessions.
+  await act(async () => {
+    root.render(
+      React.createElement(ContextSection, {
+        open: true,
+        onToggle() {},
+        snapshot: {
+          sessionId: 'truly-unseen-after-boot',
+          contextTokens: 200000,
+          stats: { currentContextTokens: 40000, currentContextSource: 'last_api_request' },
+        },
+        onViewDetails() {},
+      })
+    );
+  });
+  assert.equal(body().style.minHeight, '', 'unseen session never guesses minHeight from persisted sessions');
+  await act(async () => root.render(null));
+});
+
+test('Context persisted row counts enforce bounded LRU cap at 200 sessions and refresh recency on revisit', async (t) => {
+  const { ContextSection, SESSION_RAIL_CONTEXT_PARTS_KEY } = await import('./session-rail-info.tsx');
+  const seeded = {};
+  for (let i = 0; i < 200; i += 1) seeded[`lru-old-${i}`] = 3;
+
+  const threeCategories = {
+    value: {
+      messages: { semantic: { system: { tokens: 2000 }, chat: { tokens: 10000 } } },
+      request: { toolSchemaBreakdown: { code: { tokens: 3000 } } },
+    },
+  };
+  const { root } = await mount(
+    t,
+    React.createElement(ContextSection, {
+      open: true,
+      onToggle() {},
+      snapshot: {
+        sessionId: 'lru-old-0',
+        contextTokens: 200000,
+        stats: { currentContextTokens: 40000, currentContextSource: 'last_api_request' },
+      },
+      onViewDetails() {},
+    }),
+    { invokeCapability: async () => threeCategories },
+    (win) => {
+      win.localStorage.setItem(SESSION_RAIL_CONTEXT_PARTS_KEY, JSON.stringify(seeded));
+    }
+  );
+  // Revisiting lru-old-0 with the same count (3) refreshes its LRU recency so the next new session evicts lru-old-1.
+  await act(async () => {
+    root.render(
+      React.createElement(ContextSection, {
+        open: true,
+        onToggle() {},
+        snapshot: {
+          sessionId: 'lru-newest-200',
+          contextTokens: 200000,
+          stats: { currentContextTokens: 40000, currentContextSource: 'last_api_request' },
+        },
+        onViewDetails() {},
+      })
+    );
+    await Promise.resolve();
+  });
+  const stored = JSON.parse(window.localStorage.getItem(SESSION_RAIL_CONTEXT_PARTS_KEY));
+  assert.equal(Object.keys(stored).length, 200, 'bounded LRU keeps at most 200 sessions');
+  assert.equal(stored['lru-old-0'], 3, 'revisited session keeps its slot even when row count did not change');
+  assert.equal(stored['lru-old-1'], undefined, 'least recently visited entry evicted');
+  assert.equal(stored['lru-newest-200'], 3, 'newest entry persisted');
+  await act(async () => root.render(null));
+});
+
+test('Context persisted row counts prioritize in-memory updates when localStorage is readable but rejects writes', async (t) => {
+  const { ContextSection, SESSION_RAIL_CONTEXT_PARTS_KEY } = await import('./session-rail-info.tsx');
+  const pending = [];
+  const backing = new Map([[SESSION_RAIL_CONTEXT_PARTS_KEY, JSON.stringify({ 'quota-stale-session': 5 })]]);
+  const { document, root } = await mount(
+    t,
+    React.createElement(ContextSection, {
+      open: true,
+      onToggle() {},
+      snapshot: {
+        sessionId: 'quota-stale-session',
+        provider: 'openai',
+        model: 'gpt-5',
+        contextTokens: 200000,
+        stats: { currentContextTokens: 40000, currentContextSource: 'last_api_request' },
+      },
+      onViewDetails() {},
+    }),
+    {
+      invokeCapability: (request) => {
+        if (request?.capability !== 'contextStatus') return Promise.resolve({ value: null });
+        return new Promise((resolve) => {
+          pending.push(resolve);
+        });
+      },
+    },
+    (win) => {
+      const storage = {
+        getItem(key) {
+          return backing.get(key) ?? null;
+        },
+        setItem() {
+          throw new Error('QuotaExceededError');
+        },
+      };
+      Object.defineProperty(win, 'localStorage', {
+        configurable: true,
+        get() {
+          return storage;
+        },
+      });
+    }
+  );
+  const body = () => document.querySelector('[data-category="context"] .session-rail-context');
+  assert.equal(body().style.minHeight, '144px', 'initial mount reserves the readable persisted 5-row height');
+
+  await act(async () => {
+    pending.shift()({
+      value: {
+        sessionId: 'quota-stale-session',
+        provider: 'openai',
+        model: 'gpt-5',
+        messages: { semantic: { system: { tokens: 2000 }, chat: { tokens: 10000 } } },
+        request: { toolSchemaBreakdown: { code: { tokens: 3000 } } },
+      },
+    });
+    await Promise.resolve();
+  });
+  assert.equal(document.querySelectorAll('[data-category="context"] .session-rail-part').length, 3);
+
+  // Switch routes so cached status is no longer drawable and ContextSection must reserve height while loading.
+  await act(async () => {
+    root.render(
+      React.createElement(ContextSection, {
+        open: true,
+        onToggle() {},
+        snapshot: {
+          sessionId: 'quota-stale-session',
+          provider: 'anthropic',
+          model: 'claude-4',
+          contextTokens: 200000,
+          stats: { currentContextTokens: 42000, currentContextSource: 'last_api_request' },
+        },
+        onViewDetails() {},
+      })
+    );
+  });
+  assert.equal(
+    body().style.minHeight,
+    '92px',
+    'in-memory 3-row count (14 + 3 * 26) overrides stale persisted 5-row count after failed storage write'
+  );
+
+  // Another window adding an unrelated session evicts this session from persisted storage without wiping its in-memory override.
+  backing.set('mixdog.desktop.session-rail-context-parts.v1', JSON.stringify({ 'other-window-session': 4 }));
+  await act(async () => {
+    root.render(
+      React.createElement(ContextSection, {
+        open: true,
+        onToggle() {},
+        snapshot: {
+          sessionId: 'quota-stale-session',
+          provider: 'google',
+          model: 'gemini-3',
+          contextTokens: 200000,
+          stats: { currentContextTokens: 43000, currentContextSource: 'last_api_request' },
+        },
+        onViewDetails() {},
+      })
+    );
+  });
+  assert.equal(
+    body().style.minHeight,
+    '92px',
+    'external storage eviction does not drop the failed-write in-memory override'
+  );
+  while (pending.length > 0) {
+    await act(async () => {
+      pending.shift()({ value: null });
+      await Promise.resolve();
+    });
+  }
+  await act(async () => root.render(null));
+});
+
+test('Context persisted row counts tolerate throwing localStorage', async (t) => {
+  const { ContextSection } = await import('./session-rail-info.tsx');
+  let resolveThrowing;
+  const { document: doc2, root: root2 } = await mount(
+    t,
+    React.createElement(ContextSection, {
+      open: true,
+      onToggle() {},
+      snapshot: {
+        sessionId: 'throwing-storage-session',
+        contextTokens: 200000,
+        stats: { currentContextTokens: 40000, currentContextSource: 'last_api_request' },
+      },
+      onViewDetails() {},
+    }),
+    {
+      invokeCapability: () =>
+        new Promise((resolve) => {
+          resolveThrowing = resolve;
+        }),
+    },
+    (win) => {
+      Object.defineProperty(win, 'localStorage', {
+        configurable: true,
+        get() {
+          return {
+            getItem() {
+              throw new Error('blocked');
+            },
+            setItem() {
+              throw new Error('quota');
+            },
+          };
+        },
+      });
+    }
+  );
+  assert.equal(
+    doc2.querySelector('[data-category="context"] .session-rail-context').style.minHeight,
+    '',
+    'throwing storage still renders cleanly'
+  );
+  await act(async () => {
+    resolveThrowing({
+      value: {
+        messages: { semantic: { system: { tokens: 2000 }, chat: { tokens: 10000 } } },
+      },
+    });
+    await Promise.resolve();
+  });
+  assert.equal(doc2.querySelectorAll('[data-category="context"] .session-rail-part').length, 2);
+  await act(async () => root2.render(null));
+});
+
+test('warmSessionContextStatus respects rail visibility and deduplicates with targeted prefetch without duplicate IPC', async (t) => {
+  const {
+    ContextSection,
+    contextRouteKey,
+    onContextStatusPrefetchSettled,
+    prefetchContextStatus,
+    warmSessionContextStatus,
+  } = await import('./session-rail-info.tsx');
+  const { publishSessionRailSlot } = await import('./session-rail-layout.ts');
+  const { defaultSessionLaneStore } = await import('./session-lane-store.ts');
+  const { setSessionPanelShown } = await import('./side-panel-preferences.ts');
+  const { document, root } = installTestDom(t, {
+    rootId: 'root',
+    expose: ['HTMLElement', 'Node', 'Event', 'CustomEvent', 'MutationObserver'],
+  });
+  const asked = [];
+  const resolvers = [];
+  window.mixdogDesktop = {
+    invokeCapability: (request) => {
+      if (request?.capability !== 'contextStatus') return Promise.resolve({ value: null });
+      asked.push(request);
+      return new Promise((resolve) => {
+        resolvers.push(resolve);
+      });
+    },
+  };
+  const leafId = 'warm-visibility-leaf';
+  const railHost = document.createElement('div');
+  t.after(() => {
+    publishSessionRailSlot(leafId, null);
+    defaultSessionLaneStore.clear();
+    setSessionPanelShown(true);
+  });
+
+  setSessionPanelShown(true);
+  // No mounted rail slot: skipped.
+  warmSessionContextStatus('unmounted-rail-session', { leafId });
+  assert.equal(asked.length, 0, 'unmounted rail slot skips context warmup');
+
+  // Covered rail slot (narrow pane or open right-side dock): skipped even though global preference is enabled.
+  publishSessionRailSlot(leafId, { element: railHost, sessionId: 'other', draftId: '', covered: true });
+  warmSessionContextStatus('covered-rail-session', { leafId });
+  assert.equal(asked.length, 0, 'covered rail slot skips context warmup');
+
+  // Uncovered rail slot still skips rooms and hidden global preference.
+  publishSessionRailSlot(leafId, { element: railHost, sessionId: 'other', draftId: '', covered: false });
+  warmSessionContextStatus('sess_room_abcdef12', { leafId });
+  assert.equal(asked.length, 0, 'group rooms are skipped');
+
+  setSessionPanelShown(false);
+  warmSessionContextStatus('hidden-rail-session', { leafId });
+  assert.equal(asked.length, 0, 'hidden session rail skips context warmup');
+
+  // 1. Known lane measurement at click warmup -> targeted prefetch shares the exact single IPC.
+  setSessionPanelShown(true);
+  const routeKey = contextRouteKey('openai', 'gpt-5');
+  defaultSessionLaneStore.apply({
+    sessionId: 'warm-known-lane',
+    snapshot: {
+      sessionId: 'warm-known-lane',
+      provider: 'openai',
+      model: 'gpt-5',
+      contextTokens: 200000,
+      stats: { currentContextTokens: 40000, currentContextSource: 'last_api_request', currentContextUpdatedAt: 1234 },
+      items: [],
+    },
+  });
+  warmSessionContextStatus('warm-known-lane', { leafId });
+  assert.equal(asked.length, 1, 'known-lane warmup dispatches one IPC');
+  const ownerKnown = {};
+  const releaseKnown = prefetchContextStatus('warm-known-lane', 40000, {
+    source: 'last_api_request',
+    updatedAt: 1234,
+    routeKey,
+    owner: ownerKnown,
+  });
+  t.after(releaseKnown);
+  assert.equal(asked.length, 1, 'targeted pane prefetch joins known-lane warmup with zero duplicate IPC');
+  let knownSettled = '';
+  onContextStatusPrefetchSettled(
+    'warm-known-lane',
+    (reason) => {
+      knownSettled = reason;
+    },
+    40000,
+    { source: 'last_api_request', updatedAt: 1234, routeKey, owner: ownerKnown }
+  );
+  await act(async () => {
+    resolvers.shift()({
+      value: {
+        sessionId: 'warm-known-lane',
+        provider: 'openai',
+        model: 'gpt-5',
+        measurement: { tokens: 40000, source: 'last_api_request', updatedAt: 1234 },
+        messages: { semantic: { system: { tokens: 2000 }, chat: { tokens: 10000 } } },
+      },
+    });
+    await Promise.resolve();
+  });
+  assert.equal(knownSettled, 'settled', 'shared warmup settles targeted waiter');
+
+  // 2. Cold lane at click warmup -> lane arrives mid-flight -> targeted prefetch promotes the unleased warmup with 1 IPC total.
+  const askedBeforeCold = asked.length;
+  warmSessionContextStatus('warm-cold-to-targeted', { leafId });
+  assert.equal(asked.length, askedBeforeCold + 1, 'cold warmup dispatches one IPC');
+  const ownerCold = {};
+  const releaseCold = prefetchContextStatus('warm-cold-to-targeted', 45000, {
+    source: 'last_api_request',
+    updatedAt: 5678,
+    routeKey,
+    owner: ownerCold,
+  });
+  t.after(releaseCold);
+  assert.equal(
+    asked.length,
+    askedBeforeCold + 1,
+    'targeted prefetch promotes in-flight unleased warmup instead of cancelling and firing a duplicate IPC'
+  );
+  let coldSettled = '';
+  onContextStatusPrefetchSettled(
+    'warm-cold-to-targeted',
+    (reason) => {
+      coldSettled = reason;
+    },
+    45000,
+    { source: 'last_api_request', updatedAt: 5678, routeKey, owner: ownerCold }
+  );
+  await act(async () => {
+    root.render(
+      React.createElement(ContextSection, {
+        open: true,
+        onToggle() {},
+        prefetchOwner: ownerCold,
+        snapshot: {
+          sessionId: 'warm-cold-to-targeted',
+          provider: 'openai',
+          model: 'gpt-5',
+          contextTokens: 200000,
+          stats: {
+            currentContextTokens: 45000,
+            currentContextSource: 'last_api_request',
+            currentContextUpdatedAt: 5678,
+          },
+        },
+        onViewDetails() {},
+      })
+    );
+  });
+  assert.equal(asked.length, askedBeforeCold + 1, 'ContextSection adopts the promoted warmup with no extra IPC');
+  await act(async () => {
+    resolvers.shift()({
+      value: {
+        sessionId: 'warm-cold-to-targeted',
+        provider: 'openai',
+        model: 'gpt-5',
+        measurement: { tokens: 45000, source: 'last_api_request', updatedAt: 5678 },
+        messages: { semantic: { system: { tokens: 2000 }, chat: { tokens: 10000 } } },
+      },
+    });
+    await Promise.resolve();
+  });
+  assert.equal(coldSettled, 'settled', 'promoted warmup settles targeted waiter');
+  assert.equal(document.querySelectorAll('[data-category="context"] .session-rail-part').length, 2);
+
+  // 3. Cold lane at click warmup -> preparing pane leases untargeted warmup -> first lane arrives with valid limit and pending/null reading -> promotes warmup with 1 IPC.
+  const askedBeforePending = asked.length;
+  warmSessionContextStatus('warm-cold-to-pending', { leafId });
+  assert.equal(asked.length, askedBeforePending + 1, 'cold warmup dispatches one IPC');
+  const ownerPending = {};
+  const releaseUntargetedLease = prefetchContextStatus('warm-cold-to-pending', undefined, {
+    owner: ownerPending,
+  });
+  t.after(releaseUntargetedLease);
+  assert.equal(asked.length, askedBeforePending + 1, 'preparing pane leases in-flight cold warmup without extra IPC');
+  const releasePending = prefetchContextStatus('warm-cold-to-pending', null, {
+    source: 'pending',
+    routeKey,
+    owner: ownerPending,
+  });
+  t.after(releasePending);
+  assert.equal(
+    asked.length,
+    askedBeforePending + 1,
+    'pending null reading promotes owner-leased cold warmup without duplicate IPC'
+  );
+  await act(async () => {
+    resolvers.shift()({
+      value: {
+        sessionId: 'warm-cold-to-pending',
+        provider: 'openai',
+        model: 'gpt-5',
+        messages: { semantic: { system: { tokens: 2000 } } },
+      },
+    });
+    await Promise.resolve();
+  });
+
+  // 4. Destination session with a held open right-side dock skips warmup even when the outgoing pane is uncovered.
+  const { PANE_DOCK_FILES_SURFACE, PANE_SIDE_DOCK_KEY } = await import('./pane-side-dock-model.ts');
+  const folder = { project: 'C:/p', rel: 'src', nonce: 1 };
+  window.localStorage.setItem(
+    PANE_SIDE_DOCK_KEY,
+    JSON.stringify({
+      [leafId]: {
+        open: false,
+        owner: 'other',
+        surface: PANE_DOCK_FILES_SURFACE,
+        folder,
+        held: { 'dest-covered-session': { open: true, surface: PANE_DOCK_FILES_SURFACE, folder } },
+      },
+    })
+  );
+  const askedBeforeDestCovered = asked.length;
+  warmSessionContextStatus('dest-covered-session', { leafId });
+  assert.equal(asked.length, askedBeforeDestCovered, 'destination session with open right-side dock skips warmup');
+  window.localStorage.removeItem(PANE_SIDE_DOCK_KEY);
+  warmSessionContextStatus('dest-with-changes', {
+    leafId,
+    dockOpen: (leaf, session) => leaf === leafId && session === 'dest-with-changes',
+  });
+  assert.equal(asked.length, askedBeforeDestCovered, 'a live Changes panel covers the rail without a stored dock');
+
+  await act(async () => root.render(null));
+});
+
+test('warmSessionContextStatus cleanup cancels only an unowned unadopted warmup it created', async (t) => {
+  const { contextRouteKey, hasDrawableContextStatus, prefetchContextStatus, warmSessionContextStatus } = await import(
+    './session-rail-info.tsx'
+  );
+  const { publishSessionRailSlot } = await import('./session-rail-layout.ts');
+  const { setSessionPanelShown } = await import('./side-panel-preferences.ts');
+  const { document } = installTestDom(t, {
+    rootId: 'root',
+    expose: ['HTMLElement', 'Node', 'Event', 'CustomEvent', 'MutationObserver'],
+  });
+  const asked = [];
+  const resolvers = [];
+  window.mixdogDesktop = {
+    invokeCapability: (request) => {
+      if (request?.capability !== 'contextStatus') return Promise.resolve({ value: null });
+      asked.push(request.sessionId);
+      return new Promise((resolve) => resolvers.push(resolve));
+    },
+  };
+  const leafId = 'warm-cancel-leaf';
+  const railHost = document.createElement('div');
+  publishSessionRailSlot(leafId, { element: railHost, sessionId: 'other', draftId: '', covered: false });
+  setSessionPanelShown(true);
+  t.after(() => {
+    publishSessionRailSlot(leafId, null);
+    setSessionPanelShown(true);
+  });
+
+  const flushPrefetch = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const routeKey = contextRouteKey('openai', 'gpt-5');
+  // 1. Unowned warmup cancelled before settle discards its late response.
+  const cancelUnowned = warmSessionContextStatus('warm-cancel-unowned', { leafId });
+  assert.equal(typeof cancelUnowned, 'function');
+  assert.equal(asked.length, 1);
+  cancelUnowned();
+  resolvers.shift()({
+    value: {
+      sessionId: 'warm-cancel-unowned',
+      provider: 'openai',
+      model: 'gpt-5',
+      measurement: { tokens: 12000, source: 'last_api_request', updatedAt: 101 },
+      messages: { semantic: { system: { tokens: 1000 }, chat: { tokens: 4000 } } },
+    },
+  });
+  await flushPrefetch();
+  assert.equal(
+    hasDrawableContextStatus('warm-cancel-unowned', 12000, {
+      source: 'last_api_request',
+      updatedAt: 101,
+      routeKey,
+    }),
+    false,
+    'cancelling an unowned warmup prevents its reply from entering prefetched cache'
+  );
+
+  // 2. Once leased by a pane, the warmup cleanup leaves that pane's prefetch intact.
+  const cancelLeased = warmSessionContextStatus('warm-cancel-leased', { leafId });
+  const owner = {};
+  const releaseLease = prefetchContextStatus('warm-cancel-leased', undefined, { owner });
+  t.after(releaseLease);
+  cancelLeased();
+  resolvers.shift()({
+    value: {
+      sessionId: 'warm-cancel-leased',
+      provider: 'openai',
+      model: 'gpt-5',
+      measurement: { tokens: 15000, source: 'last_api_request', updatedAt: 102 },
+      messages: { semantic: { system: { tokens: 1000 }, chat: { tokens: 5000 } } },
+    },
+  });
+  await flushPrefetch();
+  assert.equal(
+    hasDrawableContextStatus('warm-cancel-leased', 15000, {
+      source: 'last_api_request',
+      updatedAt: 102,
+      routeKey,
+      owner,
+    }),
+    true,
+    'pane lease protects the shared warmup from an unowned cleanup'
+  );
+
+  // 3. A second warmup joining an already in-flight entry does not cancel the original entry.
+  const ownerExisting = {};
+  const releaseExisting = prefetchContextStatus('warm-cancel-joined', undefined, { owner: ownerExisting });
+  t.after(releaseExisting);
+  const cancelJoined = warmSessionContextStatus('warm-cancel-joined', { leafId });
+  assert.equal(asked.filter((id) => id === 'warm-cancel-joined').length, 1);
+  cancelJoined();
+  resolvers.shift()({
+    value: {
+      sessionId: 'warm-cancel-joined',
+      provider: 'openai',
+      model: 'gpt-5',
+      measurement: { tokens: 18000, source: 'last_api_request', updatedAt: 103 },
+      messages: { semantic: { system: { tokens: 1000 }, chat: { tokens: 6000 } } },
+    },
+  });
+  await flushPrefetch();
+  assert.equal(
+    hasDrawableContextStatus('warm-cancel-joined', 18000, {
+      source: 'last_api_request',
+      updatedAt: 103,
+      routeKey,
+      owner: ownerExisting,
+    }),
+    true,
+    'cancelling a joined warmup leaves the original entry intact'
+  );
+});
+
+test('session-rail.css matches the model loading placeholder height to the rail row height', async () => {
+  const { readFileSync } = await import('node:fs');
+  const css = readFileSync(new URL('./session-rail.css', import.meta.url), 'utf8');
+  assert.match(
+    css,
+    /\.session-rail-model\s*>\s*\.route-controls\s*>\s*\.initial-surface--control\s*\{[^}]*height:\s*var\(--session-rail-row\)/,
+    'model loading placeholder inside the session rail must match --session-rail-row (32px)'
+  );
 });

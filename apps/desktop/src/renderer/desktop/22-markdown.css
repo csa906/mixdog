@@ -256,6 +256,12 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .jump-to-latest {
 .pane-dock-dot.is-finished {
   background: var(--mx-success);
 }
+/* In the phone ⋯ menu the dot ends the Terminal row. */
+.dock-scm-context-menu .pane-dock-dot {
+  position: static;
+  flex: none;
+  box-shadow: none;
+}
 .pane-dock-toggle svg.lucide,
 .workspace-tab-new > .workspace-tab-new-mark svg.lucide {
   width: 15px;
@@ -573,8 +579,24 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .jump-to-latest {
   font-size: calc(13px * var(--mx-content-scale, 1));
   line-height: var(--mx-line-body);
 }
-/* Inline emphasis stays on the prose size but must READ as bold: 500, then 600,
-   both washed out against the 450 prose weight, so strong takes its own 650 instance. */
+/* Replies step down to body size at h4. Other Markdown surfaces keep the ladder above. */
+.message-body .markdown :is(h1, h2, h3) {
+  font-weight: var(--mx-weight-semibold);
+}
+.message-body .markdown h1 {
+  font-size: calc(18px * var(--mx-content-scale, 1));
+  line-height: calc(28px * var(--mx-content-scale, 1));
+}
+.message-body .markdown h2 {
+  font-size: calc(17px * var(--mx-content-scale, 1));
+}
+.message-body .markdown h3 {
+  font-size: calc(16px * var(--mx-content-scale, 1));
+}
+.message-body .markdown h4 {
+  font-size: 1em;
+}
+/* Inline emphasis stays on the prose size at the 600 semibold step. */
 .markdown strong,
 .markdown b {
   color: inherit;
@@ -582,6 +604,12 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .jump-to-latest {
 }
 .markdown :is(h1, h2, h3, h4, h5, h6) :is(strong, b) {
   font-weight: inherit;
+}
+/* Bold in model replies takes the theme's reply-bold ink (01-tokens.css: the
+   reply's own ink when unset). Headings and links keep theirs. */
+:is(.message.assistant > .message-body, .mx-task-card-answer, .mx-routine-summary)
+  :is(strong, b):not(:is(h1, h2, h3, h4, h5, h6, a) *) {
+  color: var(--mx-reply-bold);
 }
 /* ONE list gutter for every marker kind: a 16px marker column plus an 8px gap
    IS the indent step, so •, 1., 10. and task checkboxes all open their text on
@@ -663,9 +691,9 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .jump-to-latest {
      bottom hairline) and lets the header's outer cells take a corner radius. */
   border-collapse: separate;
   border-spacing: 0;
-  /* A table is a data block, not prose: one step under the 15/26 reading
-     rhythm keeps more of a row on one line, which is what stops a wide table
-     from turning into a scroll strip in a split pane. */
+  /* A table is a data block, not prose: it keeps its own 14/22 line, which
+     holds more of a row on one line and stops a wide table from turning
+     into a scroll strip in a split pane. */
   font-size: var(--mx-font-minor);
   line-height: var(--mx-line-emphasis);
   /* Cells' top and bottom padding; a scrolling table's bar may use the
@@ -825,8 +853,8 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .jump-to-latest {
      and lets COLOUR alone carry the distinction. Mono belongs to the code CARD, where the text is read as code
      rather than prose; carried into a sentence it set a second, wider optical
      body mid-line, and the .88em correction that needed still read oversized
-     beside Pretendard. Inheriting also covers every tier at once — 15px prose,
-     an 18px h1, a table cell — with no per-tier override. Fenced blocks keep
+     beside Pretendard. Inheriting also covers every tier at once — prose,
+     an h1, a table cell — with no per-tier override. Fenced blocks keep
      var(--mx-font-mono) from base layer 02. */
   font-family: var(--mx-font-mono);
   overflow-wrap: anywhere;
@@ -875,6 +903,12 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) .jump-to-latest {
 .markdown .markdown-link-pending {
   color: var(--mx-md-code);
   font-weight: inherit;
+}
+/* Default light look: linked inline code in a table heading sits on two washes and falls short (4.29:1), so the
+   heading's links take the value the theme guard fits for them. A colour theme is fitted by that guard and a skin
+   brings its own inks. */
+:root[data-mixdog-theme="light"]:not([data-mixdog-user-theme]):not([data-mixdog-skin]) .markdown th {
+  --mx-md-code: #0a5bc7;
 }
 /* A file mention that was not found (or not yet) is a span, so it stays
    plain text: an underline would promise a click that does nothing. Neither

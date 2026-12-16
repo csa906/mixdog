@@ -7,7 +7,7 @@ use super::background_task::is_background_task_response_args;
 use super::background_task::is_background_task_tool;
 use super::background_task::resolve_background_task_meta;
 use super::card_input::CardBase;
-use super::terminal_status::result_envelope_status;
+use super::git_result::is_git_result_tool;
 use super::terminal_status::strip_leading_status_marker_from_text;
 use crate::errors::err_text::is_background_error_only_body;
 use crate::results::read_rows::read_rows_for_display;
@@ -18,6 +18,7 @@ use crate::tool_primitives::field;
 use crate::tool_primitives::text_or_empty;
 use crate::tool_primitives::truthy;
 use crate::tool_status::is_user_control_cancellation;
+use crate::tool_status::tool_result_envelope_status;
 use mixdog_js::js_trim;
 
 /// What [`resolve_displayed_result`] reads off a result.
@@ -60,13 +61,11 @@ pub fn resolve_displayed_result(base: &CardBase, surface: &CardSurface, translat
         rt.unwrap_or_default().to_owned()
     };
     let has_display_result = !js_trim(&displayed_result_text).is_empty();
-    let is_outcome_unknown = result_envelope_status(&displayed_result_text) == "outcome-unknown";
-    let mut displayed_result_body_text = if surface.normalized_name == "git" && !is_outcome_unknown {
-        displayed_result_text.clone()
-    } else {
-        strip_leading_status_marker_from_text(&displayed_result_text)
-    };
-    if surface.normalized_name == "read" {
+    let is_outcome_unknown = tool_result_envelope_status(&displayed_result_text) == "outcome-unknown";
+    let git_result = is_git_result_tool(&surface.normalized_name);
+    let mut displayed_result_body_text =
+        if git_result && !is_outcome_unknown { displayed_result_text.clone() } else { strip_leading_status_marker_from_text(&displayed_result_text) };
+    if matches!(surface.normalized_name.as_str(), "read" | "grep" | "code_graph") {
         displayed_result_body_text = read_rows_for_display(&displayed_result_body_text);
     }
     let has_display_body = !js_trim(&displayed_result_body_text).is_empty();
@@ -74,7 +73,7 @@ pub fn resolve_displayed_result(base: &CardBase, surface: &CardSurface, translat
     let is_background_result = !base.pending && is_background_tool && background_meta.is_some();
     let is_background_response = is_background_result
         && (background_meta.as_ref().is_some_and(|meta| meta.has_response) || is_background_task_response_args(&surface.normalized_name, &surface.parsed_args));
-    let summarizable = !base.pending && (has_display_body || surface.normalized_name == "git" || is_outcome_unknown);
+    let summarizable = !base.pending && (has_display_body || git_result || is_outcome_unknown);
     let summary_input = if is_outcome_unknown { &displayed_result_text } else { &displayed_result_body_text };
     let summary_is_error = base.is_error && !is_outcome_unknown;
     let result_summary = if summarizable { summarize_tool_result(&base.name, &base.args, summary_input, summary_is_error) } else { None };
@@ -147,6 +146,19 @@ mod tests {
         assert_eq!(shown.displayed_result_text, "line one");
         let running = resolve("task", json!({}), json!({ "result": "background task\nstatus: running\ntask_id: T1" }));
         assert!(running.is_background_metadata_result && !running.is_background_response);
+    }
+
+    #[test]
+    fn numbered_source_rows_show_one_line_number_gutter() {
+        let read = resolve("read", json!({ "path": "a.rs" }), json!({ "result": "3\tlet a\t= 1;\n4\tb();\n[lines 3-4 of 9; offset:5 for more]" }));
+        assert_eq!(read.displayed_result_body_text, "3\u{2192}let a\t= 1;\n4\u{2192}b();\n[lines 3-4 of 9; offset:5 for more]");
+        assert_eq!(read.total_lines, 3);
+        let stored = resolve("read", json!({ "path": "a.rs" }), json!({ "result": "[lines 3-4]\n7\tx\nb();" }));
+        assert_eq!(stored.displayed_result_body_text, "3\u{2192}7\tx\n4\u{2192}b();", "a result stored before numbered rows");
+        let grep = resolve("grep", json!({ "path": "a.rs" }), json!({ "result": "# a.rs:4 [lines 3-4]\n3\tlet a = 1;\n4\tb();" }));
+        assert_eq!(grep.displayed_result_body_text, "# a.rs:4 [lines 3-4]\n3\u{2192}let a = 1;\n4\u{2192}b();");
+        let git = resolve("git", json!({}), json!({ "result": "12\t3\tsrc/a.rs" }));
+        assert_eq!(git.displayed_result_body_text, "12\t3\tsrc/a.rs");
     }
 
     #[test]

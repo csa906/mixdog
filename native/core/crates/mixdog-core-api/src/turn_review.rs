@@ -14,6 +14,8 @@ use serde_json::Value;
 pub const PATCH_EDIT_MAX_BYTES: usize = 64 * 1024 * 1024;
 // Room for one maximum-size edit's before and after content plus small edits.
 pub const MAX_TRACKED_CONTENT_BYTES: usize = 2 * PATCH_EDIT_MAX_BYTES + 32 * 1024 * 1024;
+/// Largest single-file patch a record keeps replayable.
+pub const TURN_CHANGE_FILE_PATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// One side of a changed file as the review keeps it.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -679,6 +681,10 @@ pub struct TurnUndoResult {
     pub not_covered_scopes: Vec<NotCoveredScope>,
 }
 
+fn unsupported() -> UndoToPointError {
+    UndoToPointError::Io { detail: "undo-to-point is not supported by this implementation".into() }
+}
+
 /// The turn review as the rest of the core sees it.
 #[async_trait]
 pub trait TurnReviewApi: Send + Sync {
@@ -772,31 +778,31 @@ pub trait TurnReviewApi: Send + Sync {
     // ── crash-safe undo-to-point phases ───────────────────────────────────
 
     async fn preview_undo_to_point(&self, _request: UndoToPointPreviewRequest) -> Result<UndoToPointPreview, UndoToPointError> {
-        Err(UndoToPointError::Io { detail: "undo-to-point is not supported by this implementation".into() })
+        Err(unsupported())
     }
 
     async fn prepare_undo_to_point(&self, _request: UndoToPointPrepareRequest) -> Result<UndoPrepared, UndoToPointError> {
-        Err(UndoToPointError::Io { detail: "undo-to-point is not supported by this implementation".into() })
+        Err(unsupported())
     }
 
     async fn install_undo_to_point(&self, _session_id: &str, _operation_id: &str) -> Result<UndoInstallOutcome, UndoToPointError> {
-        Err(UndoToPointError::Io { detail: "undo-to-point is not supported by this implementation".into() })
+        Err(unsupported())
     }
 
     async fn rollback_undo_to_point(&self, _session_id: &str, _operation_id: &str) -> Result<UndoRollbackOutcome, UndoToPointError> {
-        Err(UndoToPointError::Io { detail: "undo-to-point is not supported by this implementation".into() })
+        Err(unsupported())
     }
 
     async fn classify_undo_to_point(&self, _session_id: &str, _operation_id: &str) -> Result<UndoClassification, UndoToPointError> {
-        Err(UndoToPointError::Io { detail: "undo-to-point is not supported by this implementation".into() })
+        Err(unsupported())
     }
 
     async fn resume_undo_to_point(&self, _session_id: &str, _operation_id: &str) -> Result<UndoInstallOutcome, UndoToPointError> {
-        Err(UndoToPointError::Io { detail: "undo-to-point is not supported by this implementation".into() })
+        Err(unsupported())
     }
 
     async fn reclaim_undo_to_point(&self, _session_id: &str, _operation_id: &str, _target: UndoReclaimTarget) -> Result<UndoReclaimOutcome, UndoToPointError> {
-        Err(UndoToPointError::Io { detail: "undo-to-point is not supported by this implementation".into() })
+        Err(unsupported())
     }
 
     // ── state-comparison turn recovery ────────────────────────────────────

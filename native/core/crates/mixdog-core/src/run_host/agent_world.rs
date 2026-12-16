@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use mixdog_agent::cancel::Cancel;
 use mixdog_agent::env::Clock;
 use mixdog_ai::catalog::{CatalogService, ProviderReadiness};
-use mixdog_ai::service::admin_route::{jnum, number, resolve_route_context_state, truthy};
+use mixdog_ai::service::admin_route::{agent_context_selection, number, truthy};
 use mixdog_core_config::config::Config;
 use mixdog_core_config::config::hidden_agents::hidden_agent;
 use mixdog_core_ports::ports::route_facts::RouteFacts;
@@ -23,15 +23,7 @@ use serde_json::{Map, Value};
 
 use super::agent_dispatch::{DispatchWorld, HostWorld};
 use super::run_seams::EnvReader;
-
-/// `String(value ?? '').trim()`.
-fn clean(value: Option<&Value>) -> String {
-    match value {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(text)) => mixdog_js::js_trim(text).to_owned(),
-        Some(other) => mixdog_js::js_trim(&mixdog_js::value_to_string(other)).to_owned(),
-    }
-}
+use super::tool_surface::clean;
 
 /// `resolveRuntimeSpec(preset, { lane: 'agent', agentId })`: effort and fast changes share a
 /// session; role, provider or model changes do not. (Node throws `agent lane requires agentId` for an
@@ -103,18 +95,7 @@ impl RouteWindows for RouteFactsWindows {
 pub fn context_selection(preset: &Value, windows: &dyn RouteWindows) -> Map<String, Value> {
     let route = preset.as_object().cloned().unwrap_or_default();
     let meta = windows.window_meta(&clean(route.get("provider")), &clean(route.get("model")));
-    let state = resolve_route_context_state(&route, meta.as_ref());
-    let window_known = state.context_default_percent.is_some();
-    let percent = state.context_percent.map(jnum).or_else(|| route.get("contextPercent").cloned());
-    let window = state.selected_context_window.map(jnum);
-    let tokens = state.context_tokens.map(jnum).or_else(|| if window_known { None } else { route.get("contextTokens").cloned() });
-    let mut chosen = Map::new();
-    for (key, value) in [("contextPercent", percent), ("selectedContextWindow", window), ("contextTokens", tokens)] {
-        if let Some(value) = value.filter(|v| truthy(Some(v))) {
-            chosen.insert(key.into(), value);
-        }
-    }
-    chosen
+    agent_context_selection(&route, meta.as_ref())
 }
 
 /// [`DispatchWorld`] over the saved config, the shipped internal agents and the catalog.
@@ -351,5 +332,6 @@ mod tests {
         let chosen = context_selection(&serde_json::json!({ "provider": "acp-agent", "model": "m", "contextPercent": 50 }), &windows);
         assert_eq!(chosen.get("selectedContextWindow"), Some(&serde_json::json!(125_000)));
         assert_eq!(chosen.get("contextPercent"), Some(&serde_json::json!(50)));
+        assert_eq!(chosen.get("contextDefaultPercent"), Some(&serde_json::json!(100)));
     }
 }

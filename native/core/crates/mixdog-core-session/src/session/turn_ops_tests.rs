@@ -158,6 +158,39 @@ async fn two_queued_slash_commands_are_handed_back_together() {
     assert_eq!(restored.ids, ["sub-compact", "sub-usage"]);
 }
 
+/// A turn that leaves only a slash command queued tells its observers that no turn starts after it unasked: the command goes
+/// back to the composer, so a worker's follow-up that the turn took as steering lets go of its caller's loop.
+#[tokio::test(start_paused = true)]
+async fn a_turn_followed_only_by_a_queued_slash_command_starts_nothing_unasked() {
+    use mixdog_agent::agent_tool::flow::seams::TurnListener;
+    use mixdog_agent::agent_tool::flow::seams::TurnOutcome;
+    use mixdog_agent::agent_tool::flow::seams::TurnStart;
+
+    #[derive(Default)]
+    struct Heard(std::sync::Mutex<Vec<bool>>);
+    impl TurnListener for Heard {
+        fn turn_started(&self, _: TurnStart) {}
+        fn turn_settled(&self, outcome: TurnOutcome) {
+            super::testing::lock(&self.0).push(outcome.queued);
+        }
+    }
+    let rig = Rig::new();
+    let (gate, log) = logged(&rig);
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    let heard = Arc::new(Heard::default());
+    let listener: Arc<dyn TurnListener> = heard.clone();
+    super::testing::lock(&handle.cell.turn_listeners).push((0, listener));
+    turn(&handle, "work", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || (!idle(&handle)).then_some(())).await;
+    turn(&handle, "/compact now", "op-2").await;
+    eventually_on!(&[&handle.cell.stepped], || (handle.cell.queued.load().len() == 1).then_some(())).await;
+    gate.notify_one();
+    eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && handle.cell.queued.load().is_empty()).then_some(())).await;
+    assert_eq!(super::testing::lock(&log).len(), 1, "the command started no turn");
+    assert_eq!(*super::testing::lock(&heard.0), [false], "nothing queued runs unasked after the turn");
+}
+
 /// The between-turn drain takes the most urgent entry first, not the first queued: a `next` prompt queued after a `later` one runs
 /// before it.
 #[tokio::test(start_paused = true)]
@@ -197,6 +230,7 @@ async fn a_later_notice_waits_for_a_next_prompt_instead_of_riding_a_completions_
             hop: 0,
             live: true,
             durable: None,
+            hold: None,
         };
         handle.inbox.send(note).await.expect("delivered");
     }
@@ -1140,57 +1174,6 @@ async fn callers_held_by_a_running_compaction_are_answered_when_the_session_is_d
         assert!(matches!(&answer, Err(CoreError::ThreadClosing { .. })), "{method}: the deleted session is closed to it: {answer:?}");
     }
 }
-/// A person's clear sent while the scheduled compaction holds the thread waits for it (`clear: afterCompaction(session.clear)`), then
-/// keeps the resumable copy of the conversation the compaction left (`forkOutgoingTranscript` reads the session after the wait) and
-/// clears the thread: the copy is not lost to the wait.
-#[tokio::test(start_paused = true)]
-async fn a_clear_waiting_for_the_scheduled_compaction_keeps_the_copy_of_what_it_left() {
-    use std::sync::atomic::Ordering::SeqCst;
-    let rig = Rig::new();
-    rig.store.listed.store(true, SeqCst);
-    let gate = held(&rig);
-    let directory = SessionDirectory::new(rig.deps());
-    let handle = start_thread(&directory).await;
-    turn(&handle, "work", "op-1").await;
-    eventually_on!(&[&handle.cell.stepped], || (!idle(&handle)).then_some(())).await;
-    call(&handle, "thread/compact/schedule", json!({}), "s-1").await.expect("scheduled");
-    let hold = Arc::new(tokio::sync::Notify::new());
-    *super::testing::lock(&rig.compaction.hold) = Some(hold.clone());
-    gate.notify_one();
-    eventually_on!(&[&rig.compaction.called, &handle.cell.stepped], || (!super::testing::lock(&rig.compaction.calls).is_empty() && idle(&handle))
-        .then_some(()))
-    .await;
-    eventually_on!(&[&handle.cell.stepped], || handle.cell.gated.load(SeqCst).then_some(())).await;
-    let ids = || -> std::collections::BTreeSet<String> { rig.store.log_ids().iter().map(|id| id.as_str().to_owned()).collect() };
-    let before = ids();
-
-    let clearing = {
-        let handle = handle.clone();
-        tokio::spawn(async move { call(&handle, "thread/clear", json!({}), "c-1").await })
-    };
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
-    assert!(!clearing.is_finished(), "the clear waits for the compaction");
-    assert_eq!(ids(), before, "no copy is made while the compaction runs");
-
-    hold.notify_one();
-    let answered = super::testing::awaiting(|| "the clear to be answered after the compaction".to_owned(), clearing).await.expect("joined");
-    answered.expect("the clear runs once the compaction ended");
-    eventually_on!(&[&handle.cell.stepped], || super::tests::rows(&handle).is_empty().then_some(())).await;
-    let copies: Vec<String> = ids().difference(&before).cloned().collect();
-    let [copy] = copies.as_slice() else { panic!("one copy of the conversation the compaction left: {copies:?}") };
-    let read = CoreRequest {
-        method: Method("thread/modelMessages/list"),
-        params: json!({ "threadId": copy, "start": 0 }),
-        op: None,
-        ctx: CallContext::internal("test"),
-    };
-    let Reply::Value(listed) = directory.request(read).await.expect("the copy's conversation") else { panic!("a value") };
-    let said: Vec<&str> =
-        listed["messages"].as_array().expect("messages").iter().filter(|m| m["role"] == "user").filter_map(|m| m["content"].as_str()).collect();
-    assert!(said.contains(&"work"), "the copy holds what was said: {listed}");
-}
 /// A thread whose scheduled compaction runs (held by the returned signal) after a first turn "work", with its runs logged
 /// (`logged`): the point from which a person's clear waits at the gate.
 async fn compacting_after_work(
@@ -1232,6 +1215,7 @@ async fn a_prompt_queued_behind_a_gated_clear_runs_after_the_clear_on_the_emptie
         tokio::task::yield_now().await;
     }
     assert!(!clearing.is_finished(), "the clear waits for the compaction");
+    assert_eq!(ids(), before, "no copy is made while the compaction runs");
     let queued = turn(&handle, "after", "op-2").await;
     assert_eq!(queued["kind"], "queued", "{queued}");
 

@@ -20,9 +20,10 @@ run in the root fast and slow lanes. The lane comes from the file name:
 | `*.electron.test.mjs` | electron | `npm run test:electron` (apps/desktop); needs a real Electron and window-capture surface, never two runs at once |
 
 A file over ~10s alone is renamed `*.slow.test.mjs`; nothing else changes. The
-desktop fast lane is split three ways with `--test-shard=N/3` (forwarded to
-`node --test`), one machine per shard. The root default lane is sharded the
-same way by `scripts/ci/node-shards.mjs`, which sizes the count from the files
+desktop fast lane is split three ways and the slow lane six ways, one machine
+per shard. `scripts/test.mjs` assigns files using `scripts/ci/desktop-shard-weights.json`
+before calling `node --test`. The root default lane is sharded by
+`scripts/ci/node-shards.mjs`, which sizes the count from the files
 the lane discovers (one shard per 250 files, at most three; one today).
 
 ## Runner flags
@@ -59,13 +60,22 @@ the lane discovers (one shard per 250 files, at most three; one today).
   unfiltered report in a unique temporary directory.
 - The runner supplies a temporary `MIXDOG_TEST_OOXML_CACHE_DIR` for the pinned
   Office schema validator; downloads are lazy and serialized across processes.
+- The desktop tests that bundle the renderer call `build` from
+  `apps/desktop/src/renderer/test-support/cached-build.mjs`, not esbuild's: one
+  entry per build's options in `MIXDOG_TEST_BUNDLE_CACHE_DIR` (the runner gives
+  each run a temporary one; without it every call is a plain esbuild build),
+  served only while every file the metafile lists,
+  every plugin-loaded module and the package/tsconfig files beside them are
+  byte-identical; processes asking for one entry at once build it once.
 
 ## Local gate
 
-`npm run gate:local` runs the desktop build/e2e leg, then shares one
-test-worker budget across the four lanes: up to six workers interactively,
-`MIXDOG_TEST_CONCURRENCY` sets the total. All lanes run, including after one
-fails.
+`npm run gate:local` shares one worker budget across the four test lanes,
+desktop build and type checks. The default is half the available cores, up to
+eight workers; `MIXDOG_TEST_CONCURRENCY` sets the total. All lanes run, including
+after one fails. Local file timings take precedence over CI weights when
+planning desktop shards. Shards share a renderer bundle cache for this gate
+only, removed when all shards finish. Each runner still has private test data.
 
 ## The Rust core's committed suite
 
@@ -104,6 +114,10 @@ cargo nextest run --workspace --profile ci            # the tracked feature test
 cargo nextest run -p <crate>                           # one crate, `default` profile
 cargo nextest run --profile agent --workspace         # the build gate's profile; runs what `default` runs
 ```
+
+For a single package with `test-features` in `[package.metadata.mixdog]`, add the listed features to the command
+(for example, `-p mixdog-ai --features count-work,replay-bytes,test-support,virtual-clock`). The local Cargo gate and
+the lane runner supply them automatically. A workspace build gets them from the other packages.
 
 The commands above run exactly the tracked suite in any working tree that holds no untracked test file (see above).
 
@@ -527,7 +541,10 @@ consumes it (the test runs the selection over a table of paths).
   not compile, a crate compiled being a normal or build dependency, optional ones included, or a crate a compiled crate's source
   reaches into by the reaches `core-inputs.mjs` `reachesOf` recognises: `include_str!`/`include_bytes!`/`include!`, `#[path]`,
   the fixture macros and the `CARGO_MANIFEST_DIR` climbs, a name in a comment or a string not being one) and built only when the store has no entry for the key; main writes the entries, a pull request reads
-  them. The key leaves out the runner image: a program built by an older image's linker for the same inputs is taken. `core-pg` runs
+  them. For development daemons only, the key keeps the paths and modes of Rust test sources but not their contents,
+  except for the session helpers linked by `test-support`. Before saving, `dev-store.mjs` checks Cargo's `.d` files for
+  every program: if a compiled input was omitted, that build runs but is not cached. Shipping keys still include all those
+  contents. The key leaves out the runner image: a program built by an older image's linker for the same inputs is taken. `core-pg` runs
   `services-pg` and `pg` from the Linux archive with the provisioned runtime, a leg per profile, when the archive holds the
   crate; `core-pg-macos` lists the macOS archive and runs both profiles, one after the other as the slots of leg `macos/core-pg/1of1`, in the full gate. `core-lint`
   checks the archive's selection once on plain stable: when the selection holds the daemon (`core_daemon`; every full run),
@@ -538,9 +555,8 @@ consumes it (the test runs the selection over a table of paths).
   generated tables marked `#[rustfmt::skip]` are left alone) before downstream jobs start. `core-real` starts directly from `changes` (never waiting on `mixdogd-linux`), builds the process-tree helper and
   runs its suites and the harness suites, and on Linux and macOS in a full gate (manual `full_gate` or a gate call)
   also builds (or on a `release` call downloads from `release.yml` `mixdogd`) and boots the shipping `mixdogd` — the same binary
-  `release.yml` `core-smoke` boots and the npm packages ship. Separately, `core-real-dev`
-  waits on `mixdogd-linux` and `core-real` via `needs:` (taking the Linux `tree-helper` artifact via `MIXDOG_TREE_HELPER`, with
-  no second Rust install/build and no runner sitting idle polling) and smokes the development `mixdogd` on Linux for
+  the npm packages ship. Separately, `core-real-dev` waits only for `changes` and `mixdogd-linux`, builds the small
+  process-tree helper from the same commit instead of waiting for the shipping builds, and smokes the development `mixdogd` on Linux for
   non-PR runs. `core-real` runs on a push or in the full gate whenever the core or `scripts/rust-core` and its neighbours changed (everything, in
   the full gate). On a pull request it runs only when `scripts/rust-core`, `benchmarks/token-lang`, the harness's Rust-core suites, the
   toolchain pin, the core's `Cargo.toml`/`Cargo.lock` or the workflow changed, and then it skips the release build and the boot.

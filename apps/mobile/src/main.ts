@@ -8,6 +8,7 @@ import {
   emptyHostBook,
   extractPairingLink,
   fetchHostPresence,
+  pairingTextFromAppUrl,
   launchTarget,
   parseCodeInput,
   redeemCode,
@@ -123,13 +124,15 @@ async function readPresence(): Promise<Map<string, boolean>> {
 }
 
 /** Open the saved PC the launch rule picks; when it picks none (the last PC
- *  is offline and others are saved), the saved-PC list is the first screen. */
+ *  is offline and others are saved), the saved-PC list is the first screen.
+ *  With others saved, a PC the relay then reports not connected brings the
+ *  list back too. */
 async function launch(): Promise<void> {
   const attempt = ++openGeneration;
   launching = true;
   try {
     const target = await launchTarget(book, readPresence);
-    if (target && attempt === openGeneration) await openHost(target, undefined, attempt);
+    if (target && attempt === openGeneration) await openHost(target, undefined, attempt, book.hosts.length > 1);
   } catch {
     // Opening the saved PC failed: fall through to the picker.
   }
@@ -226,7 +229,8 @@ async function syncOrigins(): Promise<void> {
 async function openHost(
   url: string,
   redeemed: { name: string; ticket: string } | undefined,
-  attempt: number
+  attempt: number,
+  listIfOffline = false
 ): Promise<void> {
   await openHostFlow(
     {
@@ -256,7 +260,8 @@ async function openHost(
       now: Date.now,
     },
     url,
-    redeemed
+    redeemed,
+    listIfOffline
   );
 }
 
@@ -500,15 +505,6 @@ const hooks = {
   },
 };
 
-/** `mixdog://pair?link=<pairing link>` (and plain https pairing links). */
-function linkFromAppUrl(url: string): string {
-  try {
-    return new URL(url).searchParams.get('link') ?? url;
-  } catch {
-    return url;
-  }
-}
-
 async function boot(): Promise<void> {
   // Screenshot switch: `?mxPairingPreview=<state>` renders one step with no
   // network, only when localStorage `mixdog.debug.pairingPreview` is "1".
@@ -524,7 +520,10 @@ async function boot(): Promise<void> {
   // the origins sync and the page loads: draw it only if something needs it.
   if (manage || !book.last) render();
   await syncOrigins();
-  void App.addListener('appUrlOpen', ({ url }) => void connectFrom(linkFromAppUrl(url)));
+  void App.addListener('appUrlOpen', ({ url }) => {
+    const text = pairingTextFromAppUrl(url);
+    if (text !== null) void connectFrom(text);
+  });
 
   // Only Android sideloads: iOS updates arrive through TestFlight. The native
   // side owns the release lookup; the launch only reads its cached state (a

@@ -143,8 +143,7 @@ pub fn finalize_interrupted_turn(input: Interrupted) -> Finalized {
         }
         return Finalized { transcript: messages, response_preserved: false, user_turn_preserved: false, sent_request_tail: None };
     }
-    // A request ends with the prompt or the results it answers, or with the developer rows it carried after them.
-    let sent_tail = messages.last().filter(|last| phase == Phase::Streaming && matches!(last.role(), Role::Tool | Role::User | Role::Developer)).cloned();
+    let sent_tail = messages.last().filter(|last| phase == Phase::Streaming && matches!(last.role(), Role::Tool | Role::User)).cloned();
     let unanswered = if reason == AbortReason::ProcessCrash { RESTART_TOOL_RESULT } else { INTERRUPTED_TOOL_RESULT };
     append_observed_output(&mut messages, &partial_assistant, &partial_reasoning, observed_tool_calls, &observed_tool_results, unanswered);
     let mut paired = sanitize_tool_pairs(&messages);
@@ -228,7 +227,7 @@ pub fn recover_after_restart(rows: &[serde_json::Value]) -> Result<Vec<Recovered
         let tail = finalized.sent_request_tail == Some(index);
         let stamp = |mut body: serde_json::Value| {
             if tail {
-                set_meta_mark(&mut body, "sentRequestTail");
+                mark_sent_request_tail(&mut body);
             }
             body
         };

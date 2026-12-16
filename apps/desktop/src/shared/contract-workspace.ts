@@ -22,6 +22,12 @@ export interface DesktopRemoteClientInfo {
   pendingRemoval?: boolean;
   /** Local nickname set on this PC; shown instead of `name` when present. */
   alias?: string;
+  /** What this PC takes as the device. `secured`: only its device key (since
+   *  `securedAt` when known). `open`: paired before device keys and not
+   *  connected since, so any phone holding the pairing secret that the relay
+   *  names as it is taken as it until its next connection secures it.
+   *  `refusedAt`: when another device key was last refused as it. */
+  deviceKey?: { state: 'secured' | 'open'; securedAt?: number; refusedAt?: number };
 }
 
 export interface DesktopRemoteAccessInfo {
@@ -222,6 +228,12 @@ export interface DesktopSessionSummary {
    *  Absent when unknown, no cache, or never expires. */
   cacheExpiresAt?: number;
 }
+
+/** What the core's own record of a session (its `thread/read` header) says of it, listed or not. */
+export type DesktopSessionRecord = Pick<
+  DesktopSessionSummary,
+  'id' | 'title' | 'preview' | 'sessionMode' | 'agentDeleted' | 'agentRoom'
+>;
 
 export interface DesktopProjectSummary {
   name: string;
@@ -522,13 +534,55 @@ export interface DesktopRendererFollowRearmDiagnostic {
   distance: number;
 }
 
+/** Why the focused pane's shown tab changed with no gesture inside the page behind it: the core deleted the session it
+ *  showed (`session-deleted`, `thread/deleted`), the core answered that a restored tab's session does not exist
+ *  (`session-not-found`, `threadNotFound`), or an OS notification click or a session link the OS handed over opened one
+ *  (`notification-open`, `link-open`). */
+export const VIEW_CHANGE_CAUSES = ['session-deleted', 'session-not-found', 'notification-open', 'link-open'] as const;
+export type DesktopViewChangeCause = (typeof VIEW_CHANGE_CAUSES)[number];
+
+/** The tab kinds other than a session (renderer nav-types.ts `WorkspaceSelection`), each logged with a digest of its key. */
+export const VIEW_TAB_KINDS = [
+  'new',
+  'project',
+  'file',
+  'studio',
+  'terminal',
+  'browser',
+  'pull-request',
+  'diff',
+] as const;
+export type ViewTabKind = (typeof VIEW_TAB_KINDS)[number];
+
+/** The focused pane's shown tab changed with no gesture inside the page: from and to as `session:<id>`, `<kind>:<digest>`
+ *  or `new`. */
+export interface DesktopRendererViewChangeDiagnostic {
+  kind: 'view-change';
+  from: string;
+  to: string;
+  cause: DesktopViewChangeCause;
+}
+
+/** Every change of the focused pane's shown tab, gesture or not: the inputs that preceded it (newest first, each with its
+ *  age in ms) and the code that made it. */
+export interface DesktopRendererViewObservedDiagnostic {
+  kind: 'view-observed';
+  from: string;
+  to: string;
+  input: string;
+  windowFocused: boolean;
+  stack: string;
+}
+
 export type DesktopRendererDiagnostic =
+  | DesktopRendererViewObservedDiagnostic
   | DesktopRendererFailureDiagnostic
   | DesktopRendererWhatsNewDiagnostic
   | DesktopRendererFollowReleaseDiagnostic
   | DesktopRendererFollowRearmDiagnostic
   | DesktopRendererLongTaskDiagnostic
   | DesktopRendererComposerActionDiagnostic
+  | DesktopRendererViewChangeDiagnostic
   | import('./transcript-read-diagnostics').TranscriptReadDiagnostic;
 
 export interface DesktopBootContext {
@@ -598,7 +652,8 @@ export interface DesktopLocalFileData {
   name: string;
   size: number;
   mimeType: string;
-  data: string;
+  /** The file's bytes as base64, or as they are when a paired device's binary-record session carried them raw. */
+  data: string | Uint8Array;
 }
 
 /** One rasterized page of a converted Office document. */

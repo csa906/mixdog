@@ -21,6 +21,7 @@ use mixdog_core_domains::domains::ai_admin::chain::RouteFacts;
 use mixdog_core_ports::ports::route::Route;
 use mixdog_core_ports::ports::route_facts::AgentAnswer;
 use mixdog_core_ports::ports::route_facts::AgentAsk;
+use mixdog_core_ports::ports::route_facts::AgentAskError;
 use mixdog_core_ports::ports::route_facts::RouteSender;
 use mixdog_core_ports::ports::route_write::RouteWriter;
 use mixdog_protocol::ThreadId;
@@ -73,84 +74,49 @@ fn pick_acp_search_model(agents: &Agents, preset: &AgentPreset, models: &crate::
     None
 }
 
-fn sibling_failure_reason(preset: &AgentPreset, enabled: bool, state: &crate::agents::ObservedState) -> String {
+const CHOOSE_SEARCH_ROUTE: &str = "open /websearch to choose another provider/model";
+
+fn sibling_failure_reason(preset: &AgentPreset, state: &crate::agents::ObservedState) -> String {
     use crate::agents::Readiness;
     use crate::upkeep::Step;
     let name = format!("{} ({})", preset.label, preset.provider);
-    if !enabled {
-        return format!(
-            "ACP agents are turned off in Settings; enable ACP agents and sign in to {name} in Settings, or open /websearch to choose another provider/model"
-        );
-    }
-    match (state.readiness.as_ref(), state.running) {
-        (_, Some(Step::Installing)) => {
-            return format!("{name} is installing; wait for installation to finish, or open /websearch to choose another provider/model");
+    match (state.running, state.refused.as_deref(), state.readiness.as_ref()) {
+        (Some(Step::Installing), _, _) => format!("{name} is installing; wait for installation to finish, or {CHOOSE_SEARCH_ROUTE}"),
+        (Some(Step::Updating), _, Some(Readiness::VersionTooOld { version })) => {
+            format!("{name} {version} is updating; wait for the update to finish, or {CHOOSE_SEARCH_ROUTE}")
         }
-        (Some(Readiness::VersionTooOld { version }), Some(Step::Updating)) => {
-            return format!("{name} {version} is updating; wait for the update to finish, or open /websearch to choose another provider/model");
+        (Some(Step::Updating), _, _) => format!("{name} is updating; wait for the update to finish, or {CHOOSE_SEARCH_ROUTE}"),
+        (_, Some(message), _) => format!("{name} refused the signed-in account: {message}; sign in to another account in Settings, or {CHOOSE_SEARCH_ROUTE}"),
+        (_, _, Some(Readiness::Ready { .. })) => format!("{name} is ready, but offers no web-search-capable model; {CHOOSE_SEARCH_ROUTE}"),
+        (_, _, Some(Readiness::SignedOut { .. })) => format!("{name} is signed out; sign in to {name} in Settings, or {CHOOSE_SEARCH_ROUTE}"),
+        (_, _, Some(Readiness::NotInstalled)) => format!("{name} is not installed; install and sign in to {name} in Settings, or {CHOOSE_SEARCH_ROUTE}"),
+        (_, _, Some(Readiness::VersionTooOld { version })) => {
+            format!("{name} {version} is too old ({} or later is needed); update it in Settings, or {CHOOSE_SEARCH_ROUTE}", preset.minimum_version)
         }
-        (_, Some(Step::Updating)) => {
-            return format!("{name} is updating; wait for the update to finish, or open /websearch to choose another provider/model");
-        }
-        _ => {}
-    }
-    if let Some(message) = state.refused.as_deref() {
-        return format!(
-            "{name} refused the signed-in account: {message}; sign in to another account in Settings, or open /websearch to choose another provider/model"
-        );
-    }
-    match (state.readiness.as_ref(), state.running) {
-        (Some(Readiness::Ready { .. }), _) => {
-            format!("{name} is ready, but offers no web-search-capable model; open /websearch to choose another provider/model")
-        }
-        (Some(Readiness::SignedOut { .. }), _) => {
-            format!("{name} is signed out; sign in to {name} in Settings, or open /websearch to choose another provider/model")
-        }
-        (Some(Readiness::NotInstalled), _) => {
-            format!("{name} is not installed; install and sign in to {name} in Settings, or open /websearch to choose another provider/model")
-        }
-        (Some(Readiness::VersionTooOld { version }), _) => {
-            format!(
-                "{name} {version} is too old ({} or later is needed); update it in Settings, or open /websearch to choose another provider/model",
-                preset.minimum_version
-            )
-        }
-        (Some(Readiness::VersionUnknown), _) => {
-            format!("{name}'s version could not be read; check it in Settings, or open /websearch to choose another provider/model")
-        }
-        (Some(Readiness::Unsupported), _) => {
-            format!("{name} does not run on this computer; open /websearch to choose another provider/model")
-        }
-        (Some(Readiness::Failed { message, .. }), _) => {
-            format!("{name} did not start: {message}; open /websearch to choose another provider/model")
-        }
-        (Some(Readiness::Waiting { message }), _) => format!("{message}; open /websearch to choose another provider/model"),
-        (Some(Readiness::Checking) | None, Some(Step::Checking)) => {
-            format!("{name} is still being checked; try again shortly, or open /websearch to choose another provider/model")
-        }
-        (Some(Readiness::Checking) | None, None) => {
-            format!("{name} has not finished checking yet; check it in Settings, or open /websearch to choose another provider/model")
-        }
-        (_, Some(Step::Installing | Step::Updating)) => unreachable!(),
+        (_, _, Some(Readiness::VersionUnknown)) => format!("{name}'s version could not be read; check it in Settings, or {CHOOSE_SEARCH_ROUTE}"),
+        (_, _, Some(Readiness::Unsupported)) => format!("{name} does not run on this computer; {CHOOSE_SEARCH_ROUTE}"),
+        (_, _, Some(Readiness::Failed { message, .. })) => format!("{name} did not start: {message}; {CHOOSE_SEARCH_ROUTE}"),
+        (_, _, Some(Readiness::Waiting { message })) => format!("{message}; {CHOOSE_SEARCH_ROUTE}"),
+        (Some(Step::Checking), _, Some(Readiness::Checking) | None) => format!("{name} is still being checked; try again shortly, or {CHOOSE_SEARCH_ROUTE}"),
+        (None, _, Some(Readiness::Checking) | None) => format!("{name} has not finished checking yet; check it in Settings, or {CHOOSE_SEARCH_ROUTE}"),
     }
 }
 
 fn apply_model_settings(rows: &mut [Value], settings: &Map<String, Value>, agents: &Agents, include_saved_effort: bool) {
     for row in rows {
-        let provider = row["provider"].as_str().unwrap_or_default().to_owned();
-        let id = row["id"].as_str().unwrap_or_default().to_owned();
-        let key = format!("{provider}/{id}");
-        let saved = settings.get(&key);
-        let has_effort = row.get("effortOptions").is_some();
-        let resolved_effort = has_effort.then(|| {
-            let provider_effort = agents.provider_effort(&provider);
+        let provider = row["provider"].as_str().unwrap_or_default();
+        let id = row["id"].as_str().unwrap_or_default();
+        let saved = settings.get(&format!("{provider}/{id}"));
+        let resolved_effort = row.get("effortOptions").map(|_| {
+            let provider_effort = agents.provider_effort(provider);
             mixdog_ai::effort::resolve_route_effort(&mixdog_ai::effort::EffortResolveInput {
-                provider: &provider,
-                model: &id,
+                provider,
+                model: id,
                 provider_effort: provider_effort.as_deref(),
                 model_meta: Some(row),
                 ..mixdog_ai::effort::EffortResolveInput::default()
             })
+            .map_or(Value::Null, Value::String)
         });
         let Some(row) = row.as_object_mut() else { continue };
         if let Some(saved) = saved {
@@ -161,27 +127,24 @@ fn apply_model_settings(rows: &mut [Value], settings: &Map<String, Value>, agent
                 row.insert("favorite".to_owned(), Value::Bool(true));
             }
         }
-        if has_effort {
-            row.insert(
-                "savedEffort".to_owned(),
-                if include_saved_effort { saved.and_then(|s| s.get("effort")).cloned().unwrap_or(Value::Null) } else { Value::Null },
-            );
-            row.insert("resolvedEffort".to_owned(), resolved_effort.flatten().map_or(Value::Null, Value::String));
+        if let Some(resolved) = resolved_effort {
+            let saved_effort = saved.filter(|_| include_saved_effort).and_then(|s| s.get("effort"));
+            row.insert("savedEffort".to_owned(), saved_effort.cloned().unwrap_or(Value::Null));
+            row.insert("resolvedEffort".to_owned(), resolved);
         }
     }
 }
 
-fn is_acp_route(provider: &str) -> bool {
-    provider.starts_with("acp-")
+fn is_unknown_acp_route(provider: &str) -> bool {
+    provider.starts_with("acp-") && !matches!(mixdog_js::js_trim(provider), "acp-antigravity" | "acp-antigravity-cli")
+}
+
+fn inner_provider(provider: &str) -> &str {
+    if mixdog_js::js_trim(provider) == "acp-antigravity-cli" { "acp-antigravity" } else { provider }
 }
 
 fn norm_provider(value: &str) -> String {
     value.to_lowercase().chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit()).collect()
-}
-
-fn matches_acp_preset(preset: &AgentPreset, provider: &str) -> bool {
-    let wanted = norm_provider(provider);
-    !wanted.is_empty() && (norm_provider(&preset.provider) == wanted || norm_provider(&preset.id) == wanted)
 }
 
 fn unknown_acp_route_error(provider: &str) -> String {
@@ -199,7 +162,7 @@ impl RouteFacts for AgentRouteFacts {
     fn is_known(&self, provider: &str, config: &Map<String, Value>) -> bool {
         // A saved route on an agent stays the agent's while its CLI is off or signed out, as a signed-out provider's
         // does: picking it is refused by `ensure_ready`, and a turn on it fails saying the agent's state.
-        self.agents.preset_of_route(provider).is_some() || self.inner.is_known(provider, config)
+        self.agents.preset_of_route(provider).is_some() || self.inner.is_known(inner_provider(provider), config)
     }
 
     /// As a provider's readiness waits for its initialization, an agent's waits for the check of its CLI that runs, or
@@ -207,8 +170,8 @@ impl RouteFacts for AgentRouteFacts {
     async fn ensure_ready(&self, config: &Map<String, Value>, provider: &str) -> Result<(), String> {
         match self.agents.preset_of_route(provider) {
             Some(preset) => self.agents.checked(preset).await.map_err(|refusal| refusal.message(preset)),
-            None if is_acp_route(provider) => Err(unknown_acp_route_error(provider)),
-            None => self.inner.ensure_ready(config, provider).await,
+            None if is_unknown_acp_route(provider) => Err(unknown_acp_route_error(provider)),
+            None => self.inner.ensure_ready(config, inner_provider(provider)).await,
         }
     }
 
@@ -221,8 +184,8 @@ impl RouteFacts for AgentRouteFacts {
                 }
                 self.ensure_ready(config, provider).await
             }
-            None if is_acp_route(provider) => Err(unknown_acp_route_error(provider)),
-            None => self.inner.ensure_route_ready(config, provider, model).await,
+            None if is_unknown_acp_route(provider) => Err(unknown_acp_route_error(provider)),
+            None => self.inner.ensure_route_ready(config, inner_provider(provider), model).await,
         }
     }
 
@@ -235,100 +198,105 @@ impl RouteFacts for AgentRouteFacts {
                 }
                 row
             }
-            None => self.inner.model_meta(provider, model),
+            None => self.inner.model_meta(inner_provider(provider), model),
         }
     }
 
     async fn model_meta_fetching(&self, provider: &str, model: &str) -> Value {
         match self.agents.preset_of_route(provider) {
             Some(_) => self.model_meta(provider, model),
-            None => self.inner.model_meta_fetching(provider, model).await,
+            None => self.inner.model_meta_fetching(inner_provider(provider), model).await,
         }
     }
 
     fn window_meta(&self, provider: &str, model: &str, meta: &Value) -> Option<Value> {
         match self.agents.preset_of_route(provider) {
             Some(preset) => self.agents.window_meta(preset, model),
-            None => self.inner.window_meta(provider, model, meta),
+            None => self.inner.window_meta(inner_provider(provider), model, meta),
         }
     }
 
     fn catalog_knows(&self, model: &str, provider: &str) -> bool {
-        self.agents.preset_of_route(provider).is_some() || self.inner.catalog_knows(model, provider)
+        self.agents.preset_of_route(provider).is_some() || self.inner.catalog_knows(model, inner_provider(provider))
     }
 
     fn fast_capable(&self, provider: &str, meta: &Value, effort: Option<&str>, params: &Value) -> bool {
-        self.agents.preset_of_route(provider).is_none() && self.inner.fast_capable(provider, meta, effort, params)
+        self.agents.preset_of_route(provider).is_none() && self.inner.fast_capable(inner_provider(provider), meta, effort, params)
     }
 
     fn ultrafast_capable(&self, provider: &str, meta: &Value) -> bool {
-        self.agents.preset_of_route(provider).is_none() && self.inner.ultrafast_capable(provider, meta)
+        self.agents.preset_of_route(provider).is_none() && self.inner.ultrafast_capable(inner_provider(provider), meta)
     }
 
     fn auto_effort_capable(&self, provider: &str, model: &str, meta: &Value, params: &Value) -> Option<bool> {
         match self.agents.preset_of_route(provider) {
             Some(preset) => self.agents.auto_effort_capable(preset, model),
-            None => self.inner.auto_effort_capable(provider, model, meta, params),
+            None => self.inner.auto_effort_capable(inner_provider(provider), model, meta, params),
         }
     }
 
     fn agent_model_row(&self, provider: &str, model: &str) -> Option<Value> {
         match self.agents.preset_of_route(provider) {
             Some(preset) => Some(self.agents.model_row(preset, model)),
-            None => self.inner.agent_model_row(provider, model),
+            None => self.inner.agent_model_row(inner_provider(provider), model),
         }
     }
 
     fn provider_effort(&self, provider: &str) -> Option<String> {
-        self.inner.provider_effort(provider)
+        self.inner.provider_effort(inner_provider(provider))
     }
 
     fn effort_rejection(&self, provider: &str, model: &str) -> Option<mixdog_ai::effort::RejectionEntry> {
-        self.inner.effort_rejection(provider, model)
+        self.inner.effort_rejection(inner_provider(provider), model)
     }
 
     fn effort_meta(&self, provider: &str, model: &str) -> Option<Value> {
-        self.agents.preset_of_route(provider).is_none().then(|| self.inner.effort_meta(provider, model)).flatten()
+        self.agents.preset_of_route(provider).is_none().then(|| self.inner.effort_meta(inner_provider(provider), model)).flatten()
     }
 
     /// A one-shot request on an agent's route is the agent's to answer; the agent is readied by the question itself,
     /// as a turn on it is. An unknown `acp-*` route fails with an ACP routing error instead of falling through to the
-    /// HTTP provider registry.
+    /// HTTP provider registry, while native Antigravity delegates to the inner provider registry.
     async fn sender(&self, providers: Option<&Map<String, Value>>, provider: &str) -> Result<Option<RouteSender>, String> {
         match self.agents.preset_of_route(provider) {
             Some(preset) => Ok(Some(RouteSender::Agent(Arc::new(AgentQuestion { agents: self.agents.clone(), preset: preset.clone() })))),
-            None if is_acp_route(provider) => Err(unknown_acp_route_error(provider)),
-            None => self.inner.sender(providers, provider).await,
+            None if is_unknown_acp_route(provider) => Err(unknown_acp_route_error(provider)),
+            None => self.inner.sender(providers, inner_provider(provider)).await,
         }
     }
 
     fn registered(&self, provider: &str) -> Option<Arc<dyn mixdog_core_api::domain::provider::ProviderAdapter>> {
-        self.agents.preset_of_route(provider).is_none().then(|| self.inner.registered(provider)).flatten()
+        self.agents.preset_of_route(provider).is_none().then(|| self.inner.registered(inner_provider(provider))).flatten()
+    }
+
+    fn agent_quota_stop(&self, provider: &str, model: &str) -> Option<mixdog_core_ports::ports::route_facts::AgentQuotaStop> {
+        match self.agents.preset_of_route(provider) {
+            Some(_) => self.agents.quota_stop(provider, model),
+            None => self.inner.agent_quota_stop(inner_provider(provider), model),
+        }
     }
 
     fn init_error(&self, provider: &str) -> Option<String> {
         if self.agents.preset_of_route(provider).is_some() {
             None
-        } else if is_acp_route(provider) {
+        } else if is_unknown_acp_route(provider) {
             Some(unknown_acp_route_error(provider))
         } else {
-            self.inner.init_error(provider)
+            self.inner.init_error(inner_provider(provider))
         }
     }
 
     fn default_search_fallback(&self, config: &Map<String, Value>, main_provider: &str, main_model: &str) -> DefaultSearchFallback {
         let Some(main_preset) = self.agents.preset_of_route(main_provider) else {
-            return self.inner.default_search_fallback(config, main_provider, main_model);
+            return self.inner.default_search_fallback(config, inner_provider(main_provider), main_model);
         };
-        let siblings: Vec<&AgentPreset> =
-            self.agents.presets().iter().filter(|p| p.tool_prefix == main_preset.tool_prefix && preset_search_capable(p)).collect();
-        let enabled = self.agents.enabled();
-        if !enabled {
-            let empty = crate::agents::ObservedState { readiness: None, running: None, refused: None };
-            let reason = if let Some(sibling) = siblings.first() {
-                Some(sibling_failure_reason(sibling, false, &empty))
+        let mut siblings = self.agents.presets().iter().filter(|p| p.tool_prefix == main_preset.tool_prefix && preset_search_capable(p));
+        if !self.agents.enabled() {
+            let reason = if let Some(sibling) = siblings.next() {
+                let name = format!("{} ({})", sibling.label, sibling.provider);
+                Some(format!("ACP agents are turned off in Settings; enable ACP agents and sign in to {name} in Settings, or {CHOOSE_SEARCH_ROUTE}"))
             } else if is_web_search_capable_provider(&main_preset.provider) {
-                Some("ACP agents are turned off in Settings; open /websearch to choose another provider/model".to_owned())
+                Some(format!("ACP agents are turned off in Settings; {CHOOSE_SEARCH_ROUTE}"))
             } else {
                 None
             };
@@ -346,11 +314,11 @@ impl RouteFacts for AgentRouteFacts {
                 }
             }
             if reason.is_none() {
-                reason = Some(sibling_failure_reason(preset, true, &state));
+                reason = Some(sibling_failure_reason(preset, &state));
             }
         }
         if reason.is_none() && is_web_search_capable_provider(&main_preset.provider) {
-            reason = Some(format!("no search-capable {} preset is available; open /websearch to choose another provider/model", main_preset.label));
+            reason = Some(format!("no search-capable {} preset is available; {CHOOSE_SEARCH_ROUTE}", main_preset.label));
         }
         DefaultSearchFallback { route: None, reason }
     }
@@ -365,16 +333,13 @@ struct AgentQuestion {
 #[async_trait]
 impl AgentAsk for AgentQuestion {
     async fn ask(&self, model: &str, effort: Option<&str>, system: &str, prompt: &str) -> Result<AgentAnswer, String> {
-        use mixdog_core_session::session::Clock as _;
-        let now_ms = Arc::new(|| mixdog_core_session::session::SystemClock.now_ms());
-        let answered = crate::runs::ask_once(&self.agents, &self.preset, (model, effort), system, prompt, now_ms).await?;
-        Ok(agent_answer(answered))
+        self.ask_routed(model, effort, system, prompt).await.map_err(AgentAskError::into_message)
     }
 
-    async fn ask_under(&self, account: &str, model: &str, effort: Option<&str>, system: &str, prompt: &str) -> Result<AgentAnswer, String> {
+    async fn ask_routed(&self, model: &str, effort: Option<&str>, system: &str, prompt: &str) -> Result<AgentAnswer, AgentAskError> {
         use mixdog_core_session::session::Clock as _;
         let now_ms = Arc::new(|| mixdog_core_session::session::SystemClock.now_ms());
-        let answered = crate::runs::ask_once_under(&self.agents, &self.preset, account, (model, effort), system, prompt, now_ms).await?;
+        let answered = crate::runs::ask_routed(&self.agents, &self.preset, (model, effort), system, prompt, now_ms).await?;
         Ok(agent_answer(answered))
     }
 }
@@ -506,8 +471,12 @@ pub struct AgentModelCatalog {
 }
 
 impl AgentModelCatalog {
-    fn matching_presets(&self, provider: &str) -> Vec<&AgentPreset> {
-        self.agents.presets().iter().filter(|preset| matches_acp_preset(preset, provider)).collect()
+    fn matching_presets(&self, provider: &str) -> impl Iterator<Item = &AgentPreset> {
+        let wanted = norm_provider(provider);
+        self.agents
+            .presets()
+            .iter()
+            .filter(move |preset| !wanted.is_empty() && (norm_provider(&preset.provider) == wanted || norm_provider(&preset.id) == wanted))
     }
 
     fn rows(&self, catalog_complete: bool) -> Vec<ModelRow> {
@@ -543,10 +512,10 @@ impl ModelCatalog for AgentModelCatalog {
     }
 
     async fn provider_state(&self, provider: &str) -> Option<String> {
-        if let Some(preset) = self.agents.presets().iter().find(|preset| matches_acp_preset(preset, provider)) {
+        if let Some(preset) = self.matching_presets(provider).next() {
             return self.agents.selectable(preset).err().map(|refusal| refusal.message(preset));
         }
-        self.inner.provider_state(provider).await
+        self.inner.provider_state(inner_provider(provider)).await
     }
 }
 
@@ -610,7 +579,7 @@ mod tests {
     use super::*;
     use crate::agents::{AgentsParts, Readiness, Refusals, Windows, lock};
     use crate::files::TextFiles;
-    use crate::preset::{AgentPreset, builtin};
+    use crate::preset::{AgentPreset, test_presets};
     use crate::session::{AgentModel, Models, Program};
     use crate::upkeep::Slot;
 
@@ -732,7 +701,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_route_facts_marks_web_search_capability_and_excludes_own_orchestration() {
-        let mut presets = builtin();
+        let mut presets = test_presets();
         let mut other = presets[0].clone();
         other.id = "other-agent".into();
         other.provider = "acp-other".into();
@@ -775,7 +744,7 @@ mod tests {
     #[tokio::test]
     async fn agent_route_facts_rejects_non_chat_models_for_web_search() {
         let enabled = Arc::new(AtomicBool::new(true));
-        let (_dir, agents) = build_agents(builtin(), enabled);
+        let (_dir, agents) = build_agents(test_presets(), enabled);
         seed_slot(
             &agents,
             "antigravity",
@@ -807,7 +776,7 @@ mod tests {
     #[tokio::test]
     async fn unready_or_disabled_acp_agent_emits_no_web_search_rows() {
         let enabled = Arc::new(AtomicBool::new(true));
-        let (_dir, agents) = build_agents(builtin(), enabled.clone());
+        let (_dir, agents) = build_agents(test_presets(), enabled.clone());
         seed_slot(&agents, "antigravity", Readiness::SignedOut { version: "1.5.2".into(), message: "sign in".into() });
         seed_slot(&agents, "antigravity-cli", Readiness::Ready { version: "1.5.16".into(), models: models(&[("claude-opus-4-6", "Claude Opus 4.6")]) });
 
@@ -840,7 +809,7 @@ mod tests {
     #[tokio::test]
     async fn agent_file_presets_are_excluded_from_web_search_advertising() {
         let enabled = Arc::new(AtomicBool::new(true));
-        let (_dir, agents) = build_agents(builtin(), enabled);
+        let (_dir, agents) = build_agents(test_presets(), enabled);
         seed_slot(&agents, "antigravity", Readiness::Ready { version: "1.5.2".into(), models: models(&[("gemini-3-flash", "Gemini 3 Flash")]) });
         seed_slot(&agents, "antigravity-cli", Readiness::Ready { version: "1.5.16".into(), models: models(&[("claude-opus-4-6", "Claude Opus 4.6")]) });
 
@@ -866,7 +835,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_web_search_models_lists_ready_presets_excludes_own_orchestration_and_replaces_bare_duplicates() {
-        let mut presets = builtin();
+        let mut presets = test_presets();
         let mut non_search = presets[0].clone();
         non_search.id = "non-search".into();
         non_search.provider = "acp-non-search".into();
@@ -925,7 +894,7 @@ mod tests {
     #[tokio::test]
     async fn agent_route_facts_sender_returns_acp_routing_error_for_unknown_acp_route() {
         let enabled = Arc::new(AtomicBool::new(true));
-        let (_dir, agents) = build_agents(builtin(), enabled);
+        let (_dir, agents) = build_agents(test_presets(), enabled);
         let facts = AgentRouteFacts { inner: Arc::new(EmptyFacts), agents };
         let empty = Map::new();
 
@@ -950,7 +919,7 @@ mod tests {
         use crate::upkeep::Step;
 
         let enabled = Arc::new(AtomicBool::new(true));
-        let (_dir, agents) = build_agents(builtin(), enabled);
+        let (_dir, agents) = build_agents(test_presets(), enabled);
         let facts = AgentRouteFacts { inner: Arc::new(EmptyFacts), agents: agents.clone() };
         let empty = Map::new();
 
@@ -1029,7 +998,7 @@ mod tests {
         use mixdog_agent::agent_tool::model_select::resolve_requested_model;
 
         let enabled = Arc::new(AtomicBool::new(true));
-        let (_dir, agents) = build_agents(builtin(), enabled);
+        let (_dir, agents) = build_agents(test_presets(), enabled);
         seed_slot(
             &agents,
             "antigravity",
@@ -1094,7 +1063,7 @@ mod tests {
         use mixdog_agent::agent_tool::model_select::resolve_requested_model;
 
         let enabled = Arc::new(AtomicBool::new(true));
-        let (_dir, agents) = build_agents(builtin(), enabled.clone());
+        let (_dir, agents) = build_agents(test_presets(), enabled.clone());
         seed_slot(&agents, "antigravity", Readiness::SignedOut { version: "1.5.2".into(), message: "sign in".into() });
         seed_slot(&agents, "antigravity-cli", Readiness::Ready { version: "1.5.16".into(), models: models(&[("claude-opus-5-5", "Claude Opus 5.5")]) });
         let catalog = AgentModelCatalog { inner: Arc::new(EmptyCatalog), agents: agents.clone(), settings: Arc::new(Map::new) };
@@ -1130,7 +1099,7 @@ mod tests {
         use mixdog_agent::agent_tool::model_select::resolve_requested_model;
 
         let enabled = Arc::new(AtomicBool::new(true));
-        let (_dir, agents) = build_agents(builtin(), enabled);
+        let (_dir, agents) = build_agents(test_presets(), enabled);
         seed_slot(&agents, "antigravity", Readiness::Ready { version: "1.5.2".into(), models: models(&[("gemini-4-neon", "Gemini 4 Neon")]) });
         seed_slot(&agents, "antigravity-cli", Readiness::Ready { version: "1.5.16".into(), models: models(&[("claude-opus-5-5", "Claude Opus 5.5")]) });
         let non_acp = vec![ModelRow {
@@ -1165,7 +1134,7 @@ mod tests {
         use crate::upkeep::{Running, Step};
 
         let enabled = Arc::new(AtomicBool::new(true));
-        let (_dir, agents) = build_agents(builtin(), enabled);
+        let (_dir, agents) = build_agents(test_presets(), enabled);
         // Leave `antigravity` in an in-flight check that never finishes and `antigravity-cli` never checked.
         let (step_tx, _step_rx) = watch::channel(Step::Checking);
         let (_done_tx, done_rx) = watch::channel(false);
@@ -1204,7 +1173,7 @@ mod tests {
         use crate::upkeep::{Running, Step};
 
         let enabled = Arc::new(AtomicBool::new(true));
-        let (_dir, agents) = build_agents(builtin(), enabled);
+        let (_dir, agents) = build_agents(test_presets(), enabled);
         let (step_tx, _step_rx) = watch::channel(Step::Checking);
         let (done_tx, done_rx) = watch::channel(false);
         {
@@ -1339,7 +1308,7 @@ mod tests {
             ][..],
         ] {
             let enabled = Arc::new(AtomicBool::new(true));
-            let (_dir, agents) = build_agents(builtin(), enabled);
+            let (_dir, agents) = build_agents(test_presets(), enabled);
             seed_slot(&agents, "antigravity", Readiness::Ready { version: "1.5.2".into(), models: models(catalog) });
             seed_slot(
                 &agents,
@@ -1373,7 +1342,7 @@ mod tests {
         use mixdog_tools::web::{ConfiguredSearchRoutes, SearchFamily, SearchRoutes};
 
         let enabled = Arc::new(AtomicBool::new(true));
-        let (_dir, agents) = build_agents(builtin(), enabled);
+        let (_dir, agents) = build_agents(test_presets(), enabled);
         seed_slot(
             &agents,
             "antigravity",
@@ -1402,7 +1371,7 @@ mod tests {
         use mixdog_tools::web::{ConfiguredSearchRoutes, SearchFamily, SearchRoutes};
 
         let enabled = Arc::new(AtomicBool::new(true));
-        let (_dir, agents) = build_agents(builtin(), enabled);
+        let (_dir, agents) = build_agents(test_presets(), enabled);
         seed_slot(&agents, "antigravity", Readiness::SignedOut { version: "1.5.2".into(), message: "sign in".into() });
         seed_slot(&agents, "antigravity-cli", Readiness::Ready { version: "1.5.16".into(), models: models(&[("claude-opus-4-6", "Claude Opus 4.6")]) });
 
@@ -1447,7 +1416,7 @@ mod tests {
     async fn default_web_search_on_cli_preset_with_official_preset_absent_does_not_pick_other_provider() {
         use mixdog_tools::web::{ConfiguredSearchRoutes, SearchFamily, SearchRoutes};
 
-        let cli_only: Vec<AgentPreset> = builtin().into_iter().filter(|preset| preset.id == "antigravity-cli").collect();
+        let cli_only: Vec<AgentPreset> = test_presets().into_iter().filter(|preset| preset.id == "antigravity-cli").collect();
         assert_eq!(cli_only.len(), 1);
         let enabled = Arc::new(AtomicBool::new(true));
         let (_dir, agents) = build_agents(cli_only, enabled);
@@ -1498,7 +1467,7 @@ mod tests {
         use crate::upkeep::{Running, Step};
 
         let enabled = Arc::new(AtomicBool::new(true));
-        let (_dir, agents) = build_agents(builtin(), enabled.clone());
+        let (_dir, agents) = build_agents(test_presets(), enabled.clone());
         seed_slot(&agents, "antigravity-cli", Readiness::Ready { version: "1.5.16".into(), models: models(&[("claude-opus-4-6", "Claude Opus 4.6")]) });
         let facts: Arc<dyn RouteFacts> = Arc::new(AgentRouteFacts { inner: Arc::new(EmptyFacts), agents: agents.clone() });
         let run_msg = |tag: &str| {
@@ -1570,7 +1539,7 @@ mod tests {
         use mixdog_tools::web::{ConfiguredSearchRoutes, SearchFamily, SearchRoutes};
 
         let enabled = Arc::new(AtomicBool::new(true));
-        let (_dir, agents) = build_agents(builtin(), enabled);
+        let (_dir, agents) = build_agents(test_presets(), enabled);
         seed_slot(&agents, "antigravity", Readiness::Ready { version: "1.5.2".into(), models: models(&[("gemini-3-flash", "Gemini 3 Flash")]) });
         // Leave `antigravity-cli` completely unchecked to verify it is never probed.
         let facts: Arc<dyn RouteFacts> = Arc::new(AgentRouteFacts {
@@ -1652,5 +1621,122 @@ mod tests {
         assert!(!inclusive.input_excludes_cache);
         let usage = inclusive.usage.expect("usage preserved");
         assert_eq!(usage.cache_write_tokens, 150);
+    }
+
+    #[tokio::test]
+    async fn agent_route_facts_delegates_native_antigravity_with_empty_builtin_presets() {
+        use std::sync::Mutex;
+
+        use mixdog_core_api::domain::mock::MockProvider;
+
+        #[derive(Default)]
+        struct RecordingNativeFacts {
+            calls: Mutex<Vec<(&'static str, String)>>,
+        }
+
+        impl RecordingNativeFacts {
+            fn record(&self, method: &'static str, provider: &str) {
+                self.calls.lock().unwrap().push((method, provider.to_owned()));
+            }
+
+            fn take(&self) -> Vec<(&'static str, String)> {
+                std::mem::take(&mut *self.calls.lock().unwrap())
+            }
+        }
+
+        #[async_trait]
+        impl RouteFacts for RecordingNativeFacts {
+            fn is_known(&self, provider: &str, _: &Map<String, Value>) -> bool {
+                self.record("is_known", provider);
+                provider == "acp-antigravity"
+            }
+
+            async fn ensure_ready(&self, _: &Map<String, Value>, provider: &str) -> Result<(), String> {
+                self.record("ensure_ready", provider);
+                if provider == "acp-antigravity" { Ok(()) } else { Err(format!("unknown provider {provider}")) }
+            }
+
+            async fn ensure_route_ready(&self, _: &Map<String, Value>, provider: &str, _: &str) -> Result<(), String> {
+                self.record("ensure_route_ready", provider);
+                if provider == "acp-antigravity" { Ok(()) } else { Err(format!("unknown provider {provider}")) }
+            }
+
+            fn model_meta(&self, provider: &str, model: &str) -> Value {
+                self.record("model_meta", provider);
+                json!({ "provider": provider, "id": model })
+            }
+
+            fn window_meta(&self, provider: &str, _: &str, _: &Value) -> Option<Value> {
+                self.record("window_meta", provider);
+                None
+            }
+
+            fn catalog_knows(&self, _: &str, provider: &str) -> bool {
+                self.record("catalog_knows", provider);
+                provider == "acp-antigravity"
+            }
+
+            fn fast_capable(&self, provider: &str, _: &Value, _: Option<&str>, _: &Value) -> bool {
+                self.record("fast_capable", provider);
+                provider == "acp-antigravity"
+            }
+
+            fn ultrafast_capable(&self, provider: &str, _: &Value) -> bool {
+                self.record("ultrafast_capable", provider);
+                provider == "acp-antigravity"
+            }
+
+            async fn sender(&self, _: Option<&Map<String, Value>>, provider: &str) -> Result<Option<RouteSender>, String> {
+                self.record("sender", provider);
+                if provider == "acp-antigravity" { Ok(Some(RouteSender::Provider(Arc::new(MockProvider::new([]))))) } else { Ok(None) }
+            }
+
+            fn registered(&self, provider: &str) -> Option<Arc<dyn mixdog_core_api::domain::provider::ProviderAdapter>> {
+                self.record("registered", provider);
+                (provider == "acp-antigravity").then(|| Arc::new(MockProvider::new([])) as Arc<dyn mixdog_core_api::domain::provider::ProviderAdapter>)
+            }
+
+            fn init_error(&self, provider: &str) -> Option<String> {
+                self.record("init_error", provider);
+                None
+            }
+        }
+
+        let builtin = crate::preset::builtin();
+        assert!(builtin.is_empty(), "production builtin ACP presets must be empty");
+
+        let enabled = Arc::new(AtomicBool::new(true));
+        let (_dir, agents) = build_agents(builtin, enabled);
+        let inner = Arc::new(RecordingNativeFacts::default());
+        let facts = AgentRouteFacts { inner: inner.clone(), agents };
+        let empty = Map::new();
+
+        for provider in ["acp-antigravity", "acp-antigravity-cli"] {
+            assert!(facts.is_known(provider, &empty), "{provider}");
+            assert_eq!(facts.ensure_ready(&empty, provider).await, Ok(()), "{provider}");
+            assert_eq!(facts.ensure_route_ready(&empty, provider, "gemini-3-flash").await, Ok(()), "{provider}");
+            assert_eq!(facts.model_meta(provider, "gemini-3-flash")["provider"], json!("acp-antigravity"), "{provider}");
+            assert!(facts.catalog_knows("gemini-3-flash", provider), "{provider}");
+            assert!(facts.fast_capable(provider, &Value::Null, None, &Value::Null), "{provider}");
+            assert!(matches!(facts.sender(None, provider).await, Ok(Some(RouteSender::Provider(_)))), "{provider}");
+            assert!(facts.registered(provider).is_some(), "{provider}");
+            assert_eq!(facts.init_error(provider), None, "{provider}");
+
+            let calls = inner.take();
+            assert!(!calls.is_empty());
+            assert!(calls.iter().all(|(_, seen)| seen == "acp-antigravity"), "{provider} must delegate with canonical acp-antigravity: {calls:?}");
+        }
+
+        for unknown in ["acp-unknown", "acp-other"] {
+            assert!(!facts.is_known(unknown, &empty), "{unknown}");
+            assert!(facts.ensure_ready(&empty, unknown).await.unwrap_err().contains("ACP agent route"), "{unknown}");
+            assert!(facts.ensure_route_ready(&empty, unknown, "m").await.unwrap_err().contains("ACP agent route"), "{unknown}");
+            let sender_err = match facts.sender(None, unknown).await {
+                Err(err) => err,
+                Ok(_) => panic!("{unknown} must fail with an ACP routing error"),
+            };
+            assert!(sender_err.contains("ACP agent route"), "{unknown}: {sender_err}");
+            assert!(facts.init_error(unknown).as_deref().is_some_and(|e| e.contains("ACP agent route")), "{unknown}");
+        }
     }
 }

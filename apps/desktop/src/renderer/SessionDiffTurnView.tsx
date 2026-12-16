@@ -6,23 +6,31 @@ import { ErrorNotice } from './ErrorNotice';
 import { t } from './i18n';
 import { InitialSurface } from './InitialSurface';
 import { resolveSelectedRow } from './session-changes-store';
-import { SessionDiffFrame, SessionDiffHeader, sessionDiffStatus } from './session-diff-chrome';
+import {
+  SessionDiffFrame,
+  SessionDiffHeader,
+  SessionDiffLeadLine,
+  sessionDiffFileExternal,
+  sessionDiffListExternal,
+  sessionDiffMenuActions,
+  sessionDiffStatus,
+} from './session-diff-chrome';
 import { closeSessionDiffTurn, type SessionDiffTurnTarget } from './session-diff-focus';
-import { gitRowOpenPath, isAbsolutePath } from './session-diff-model';
-import { SessionDiffScope } from './session-diff-scope';
+import { gitRowOpenPath, isAbsolutePath, sessionDiffRowOpenPath } from './session-diff-model';
+import { changesTabTitle, SessionDiffScope } from './session-diff-scope';
 import { SessionDiffStack } from './session-diff-section';
 import { SessionDiffTabStrip } from './session-diff-tab-strip';
+import { fileBaseName } from './text-format';
 import { normalizeChangePath } from './turn-changes-model';
 import { fileHeaderToggle, useSessionDiffCollapse } from './use-session-diff-collapse';
-import type { SessionDiffFileTabs } from './use-session-diff-tabs';
 import { useSessionDiffTurn } from './use-session-diff-turn';
 
 /** A file the view was opened on, as it was asked for: the record's own path,
  *  or a tool call's path with that call's folder (`cwd`; '' = the session's). */
 type Asked = { path: string; cwd?: string };
 
-/** The turn view's own tab strip: its list ("Changes") and the files opened
- *  in it; `focus` is the selected file (null = the list). A file has its tab
+/** The turn view's own tabs: its list ("Changes") and the files opened in it,
+ *  never in one strip; `focus` is the selected file (null = the list). A file has its tab
  *  from the moment it is asked for, whatever the record answers of it. */
 type TurnTabs = { files: readonly Asked[]; focus: Asked | null; listOpen: boolean };
 
@@ -83,7 +91,6 @@ function TurnScopeLabel({ onBack }: { onBack(): void }) {
 export function SessionDiffTurnView({
   target,
   cwd,
-  fileTabs,
   headerControlsExternal,
   viewState,
   onClose,
@@ -92,7 +99,6 @@ export function SessionDiffTurnView({
   target: SessionDiffTurnTarget;
   /** The session's folder: a tool call's path is under it, opened files relative to it. */
   cwd?: string;
-  fileTabs?: SessionDiffFileTabs;
   headerControlsExternal?: boolean;
   viewState: DiffViewState;
   onClose?(): void;
@@ -130,7 +136,7 @@ export function SessionDiffTurnView({
     return { id: path, path, file, row };
   };
   // Two ways of asking for one file are one tab.
-  const openTabs = [...new Map(tabs.files.map((asked) => [tabOf(asked).id, tabOf(asked)])).values()];
+  const openTabs = [...new Map(tabs.files.map(tabOf).map((tab) => [tab.id, tab] as const)).values()];
   const focus = tabs.focus ? tabOf(tabs.focus) : null;
   const focusRow = focus?.row ?? null;
   const visibleRows = focus ? (focusRow ? [focusRow] : []) : turn.rows;
@@ -165,43 +171,65 @@ export function SessionDiffTurnView({
     [openPath, root, cwd]
   );
 
-  const hasTabs = openTabs.length > 0 || (fileTabs?.tabs.length ?? 0) > 0;
+  // The list and a file's diff are separate panels: never one strip.
+  const fileMode = focus !== null;
+  const showList = () => setTabs(withOpened(tabs, null));
+  const focusOpenPath = focusRow ? sessionDiffRowOpenPath(focusRow) : null;
+  const focusProjectPath =
+    focusOpenPath !== null && root && !isAbsolutePath(focusOpenPath)
+      ? gitRowOpenPath(root, cwd ?? '', focusOpenPath)
+      : focusOpenPath;
   const header = !headerControlsExternal && (
     <SessionDiffHeader
       tabStrip={
-        hasTabs ? (
-          <SessionDiffTabStrip
-            pendingPath=""
-            showChanges={tabs.listOpen}
-            focusRow={focus}
-            tabRows={openTabs}
-            fileTabs={fileTabs}
-            onShowAllFiles={() => setTabs(withOpened(tabs, null))}
-            onCloseChanges={closeList}
-            onOpenDiffTab={openTab}
-            onCloseDiffTab={closeTab}
-          />
-        ) : null
-      }
-      source={<TurnScopeLabel onBack={leave} />}
-      scope={
-        <SessionDiffScope
-          // A file the record has not answered of, or does not list, is named by its path alone.
-          pendingPath={focus && !focusRow ? focus.path : ''}
-          focusRow={focusRow}
-          rows={turn.rows}
-          unlistedCount={0}
-          showCount={turn.answered}
-          onOpenFile={onOpenFile}
-          canRevertPath={cannotRevert}
-          onRevert={noRevert}
+        <SessionDiffTabStrip
+          pendingPath=""
+          fileMode={fileMode}
+          showChanges={tabs.listOpen}
+          changesTitle={changesTabTitle(turn.rows, 0, turn.answered)}
+          focusRow={focus}
+          tabRows={openTabs}
+          onShowAllFiles={showList}
+          onCloseChanges={closeList}
+          onOpenDiffTab={openTab}
+          onCloseDiffTab={closeTab}
         />
       }
-      actions={[...diffModeActions(viewMode, onViewModeChange, splitAvailable), ...collapseActions]}
+      external={fileMode ? sessionDiffFileExternal(sessionId, cwd, focusProjectPath) : sessionDiffListExternal()}
+      actions={sessionDiffMenuActions({
+        file: focus
+          ? {
+              openLabel:
+                focusRow && focusOpenPath === null ? t('Deleted files cannot be opened') : t('Open file in tab'),
+              onOpen: onOpenFile && focusOpenPath !== null ? () => onOpenFile(focusOpenPath) : undefined,
+              revertLabel: t('Revert {{file}}', { file: fileBaseName(focus.path) }),
+            }
+          : null,
+        modeActions: diffModeActions(viewMode, onViewModeChange, splitAvailable),
+        refreshDisabled: turn.loading,
+        onRefresh: turn.refresh,
+        collapseActions,
+        onShowList: showList,
+      })}
       onClose={onClose}
-      refreshDisabled={turn.loading}
-      onRefresh={turn.refresh}
     />
+  );
+  const leadLine = (
+    <SessionDiffLeadLine fileMode={fileMode}>
+      {/* Back leaves the turn from its list and its files alike. */}
+      <TurnScopeLabel onBack={leave} />
+      <SessionDiffScope
+        // A file the record has not answered of, or does not list, is named by its path alone.
+        pendingPath={focus && !focusRow ? focus.path : ''}
+        focusRow={focusRow}
+        rows={turn.rows}
+        unlistedCount={0}
+        showCount={turn.answered}
+        onOpenFile={onOpenFile}
+        canRevertPath={cannotRevert}
+        onRevert={noRevert}
+      />
+    </SessionDiffLeadLine>
   );
   const note = (text: string) => (
     <p className="utility-dock-empty mx-empty-state" ref={emptyStateHost}>
@@ -209,7 +237,7 @@ export function SessionDiffTurnView({
     </p>
   );
   // The record's list first: unread, still being recorded, or failed. Then the selected tab's own state.
-  let body: ReactNode = sessionDiffStatus(
+  const listStatus = sessionDiffStatus(
     sessionId,
     {
       loading: !turn.answered && !turn.recording && !turn.listError,
@@ -220,42 +248,48 @@ export function SessionDiffTurnView({
     },
     turn.refresh
   );
-  if (!body && turn.recording) body = note(t("This turn's changes are still being recorded."));
-  else if (!body && focus && focus.file === null) body = <InitialSurface />;
+  let body: ReactNode;
+  if (listStatus) body = listStatus;
+  else if (turn.recording) body = note(t("This turn's changes are still being recorded."));
+  else if (focus && focus.file === null) body = <InitialSurface />;
   // A file the record does not list has no diff of this turn, however it was asked for; a list still being read
   // again (a newer end may list it) has not said so yet.
-  else if (!body && focus && !focusRow) {
+  else if (focus && !focusRow) {
     body = turn.fresh ? note(t('No diff was recorded for this file.')) : <InitialSurface />;
-  } else if (!body && turn.patchError)
+  } else if (turn.patchError)
     body = <ErrorNotice failed={t("Couldn't read this file's diff.")} error={turn.patchError} onRetry={turn.refresh} />;
-  else if (!body && visibleRows.length === 0) body = note(t('No changes'));
-  body ??= (
-    <SessionDiffStack
-      stackRef={bodyRef}
-      rows={visibleRows}
-      // A turn's rows carry their own patch.
-      withPatch={ownPatch}
-      focusRow={focusRow}
-      mode={viewMode}
-      isFolded={isFolded}
-      // Capped: every file but the selected one lists its header only.
-      selectedRow={turn.capped ? selectedRow : undefined}
-      onToggle={fileHeaderToggle({
-        capped: turn.capped,
-        rows: visibleRows,
-        selectedRow,
-        toggleCollapsed,
-        expandRow,
-        select: setSelectedPath,
-      })}
-      canRevertPath={cannotRevert}
-      onRevert={noRevert}
-      onOpenFile={onOpenFile}
-    />
-  );
+  else if (visibleRows.length === 0) body = note(t('No changes'));
+  else {
+    body = (
+      <SessionDiffStack
+        stackRef={bodyRef}
+        rows={visibleRows}
+        // A turn's rows carry their own patch.
+        withPatch={ownPatch}
+        focusRow={focusRow}
+        mode={viewMode}
+        isFolded={isFolded}
+        // Capped: every file but the selected one lists its header only.
+        selectedRow={turn.capped ? selectedRow : undefined}
+        onToggle={fileHeaderToggle({
+          capped: turn.capped,
+          rows: visibleRows,
+          selectedRow,
+          toggleCollapsed,
+          expandRow,
+          select: setSelectedPath,
+        })}
+        canRevertPath={cannotRevert}
+        onRevert={noRevert}
+        onOpenFile={onOpenFile}
+        onShowDiff={(path) => setTabs(withOpened(tabs, { path }))}
+      />
+    );
+  }
   return (
     <SessionDiffFrame>
       {header}
+      {leadLine}
       {body}
     </SessionDiffFrame>
   );

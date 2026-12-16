@@ -168,16 +168,7 @@ fn is_integer(n: f64) -> bool {
     n.is_finite() && n.fract() == 0.0
 }
 
-/// JavaScript truthiness of a parsed JSON value.
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(flag) => *flag,
-        Value::Number(n) => n.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
-        Value::String(text) => !text.is_empty(),
-        Value::Array(_) | Value::Object(_) => true,
-    }
-}
+use mixdog_js::truthy;
 
 /// [`BridgeFiles`] shared: a read of an entry may have to schedule a re-read, which needs the `Arc`.
 pub struct SharedBridgeFiles(pub Arc<BridgeFiles>);
@@ -245,6 +236,17 @@ fn feature_method(capability: HostCapability) -> Option<Method> {
     }
 }
 
+impl ToolBridges {
+    /// [`feature_up`] over the claims held now, `helper` whether the computer helper resolves.
+    fn up(&self, feature: &str, helper: bool) -> bool {
+        let serves = |capability| match feature_method(capability) {
+            Some(method) => self.host.serves_method(capability, method),
+            None => self.host.serves(capability),
+        };
+        feature_up(feature, &serves, &(self.desktop)(), helper)
+    }
+}
+
 #[async_trait::async_trait]
 impl BridgeFeatures for ToolBridges {
     async fn refresh(&self) {
@@ -252,11 +254,12 @@ impl BridgeFeatures for ToolBridges {
     }
 
     fn present(&self, feature: &str) -> bool {
-        let serves = |capability| match feature_method(capability) {
-            Some(method) => self.host.serves_method(capability, method),
-            None => self.host.serves(capability),
-        };
-        feature_up(feature, &serves, &(self.desktop)(), self.computer.helper_resolvable())
+        self.up(feature, self.computer.helper_resolvable())
+    }
+
+    async fn present_now(&self, feature: &str) -> bool {
+        let helper = feature == "computer" && self.computer.helper_found_now().await;
+        self.up(feature, helper)
     }
 
     fn registered(&self, feature: &str) -> bool {
@@ -555,6 +558,11 @@ impl BridgeFiles {
         }
     }
 }
+
+fn mcp_scope_id(header: &serde_json::Map<String, Value>) -> Option<String> {
+    header.get("mcpScopeId").and_then(Value::as_str).map(|scope| mixdog_js::js_trim(scope).to_owned()).filter(|scope| !scope.is_empty())
+}
+
 #[async_trait]
 impl McpSurface for DaemonMcpSurface {
     /// `rt.currentCwd`: the thread's own folder, else the explicit session folder, else the
@@ -581,9 +589,7 @@ impl McpSurface for DaemonMcpSurface {
     /// the session that spawned it (`spawn-plan.mjs:108`) and a session from its own seed.
     async fn thread_scope(&self, thread: &str) -> Result<Option<String>, String> {
         let header = self.headers.header(&thread.into()).await.map_err(|error| error.to_string())?;
-        Ok(header
-            .and_then(|header| header.get("mcpScopeId").and_then(Value::as_str).map(|scope| mixdog_js::js_trim(scope).to_owned()))
-            .filter(|scope| !scope.is_empty()))
+        Ok(header.as_ref().and_then(mcp_scope_id))
     }
 
     async fn thread_scope_state(&self, thread: &str) -> Result<mixdog_mcp::mcp_glue::ThreadScopeState, String> {
@@ -593,8 +599,7 @@ impl McpSurface for DaemonMcpSurface {
         if header.get("closed") == Some(&Value::Bool(true)) || header.get("status").and_then(Value::as_str) == Some("closed") {
             return Ok(mixdog_mcp::mcp_glue::ThreadScopeState::Closed);
         }
-        let scope = header.get("mcpScopeId").and_then(Value::as_str).map(|scope| mixdog_js::js_trim(scope).to_owned()).filter(|scope| !scope.is_empty());
-        Ok(mixdog_mcp::mcp_glue::ThreadScopeState::Active(scope))
+        Ok(mixdog_mcp::mcp_glue::ThreadScopeState::Active(mcp_scope_id(&header)))
     }
 
     async fn adopt_thread_scope(&self, thread: &str, expected: Option<&str>, scope: &str) -> Result<Option<String>, String> {

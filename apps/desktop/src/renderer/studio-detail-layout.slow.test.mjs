@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
+import { build } from './test-support/cached-build.mjs';
 import puppeteer from 'puppeteer-core';
 
 // Tablets take the phone layout only below 640px (shared/surface-class.ts).
@@ -74,7 +74,7 @@ const HARNESS = `
               makeVideo={{ enabled: true, reason: "" }}
               referenceAction={{ enabled: true, reason: "" }}
               copied={false}
-              edits={remote ? null : { creditLimit: 100 }}
+              edits={remote ? null : { creditLimit: 100, reworks: [] }}
               imageEdits={remote ? null : { engines, engine, creditLimit: 100 }}
               filmThumb={() => still}
               localTransport={!remote}

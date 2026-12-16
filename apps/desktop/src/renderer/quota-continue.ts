@@ -1,6 +1,7 @@
 import type { TranscriptItem } from './desktop-types';
 import { t, uiFormatLocale } from './i18n';
 import { carriedLast } from './list-carry';
+import { formatElapsed } from './text-format';
 import { clockText } from './time-format-preference';
 
 /** Provider kinds the composer banner speaks to; only the first can be resumed at a reset. */
@@ -12,11 +13,30 @@ export type QuotaLimitScope =
   | { kind: 'all'; scopes: QuotaLimitScope[] }
   | { kind: 'any'; scopes: QuotaLimitScope[] };
 
+/** A stop the user's own settings made: the usage cap, a pin to a gone account, or a pinned account at its limit. */
+export type QuotaHold = { kind: 'cap'; percent: number } | { kind: 'pinMissing' } | { kind: 'pinnedLimit' };
+
 export type QuotaFailure = {
   turnKey: string;
   kind: QuotaFailureKind;
-  quota: { provider: string; model: string; resetAt: number | null; scope?: QuotaLimitScope };
+  quota: {
+    provider: string;
+    model: string;
+    resetAt: number | null;
+    scope?: QuotaLimitScope;
+    hold?: QuotaHold;
+    /** The account the stopped route was pinned to: the stop is that account's own. */
+    account?: string;
+  };
 };
+
+function parseQuotaHold(raw: unknown): QuotaHold | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const hold = raw as { kind?: unknown; percent?: unknown };
+  if (hold.kind === 'pinMissing') return { kind: 'pinMissing' };
+  if (hold.kind === 'pinnedLimit') return { kind: 'pinnedLimit' };
+  return hold.kind === 'cap' && typeof hold.percent === 'number' ? { kind: 'cap', percent: hold.percent } : undefined;
+}
 
 /** Where a transcript's last prompt or turn's end is, carried on from the list a frame made it from. */
 const lastTurnEdge = carriedLast<TranscriptItem>((item) => item?.kind === 'user' || item?.kind === 'turndone');
@@ -45,7 +65,7 @@ function namesModel(model: string, tokens: readonly string[]): boolean {
 const nonEmptyStrings = (raw: unknown): string[] =>
   Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string' && v.length > 0) : [];
 
-function parseQuotaLimitScope(raw: unknown): QuotaLimitScope | undefined {
+export function parseQuotaLimitScope(raw: unknown): QuotaLimitScope | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const obj = raw as { kind?: unknown; models?: unknown; except?: unknown; scopes?: unknown };
   if (obj.kind === 'account') return { kind: 'account' };
@@ -66,7 +86,7 @@ function parseQuotaLimitScope(raw: unknown): QuotaLimitScope | undefined {
   return { kind: 'model', ...(models.length ? { models } : {}), ...(except.length ? { except } : {}) };
 }
 
-function quotaScopeCoversModel(scope: QuotaLimitScope | undefined, model: string): boolean {
+export function quotaScopeCoversModel(scope: QuotaLimitScope | undefined, model: string): boolean {
   if (!scope || scope.kind === 'account') return true;
   if (scope.kind === 'all') return scope.scopes.every((inner) => quotaScopeCoversModel(inner, model));
   if (scope.kind === 'any') return scope.scopes.some((inner) => quotaScopeCoversModel(inner, model));
@@ -79,10 +99,17 @@ function quotaScopeCoversModel(scope: QuotaLimitScope | undefined, model: string
 }
 
 /** Whether the chat's current route escapes the stop's limit: another provider always does; a
- *  same-provider model change counts only when the stop recorded a model-scoped limit that does
- *  not cover the new model (unknown or account-scoped stops do not). */
-export function quotaRouteSwitchedAway(stopped: QuotaFailure, chatProvider: string, chatModel: string): boolean {
+ *  stop of a pinned account is escaped by changing or clearing the pin; a same-provider model
+ *  change counts only when the stop recorded a model-scoped limit that does not cover the new
+ *  model (unknown or account-scoped stops do not). */
+export function quotaRouteSwitchedAway(
+  stopped: QuotaFailure,
+  chatProvider: string,
+  chatModel: string,
+  chatAccount = ''
+): boolean {
   if (chatProvider && chatProvider !== stopped.quota.provider) return true;
+  if (stopped.quota.account && chatAccount !== stopped.quota.account) return true;
   if (!chatModel || (stopped.quota.model && chatModel === stopped.quota.model)) return false;
   return Boolean(stopped.quota.scope) && !quotaScopeCoversModel(stopped.quota.scope, chatModel);
 }
@@ -95,7 +122,7 @@ export function latestQuotaFailure(items: readonly TranscriptItem[], turnKeys: r
   const item = items[index];
   if (item?.kind !== 'turndone') return null;
   const quota = item.quota as
-    | { provider?: unknown; model?: unknown; resetAt?: unknown; scope?: unknown }
+    | { provider?: unknown; model?: unknown; resetAt?: unknown; scope?: unknown; hold?: unknown; account?: unknown }
     | null
     | undefined;
   if (String(item.status || '').toLowerCase() !== 'failed' || !quota || typeof quota.provider !== 'string') {
@@ -109,6 +136,7 @@ export function latestQuotaFailure(items: readonly TranscriptItem[], turnKeys: r
   const kind = descriptor && typeof descriptor.kind === 'string' ? descriptor.kind : 'quota_exhausted';
   if (kind !== 'quota_exhausted' && kind !== 'entitlement' && kind !== 'billing') return null;
   const scope = parseQuotaLimitScope(quota.scope);
+  const hold = parseQuotaHold(quota.hold);
   return {
     turnKey,
     kind,
@@ -117,6 +145,8 @@ export function latestQuotaFailure(items: readonly TranscriptItem[], turnKeys: r
       model: typeof quota.model === 'string' ? quota.model : '',
       resetAt: finiteTime(quota.resetAt) ?? finiteTime(descriptor?.resetAt),
       ...(scope ? { scope } : {}),
+      ...(hold ? { hold } : {}),
+      ...(typeof quota.account === 'string' && quota.account ? { account: quota.account } : {}),
     },
   };
 }
@@ -147,10 +177,5 @@ export function quotaResetLabel(resetAt: number, now = Date.now()): string {
 /** Time left until `resetAt`, rounded up to whole minutes ("2h 15m"). */
 export function quotaRemainingLabel(resetAt: number, now = Date.now()): string {
   const total = Math.max(0, Math.ceil((resetAt - now) / 60_000));
-  const hours = Math.floor(total / 60);
-  const minutes = total % 60;
-  if (hours > 0 && minutes > 0) return t('{{hours}}h {{minutes}}m', { hours, minutes });
-  if (hours > 0) return t('{{hours}}h', { hours });
-  if (minutes > 0) return t('{{minutes}}m', { minutes });
-  return t('Under 1m');
+  return total > 0 ? formatElapsed(total * 60_000) : t('Under 1m');
 }

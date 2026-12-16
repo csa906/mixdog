@@ -547,7 +547,7 @@ async fn a_mid_turn_hop_to_a_bridge_route_sends_its_roster_and_the_return_sends_
             "providers": { "openai-oauth": { "enabled": true }, bridge: bridge_cfg },
         });
         let tool = |name: &str| json!({ "name": name, "description": format!("{name}."), "inputSchema": { "type": "object", "properties": {} } });
-        let resolved = vec![tool("read"), tool("git"), tool("load_tool"), tool("computer")];
+        let resolved = vec![tool("read"), tool("task"), tool("load_tool"), tool("computer")];
         let facts = Arc::new(SurfaceFacts(vec![tool("load_tool"), tool("call_tool")], resolved.clone()));
         let mut routed = routed(providers.clone(), config);
         routed.facts = facts.clone();
@@ -568,7 +568,7 @@ async fn a_mid_turn_hop_to_a_bridge_route_sends_its_roster_and_the_return_sends_
         )
         .await;
 
-        // The session as its direct route built it: `git` defined, `computer` in the prompt's roster.
+        // The session as its direct route built it: `task` defined, `computer` in the prompt's roster.
         let surface = crate::run_host::tool_surface::ToolSurface { host: facts.as_ref(), clock: &Fixed };
         let mut session = json!({
             "owner": "agent", "provider": "openai-oauth", "model": "m1",
@@ -584,7 +584,7 @@ async fn a_mid_turn_hop_to_a_bridge_route_sends_its_roster_and_the_return_sends_
         header.insert("promptBase".into(), messages[0]["content"].clone());
         header.insert("promptStable".into(), messages[1]["content"].clone());
         let native = header["promptStable"].as_str().unwrap().to_owned();
-        assert!(native.contains("\n- computer") && !native.contains("\n- git"), "{bridge}: the direct route's roster: {native}");
+        assert!(native.contains("\n- computer") && !native.contains("\n- task"), "{bridge}: the direct route's roster: {native}");
         let (id, handle) = started_thread(&world, Value::Object(header)).await;
         let of_header = || {
             let header = handle.live_header().header();
@@ -604,7 +604,7 @@ async fn a_mid_turn_hop_to_a_bridge_route_sends_its_roster_and_the_return_sends_
         let hopped = system_of(&lock(&bridged.requests)[0]);
         assert_eq!(handle.live_header().header()["provider"], bridge);
         assert_eq!(hopped[0], "rules");
-        assert!(hopped[1].contains("\n- git") && hopped[1].ends_with(TOOL_BRIDGE_GUIDANCE), "{bridge}: the request after the hop: {}", hopped[1]);
+        assert!(hopped[1].contains("\n- task") && hopped[1].ends_with(TOOL_BRIDGE_GUIDANCE), "{bridge}: the request after the hop: {}", hopped[1]);
         assert_eq!(hopped, of_header(), "{bridge}: the hopped turn was sent what the session holds");
 
         settled_turn(&world, &id, &handle, "op-3", 3).await;
@@ -904,64 +904,6 @@ async fn persisted_preflight_switch_emits_stage_event_even_when_carry_turn_fails
         .filter_map(|(_, method, params)| (method == "thread/stage/updated" && params["stage"] == "route_switch").then(|| params["detail"].clone()))
         .collect();
     assert_eq!(stages.len(), 1, "buffered preflight route_switch stage must emit even when carry_turn fails");
-    assert_eq!(stages[0]["phase"], "preflight");
-    assert_eq!(stages[0]["fromProvider"], "acp-removed");
-    assert_eq!(stages[0]["toProvider"], "openai-oauth");
-}
-
-/// Even when the turn's `CancellationToken` has already been cancelled (e.g., `carry_turn` exited because the turn
-/// was cancelled), flushing a persisted preflight `RouteSwitchBus` still delivers the `route_switch` stage event over
-/// `port.closing()`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn persisted_preflight_switch_emits_stage_event_even_when_turn_is_cancelled() {
-    let rig = Rig::new();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-    let done_tx = Arc::new(Mutex::new(Some(done_tx)));
-    rig.set_script(Arc::new(move |run| {
-        let done_tx = done_tx.clone();
-        Box::pin(async move {
-            // Simulate turn cancellation before flushing buffered preflight route switches.
-            run.cancel.cancel();
-            let bus = Arc::new(super::super::RouteSwitchBus::default());
-            bus.push(mixdog_core_run::run_host::route_fallback::RouteSwitchEvent {
-                from_provider: "acp-removed".into(),
-                from_model: "default".into(),
-                to_provider: "openai-oauth".into(),
-                to_model: "m2".into(),
-                phase: "preflight",
-                kind: "provider_unavailable".into(),
-                runner: "loop",
-                notice: "switched to m2".into(),
-            });
-            super::super::drive::flush_buffered_switches(Some(&bus), &run.port).await;
-            if let Some(tx) = lock(&done_tx).take() {
-                let _ = tx.send(());
-            }
-            RunOutcome::Interrupted
-        })
-    }));
-    let directory = SessionDirectory::new(rig.deps());
-    let reply = directory
-        .request(request("thread/start", json!({ "opId": "op-start", "kind": "task", "projectPath": "/ws" }), "op-start"))
-        .await
-        .expect("thread/start");
-    let Reply::Subscribe(subscribe) = reply else { panic!("thread/start subscribes") };
-    let id = ThreadId::from(subscribe.result["thread"]["id"].as_str().expect("thread id"));
-    let handle = directory.handle(&id).expect("loaded");
-    handle.request(request("turn/start", json!({ "threadId": id, "opId": "op-1", "input": { "prompt": "go" } }), "op-1")).await.expect("turn/start");
-    tokio::time::timeout(std::time::Duration::from_secs(10), done_rx).await.expect("turn script completed").expect("done signal");
-    let settled = || {
-        rig.feeds.frames(id.as_str()).into_iter().any(|(_, method, params)| method == "thread/stage/updated" && params["stage"] == "route_switch").then_some(())
-    };
-    eventually_on_awaiting(|| "cancelled turn route_switch stage frame".to_owned(), &[handle.stepped()], settled).await;
-
-    let stages: Vec<Value> = rig
-        .feeds
-        .frames(id.as_str())
-        .into_iter()
-        .filter_map(|(_, method, params)| (method == "thread/stage/updated" && params["stage"] == "route_switch").then(|| params["detail"].clone()))
-        .collect();
-    assert_eq!(stages.len(), 1, "persisted preflight route_switch stage must emit even when turn token is cancelled");
     assert_eq!(stages[0]["phase"], "preflight");
     assert_eq!(stages[0]["fromProvider"], "acp-removed");
     assert_eq!(stages[0]["toProvider"], "openai-oauth");

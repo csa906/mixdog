@@ -10,6 +10,7 @@ import type { HistoryEntry } from './history';
 import {
   createHydratedTab,
   createVisualizeParkStore,
+  deduplicateParkedSession,
   parkDirectoryFor,
   type ParkedSession,
   type ParkedTab,
@@ -18,6 +19,9 @@ import {
 } from './park-store';
 import {
   activePanelTab,
+  cloneHistoryEntries,
+  cloneHostState,
+  cloneSessionState,
   type FileTarget,
   markFileTabMissing,
   rekeyFileTab,
@@ -115,6 +119,24 @@ type HydratedTabOutcome =
       currentLiveStat: string | undefined;
     };
 
+/** A tab hydrated as it was parked: nothing of it is read again from disk. */
+const parkedAsIs = (
+  parked: ParkedTab,
+  panes: VisualizePaneView[],
+  shown: TabState['shown']
+): HydratedTabOutcome => ({
+  kind: 'ready',
+  targets: parked.targets,
+  panes,
+  shown,
+  missing: parked.missing,
+  versionChanged: false,
+  liveChanged: false,
+  historyFull: parked.historyFull,
+  liveUnkept: parked.liveUnkept,
+  currentLiveStat: parked.liveStat,
+});
+
 async function hydrateInlineTab(
   ctx: Pick<VisualizeServiceContext, 'panes'>,
   parked: ParkedTab,
@@ -136,18 +158,7 @@ async function hydrateInlineTab(
       shown = { n: entry.n, targets: [], panes: [shownPane], restoreAssets: [] };
     }
   }
-  return {
-    kind: 'ready',
-    targets: parked.targets,
-    panes: [pane],
-    shown,
-    missing: parked.missing,
-    versionChanged: false,
-    liveChanged: false,
-    historyFull: parked.historyFull,
-    liveUnkept: parked.liveUnkept,
-    currentLiveStat: parked.liveStat,
-  };
+  return parkedAsIs(parked, [pane], shown);
 }
 
 async function hydrateFileTab(
@@ -212,24 +223,22 @@ async function hydrateFileTab(
     if (!stillParked()) return { kind: 'aborted' };
   }
   const liveChanged = hasLiveChanged(parked, missing, currentLiveStat, versionChanged, liveUnkept, versions !== null);
-  if (parked.shown && versions) {
-    const version = versions.get(sessionId, parked.id, parked.shown.n);
-    if (version) {
-      const targets = keptTargets(version, tabTargets);
-      const shownPanes = await ctx.panes.preparePanes(targets).catch(() => null);
-      if (shownPanes) preparedPanes.push(...shownPanes);
-      if (!stillParked()) return { kind: 'aborted' };
-      if (shownPanes) {
-        let restoreAssets: string[] = [];
-        if (version.assets.length) {
-          restoreAssets =
-            liveChanged || liveUnkept
-              ? await changedRestoreAssets(version).catch(() => [])
-              : (parked.shown.restoreAssets ?? []);
-        }
-        if (!stillParked()) return { kind: 'aborted' };
-        shown = { n: version.n, targets, panes: shownPanes, restoreAssets };
+  const version = parked.shown ? versions?.get(sessionId, parked.id, parked.shown.n) : undefined;
+  if (version) {
+    const targets = keptTargets(version, tabTargets);
+    const shownPanes = await ctx.panes.preparePanes(targets).catch(() => null);
+    if (shownPanes) preparedPanes.push(...shownPanes);
+    if (!stillParked()) return { kind: 'aborted' };
+    if (shownPanes) {
+      let restoreAssets: string[] = [];
+      if (version.assets.length) {
+        restoreAssets =
+          liveChanged || liveUnkept
+            ? await changedRestoreAssets(version).catch(() => [])
+            : (parked.shown?.restoreAssets ?? []);
       }
+      if (!stillParked()) return { kind: 'aborted' };
+      shown = { n: version.n, targets, panes: shownPanes, restoreAssets };
     }
   }
   return {
@@ -426,6 +435,7 @@ export function createSessionParking({ ctx, isDisposed }: SessionParkingDeps) {
       parkedSessions.delete(sessionId);
       return;
     }
+    deduplicateParkedSession(data);
     const hydratedTabs: TabState[] = [];
     const droppedIds = new Set<string>();
     const versionChangedTabs = new Set<TabState>();
@@ -448,24 +458,9 @@ export function createSessionParking({ ctx, isDisposed }: SessionParkingDeps) {
           return;
         }
         let outcome: HydratedTabOutcome;
-        if (parked.url) {
-          outcome = {
-            kind: 'ready',
-            targets: parked.targets,
-            panes: [],
-            shown: null,
-            missing: parked.missing,
-            versionChanged: false,
-            liveChanged: false,
-            historyFull: parked.historyFull,
-            liveUnkept: parked.liveUnkept,
-            currentLiveStat: parked.liveStat,
-          };
-        } else if (parked.inline) {
-          outcome = await hydrateInlineTab(ctx, parked, stillParked, preparedPanes);
-        } else {
-          outcome = await hydrateFileTab(ctx, sessionId, parked, stillParked, preparedPanes);
-        }
+        if (parked.url) outcome = parkedAsIs(parked, [], null);
+        else if (parked.inline) outcome = await hydrateInlineTab(ctx, parked, stillParked, preparedPanes);
+        else outcome = await hydrateFileTab(ctx, sessionId, parked, stillParked, preparedPanes);
         if (outcome.kind === 'aborted') {
           cleanupPrepared();
           return;
@@ -500,23 +495,16 @@ export function createSessionParking({ ctx, isDisposed }: SessionParkingDeps) {
         cleanupPrepared();
         return;
       }
-      if (versions) {
-        for (const tab of hydratedTabs) {
-          if (tab.url || tab.inline) continue;
-          tab.versions = versionViewsOf(versions, sessionId, tab.id);
-        }
+      for (const tab of hydratedTabs) {
+        if (versions && !tab.url && !tab.inline) tab.versions = versionViewsOf(versions, sessionId, tab.id);
       }
       for (const tab of hydratedTabs) {
         ctx.leases.claimLeases(sessionId, tab, tab.panes);
         if (tab.shown) ctx.leases.claimLeases(sessionId, tab, tab.shown.panes);
-        if (!tab.url && !tab.inline && !tab.verify) {
-          if (tab.missing) {
-            if (tab.shown) tab.pendingReload = true;
-            else ctx.reloads.armMissingRetry(sessionId, tab);
-          } else {
-            ctx.reloads.watchTab(sessionId, tab);
-          }
-        }
+        if (tab.url || tab.inline || tab.verify) continue;
+        if (!tab.missing) ctx.reloads.watchTab(sessionId, tab);
+        else if (tab.shown) tab.pendingReload = true;
+        else ctx.reloads.armMissingRetry(sessionId, tab);
       }
       parkedSessions.delete(sessionId);
       const active =
@@ -524,7 +512,7 @@ export function createSessionParking({ ctx, isDisposed }: SessionParkingDeps) {
           ? data.active
           : (hydratedTabs.filter((tab) => !tab.url && !tab.verify).at(-1)?.id ?? null);
       const hold = ctx.holds.get(sessionId);
-      const preRekeyHistory = hold?.fromParked ? structuredClone(data.history) : null;
+      const preRekeyHistory = hold?.fromParked ? cloneHistoryEntries(data.history) : null;
       const sessionState: SessionState = {
         tabs: hydratedTabs,
         active,
@@ -533,10 +521,9 @@ export function createSessionParking({ ctx, isDisposed }: SessionParkingDeps) {
         ...(data.goneOpens ? { goneOpens: data.goneOpens } : {}),
       };
       for (const tab of hydratedTabs) {
-        if (!tab.url && !tab.inline) {
-          if (tab.missing) markFileTabMissing(sessionState, tab);
-          else rekeyFileTab(sessionState, tab, tab.targets);
-        }
+        if (tab.url || tab.inline) continue;
+        if (tab.missing) markFileTabMissing(sessionState, tab);
+        else rekeyFileTab(sessionState, tab, tab.targets);
       }
       sessions.set(sessionId, sessionState);
       for (const id of droppedIds) ctx.tabVersions.dropVersions(sessionId, id);
@@ -679,10 +666,11 @@ export function createSessionParking({ ctx, isDisposed }: SessionParkingDeps) {
       const parked = parkedSessions.get(sessionId);
       if (!parked) return null;
       return {
-        ...structuredClone({ state: parked.state, host: parked.host }),
+        state: cloneSessionState(parked.state),
+        host: cloneHostState(parked.host),
         keys: new Map(parked.keys),
         fileTabs: new Map(parked.fileTabs),
-        history: structuredClone(parked.history),
+        history: cloneHistoryEntries(parked.history),
         turn: new Set(),
       };
     },

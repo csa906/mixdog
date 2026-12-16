@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use mixdog_ai::service::admin_route::truthy;
 use mixdog_core_domains::domains::ai_admin::chain::RouteContext;
 use mixdog_rt::CancellationToken;
 use mixdog_services::import::ImportSessions;
@@ -82,18 +83,8 @@ pub async fn prepare_lead_route(routes: &dyn RouteContext) -> Result<(), String>
 /// `prepareLeadOptions` fails with `noModelRoute` when no provider and model resolve.
 fn main_route(routes: &dyn RouteContext) -> Result<Value, String> {
     match routes.resolve_main() {
-        Ok(route) if route.get("provider").is_some_and(truthy) && route.get("model").is_some_and(truthy) => Ok(Value::Object(route)),
+        Ok(route) if truthy(route.get("provider")) && truthy(route.get("model")) => Ok(Value::Object(route)),
         _ => Err("noModelRoute".to_owned()),
-    }
-}
-
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(_) | Value::Object(_) => true,
     }
 }
 
@@ -212,6 +203,15 @@ mod tests {
         };
         let origin = ImportOrigin::new(Source::Claude, "/x/f1.jsonl".into(), Some("f1".into()), None, 7);
         ImportedSession { conversation, origin, project_path: project.map(str::to_owned) }
+    }
+
+    /// Lead pinned to B: an imported conversation continues on the Lead model through B; an unpinned Lead states no account.
+    #[test]
+    fn an_imported_session_keeps_the_lead_routes_account_pin() {
+        let pinned = imported_header(&json!({ "provider": "p", "model": "m", "account": "acct-b" }), &session(None, None), 100);
+        assert_eq!((pinned["provider"].as_str(), pinned["model"].as_str(), pinned.get("account")), (Some("p"), Some("m"), Some(&json!("acct-b"))));
+        let unpinned = imported_header(&json!({ "provider": "p", "model": "m" }), &session(None, None), 100);
+        assert_eq!(unpinned.get("account"), None);
     }
 
     #[test]

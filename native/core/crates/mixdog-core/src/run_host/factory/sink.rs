@@ -150,8 +150,9 @@ pub(super) struct PortSink {
     pub(super) base: Mutex<Base>,
 }
 
-/// The model context ahead of the turn's latest messages: the history the turn began on, then the context its last rewrite
-/// (`replace`) or reload of the stored history restarted at.
+/// The model context ahead of the turn's latest messages: the context the run began on (the history, the input and the rows
+/// the turn committed after it on an earlier route), then the context its last rewrite (`replace`) or reload of the stored
+/// history restarted at.
 #[derive(Default)]
 pub(super) struct Base {
     /// Each row with its item.
@@ -348,6 +349,15 @@ impl PortSink {
         *lock(&self.base) = Base { rows, held };
     }
 
+    /// A message of the context the run starts from, registered under its item and stored body.
+    pub(super) fn hold(&self, iid: &ItemId, message: &AgentMessage) -> HistoryRow {
+        if let Some(id) = &message.message_id {
+            lock(&self.iids).insert(id.clone(), iid.clone());
+        }
+        self.rows.record_stored(message);
+        HistoryRow::held(message)
+    }
+
     /// The run's draft changed (`checkpoint.schedule`): written now when `now` (a boundary) or when the last write is
     /// older than [`DRAFT_THROTTLE`], else once that much time has passed.
     pub(super) fn draft(self: &Arc<Self>, now: bool) {
@@ -465,19 +475,6 @@ impl PortSink {
     }
 }
 
-/// What the row of a message of `role` is committed as: the role's stored name, and whether a transcript lists rows of
-/// that role at all (a user row is judged further, by what it says). A developer row is the runtime's own note to the
-/// model, the persistent harness's: it is part of the context and no client lists it as a message.
-pub(super) fn row_class(role: Role) -> (&'static str, bool) {
-    match role {
-        Role::System => ("system", true),
-        Role::User => ("user", true),
-        Role::Assistant => ("assistant", true),
-        Role::Tool => ("tool", true),
-        Role::Developer => ("developer", false),
-    }
-}
-
 /// The compacted record's identities from the loop's report.
 pub(super) fn dropped_of(dropped: &mixdog_agent::env::Dropped) -> mixdog_core_session::session::run::Dropped {
     mixdog_core_session::session::run::Dropped { message_ids: dropped.message_ids.clone(), call_ids: dropped.call_ids.clone() }
@@ -513,7 +510,7 @@ impl TranscriptSink for PortSink {
             let (visible, prompt) = facts.map_or((true, None), |facts| (facts.visible, facts.prompt));
             (row, visible, prompt)
         } else {
-            (row, row_class(message.role()).1, None)
+            (row, true, None)
         };
         // The segments the reply was shown as: its row names them, so the transcript shows the same rows, live and on reload.
         let shown = if message.role() == Role::Assistant { lock(&self.streaming).take() } else { None };
@@ -551,7 +548,13 @@ impl TranscriptSink for PortSink {
         if let (Some(id), Some(iid)) = (&message.message_id, &shown) {
             lock(&self.iids).insert(id.clone(), iid.clone());
         }
-        let role = row_class(message.role()).0;
+        let role = match message.role() {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+            Role::Developer => "developer",
+        };
         // The turn's final reply seals its draft first (`sealed` checkpoint), durable before the row is sent: a turn whose
         // reply row then fails to land is still recovered finished.
         let turn_final = terminal.is_some();
@@ -571,11 +574,7 @@ impl TranscriptSink for PortSink {
             .map(|m| {
                 let iid = if m.message_id.is_none() && first_turn.as_deref() == Some(m) { self.applied.input.1.clone() } else { self.iid_of(m) };
                 let row = row_of(m);
-                let held = match &row {
-                    Value::Object(map) => HistoryRow::Stored(Arc::new(mixdog_agent::message::StoredRow::new(map.clone()))),
-                    _ => HistoryRow::Message(Box::new(m.clone())),
-                };
-                base.push((iid.clone(), held));
+                base.push((iid.clone(), HistoryRow::of_row(&row, m)));
                 (iid, row)
             })
             .collect();

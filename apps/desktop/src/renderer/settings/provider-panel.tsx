@@ -1,11 +1,12 @@
 import { ExternalLink, Plus } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 
+import { acpAgentGroups } from '../acp-agent-status';
 import { isSshConnectionWindow } from '../desktop-connection';
 import { t } from '../i18n';
 import { ErrorNotice, screenNoticeProps, verificationUrlOf } from '../ErrorNotice';
 import { record } from '../record-utils';
-import { sectionStoreFor } from '../section-store';
+import { sectionStoreFor, useSection } from '../section-store';
 import { invalidateSidebarReferenceForMutation } from '../sidebar-reference-cache';
 import { AcpProviders } from './acp-agents';
 import { OAuthLoginDialog, pasteErrorNotice, useOAuthLoginFlow } from './oauth-login-flow';
@@ -505,75 +506,82 @@ export function ProvidersPanel({ api, data, pending, run, confirm }: PanelContex
     if (provider.authenticated && /^(valid|set|access only)$/i.test(status)) return 'Connected';
     return status || (provider.authenticated ? 'Connected' : 'Not connected');
   };
-  const renderApiProvider = (provider: RecordValue) => (
-    <ResourceRow
-      key={String(provider.id)}
-      title={providerLabel(provider)}
-      // Where the effective key comes from (a private file when there is no OS
-      // keychain, or an environment variable) is shown as the row's secondary text.
-      meta={rowMeta(provider)}
-      status={providerStatus(provider)}
-      actions={
-        <>
-          {!provider.authenticated && openKeyId !== String(provider.id) && (
-            <button
-              type="button"
-              className="settings-action"
-              data-provider-connect={String(provider.id)}
-              disabled={busy}
-              onClick={() => openKeyForm(String(provider.id))}
-            >
-              {t('Connect')}
-            </button>
-          )}
-          {typeof provider.url === 'string' &&
-            /^https:\/\//.test(provider.url) &&
-            (provider.authenticated || openKeyId === String(provider.id)) && (
-              <ActionButton disabled={busy} onClick={() => openKeyConsole(String(provider.url))}>
-                {provider.authenticated ? `${t('API keys')} ↗` : t('Get API key ↗')}
+  const renderApiProvider = (provider: RecordValue) => {
+    const id = String(provider.id);
+    const keyFormOpen = !provider.authenticated && openKeyId === id;
+    return (
+      <ResourceRow
+        key={id}
+        title={providerLabel(provider)}
+        // Where the effective key comes from (a private file when there is no OS
+        // keychain, or an environment variable) is shown as the row's secondary text.
+        meta={rowMeta(provider)}
+        status={providerStatus(provider)}
+        actions={
+          <>
+            {!provider.authenticated && openKeyId !== id && (
+              <button
+                type="button"
+                className="settings-action"
+                data-provider-connect={id}
+                disabled={busy}
+                onClick={() => openKeyForm(id)}
+              >
+                {t('Connect')}
+              </button>
+            )}
+            {typeof provider.url === 'string' &&
+              /^https:\/\//.test(provider.url) &&
+              (provider.authenticated || openKeyId === id) && (
+                <ActionButton disabled={busy} onClick={() => openKeyConsole(String(provider.url))}>
+                  {provider.authenticated ? `${t('API keys')} ↗` : t('Get API key ↗')}
+                </ActionButton>
+              )}
+            {keyFormOpen && provider.id === 'vertex-ai' && (
+              <VertexKeyForm
+                provider={provider}
+                mode={vertexModeFor(provider)}
+                busy={busy}
+                run={run}
+                onMode={setVertexMode}
+                onClose={() => closeKeyForm(id)}
+              />
+            )}
+            {keyFormOpen && provider.id !== 'vertex-ai' && (
+              <ApiKeyForm provider={provider} busy={busy} run={run} onClose={() => closeKeyForm(id)} />
+            )}
+            {/* A gcloud login that stopped working can still be switched off. */}
+            {Boolean(
+              provider.stored ||
+                (!provider.env && provider.authenticated) ||
+                (provider.authMode === VERTEX_ADC && provider.enabled === true)
+            ) && (
+              <ActionButton
+                danger
+                disabled={busy}
+                onClick={() => {
+                  confirm({
+                    title: t('Forget provider authentication?'),
+                    description: t('Remove the saved authentication for {{name}}.', { name: providerLabel(provider) }),
+                    confirmLabel: t('Forget'),
+                    danger: true,
+                    onConfirm: () => void run('forgetProviderAuth', [provider.id]),
+                  });
+                }}
+              >
+                {t('Forget')}
               </ActionButton>
             )}
-          {!provider.authenticated && openKeyId === String(provider.id) && provider.id === 'vertex-ai' && (
-            <VertexKeyForm
-              provider={provider}
-              mode={vertexModeFor(provider)}
-              busy={busy}
-              run={run}
-              onMode={setVertexMode}
-              onClose={() => closeKeyForm(String(provider.id))}
-            />
-          )}
-          {!provider.authenticated && openKeyId === String(provider.id) && provider.id !== 'vertex-ai' && (
-            <ApiKeyForm provider={provider} busy={busy} run={run} onClose={() => closeKeyForm(String(provider.id))} />
-          )}
-          {/* A gcloud login that stopped working can still be switched off. */}
-          {Boolean(
-            provider.stored ||
-              (!provider.env && provider.authenticated) ||
-              (provider.authMode === VERTEX_ADC && provider.enabled === true)
-          ) && (
-            <ActionButton
-              danger
-              disabled={busy}
-              onClick={() => {
-                confirm({
-                  title: t('Forget provider authentication?'),
-                  description: t('Remove the saved authentication for {{name}}.', { name: providerLabel(provider) }),
-                  confirmLabel: t('Forget'),
-                  danger: true,
-                  onConfirm: () => void run('forgetProviderAuth', [provider.id]),
-                });
-              }}
-            >
-              {t('Forget')}
-            </ActionButton>
-          )}
-        </>
-      }
-    />
-  );
+          </>
+        }
+      />
+    );
+  };
   const keychainIssue = record(setup.keychain);
   const keychainBlocked = typeof keychainIssue.message === 'string' && keychainIssue.message !== '';
+  const liveToolModules = useSection<RecordValue>('toolModules');
+  const acpAgentsValue = { ...record(data.toolModules), ...record(liveToolModules) }.acpAgents;
+  const hasAcpAgents = acpAgentGroups(acpAgentsValue).length > 0;
   useKeychainRefresh(run);
   // Cold open: one same-size block until the setup and every account roster
   // are in, then the whole page at once — nothing on screen has to move.
@@ -606,7 +614,7 @@ export function ProvidersPanel({ api, data, pending, run, confirm }: PanelContex
         run={run}
         confirm={confirm}
       />
-      <AcpProviders api={api} data={data} pending={pending} run={run} confirm={confirm} />
+      {hasAcpAgents && <AcpProviders api={api} data={data} pending={pending} run={run} confirm={confirm} />}
       <Group className="settings-api-key-providers" title={t('API-key providers')}>
         {otherApiProviders.map(renderApiProvider)}
         {otherApiProviders.length === 0 && <ListEmpty text={t('No API-key providers available.')} />}
@@ -635,6 +643,7 @@ export function OAuthControl({
   accountId?: string;
 }) {
   const providerId = String(provider.id || '');
+  const isAntigravityAcp = providerId === 'acp-antigravity';
   const {
     flow,
     mergeFlow,
@@ -647,6 +656,7 @@ export function OAuthControl({
   } = useOAuthLoginFlow({
     run,
     keyId: providerId,
+    deferredPage: isAntigravityAcp,
     cancelCapability: 'cancelOAuthProviderLogin',
     statusCapability: 'getOAuthProviderLoginStatus',
     // The callback belongs to the daemon handling the capability, not this window's PC.
@@ -677,7 +687,11 @@ export function OAuthControl({
   // A remote client signs in on its own machine, so every provider that can
   // take the final redirect (or code) back gets a paste step.
   const manualCodeFlow =
-    providerId === 'anthropic-oauth' || providerId === 'mimo-oauth' || providerId === 'command-code-oauth' || remote;
+    providerId === 'anthropic-oauth' ||
+    providerId === 'mimo-oauth' ||
+    providerId === 'command-code-oauth' ||
+    isAntigravityAcp ||
+    remote;
   const pasteLabels =
     providerId === 'anthropic-oauth' && !remote
       ? {
@@ -726,6 +740,14 @@ export function OAuthControl({
           closeLabel={t(providerId === 'cursor-oauth' ? 'Close Cursor OAuth' : 'Close OAuth login')}
           flow={flow}
           error={error}
+          {...(isAntigravityAcp
+            ? {
+                startingLabel: t('Starting the agent and waiting for the sign-in page…'),
+                waitingLabel: t('Finish signing in in your browser.'),
+                settlingLabel: t('Signed in. Reading the models…'),
+                showFailureReason: true,
+              }
+            : {})}
           paste={
             manualCodeFlow && flow.manualCodeSupported
               ? {

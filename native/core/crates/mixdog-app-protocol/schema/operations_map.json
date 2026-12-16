@@ -5952,6 +5952,14 @@
     },
     {
       "list": "actions",
+      "name": "setVoiceVocabulary",
+      "target": {
+        "kind": "method",
+        "target": "voice/setVoiceVocabulary"
+      }
+    },
+    {
+      "list": "actions",
       "name": "claimSetupRequest",
       "target": {
         "kind": "method",

@@ -13,7 +13,7 @@ use mixdog_core_api::domain::approval::{ApprovalAsk, ApprovalGate};
 use mixdog_core_api::domain::common::AbsPath;
 use mixdog_core_api::domain::fs::FileService;
 use mixdog_core_api::domain::process::ProcessManager;
-use mixdog_core_api::domain::provider::RequestOptions;
+use mixdog_core_api::domain::provider::{ProviderAdapter, RequestOptions};
 use mixdog_core_api::domain::tool::{ProgressSink, SurfaceKind, ToolIo, ToolProgress};
 use mixdog_core_api::ids::ThreadId;
 use mixdog_protocol::{ApprovalResolution, TurnId};
@@ -22,22 +22,21 @@ use mixdog_store::schema::record::Header;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::run_host::maintenance::{agent_can_fallback, maintainer_routes};
 use crate::run_host::retry::{RandomJitter, TimerWait};
 use crate::run_host::run_seams::EnvReader;
 use crate::run_host::run_seams::token_calibration;
-use crate::run_host::summary_routes::{MaintainerRoute, SessionRoute, SummaryHost, maintainer_effort};
+use crate::run_host::summary_routes::{MaintainerRoute, SessionRoute, SummaryHost};
 use mixdog_core_base::support::on_lane;
-use mixdog_core_config::config::agent_disabled;
 use mixdog_core_ports::ports::route_facts::{AgentAnswer, RouteFacts, RouteSender};
 use mixdog_core_run::run_host::hop_host::ConfigSnapshot;
 use mixdog_core_run::run_host::session_context_meta::session_context_meta_with;
 
 /// The Maintainer's agent id (the settings role of `cycle1-agent`'s `maintKey: memory`).
-pub(crate) const MAINTAINER_ROLE: &str = "maintainer";
+pub(super) const MAINTAINER_ROLE: &str = "maintainer";
 const DAY_MS: f64 = 24.0 * 60.0 * 60_000.0;
 
-/// The summary's `ProgressSink`: it drops what it is given. Node's summary requests (`forked-summary.mjs` `provider.send(..)`, the isolated request in `runner.mjs`) carry no
-/// progress callback and offer no tool, so nothing about a summary is ever shown on the thread being summarized; there is no per-thread sink to build.
+/// Keeps tool-free summary requests off the conversation's progress surface.
 pub struct DroppedProgress;
 
 impl ProgressSink for DroppedProgress {
@@ -53,8 +52,6 @@ pub(crate) struct AcpUsageScope<'a> {
     pub model: &'a str,
     /// The reasoning effort the agent was asked with.
     pub effort: Option<&'a str>,
-    /// The pool account the agent was asked under; empty where the agent chose its account itself.
-    pub account: &'a str,
     pub session_id: Option<&'a str>,
     pub owner_session_id: Option<&'a str>,
     pub source_type: &'a str,
@@ -81,6 +78,24 @@ pub struct SummaryDeps {
 }
 
 impl SummaryDeps {
+    pub(super) fn one_shot(&self, thread_id: ThreadId, turn_id: TurnId, provider: Arc<dyn ProviderAdapter>, cancel: CancellationToken) -> OneShot {
+        let tool_env = ToolEnv {
+            thread_id,
+            turn_id,
+            cwd: self.data_dir.clone(),
+            surface: SurfaceKind::Lead,
+            io: self.io,
+            approvals: Arc::new(NoApprovals(self.clock.clone())),
+            files: self.files.clone(),
+            processes: self.processes.clone(),
+            progress: self.progress.clone(),
+            deadline_of: None,
+            notify: None,
+            review: None,
+        };
+        OneShot::standalone(self.clock.clone(), Arc::new(RandomJitter), Arc::new(TimerWait), Arc::new(StandardRetryDecider), tool_env, provider, cancel)
+    }
+
     /// Records a completed one-off ACP request in the usage ledger, matching native accounted completions.
     pub(crate) async fn record_acp_completion(&self, scope: AcpUsageScope<'_>, answer: &AgentAnswer) {
         let Some(sink) = (self.ledger)() else { return };
@@ -97,7 +112,7 @@ impl SummaryDeps {
             input_tokens_inclusive: !answer.input_excludes_cache,
             request_service_tier: String::new(),
             effort: scope.effort.unwrap_or_default().to_owned(),
-            account: Ok(scope.account.to_owned()),
+            account: Ok(String::new()),
             request_id: random_uuid(),
             started_at: scope.started_at,
         };
@@ -150,6 +165,7 @@ impl SummaryServices {
                 model: text("model"),
                 context_window: window,
                 summary_model: handoff_summary_model(header, &|name| (self.deps.env)(name)),
+                account: nonempty("account"),
             },
         })
     }
@@ -164,7 +180,7 @@ impl SummaryServices {
             attributed: false,
             owner_session_id: None,
             header_source_type: None,
-            session: SessionRoute { provider: String::new(), model: String::new(), context_window: None, summary_model: None },
+            session: SessionRoute { provider: String::new(), model: String::new(), context_window: None, summary_model: None, account: None },
         })
     }
 }
@@ -204,26 +220,6 @@ pub(crate) fn handoff_summary_model(header: &Header, env: &dyn Fn(&str) -> Optio
         .or_else(|| env("MIXDOG_AGENT_COMPACT_SUMMARY_MODEL").map(|model| mixdog_js::js_trim(&model).to_owned()).filter(|model| !model.is_empty()))
 }
 
-/// The Maintainer's route of a config: a disabled Maintainer has none, its stored route is the
-/// only candidate and needs a provider and a model, and its provider must not be switched off.
-pub(crate) fn maintainer_of(config: &Map<String, Value>) -> Option<MaintainerRoute> {
-    if agent_disabled(config, MAINTAINER_ROLE) {
-        return None;
-    }
-    let route = config.get("agents")?.get(MAINTAINER_ROLE).filter(|route| route.is_object())?;
-    let (provider, model) = (trimmed(route.get("provider")), trimmed(route.get("model")));
-    if provider.is_empty() || model.is_empty() {
-        return None;
-    }
-    let enabled = config.get("providers").and_then(|p| p.get(&provider)).and_then(|p| p.get("enabled"));
-    (enabled != Some(&Value::Bool(false))).then(|| MaintainerRoute {
-        fast: route.get("fast") == Some(&Value::Bool(true)),
-        effort: maintainer_effort(route.get("effort")),
-        provider,
-        model,
-    })
-}
-
 /// The protocol's word for why an agent stopped, as a provider's stop.
 fn agent_stop(reason: &str) -> mixdog_core_api::domain::provider::StopReason {
     use mixdog_core_api::domain::provider::StopReason;
@@ -245,19 +241,18 @@ impl SummaryHost for ProcessSummaryHost {
         self.session.clone()
     }
 
-    /// `resolveMaintenanceRoute({ agent: 'cycle1-agent', config, includeDefault: false })`: a
-    /// disabled Maintainer has no route, its stored route is the only candidate and needs a
-    /// provider and a model; then its provider must not be switched off.
-    fn maintainer_route(&self) -> Option<MaintainerRoute> {
-        maintainer_of(&(self.deps.config)())
+    fn maintainer_routes(&self) -> Vec<MaintainerRoute> {
+        maintainer_routes(&(self.deps.config)())
     }
 
-    /// `await initProviders(config.providers || {})` (when `init`) then `getProvider(provider)`: a failure of either is
-    /// the step's own failure (no readiness failure is one `fallsToNextRoute` passes on); a route with nobody to send
-    /// on it is not ready.
     async fn provider_ready(&self, provider: &str, init: bool) -> Result<bool, SummaryFailure> {
         let loaded = Map::new();
-        Ok(self.deps.facts.sender(init.then_some(&loaded), provider).await.map_err(SummaryFailure::Failed)?.is_some())
+        match self.deps.facts.sender(init.then_some(&loaded), provider).await {
+            Ok(sender) => Ok(sender.is_some()),
+            Err(error) if mixdog_core_session::session::failure_record::classify_notice_reason(&error) == "aborted" => Err(SummaryFailure::Aborted),
+            Err(error) if init => Err(SummaryFailure::NextRoute(error)),
+            Err(error) => Err(SummaryFailure::Failed(error)),
+        }
     }
 
     fn whole_window(&self, provider: &str, model: &str) -> u64 {
@@ -270,7 +265,7 @@ impl SummaryHost for ProcessSummaryHost {
         token_calibration(Some(&Value::String(provider.to_owned())), &|name| (self.deps.env)(name))
     }
 
-    fn sender(&self, provider: &str) -> Arc<dyn SummarySender> {
+    fn sender(&self, provider: &str, account_pin: Option<&str>, model_parameters: Option<Value>) -> Arc<dyn SummarySender> {
         Arc::new(RouteSummarySender {
             deps: self.deps.clone(),
             thread: self.thread.clone(),
@@ -278,6 +273,8 @@ impl SummaryHost for ProcessSummaryHost {
             owner_session_id: self.owner_session_id.clone(),
             header_source_type: self.header_source_type.clone(),
             provider: provider.to_owned(),
+            account_pin: account_pin.map(str::to_owned),
+            model_parameters,
         })
     }
 
@@ -319,6 +316,83 @@ fn saved_models(bytes: &[u8], version: u64, ttl_ms: Option<f64>, now_ms: f64, se
     Some(models.clone())
 }
 
+/// No approval surface: a summary offers no tool, so nothing asks.
+pub(crate) struct NoApprovals(pub(crate) Arc<dyn Clock>);
+
+#[async_trait]
+impl ApprovalGate for NoApprovals {
+    async fn request(&self, _ask: ApprovalAsk) -> ApprovalResolution {
+        ApprovalResolution::Unavailable { at: self.0.now_ms() }
+    }
+}
+
+/// Sends a summary request on the route of `provider`, its sender taken at send time: a provider's through the one-shot
+/// path, or the agent that serves the route, which writes the summary in a session of its own that holds nothing of
+/// the conversation but the request.
+struct RouteSummarySender {
+    deps: Arc<SummaryDeps>,
+    thread: ThreadId,
+    attributed: bool,
+    owner_session_id: Option<String>,
+    header_source_type: Option<String>,
+    provider: String,
+    account_pin: Option<String>,
+    model_parameters: Option<Value>,
+}
+
+#[async_trait]
+impl SummarySender for RouteSummarySender {
+    async fn send(&self, system: &str, prompt: &str, call: &SummaryCall) -> Result<SummaryResponse, SummaryFailure> {
+        let deps = &self.deps;
+        let provider = match deps.facts.sender(None, &self.provider).await {
+            Ok(Some(RouteSender::Provider(provider))) => provider,
+            Ok(Some(RouteSender::Agent(agent))) => {
+                let effort = mixdog_js::js_trim(&call.shape.effort);
+                let effort = (!effort.is_empty()).then_some(effort);
+                let started_at = deps.clock.now_ms();
+                let answer = agent.ask_routed(&call.model, effort, system, prompt).await.map_err(|error| {
+                    let next = agent_can_fallback(&error);
+                    let message = mixdog_ai::service::error_text::own_words(&error.into_message());
+                    if next { SummaryFailure::NextRoute(message) } else { SummaryFailure::Failed(message) }
+                })?;
+                let source_type = self.header_source_type.as_deref().or(call.shape.request_kind.as_deref()).unwrap_or("");
+                deps.record_acp_completion(
+                    AcpUsageScope {
+                        provider: &self.provider,
+                        model: &call.model,
+                        effort,
+                        session_id: self.attributed.then(|| self.thread.as_str()),
+                        owner_session_id: self.attributed.then_some(self.owner_session_id.as_deref()).flatten(),
+                        source_type,
+                        started_at,
+                    },
+                    &answer,
+                )
+                .await;
+                return Ok(SummaryResponse {
+                    text: answer.text,
+                    tool_call: false,
+                    stop: answer.stop_reason.as_deref().map(agent_stop),
+                    usage: answer.usage,
+                    input_excludes_cache: answer.input_excludes_cache,
+                    model: None,
+                });
+            }
+            Err(error) if mixdog_core_session::session::failure_record::classify_notice_reason(&error) == "aborted" => return Err(SummaryFailure::Aborted),
+            Ok(None) | Err(_) => return Err(SummaryFailure::NextRoute(format!("compact summary route unavailable: {}/{}", self.provider, call.model))),
+        };
+        let options = RequestOptions {
+            session_id: attributed_session(&self.thread, self.attributed),
+            usage_session_id: self.attributed.then(|| self.thread.as_str().to_owned()),
+            account_pin: self.account_pin.clone(),
+            model_parameters: self.model_parameters.clone(),
+            ..RequestOptions::default()
+        };
+        let one_shot = deps.one_shot(self.thread.clone(), TurnId::from("compact"), provider, CancellationToken::new()).with_options(options);
+        one_shot.send(system, prompt, call).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,15 +406,19 @@ mod tests {
     /// the plan's provider-enabled check, run in Node on these configs.
     #[test]
     fn the_maintainer_route_is_the_stored_route_of_an_enabled_maintainer() {
-        let route = |c: Value| maintainer_of(&config(c));
+        let route = |c: Value| maintainer_routes(&config(c)).into_iter().next();
         assert_eq!(route(json!({})), None);
         assert_eq!(
             route(json!({ "agents": { "maintainer": { "provider": " anthropic ", "model": " haiku ", "effort": " high ", "fast": true } } })),
-            Some(MaintainerRoute { provider: "anthropic".into(), model: "haiku".into(), fast: true, effort: "high".into() })
+            Some(MaintainerRoute { provider: "anthropic".into(), model: "haiku".into(), fast: true, effort: "high".into(), ..Default::default() })
         );
         assert_eq!(
             route(json!({ "providers": { "a": { "enabled": true } }, "agents": { "maintainer": { "provider": "a", "model": "m", "fast": "true" } } })),
-            Some(MaintainerRoute { provider: "a".into(), model: "m".into(), fast: false, effort: "low".into() })
+            Some(MaintainerRoute { provider: "a".into(), model: "m".into(), effort: "low".into(), ..Default::default() })
+        );
+        assert_eq!(
+            route(json!({ "agents": { "maintainer": { "provider": "a", "model": "m", "account": " acct-b " } } })).and_then(|r| r.account).as_deref(),
+            Some("acct-b")
         );
         let stored = json!({ "provider": "a", "model": "m" });
         assert_eq!(route(json!({ "disabledAgents": ["maintainer"], "agents": { "maintainer": stored } })), None);
@@ -523,7 +601,7 @@ mod tests {
         let host = services.host(&ThreadId::from("sess_a"), &header);
         let compaction_call =
             SummaryCall { model: "m".into(), max_output_tokens: None, max_output_tokens_at_most: None, fast: false, shape: CallShape::compaction() };
-        let resp = host.sender("acp-agent").send("SYS", "PROMPT", &compaction_call).await.expect("compaction succeeds");
+        let resp = host.sender("acp-agent", None, None).send("SYS", "PROMPT", &compaction_call).await.expect("compaction succeeds");
         assert_eq!(resp.usage.as_ref().map(|u| (u.cache_write_tokens, u.cost)), Some((150, UsdTicks::from_usd(0.015))));
 
         let room_host = services.sessionless_host("room");
@@ -534,7 +612,7 @@ mod tests {
             fast: false,
             shape: CallShape::room_supervisor(Some("high")),
         };
-        let _ = room_host.sender("acp-agent").send("SYS", "ROOM", &room_call).await.expect("room supervisor succeeds");
+        let _ = room_host.sender("acp-agent", None, None).send("SYS", "ROOM", &room_call).await.expect("room supervisor succeeds");
 
         assert_eq!(*agent.seen.lock().unwrap(), vec![("m".to_owned(), Some("low".to_owned())), ("m".to_owned(), Some("high".to_owned()))]);
 
@@ -554,99 +632,5 @@ mod tests {
         assert_eq!(rows[1].owner_session_id, None);
         assert_eq!(rows[1].source_type, "");
         assert_eq!((rows[1].input, rows[1].output, rows[1].cache_read, rows[1].cache_write), (550.0, 80.0, 300.0, 150.0));
-    }
-}
-
-/// No approval surface: a summary offers no tool, so nothing asks.
-pub(crate) struct NoApprovals(pub(crate) Arc<dyn Clock>);
-
-#[async_trait]
-impl ApprovalGate for NoApprovals {
-    async fn request(&self, _ask: ApprovalAsk) -> ApprovalResolution {
-        ApprovalResolution::Unavailable { at: self.0.now_ms() }
-    }
-}
-
-/// Sends a summary request on the route of `provider`, its sender taken at send time: a provider's through the one-shot
-/// path, or the agent that serves the route, which writes the summary in a session of its own that holds nothing of
-/// the conversation but the request.
-struct RouteSummarySender {
-    deps: Arc<SummaryDeps>,
-    thread: ThreadId,
-    attributed: bool,
-    owner_session_id: Option<String>,
-    header_source_type: Option<String>,
-    provider: String,
-}
-
-#[async_trait]
-impl SummarySender for RouteSummarySender {
-    async fn send(&self, system: &str, prompt: &str, call: &SummaryCall) -> Result<SummaryResponse, SummaryFailure> {
-        let deps = &self.deps;
-        let provider = match deps.facts.sender(None, &self.provider).await {
-            Ok(Some(RouteSender::Provider(provider))) => provider,
-            Ok(Some(RouteSender::Agent(agent))) => {
-                let effort = mixdog_js::js_trim(&call.shape.effort);
-                let effort = (!effort.is_empty()).then_some(effort);
-                let started_at = deps.clock.now_ms();
-                let answer = agent.ask(&call.model, effort, system, prompt).await.map_err(SummaryFailure::Failed)?;
-                let source_type = self.header_source_type.as_deref().or(call.shape.request_kind.as_deref()).unwrap_or("");
-                deps.record_acp_completion(
-                    AcpUsageScope {
-                        provider: &self.provider,
-                        model: &call.model,
-                        effort,
-                        account: "",
-                        session_id: self.attributed.then(|| self.thread.as_str()),
-                        owner_session_id: self.attributed.then_some(self.owner_session_id.as_deref()).flatten(),
-                        source_type,
-                        started_at,
-                    },
-                    &answer,
-                )
-                .await;
-                return Ok(SummaryResponse {
-                    text: answer.text,
-                    tool_call: false,
-                    stop: answer.stop_reason.as_deref().map(agent_stop),
-                    usage: answer.usage,
-                    input_excludes_cache: answer.input_excludes_cache,
-                });
-            }
-            Ok(None) | Err(_) => return Err(SummaryFailure::Failed(format!("compact summary route unavailable: {}/{}", self.provider, call.model))),
-        };
-        let tool_env = ToolEnv {
-            thread_id: self.thread.clone(),
-            turn_id: TurnId::from("compact"),
-            cwd: deps.data_dir.clone(),
-            surface: SurfaceKind::Lead,
-            io: deps.io,
-            approvals: Arc::new(NoApprovals(deps.clock.clone())),
-            files: deps.files.clone(),
-            processes: deps.processes.clone(),
-            progress: deps.progress.clone(),
-            deadline_of: None,
-            notify: None,
-            review: None,
-        };
-        // Usage attribution: the summary is the session's, on a request of its own, unless the
-        // step belongs to no session.
-        // `runner.mjs` `sendOpts.usageSessionId = opts.sessionId`: the spend is the session's own.
-        let options = RequestOptions {
-            session_id: attributed_session(&self.thread, self.attributed),
-            usage_session_id: self.attributed.then(|| self.thread.as_str().to_owned()),
-            ..RequestOptions::default()
-        };
-        let one_shot = OneShot::standalone(
-            deps.clock.clone(),
-            Arc::new(RandomJitter),
-            Arc::new(TimerWait),
-            Arc::new(StandardRetryDecider),
-            tool_env,
-            provider,
-            CancellationToken::new(),
-        )
-        .with_options(options);
-        one_shot.send(system, prompt, call).await
     }
 }

@@ -16,6 +16,8 @@ use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 
+use super::image_api::truthy;
+
 /// One selectable model of a lane (`{ id, label, controls, description?, requestModel?, brand? }`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
@@ -155,16 +157,6 @@ fn google_lane(lane: &str) -> bool {
 
 fn grok_lane(lane: &str) -> bool {
     lane == "xai" || lane == "grok-oauth"
-}
-
-fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(_) => true,
-    }
 }
 
 fn methods_allow(row: &Value, method: &str) -> bool {
@@ -494,10 +486,14 @@ fn google_image_label(id: &str) -> Option<&'static str> {
 /// What a Gemini image model takes beyond the lane's set, read from its family so a new generation of
 /// one is offered what its line draws: the output sizes (`imageConfig.imageSize`; Auto is the model's
 /// own, 1K or the size of the image it edits), the extra-wide and extra-tall ratios of the Flash line,
-/// the fourteen reference images of the newer models and, on the API, their thinking levels and the
-/// Google Search they can ground a picture in (image search on the Flash line).
+/// the fourteen reference images of the newer models and, on the API, their thinking levels, the
+/// Google Search they can ground a picture in (image search on the Flash line) and, on Nano Banana 3
+/// and its preview or dated releases only, the documented transparent or opaque background
+/// (`imageConfig.background`). The gateway is not known to pass the background on, so it is not
+/// offered there.
 fn google_image_controls(lane: &str, id: &str) -> Value {
     static NANO_BANANA: LazyLock<Regex> = LazyLock::new(|| re(r"^gemini-nano-banana(?:-|$)"));
+    static NANO_BANANA_3: LazyLock<Regex> = LazyLock::new(|| re(r"^gemini-nano-banana-3(?:-(?:preview|[0-9][0-9-]*))*$"));
     static FLASH: LazyLock<Regex> = LazyLock::new(|| re(r"^gemini-([0-9]+(?:\.[0-9]+)?)-flash-image(?:-|$)"));
     static FLASH_LITE: LazyLock<Regex> = LazyLock::new(|| re(r"^gemini-([0-9]+(?:\.[0-9]+)?)-flash-lite-image(?:-|$)"));
     static PRO: LazyLock<Regex> = LazyLock::new(|| re(r"^gemini-([0-9]+(?:\.[0-9]+)?)-pro-image(?:-|$)"));
@@ -532,6 +528,9 @@ fn google_image_controls(lane: &str, id: &str) -> Value {
         }
         if !search.is_null() {
             controls["search"] = search;
+        }
+        if NANO_BANANA_3.is_match(id) {
+            controls["background"] = json!(["auto", "transparent", "opaque"]);
         }
     }
     controls
@@ -699,6 +698,31 @@ fn created_of(row: &Value) -> f64 {
     if n.is_nan() { 0.0 } else { n }
 }
 
+/// The settings a model of `kind` offers beyond its lane's set; `voices` are the Grok account's.
+fn model_controls(lane: &str, kind: &str, row: &Value, id: &str, voices: &Value) -> Value {
+    if image_api_lane(lane) {
+        return if kind == "video" { gateway_video_controls(lane, row) } else { image_api_controls(row) };
+    }
+    if grok_lane(lane) {
+        return match kind {
+            "video" => grok_video_controls(id, voices),
+            "audio" => json!({ "voices": voices, "maxReferences": 0 }),
+            _ => grok_image_controls(id),
+        };
+    }
+    if lane == "gemini" && id.starts_with("gemini-omni-") {
+        omni_controls(id)
+    } else if lane == "gemini" && kind == "audio" {
+        gemini_audio_controls(id)
+    } else if google_lane(lane) && kind == "image" {
+        google_image_controls(lane, id)
+    } else if lane == "openai" {
+        chatgpt_engine_controls(super::lanes::openai_image_controls(), id)
+    } else {
+        json!({})
+    }
+}
+
 /// `projectMediaModels(lane, rows)`.
 pub fn project_media_models(lane: &str, rows: &[Value]) -> Projected {
     if lane == super::dreamina::DREAMINA_LANE {
@@ -718,25 +742,7 @@ pub fn project_media_models(lane: &str, rows: &[Value]) -> Projected {
         if !seen.insert((kind, id.clone())) {
             continue;
         }
-        let controls = if image_api_lane(lane) {
-            if kind == "video" { gateway_video_controls(lane, row) } else { image_api_controls(row) }
-        } else if grok_lane(lane) {
-            match kind {
-                "video" => grok_video_controls(&id, &voices),
-                "audio" => json!({ "voices": voices, "maxReferences": 0 }),
-                _ => grok_image_controls(&id),
-            }
-        } else if lane == "gemini" && id.starts_with("gemini-omni-") {
-            omni_controls(&id)
-        } else if lane == "gemini" && kind == "audio" {
-            gemini_audio_controls(&id)
-        } else if google_lane(lane) && kind == "image" {
-            google_image_controls(lane, &id)
-        } else if lane == "openai" {
-            chatgpt_engine_controls(super::lanes::openai_image_controls(), &id)
-        } else {
-            json!({})
-        };
+        let controls = model_controls(lane, kind, row, &id, &voices);
         let advertised_order = if lane == "antigravity-oauth" && row.get("imageGeneration") == Some(&Value::Bool(true)) {
             Some(row.get("imageGenerationOrder").and_then(Value::as_u64).unwrap_or(row_index as u64))
         } else {
@@ -819,14 +825,16 @@ pub struct CatalogFailure {
     pub message: Option<String>,
 }
 
+/// The codes a catalog diagnostic answers, each with its [`catalog_message`].
+pub(super) const CATALOG_CODES: [&str; 6] =
+    ["MEDIA_BILLING_BLOCKED", "MEDIA_AUTH_REJECTED", "MEDIA_ACCESS_DENIED", "MEDIA_RATE_LIMITED", "MEDIA_CATALOG_TIMEOUT", "MEDIA_CATALOG_UNAVAILABLE"];
+
 /// `catalogDiagnostic(error)`: the safe `(code, message)`.
 pub fn catalog_diagnostic(failure: &CatalogFailure) -> (&'static str, &'static str) {
-    const KNOWN: [&str; 6] =
-        ["MEDIA_BILLING_BLOCKED", "MEDIA_AUTH_REJECTED", "MEDIA_ACCESS_DENIED", "MEDIA_RATE_LIMITED", "MEDIA_CATALOG_TIMEOUT", "MEDIA_CATALOG_UNAVAILABLE"];
-    let code = match failure.code.as_deref() {
-        Some(code) if KNOWN.contains(&code) => KNOWN.iter().find(|k| **k == code).copied().unwrap_or("MEDIA_CATALOG_UNAVAILABLE"),
-        _ if failure.timed_out => "MEDIA_CATALOG_TIMEOUT",
-        _ => "MEDIA_CATALOG_UNAVAILABLE",
+    let code = match failure.code.as_deref().and_then(|code| CATALOG_CODES.into_iter().find(|known| *known == code)) {
+        Some(code) => code,
+        None if failure.timed_out => "MEDIA_CATALOG_TIMEOUT",
+        None => "MEDIA_CATALOG_UNAVAILABLE",
     };
     (code, catalog_message(code).unwrap_or_default())
 }
@@ -918,5 +926,42 @@ mod tests {
 
         let gemini = project_media_models("gemini", &[json!({"name": "models/gemini-omni-flash"})]);
         assert_eq!(gemini.video[0].controls["firstLastFrameDurationRange"], json!([3, 10]));
+    }
+
+    #[test]
+    fn only_nano_banana_3_on_the_api_key_lane_offers_a_background_and_its_cutout() {
+        let ids = [
+            "gemini-nano-banana-3",
+            "gemini-nano-banana-2.1",
+            "gemini-nano-banana-4",
+            "gemini-nano-banana-3.5",
+            "gemini-nano-banana-3-lite",
+            "gemini-3.1-flash-image",
+            "gemini-3-pro-image",
+            "gemini-nano-banana-3-preview",
+            "gemini-nano-banana-3-preview-12-2026",
+            "gemini-nano-banana-3-001",
+        ];
+        let rows = ids.map(|id| json!({"name": format!("models/{id}"), "supportedGenerationMethods": ["generateContent"]}));
+        let effective = |lane: &str, id: &str| {
+            let mut controls = crate::media::lanes::gemini_image_controls();
+            let projected = project_media_models(lane, &rows);
+            for (key, value) in projected.image.iter().find(|m| m.id == id).unwrap().controls.as_object().unwrap() {
+                controls[key] = value.clone();
+            }
+            controls
+        };
+        let banana = effective("gemini", "gemini-nano-banana-3");
+        assert_eq!(banana["background"], json!(["auto", "transparent", "opaque"]));
+        assert!(super::super::edits::offered("gemini", &banana).get("cutout").is_some());
+        for id in &ids[1..7] {
+            assert!(effective("gemini", id).get("background").is_none(), "{id} has no background setting");
+        }
+        for id in &ids[7..] {
+            assert_eq!(effective("gemini", id)["background"], banana["background"], "{id} is a release of Nano Banana 3");
+        }
+        let gateway = effective("antigravity-oauth", "gemini-nano-banana-3");
+        assert!(gateway.get("background").is_none(), "the gateway is not known to pass the background on");
+        assert!(super::super::edits::offered("antigravity-oauth", &gateway).get("cutout").is_none());
     }
 }

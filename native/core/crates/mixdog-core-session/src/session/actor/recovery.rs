@@ -91,6 +91,7 @@ impl SessionActor {
             let mut ended = Vec::new();
             for (rid, draft) in runs {
                 let context_tokens = draft.context_tokens;
+                let loop_started_at = draft.loop_started_at;
                 // The run's own stored messages: what the context holds after its input row.
                 let own: Vec<(mixdog_core_api::ids::ItemId, Value)> = match (&context, &draft.input) {
                     (Ok(context), Some(input)) if marked.contains(&rid) => {
@@ -117,7 +118,13 @@ impl SessionActor {
                 match crashed {
                     Some(job) => match job.await {
                         Ok(rows) => {
-                            let end = marked.contains(&rid).then(|| crashed_end(&rid, &rows, &own)).flatten();
+                            let end = marked.contains(&rid).then(|| crashed_end(&rid, &rows, &own)).flatten().map(|mut end| {
+                                // The end closes a turn of the loop its draft names ([`SessionActor::recovered`] stamps it whole).
+                                if let Some(at) = loop_started_at {
+                                    end.insert(super::super::turn_loop::LOOP_STARTED_AT.into(), json!(at));
+                                }
+                                end
+                            });
                             ended.push((rid, super::super::seams::CrashedRows { context_tokens, ..rows }, end));
                         }
                         Err(error) => {
@@ -202,6 +209,18 @@ impl SessionActor {
             // The turn's end, where a turn that closes writes it: after what the run left, before its terminal record.
             if let Some(mut end) = end {
                 end.insert("id".into(), json!(new_id()));
+                // The end closes a turn of the loop the header keeps, else of the one its draft names (the header's record of it
+                // did not land), else of a loop of its own from the turn's start (a draft written before loops were recorded).
+                if self.turn_loop.is_none() {
+                    let own_start = || Some(end.get("at")?.as_i64()? - end.get("elapsedMs")?.as_i64()?);
+                    let started_at = end.get(super::super::turn_loop::LOOP_STARTED_AT).and_then(Value::as_i64).or_else(own_start).unwrap_or(at).min(at);
+                    self.turn_loop = Some(super::super::turn_loop::OpenLoop::opened(&rid, started_at));
+                }
+                let loop_end = self.close_loop(&turn, at);
+                self.stamp_end(&mut end, loop_end);
+                // The header lets go of the loop ahead of the end that closes it: a kill between the two leaves the end to the next
+                // open, which closes the loop its draft names; the other order leaves an end stored under a loop still kept open.
+                self.end_stored(loop_end);
                 let _ = self.store_end(&turn, end, Vec::new());
             }
             let record = Record::Run(RunRecord {
@@ -227,6 +246,7 @@ impl SessionActor {
             self.remove_draft_when_durable(&rid, Some(end));
         }
         self.close_unfinalized();
+        self.write_loop_closing();
         self.outbox.end_unit();
         // The recovery's records are durable (or failed) before the session is served: its last entry carries the ack, which a
         // failed save fails rather than holds (a held recovery would be served unsaved).
@@ -247,8 +267,13 @@ impl SessionActor {
     pub(super) fn recovery_ended(&mut self) {
         self.recovering = false;
         if let Some(ready) = self.opened.take() {
-            // A recovery whose save failed left its runs open: they are closed now, ahead of anything the session takes next.
+            // A recovery whose save failed left its runs open: they are closed now, ahead of anything the session takes next, of
+            // the loop the header still keeps (the failed recovery's close of it was undone with it).
+            if !self.projected.runs.is_empty() {
+                self.turn_loop = super::super::turn_loop::kept(&self.projected.header, self.projected.window.iter().map(|row| row.item.as_ref()));
+            }
             self.close_unfinalized();
+            self.write_closing_stored();
             // The crashed runs are finalized: an owed Stop outcome is finished, never its work run.
             self.recover_stops();
             // Resume or abandon any durable in-flight undo from disk evidence before normal work resumes.
@@ -256,8 +281,11 @@ impl SessionActor {
             let _ = ready.send(());
             // The end of `createLocalSessionRuntime` (`local-session-runtime.mjs`): the opened thread's lane reads its Goal,
             // and an active one continues once the thread is idle, with no client needed (Goal recovery's materialize).
-            self.refresh_goal();
-            self.schedule_goal_continuation();
+            // Record-only cold opens skip this so `goal_scheduled` cannot block immediate cold release; promotion runs it.
+            if self.cell.opened_for_use.load(SeqCst) {
+                self.refresh_goal();
+                self.schedule_goal_continuation();
+            }
             // Delivery-uncertain user prompts left behind by a crash stay held in the queue (never auto-replayed)
             // so restart/reconnect cannot duplicate a prompt whose outcome is unknown; the user may send it
             // again or remove it. Task notifications and other non-user entries are never held.
@@ -267,39 +295,19 @@ impl SessionActor {
                 .iter()
                 .filter_map(|q| {
                     let mut entry = q.entry.clone();
-                    let mut changed = false;
-                    if super::super::control::is_user_prompt_entry(&entry) {
+                    let changed = if super::super::control::is_user_prompt_entry(&entry) {
                         if !super::super::control::is_delivery_uncertain(&entry) {
                             return None;
                         }
-                        if !super::super::control::is_held_by_stop(&entry) {
-                            entry[super::super::control::HELD_BY_STOP] = json!(true);
-                            changed = true;
-                        }
-                        if entry.get("priority").and_then(Value::as_str) != Some("later") {
-                            entry["priority"] = json!("later");
-                            changed = true;
-                        }
-                    } else if let Some(obj) = entry.as_object_mut() {
-                        if obj.shift_remove(super::super::control::DISPATCH_INTENT).is_some() {
-                            changed = true;
-                        }
-                        if obj.shift_remove(super::super::control::HELD_BY_STOP).is_some() {
-                            changed = true;
-                        }
-                    }
+                        super::producer::hold_uncertain_prompt(&mut entry, Vec::new)
+                    } else {
+                        super::producer::release_held_entry(&mut entry)
+                    };
                     changed.then(|| (q.qid.clone(), entry))
                 })
                 .collect();
             if !hold_uncertain.is_empty() {
-                self.outbox.begin_unit(false);
-                for (qid, entry) in hold_uncertain {
-                    let display = Display::Queued(self.deps.transcript.queued(&qid, &entry));
-                    let record =
-                        Record::Queue(QueueRecord { qid: id(&qid), action: QueueAction::Update, reason: None, op: None, entry: Some(Slot::Inline(entry)) });
-                    self.accept_record(record, Class::Control, display, Vec::new(), Vec::new());
-                }
-                self.outbox.end_unit();
+                self.write_queue_updates(hold_uncertain, false);
             }
         }
         self.receipts_due();
@@ -373,6 +381,8 @@ impl SessionActor {
             });
             let close = self.accept_record_entry(record, Class::Control, Display::None, Vec::new(), Vec::new());
             self.remove_draft_when_durable(&rid, Some(close));
+            // A run given up ends its turn with no end row: the loop it was of closes as such a turn's does.
+            let _ = self.close_loop(&TurnId::from(rid), at);
         }
     }
 }

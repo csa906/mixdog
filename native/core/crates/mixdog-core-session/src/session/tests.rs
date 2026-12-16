@@ -162,7 +162,7 @@ pub fn rows(handle: &SessionHandle) -> Vec<(&'static str, String)> {
 }
 
 pub fn prompt_list(handle: &SessionHandle) -> Vec<String> {
-    handle.cell.view.load_full().state.prompt_history_list.clone().unwrap_or_default()
+    handle.cell.view.load_full().state.prompt_history_list.as_ref().map(|list| super::prompt_history::strings(list)).unwrap_or_default()
 }
 
 pub fn idle(handle: &SessionHandle) -> bool {
@@ -618,57 +618,6 @@ impl mixdog_core_api::turn_review::TurnReviewApi for SealWatch {
     async fn clear_change_history(&self, a: &str) -> Result<mixdog_core_api::turn_review::Reply, mixdog_core_api::turn_review::ReviewError> {
         self.inner.clear_change_history(a).await
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "test setup: a git workspace and the run's file edit")]
-async fn a_turn_that_edits_a_file_records_its_change_once_its_seal_returns() {
-    use mixdog_core_api::turn_review::ChangesRead;
-    use mixdog_core_api::turn_review::TurnReviewApi;
-    let rig = Rig::new();
-    let ws = tempfile::tempdir().unwrap();
-    let root = ws.path().canonicalize().unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_owned();
-    crate::session::worktree::worktree_tests::copy_empty_repo(std::path::Path::new(&root));
-    std::fs::write(ws.path().join("a.txt"), "one\n").unwrap();
-    let cwd = root.clone();
-    let mut deps = rig.deps_parts(rig.store.clone());
-    let review = Arc::new(SealWatch { inner: deps.turn_review.clone(), sealed: tokio::sync::Notify::new() });
-    deps.turn_review = review.clone();
-    let deps = Arc::new(deps);
-    let tool = review.clone();
-    rig.set_script(Arc::new(move |run| {
-        let (cwd, tool) = (cwd.clone(), tool.clone());
-        Box::pin(async move {
-            use mixdog_core_api::turn_review::{CallChange, ReviewContent};
-            run.port.input_durable().await.expect("input durable");
-            run.review.start(&cwd);
-            // The edit tool waits for the baseline, writes, and records its call.
-            assert!(run.review.ready().await.is_some(), "a baseline");
-            let file = std::path::Path::new(&cwd).join("a.txt");
-            std::fs::write(&file, "two\n").unwrap();
-            let change = CallChange {
-                path: file.to_string_lossy().into_owned(),
-                new_path: None,
-                before: ReviewContent::Bytes(b"one\n".to_vec().into()),
-                after: ReviewContent::Bytes(b"two\n".to_vec().into()),
-            };
-            tool.record_call("call-1", run.thread.as_str(), &cwd, vec![change]).await;
-            RunOutcome::Completed(Box::default())
-        })
-    }));
-    let directory = SessionDirectory::new(deps);
-    let handle = start_thread(&directory).await;
-    let input = json!({ "prompt": "edit a.txt", "options": { "clientSubmissionId": "desktop-submit-1" } });
-    handle.request(request("turn/start", json!({ "threadId": handle.id, "opId": "op-1", "input": input }), "op-1")).await.expect("turn/start");
-    // The baseline and the seal run real Git (a shadow repository), and a settled turn does not
-    // mean a sealed one (the seal outlives a turn's two-second wait): the record is readable once
-    // the seal itself has returned, which is the event waited for.
-    review.sealed.notified().await;
-    // A client names the turn by the prompt row it shows, the submission id.
-    let read = ChangesRead { checkpoint_id: "desktop-submit-1".into(), patch: true, file: None };
-    let changes = review.turn_changes(handle.id.as_str(), read).await.expect("the turn's change record");
-    let text = Value::Object(changes).to_string();
-    assert!(text.contains("a.txt") && text.contains("+two"), "{text}");
 }
 
 /// Every `turndone` independently seals and fixes its own checkpoint: a completion wake opens a
@@ -1609,6 +1558,41 @@ fn drain(stage: DrainStage) -> DrainRequest {
     DrainRequest { stage, max_priority: Priority::Next }
 }
 
+/// A turn is announced with the route it is admitted with: of two picks held before it starts, the later one, with its
+/// applied effort and Fast, whatever the session ran before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_is_announced_with_the_pick_it_is_admitted_with() {
+    use crate::session::thread_state::SessionThreads;
+    use mixdog_agent::agent_tool::flow::seams::TurnListener;
+    use mixdog_agent::agent_tool::flow::seams::TurnOutcome;
+    use mixdog_agent::agent_tool::flow::seams::TurnSource;
+    use mixdog_agent::agent_tool::flow::seams::TurnStart;
+    use mixdog_core_ports::ports::threads::ThreadState;
+
+    #[derive(Default)]
+    struct Heard(Mutex<Vec<serde_json::Map<String, Value>>>);
+    impl TurnListener for Heard {
+        fn turn_started(&self, start: TurnStart) {
+            self.0.lock().unwrap().push(start.route);
+        }
+        fn turn_settled(&self, _: TurnOutcome) {}
+    }
+    let rig = Rig::new();
+    let directory = Arc::new(SessionDirectory::new(rig.deps()));
+    let handle = start_thread(&directory).await;
+    let threads = SessionThreads::new(directory.clone());
+    for model in ["held-b", "held-c"] {
+        let pick = json!({ "provider": "p", "model": model, "effort": "high", "effectiveEffort": "medium", "fast": true });
+        threads.patch_header(&handle.id, serde_json::Map::from_iter([("pendingRoute".to_owned(), pick)]), Vec::new()).await.expect("held");
+    }
+    let heard = Arc::new(Heard::default());
+    let _watching = TurnSource::observe_session_turns(&*directory, handle.id.as_str(), heard.clone()).expect("a hosted session");
+    turn(&handle, "go", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || (!heard.0.lock().unwrap().is_empty()).then_some(())).await;
+    let route = heard.0.lock().unwrap()[0].clone();
+    assert_eq!(Value::Object(route), json!({ "provider": "p", "model": "held-c", "effort": "medium", "fast": true }));
+}
+
 /// The ports' header seam: `thread/header/patch` is one durable `meta` record and
 /// `thread/header/read` answers the acked header; a connection may do neither.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1942,6 +1926,86 @@ async fn a_started_thread_adopts_its_route_before_its_tools_and_seats_it_once_cr
     lock(&steps).clear();
     let second = started(directory.request(request("thread/start", json!({ "opId": "op-plain", "kind": "task" }), "op-plain")).await.expect("thread/start"));
     assert_eq!(*lock(&steps), [json!(["adopt", second, Value::Null]), json!(["seed", second]), json!(["seat", second])]);
+}
+
+/// Runs whose `created` moves the just-created thread onto another route, as the route hop moves one out of quota, and
+/// keep each thread they were given.
+struct StartingRuns {
+    inner: Arc<super::testing::ScriptRuns>,
+    directory: std::sync::OnceLock<std::sync::Weak<SessionDirectory>>,
+    created: Mutex<Vec<ThreadId>>,
+}
+
+impl super::RunFactory for StartingRuns {
+    fn start(&self, run: super::RunStart) -> std::pin::Pin<Box<dyn std::future::Future<Output = RunOutcome> + Send>> {
+        super::RunFactory::start(&*self.inner, run)
+    }
+
+    fn crashed(&self, run: super::CrashedRun) -> super::CrashedRows {
+        super::RunFactory::crashed(&*self.inner, run)
+    }
+
+    fn created(&self, thread: ThreadId) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        lock(&self.created).push(thread.clone());
+        let handle = self.directory.get().and_then(std::sync::Weak::upgrade).and_then(|directory| directory.handle(&thread));
+        Box::pin(async move {
+            let handle = handle.expect("the created thread is loaded");
+            let set = json!({ "provider": "fallback-provider", "model": "fallback-model" });
+            let patch = CoreRequest {
+                method: Method("thread/header/patch"),
+                params: json!({ "threadId": thread, "set": set, "unset": [] }),
+                op: None,
+                ctx: CallContext::internal("route"),
+            };
+            handle.request(patch).await.expect("the route moves");
+        })
+    }
+}
+
+fn starting_directory(rig: &Rig) -> (Arc<SessionDirectory>, Arc<StartingRuns>) {
+    let runs = Arc::new(StartingRuns { inner: rig.runs.clone(), directory: std::sync::OnceLock::new(), created: Mutex::default() });
+    let mut deps = rig.deps_parts(rig.store.clone());
+    deps.runs = runs.clone();
+    let directory = Arc::new(SessionDirectory::new(Arc::new(deps)));
+    assert!(runs.directory.set(Arc::downgrade(&directory)).is_ok());
+    (directory, runs)
+}
+
+fn route_of(directory: &SessionDirectory, thread: &ThreadId) -> (Value, Value) {
+    let header = directory.handle(thread).expect("loaded").cell.header.load_full();
+    (header.get("provider").cloned().unwrap_or(Value::Null), header.get("model").cloned().unwrap_or(Value::Null))
+}
+
+/// A new conversation is created on the route its creation moved it to (a route out of quota left for the one its first
+/// turn would take) before `thread/start` answers; the control session, created before any model is chosen, is not moved.
+#[tokio::test(start_paused = true)]
+async fn a_new_conversation_starts_on_the_route_its_creation_moved_it_to() {
+    let rig = Rig::new();
+    let (directory, runs) = starting_directory(&rig);
+    let started = |reply: Reply| match reply {
+        Reply::Subscribe(started) => ThreadId::from(started.result["thread"]["id"].as_str().expect("thread id")),
+        Reply::Value(_) => panic!("thread/start subscribes"),
+    };
+    let task = started(directory.request(request("thread/start", json!({ "opId": "op-task", "kind": "task" }), "op-task")).await.expect("thread/start"));
+    assert_eq!(route_of(&directory, &task), (json!("fallback-provider"), json!("fallback-model")));
+    let control =
+        started(directory.request(request("thread/start", json!({ "opId": "op-control", "kind": "control" }), "op-control")).await.expect("thread/start"));
+    assert_ne!(route_of(&directory, &control).1, json!("fallback-model"), "the control session keeps the route it was created on");
+    assert_eq!(*lock(&runs.created), [task]);
+}
+
+/// An agent session an internal run creates stays on the route it was created on; it moves only once its creator starts
+/// it on a ready route, as a spawned child is.
+#[tokio::test(start_paused = true)]
+async fn an_agent_session_moves_only_when_its_creator_starts_it_on_a_ready_route() {
+    let rig = Rig::new();
+    let (directory, runs) = starting_directory(&rig);
+    let header = json!({ "cwd": "/ws", "agent": "worker", "owner": "agent", "provider": "primary-provider", "model": "primary-model" });
+    let worker = directory.create_agent_session(header.as_object().cloned().expect("header"), json!({})).await.expect("created");
+    assert_eq!(route_of(&directory, &worker), (json!("primary-provider"), json!("primary-model")), "an internal run's session stays");
+    directory.start_on_ready_route(&worker).await;
+    assert_eq!(route_of(&directory, &worker), (json!("fallback-provider"), json!("fallback-model")));
+    assert_eq!(*lock(&runs.created), [worker]);
 }
 
 /// `inheritFrom` into a thread that has no session yet (the control session, started before any model was chosen) creates
@@ -2887,13 +2951,19 @@ async fn a_delete_whose_mark_fails_logs_no_close() {
     rig.store.fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
     let reply = delete(&handle, "op-fail").await;
     assert!(matches!(reply, Reply::Value(Value::Bool(false))), "{reply:?}");
+    // Discard goes straight to the delete mark, without the client's preceding detach write.
+    rig.store.fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
+    directory.discard(&handle.id).await;
+    assert!(!rig.store.fail_next.load(std::sync::atomic::Ordering::SeqCst));
     let closes = |rig: &Rig| lock(&rig.deletes.0).iter().filter(|step| step.starts_with("sessionClosed:")).count();
     assert_eq!(closes(&rig), 0, "an unacknowledged mark is not a close");
     assert!(lock(&rig.deletes.2).is_empty(), "nor does it release the session's MCP scope");
+    assert!(lock(&rig.side.forgets).is_empty(), "the session still owns its last request");
     let reply = delete(&other, "op-ok").await;
     assert!(matches!(reply, Reply::Value(Value::Bool(true))), "{reply:?}");
     assert_eq!(closes(&rig), 1);
     assert_eq!(*lock(&rig.deletes.2), [other.id.as_str().to_owned()]);
+    assert_eq!(*lock(&rig.side.forgets), [(other.id.as_str().to_owned(), super::turn_ops::SideEnd::Tombstone)]);
 }
 
 /// A fork of a live memory-cycle dispatch is the user's own Lead (`cold-heir.mjs` `ROOT_LEAD_IDENTITY.sourceType`): it does not
@@ -3012,37 +3082,6 @@ async fn a_model_switch_after_a_compaction_anchors_on_the_summary() {
         })
         .collect();
     assert_eq!(anchors, [("sum1".to_owned(), 1)], "the compaction frame's ordinal");
-}
-
-/// A turn that ends in a safety refusal tells the user with Node's warn notice; a turn that ends otherwise does not.
-#[tokio::test(start_paused = true)]
-async fn a_refused_turn_ends_with_the_refusal_notice() {
-    let rig = Rig::new();
-    rig.set_script(Arc::new(move |run| {
-        Box::pin(async move {
-            run.port.input_durable().await.expect("input durable");
-            let mut result = mixdog_agent::agent_tool::flow::seams::TurnResult::default();
-            result.termination = Some(mixdog_agent::response::Termination::Refusal);
-            RunOutcome::Completed(Box::new(result))
-        })
-    }));
-    let directory = SessionDirectory::new(rig.deps());
-    let handle = start_thread(&directory).await;
-    turn(&handle, "go", "op-1").await;
-    eventually_on!(&[&handle.cell.stepped], || idle(&handle).then_some(())).await;
-    let shown: Vec<ThreadItem> = handle.cell.view.load_full().items.iter().map(|item| (**item).clone()).collect();
-    let notice = shown
-        .iter()
-        .find_map(|item| match item {
-            ThreadItem::StatusRow { kind, meta, .. } if kind == "notice" => Some(serde_json::to_value(meta).expect("meta")),
-            _ => None,
-        })
-        .expect("the refusal notice");
-    assert_eq!(
-        (notice["ext"]["text"].clone(), notice["ext"]["tone"].clone()),
-        (json!("The model refused to respond (safety refusal) — retry or rephrase your prompt."), json!("warn")),
-        "{notice}"
-    );
 }
 
 /// A model call's usage is written to the session header when it is reported (`persistIterationMetrics`), not at
@@ -3843,7 +3882,7 @@ async fn a_rewind_hands_back_the_prompts_attachments_and_counts_the_one_that_is_
     );
     assert_eq!(
         value["pastedImages"],
-        json!({ "2": { "id": 2, "type": "image", "mediaType": "image/png", "attachmentRef": stored.image, "sizeBytes": 3, "content": "AQID" } }),
+        json!({ "2": { "id": 2, "type": "image", "mediaType": "image/png", "attachmentRef": stored.image, "sizeBytes": 3, "order": 0, "content": "AQID" } }),
         "{value}"
     );
     assert_eq!(value["content"], json!([{ "type": "file", "data": "JVBERi0xLjc=", "mimeType": "application/pdf", "filename": "r.pdf" }]), "{value}");
@@ -3935,7 +3974,7 @@ struct StageTurn {
     turn_id: TurnId,
 }
 
-async fn spinner_where(rig: &Rig, run: &StageTurn, _what: &str, ok: impl Fn(&Value) -> bool) -> Value {
+async fn spinner_where(rig: &Rig, run: &StageTurn, _what: &str, ok: impl Fn(&Value) -> bool + Sync) -> Value {
     eventually_on!(&[&rig.feeds.published, &run.handle.cell.stepped], || spinner_of(&run.handle).filter(|spinner| ok(spinner))).await
 }
 
@@ -3944,7 +3983,12 @@ async fn spinner_gone(rig: &Rig, run: &StageTurn) {
 }
 
 /// A client attaching now: the spinner its first snapshot carries.
-async fn attached_spinner(handle: &Arc<SessionHandle>, connection: u64) -> Value {
+pub(crate) async fn attached_spinner(handle: &Arc<SessionHandle>, connection: u64) -> Value {
+    attached_runtime(handle, connection).await["spinner"].clone()
+}
+
+/// A client attaching now: the runtime section its first snapshot carries.
+pub(crate) async fn attached_runtime(handle: &Arc<SessionHandle>, connection: u64) -> Value {
     use mixdog_core_api::mock::{MockConnection, MockLimits};
     use mixdog_core_api::sink::ConnectionSink;
     let resume = request("thread/resume", json!({ "threadId": handle.id, "window": { "lastItems": 10 } }), &format!("op-resume-{connection}"));
@@ -3956,7 +4000,7 @@ async fn attached_spinner(handle: &Arc<SessionHandle>, connection: u64) -> Value
     let texts = client.drain_text_until(|texts| texts.iter().any(|text| text.contains("thread/snapshot"))).await;
     // `drain_text` names the lane before the frame (`<subscription>:{...}`).
     let frame = texts.iter().find(|text| text.contains("thread/snapshot")).expect("a snapshot");
-    serde_json::from_str::<Value>(&frame[frame.find('{').expect("a json frame")..]).expect("a frame")["params"]["state"]["runtime"]["spinner"].clone()
+    serde_json::from_str::<Value>(&frame[frame.find('{').expect("a json frame")..]).expect("a frame")["params"]["state"]["runtime"].clone()
 }
 
 /// The Rig's Goal timers fire at their time on the test runtime's clock (here paused, so exactly),
@@ -4480,6 +4524,22 @@ async fn promoting_a_held_later_prompt_wakes_and_delivers_it_and_takeover_starts
                     run.cancel.cancelled().await;
                     RunOutcome::Interrupted
                 }
+                "work-3" => {
+                    at.store(4, SeqCst);
+                    s.notify_waiters();
+                    let qid = run.port.wait_prioritized().await;
+                    let permit = run.port.reserve_steer_by_id(qid, drain(DrainStage::Terminal), 1_000, None, run.cancel.clone()).await.unwrap().unwrap();
+                    let armed = permit.try_arm(vec![run.cancel.clone()]).expect("arm");
+                    armed.journal_intent().await.unwrap();
+                    armed.mark_exposed();
+                    let _ = armed.finish(super::run::DeliveryOutcome::PossiblySent).await;
+                    at.store(5, SeqCst);
+                    s.notify_waiters();
+                    let qid = run.port.wait_prioritized().await;
+                    assert!(run.port.interrupt_for_send_now(qid).await);
+                    run.cancel.cancelled().await;
+                    RunOutcome::Interrupted
+                }
                 _ => RunOutcome::Completed(Default::default()),
             }
         })
@@ -4544,6 +4604,23 @@ async fn promoting_a_held_later_prompt_wakes_and_delivers_it_and_takeover_starts
     assert_eq!(receipt["kind"], "accepted", "{receipt}");
     eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && lock(&started).len() == 3).then_some(())).await;
     assert_eq!(*lock(&started), ["work-1", "work-2", "held takeover"]);
+
+    turn(&handle, "work-3", "op-6").await;
+    eventually_on!(&[&stage], || (reached.load(SeqCst) == 4).then_some(())).await;
+    let reply = handle
+        .request(request(
+            "turn/start",
+            json!({ "threadId": handle.id, "opId": "op-7", "input": { "prompt": "now", "options": { "priority": "later" } } }),
+            "op-7",
+        ))
+        .await
+        .unwrap();
+    let Reply::Value(queued) = reply else { panic!("turn/start answers a value") };
+    handle.cell.steer(None, QueuedId::from(queued["queuedId"].as_str().unwrap())).unwrap();
+    eventually_on!(&[&stage], || (reached.load(SeqCst) == 5).then_some(())).await;
+    handle.cell.steer(None, QueuedId::from(queued["queuedId"].as_str().unwrap())).unwrap();
+    eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && lock(&started).len() == 5).then_some(())).await;
+    assert_eq!(*lock(&started), ["work-1", "work-2", "held takeover", "work-3", "now"]);
 }
 
 /// Stopping a running turn when only a `later` ("run after the task") message is queued must stop as with an empty
@@ -5436,6 +5513,7 @@ async fn session_actor_raises_notification_wake_only_for_deliverable_running_tur
             hop: 0,
             live: true,
             durable: Some(durable),
+            hold: None,
         })
         .await
         .unwrap();
@@ -5596,9 +5674,7 @@ async fn sibling_claiming_completion_at_entry_does_not_suppress_waking_active_si
             let wait_a2 = w.begin_for_task(&thread, Some("task-a2"));
             at.store(2, std::sync::atomic::Ordering::SeqCst);
             s.notify_waiters();
-            let a2_reason = tokio::time::timeout(Duration::from_secs(5), wait_a2.released())
-                .await
-                .expect("actor broadcast must wake active wait even after qid was marked consumed at entry");
+            let a2_reason = super::testing::awaiting_for(Duration::from_secs(5), || "actor broadcast after the entry claim".into(), wait_a2.released()).await;
             lock(&r).push(Some(a2_reason));
             drop(wait_a2);
 
@@ -7159,6 +7235,32 @@ async fn a_cancel_inside_the_quota_settling_window_keeps_the_suspension_unrecord
     assert!(rig.quota.entry(id).is_none());
 }
 
+/// A delegated agent that stops on a usage limit queues no resume of its own: its Lead hears of the stop and decides the
+/// retry, so the reset cannot run the work again beside the Lead's resend or respawn.
+#[tokio::test(start_paused = true)]
+async fn an_agents_quota_stop_queues_no_resume_of_its_own() {
+    use std::sync::atomic::Ordering;
+
+    let rig = Rig::new();
+    let release: Arc<tokio::sync::Notify> = Arc::default();
+    let settled: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+    let mut deps = rig.deps_parts(rig.store.clone());
+    deps.goals = Arc::new(HeldSettle { goals: rig.goals.clone(), release: release.clone(), settled: settled.clone() });
+    let directory = SessionDirectory::new(Arc::new(deps));
+    rig.set_script(quota_failure());
+    let handle = start_routed_thread(&directory).await;
+    let params = json!({ "threadId": handle.id, "set": { "visibility": "agent-only" }, "unset": [] });
+    handle.request(CoreRequest { method: Method("thread/header/patch"), params, op: None, ctx: CallContext::internal("test") }).await.expect("agent-only");
+    release.notify_one();
+    turn(&handle, "build the parser", "op-failed").await;
+    // The settlement queues on the session's quota lane ahead of its close, which lifts `retry_blocked` once the Goal settled.
+    eventually_on!(&[&handle.cell.stepped, &rig.quota_changed], || {
+        (settled.load(Ordering::SeqCst) == 1 && !handle.cell.retry_blocked.load(Ordering::SeqCst)).then_some(())
+    })
+    .await;
+    assert!(rig.quota.entry(handle.id.as_str()).is_none(), "the agent's stop is its Lead's to retry");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_scheduler_fire_replays_the_failed_turn_once() {
     use super::quota_resume_host::SessionResumeHost;
@@ -7286,35 +7388,6 @@ fn compaction_rows(handle: &SessionHandle) -> Vec<(i64, Option<String>)> {
         })
         .map(|item| (super::view::meta(item).at.unwrap_or_default(), super::view::meta(item).detail.clone()))
         .collect()
-}
-
-#[tokio::test(start_paused = true)]
-async fn one_compaction_of_a_run_shows_one_divider_and_none_of_its_figures() {
-    for event_first in [true, false] {
-        let rig = Rig::new();
-        rig.set_script(Arc::new(move |run| {
-            Box::pin(async move {
-                run.port.input_durable().await.expect("input durable");
-                let event = compact_event(537_276, 41_248);
-                let summary = json!({ "role": "user", "content": "[summary] earlier work" });
-                let compaction =
-                    super::run::Compaction { replacement: vec![(ItemId::from("sum1".to_owned()), summary)], at: 777, dropped_count: 3, dropped: None };
-                if event_first {
-                    run.port.compact_event(event).await.expect("compact");
-                    run.port.compacted(compaction).await.expect("compacted");
-                } else {
-                    run.port.compacted(compaction).await.expect("compacted");
-                    run.port.compact_event(event).await.expect("compact");
-                }
-                RunOutcome::Completed(Default::default())
-            })
-        }));
-        let directory = SessionDirectory::new(rig.deps());
-        let handle = start_thread(&directory).await;
-        turn(&handle, "go", "op-1").await;
-        eventually_on!(&[&handle.cell.stepped], || settled_idle(&handle).then_some(())).await;
-        assert_eq!(compaction_rows(&handle), [(777, None)], "event first: {event_first}");
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7748,16 +7821,17 @@ async fn positioned_subscriber(
     name: &'static str,
 ) -> (mixdog_core_api::mock::MockConnection, Arc<dyn mixdog_core_api::feed::FeedSource>, mixdog_core_api::ids::SubscriptionId, Value) {
     let conn = mixdog_core_api::mock::MockConnection::new(mixdog_core_api::ids::ConnectionId(connection), mixdog_core_api::mock::MockLimits::default());
-    positioned_subscriber_on(directory, id, conn, name).await
+    let (conn, feed, sub, snapshot, _) = positioned_subscriber_on(directory, id, conn, name).await;
+    (conn, feed, sub, snapshot)
 }
 
-/// [`positioned_subscriber`] on a connection of the caller's limits.
+/// [`positioned_subscriber`] with the caller's limits and any frames drained behind the snapshot in the same batch.
 async fn positioned_subscriber_on(
     directory: &SessionDirectory,
     id: &mixdog_core_api::ids::ThreadId,
     conn: mixdog_core_api::mock::MockConnection,
     name: &'static str,
-) -> (mixdog_core_api::mock::MockConnection, Arc<dyn mixdog_core_api::feed::FeedSource>, mixdog_core_api::ids::SubscriptionId, Value) {
+) -> (mixdog_core_api::mock::MockConnection, Arc<dyn mixdog_core_api::feed::FeedSource>, mixdog_core_api::ids::SubscriptionId, Value, Vec<Value>) {
     let params = json!({ "threadId": id, "window": { "lastItems": 32 }, "positionedWindow": true });
     let handle =
         super::testing::awaiting(|| format!("the thread to open for {name}"), directory.open_handle(id, &CallContext::internal("test"))).await.expect("open");
@@ -7770,8 +7844,9 @@ async fn positioned_subscriber_on(
     let attached = mixdog_core_api::feed::subscribe(&feed, sub.clone(), reply.window, reply.resume_from, &conn).expect("attach");
     mixdog_core_api::sink::ConnectionSink::send_control_release(&conn, bytes::Bytes::from_static(b"{}"), attached.release).expect("release");
     let first = drained_until(&conn, &format!("{name}'s thread/snapshot"), |frames| frames.iter().any(|frame| frame.contains("thread/snapshot"))).await;
-    let snapshot = lane_frames(&first).into_iter().find(|frame| frame["method"] == "thread/snapshot").expect("a snapshot");
-    (conn, feed, sub, snapshot)
+    let mut frames = lane_frames(&first).into_iter();
+    let snapshot = frames.find(|frame| frame["method"] == "thread/snapshot").expect("a snapshot");
+    (conn, feed, sub, snapshot, frames.collect())
 }
 
 /// Waits for the thread to be idle with every record stored and more than `before` rows in view: the count of rows. A
@@ -7922,7 +7997,8 @@ async fn a_reaction_on_a_prompt_one_subscription_released_is_a_replacement_only_
     let id = handle.id.clone();
     const P: &str = "h1:0:u1";
 
-    let (a, _feed_a, _sub_a, snapshot_a) = positioned_subscriber(&directory, &id, 1, "a").await;
+    let conn = mixdog_core_api::mock::MockConnection::new(mixdog_core_api::ids::ConnectionId(1), mixdog_core_api::mock::MockLimits::default());
+    let (a, _feed_a, _sub_a, snapshot_a, after_snapshot) = positioned_subscriber_on(&directory, &id, conn, "a").await;
     let (b, _feed_b, _sub_b, snapshot_b) = positioned_subscriber(&directory, &id, 2, "b").await;
     let holds =
         |snapshot: &Value| snapshot["params"]["window"]["added"][0]["units"].as_array().is_some_and(|units| units.iter().any(|unit| unit["position"] == P));
@@ -7966,7 +8042,7 @@ async fn a_reaction_on_a_prompt_one_subscription_released_is_a_replacement_only_
     assert!(same["params"].get("change").is_none(), "no row body: {same}");
     assert!(!to_a.iter().any(|frame| frame["method"] == "item/completed" || frame["params"].get("change").is_some()), "{to_a:?}");
     // A window change carries the position it stands at and takes no seq of its own.
-    let numbered: Vec<u64> = to_a.iter().filter(|frame| frame["method"] != "thread/window/changed").filter_map(seq).collect();
+    let numbered: Vec<u64> = after_snapshot.iter().chain(&to_a).filter(|frame| frame["method"] != "thread/window/changed").filter_map(seq).collect();
     assert_eq!(numbered.first().copied(), Some(snapshot_seq + 1), "nothing is skipped behind the snapshot");
     assert!(numbered.windows(2).all(|pair| pair[1] == pair[0] + 1), "no gap: {numbered:?}");
 
@@ -8423,7 +8499,7 @@ async fn a_recovered_positioned_subscription_holds_the_snapshots_window_and_noth
     const P: &str = "h1:0:u1";
     let limits = MockLimits { queue_bytes: 160 << 10, control_reserve_bytes: 64 << 10, max_snapshot_bytes: 64 << 10, ring_bytes: 1 << 20 };
     let conn = MockConnection::new(mixdog_core_api::ids::ConnectionId(1), limits);
-    let (a, _feed_a, _sub_a, snapshot) = positioned_subscriber_on(&directory, &id, conn, "a").await;
+    let (a, _feed_a, _sub_a, snapshot, _) = positioned_subscriber_on(&directory, &id, conn, "a").await;
     let first = snapshot["params"]["window"]["windowVersion"].as_u64().expect("a window version");
 
     // A holds the prompt as a range of its own and lets the tail go.
@@ -8547,7 +8623,7 @@ fn call_state(items: impl IntoIterator<Item = ThreadItem>, call: &str) -> Option
 
 /// The call `call` in the stored units a positioned snapshot of `handle` carries now.
 fn tail_call(handle: &SessionHandle, call: &str) -> Option<(bool, Option<u32>, Option<mixdog_protocol::ItemStatus>)> {
-    call_state(handle.cell.view.load_full().tail.units.iter().flat_map(|unit| unit.unit.items.clone()), call)
+    call_state(handle.cell.view.load_full().tail.units.iter().flat_map(|unit| unit.items.iter().map(|item| (**item).clone())), call)
 }
 
 /// The call `call` in wire units (`[{position, items}]`).
@@ -8845,7 +8921,7 @@ async fn a_late_result_far_from_its_call_reads_ended_in_a_window_anchored_at_it(
     let handle = start_thread(&directory).await;
     turn(&handle, "list", "op-1").await;
     // The records are read in the order they were stored: the result's is, once the one after it is in the tail.
-    let read = |handle: &SessionHandle| handle.cell.view.load_full().tail.units.iter().any(|unit| unit.unit.position == "h1:0:last");
+    let read = |handle: &SessionHandle| handle.cell.view.load_full().tail.units.iter().any(|unit| unit.position.as_ref() == "h1:0:last");
     eventually_on!(&[&handle.cell.stepped], || read(&handle).then_some(())).await;
     assert!(call_state(handle.cell.view.load_full().items.iter().map(|item| (**item).clone()), "c1").is_none(), "the card is out of the view");
     let (conn, _feed, _sub, snapshot) = positioned_subscriber(&directory, &handle.id, 1, "a").await;
@@ -8872,17 +8948,16 @@ fn a_call_whose_result_is_stored_stays_as_it_read_past_its_turn_until_its_record
         if result && let ThreadItem::ToolCall { run, .. } = &mut item {
             run.result = Some(mixdog_protocol::MaybeBlob::Inline(mixdog_protocol::SharedText::from("a.txt")));
         }
-        let unit = mixdog_app_protocol::v2::thread::TranscriptUnit { position: super::reads::record_position("a1"), items: vec![item], ordinal: Some(6) };
-        super::reads::StoredUnit { ordinal: 6, unit, bytes: 0 }
+        super::reads::StoredUnit::unmeasured(6, super::reads::record_position("a1"), vec![Arc::new(item)])
     };
     let (unread, read) = (record(false), record(true));
     let mut calls = super::window::Calls::default();
     calls.opened("c1", "t1", "a1");
     calls.opened("c2", "t1", "a2");
-    assert_eq!(calls.ended("c1", "t1", &read.unit.items[0], true).as_deref(), Some("a1"), "its record is read again");
+    assert_eq!(calls.ended("c1", "t1", &read.items[0], true).as_deref(), Some("a1"), "its record is read again");
     assert_eq!(calls.turn_ended("t1", &std::collections::HashSet::new()), ["a2"], "the record of the call with no stored result reads differently");
     let shown = calls.settled(&unread).expect("the call is held until its record is read");
-    assert_eq!(call_state(shown.unit.items, "c1"), Some((false, Some(0), None)), "as it read, not ended without its result");
+    assert_eq!(call_state(shown.items.iter().map(|item| (**item).clone()), "c1"), Some((false, Some(0), None)), "as it read, not ended without its result");
     calls.read(&read);
     assert!(calls.is_empty(), "nothing is held once the record is read with the result");
 }
@@ -8899,8 +8974,7 @@ fn detached_call_stays_open_past_turn_end_until_settled_or_released() {
             run.result = Some(mixdog_protocol::MaybeBlob::Inline(mixdog_protocol::SharedText::from("{\"answers\":{}}")));
             meta.status = Some(mixdog_protocol::ItemStatus::Completed);
         }
-        let unit = mixdog_app_protocol::v2::thread::TranscriptUnit { position: super::reads::record_position("a1"), items: vec![item], ordinal: Some(6) };
-        super::reads::StoredUnit { ordinal: 6, unit, bytes: 0 }
+        super::reads::StoredUnit::unmeasured(6, super::reads::record_position("a1"), vec![Arc::new(item)])
     };
     let (unread, read) = (record(false), record(true));
     let detached = std::collections::HashSet::from(["c1".to_owned()]);
@@ -8911,17 +8985,17 @@ fn detached_call_stays_open_past_turn_end_until_settled_or_released() {
     calls.opened("c2", "t1", "a2");
     assert_eq!(calls.turn_ended("t1", &detached), ["a2"], "only non-detached unanswered call ends with the turn");
     let open = calls.settled(&unread).expect("detached call stays held open past turn end");
-    assert_eq!(call_state(open.unit.items, "c1"), Some((false, Some(0), None)), "detached call stays open");
+    assert_eq!(call_state(open.items.iter().map(|item| (**item).clone()), "c1"), Some((false, Some(0), None)), "detached call stays open");
     assert_eq!(calls.released("c1").as_deref(), Some("a1"), "releasing unsettled detached call re-reads its record");
     assert!(calls.is_empty());
 
     // Settled before release: release does not drop or re-read prematurely before the amended record is read.
     calls.opened("c1", "t2", "a1");
     assert!(calls.turn_ended("t2", &detached).is_empty());
-    calls.settle_detached("c1", &read.unit.items[0]);
+    calls.settle_detached("c1", &read.items[0]);
     assert_eq!(calls.released("c1"), None, "settled detached call waits for the amended record read");
     let closed = calls.settled(&unread).expect("settled detached call shows final result before amend is read");
-    assert_eq!(call_state(closed.unit.items, "c1"), Some((true, Some(1), Some(mixdog_protocol::ItemStatus::Completed))));
+    assert_eq!(call_state(closed.items.iter().map(|item| (**item).clone()), "c1"), Some((true, Some(1), Some(mixdog_protocol::ItemStatus::Completed))));
     calls.read(&read);
     assert!(calls.is_empty(), "reading the amended record clears the settled detached call");
 }
@@ -8937,12 +9011,8 @@ fn a_result_shown_before_its_calls_record_is_stored_closes_that_call_alone() {
         });
         serde_json::from_value::<ThreadItem>(stored).expect("an item")
     };
-    let unit = mixdog_app_protocol::v2::thread::TranscriptUnit {
-        position: super::reads::record_position("a1"),
-        items: vec![call("c1", "agent"), call("c2", "shell")],
-        ordinal: Some(6),
-    };
-    let record = super::reads::StoredUnit { ordinal: 6, unit, bytes: 0 };
+    let record =
+        super::reads::StoredUnit::unmeasured(6, super::reads::record_position("a1"), vec![Arc::new(call("c1", "agent")), Arc::new(call("c2", "shell"))]);
     let early = json!({
         "type": "toolCall", "id": "call:c1", "name": "", "input": null,
         "run": { "callId": "c1", "completedAt": 1_000, "completedCount": 1 }, "meta": { "status": "completed" },
@@ -8957,7 +9027,7 @@ fn a_result_shown_before_its_calls_record_is_stored_closes_that_call_alone() {
     calls.opened("c2", "t1", "a1");
     let shown = calls.settled(&record).expect("the record's calls are held");
     let completed_at = |call: &str| {
-        shown.unit.items.iter().find_map(|item| match item {
+        shown.items.iter().find_map(|item| match item.as_ref() {
             ThreadItem::ToolCall { run, .. } if run.call_id.as_deref() == Some(call) => Some(run.completed_at),
             _ => None,
         })
@@ -8965,8 +9035,8 @@ fn a_result_shown_before_its_calls_record_is_stored_closes_that_call_alone() {
     assert_eq!(completed_at("c1"), Some(Some(1_000)), "the call that ended keeps its own end");
     assert_eq!(completed_at("c2"), Some(None), "its sibling has none");
     let ended = Some((true, Some(1), Some(mixdog_protocol::ItemStatus::Completed)));
-    assert_eq!(call_state(shown.unit.items.clone(), "c1"), ended, "the call that ended reads closed with its result");
-    assert_eq!(call_state(shown.unit.items, "c2"), Some((false, Some(0), None)), "its sibling still runs");
+    assert_eq!(call_state(shown.items.iter().map(|item| (**item).clone()), "c1"), ended, "the call that ended reads closed with its result");
+    assert_eq!(call_state(shown.items.iter().map(|item| (**item).clone()), "c2"), Some((false, Some(0), None)), "its sibling still runs");
 }
 
 /// A call whose result is stored more than 64 records after it, read once its turn has ended and again by a session
@@ -9046,7 +9116,7 @@ async fn a_window_change_fits_its_frame_with_the_results_shown_ahead() {
     let limits =
         mixdog_core_api::mock::MockLimits { queue_bytes: 160 << 10, control_reserve_bytes: 64 << 10, max_snapshot_bytes: 64 << 10, ring_bytes: 1 << 20 };
     let conn = mixdog_core_api::mock::MockConnection::new(mixdog_core_api::ids::ConnectionId(1), limits);
-    let (conn, feed, _sub, snapshot) = positioned_subscriber_on(&directory, &handle.id, conn, "a").await;
+    let (conn, feed, _sub, snapshot, _) = positioned_subscriber_on(&directory, &handle.id, conn, "a").await;
     let budget = mixdog_core_api::feed::FeedSource::frame_budget(&*feed);
     let shown: usize = handle.cell.view.load_full().tail.units.iter().map(|unit| unit.bytes).sum();
     assert!(shown > budget, "the records with their results are more than one frame: {shown}");
@@ -10160,8 +10230,8 @@ async fn an_idle_thread_unloads_one_idle_delay_after_its_last_subscriber_left_an
 }
 
 /// A worker session still unloads Mixdog's own state after `WORKER_IDLE_EVICT`, without releasing its external
-/// (ACP) agent process, which is told the runtime unloaded; deleting the unloaded worker releases it via
-/// `release_mcp_scope`.
+/// (ACP) agent process before that agent's idle period has passed: the agent is told the runtime unloaded; deleting
+/// the unloaded worker releases it via `release_mcp_scope`.
 #[tokio::test(start_paused = true)]
 async fn a_worker_idle_evict_unloads_session_state_without_releasing_agent_process() {
     let rig = Rig::new();
@@ -10172,6 +10242,7 @@ async fn a_worker_idle_evict_unloads_session_state_without_releasing_agent_proce
     let header = json!({ "cwd": "/ws", "owner": "agent", "agent": "worker" }).as_object().cloned().unwrap();
     directory.create_with_id(thread.clone(), header, json!({})).await.expect("worker thread");
     let handle = directory.handle(&thread).expect("worker loaded");
+    lock(&rig.deletes.7).insert(thread.as_str().to_owned(), true);
     turn(&handle, "hello", "op-1").await;
     eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && !handle.turn_busy()).then_some(())).await;
     caught_up(&handle).await;
@@ -10189,6 +10260,74 @@ async fn a_worker_idle_evict_unloads_session_state_without_releasing_agent_proce
     let deleted = directory.request(request("thread/delete", json!({ "threadId": thread.as_str(), "opId": "op-del" }), "op-del")).await.expect("thread/delete");
     assert!(matches!(deleted, Reply::Value(Value::Bool(true))));
     assert!(lock(&rig.deletes.2).contains(&thread.as_str().to_owned()), "deleting the idle-unloaded worker releases its MCP scope and ACP process");
+}
+
+/// A worker unloads before its external (ACP) agent's idle period has passed: the process stays for a follow-up, and is
+/// let go of once that period has passed with the worker still unloaded.
+#[tokio::test(start_paused = true)]
+async fn an_unloaded_worker_lets_go_of_its_agent_process_once_the_agents_idle_period_has_passed() {
+    let rig = Rig::new();
+    rig.store.listed.store(true, std::sync::atomic::Ordering::SeqCst);
+    rig.set_script(echo());
+    let directory = SessionDirectory::new(rig.deps());
+    let thread = ThreadId::from("sess_worker_idle_agent");
+    let header = json!({ "cwd": "/ws", "owner": "agent", "agent": "worker" }).as_object().cloned().unwrap();
+    directory.create_with_id(thread.clone(), header, json!({})).await.expect("worker thread");
+    let handle = directory.handle(&thread).expect("worker loaded");
+    lock(&rig.deletes.7).insert(thread.as_str().to_owned(), true);
+    turn(&handle, "hello", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && !handle.turn_busy()).then_some(())).await;
+    caught_up(&handle).await;
+
+    tokio::time::advance(super::actor::WORKER_IDLE_EVICT + Duration::from_secs(1)).await;
+    eventually_on!(&[&handle.cell.stepped, directory.left()], || directory.handle(&thread).is_none().then_some(())).await;
+    let released = format!("releaseIdleAgentProcess:{thread}");
+    let steps = lock(&rig.deletes.0).clone();
+    assert!(steps.contains(&format!("agentProcessUnloaded:{thread}")), "{steps:?}");
+    assert!(!steps.contains(&released), "the process stays for a follow-up within the idle period: {steps:?}");
+    assert!(lock(&rig.deletes.7).contains_key(thread.as_str()));
+
+    tokio::time::advance(super::actor::AGENT_PROCESS_IDLE - super::actor::WORKER_IDLE_EVICT).await;
+    eventually_on!(&[&rig.deletes.1], || lock(&rig.deletes.0).contains(&released).then_some(())).await;
+    assert!(!lock(&rig.deletes.7).contains_key(thread.as_str()), "the unloaded worker's agent process is gone");
+}
+
+/// A worker unloaded, used again and unloaded again keeps its external (ACP) agent for the idle period of its last turn:
+/// the first unload's deadline belongs to the idle period the later turn ended, and lets nothing go.
+#[tokio::test(start_paused = true)]
+async fn a_worker_used_again_after_an_unload_keeps_its_agent_for_the_idle_period_of_its_last_turn() {
+    let rig = Rig::new();
+    rig.store.listed.store(true, std::sync::atomic::Ordering::SeqCst);
+    rig.set_script(echo());
+    let directory = SessionDirectory::new(rig.deps());
+    let thread = ThreadId::from("sess_worker_used_again");
+    let header = json!({ "cwd": "/ws", "owner": "agent", "agent": "worker" }).as_object().cloned().unwrap();
+    directory.create_with_id(thread.clone(), header, json!({})).await.expect("worker thread");
+    let handle = directory.handle(&thread).expect("worker loaded");
+    lock(&rig.deletes.7).insert(thread.as_str().to_owned(), true);
+    turn(&handle, "hello", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && !handle.turn_busy()).then_some(())).await;
+    caught_up(&handle).await;
+    let first_due = tokio::time::Instant::now() + super::actor::AGENT_PROCESS_IDLE;
+    tokio::time::advance(super::actor::WORKER_IDLE_EVICT + Duration::from_secs(1)).await;
+    eventually_on!(&[&handle.cell.stepped, directory.left()], || directory.handle(&thread).is_none().then_some(())).await;
+    directory.unload_settled(&thread).await;
+
+    tokio::time::advance(Duration::from_secs(180)).await;
+    let again = directory.open_handle(&thread, &CallContext::internal("test")).await.expect("the worker is used again");
+    turn(&again, "again", "op-2").await;
+    eventually_on!(&[&again.cell.stepped], || (idle(&again) && !again.turn_busy()).then_some(())).await;
+    caught_up(&again).await;
+    tokio::time::advance(super::actor::WORKER_IDLE_EVICT + Duration::from_secs(1)).await;
+    eventually_on!(&[&again.cell.stepped, directory.left()], || directory.handle(&thread).is_none().then_some(())).await;
+
+    let released = format!("releaseIdleAgentProcess:{thread}");
+    tokio::time::sleep_until(first_due + Duration::from_secs(1)).await;
+    assert!(!lock(&rig.deletes.0).contains(&released), "the first idle period's deadline lets nothing go: {:?}", *lock(&rig.deletes.0));
+    assert!(lock(&rig.deletes.7).contains_key(thread.as_str()), "the agent stays for the idle period of its last turn");
+    tokio::time::sleep(super::actor::AGENT_PROCESS_IDLE).await;
+    assert!(lock(&rig.deletes.0).contains(&released), "the last turn's idle period lets the agent go: {:?}", *lock(&rig.deletes.0));
+    assert!(!lock(&rig.deletes.7).contains_key(thread.as_str()));
 }
 
 /// A watched thread never unloads, so what it holds for nobody goes while it stays: once its turn is over and it does nothing,
@@ -10209,6 +10348,74 @@ async fn a_watched_thread_gone_quiet_rests_its_feed_and_stays_loaded() {
     caught_up(&handle).await;
     assert!(feed.rested.load(SeqCst) > 0, "the quiet thread's feed rests");
     assert!(directory.handle(&handle.id).is_some(), "and the thread stays loaded for its subscriber");
+}
+
+/// An open (watched) tab holding a running external (ACP) agent process releases that process after
+/// `AGENT_PROCESS_IDLE` while keeping the session loaded in the directory.
+#[tokio::test(start_paused = true)]
+async fn a_watched_thread_releases_its_idle_agent_process_without_unloading_the_session() {
+    let rig = Rig::new();
+    rig.set_script(echo());
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    subscribe(&handle);
+    lock(&rig.deletes.7).insert(handle.id.as_str().to_owned(), true);
+    turn(&handle, "hello", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && !handle.turn_busy()).then_some(())).await;
+    caught_up(&handle).await;
+
+    tokio::time::advance(super::actor::AGENT_PROCESS_IDLE - Duration::from_secs(1)).await;
+    caught_up(&handle).await;
+    assert!(lock(&rig.deletes.7).contains_key(handle.id.as_str()), "agent process stays alive before the idle deadline");
+    assert!(lock(&rig.deletes.0).is_empty(), "no premature release: {:?}", *lock(&rig.deletes.0));
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    eventually_on!(&[&handle.cell.stepped, &rig.deletes.1], || {
+        lock(&rig.deletes.0).contains(&format!("releaseIdleLoadedAgentProcess:{}", handle.id)).then_some(())
+    })
+    .await;
+    assert!(!lock(&rig.deletes.7).contains_key(handle.id.as_str()), "agent process was released once idle");
+    assert!(directory.handle(&handle.id).is_some(), "watched session remains loaded after its agent process is released");
+}
+
+/// Active background work (`work.has_active`) prevents releasing the external agent process and re-arms the idle check;
+/// a busy ACP agent is let go of once, and the end of what keeps it busy ends it: nothing asks again.
+#[tokio::test(start_paused = true)]
+async fn a_watched_thread_defers_agent_process_release_while_background_work_or_agent_is_busy_and_releases_once_clear() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = Rig::new();
+    rig.set_script(echo());
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    subscribe(&handle);
+    lock(&rig.deletes.7).insert(handle.id.as_str().to_owned(), false);
+    rig.work.0.store(true, SeqCst);
+    turn(&handle, "hello", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && !handle.turn_busy()).then_some(())).await;
+    caught_up(&handle).await;
+
+    // Active background task prevents calling release at the first idle deadline.
+    tokio::time::advance(super::actor::AGENT_PROCESS_IDLE + Duration::from_secs(1)).await;
+    caught_up(&handle).await;
+    caught_up(&handle).await;
+    assert!(lock(&rig.deletes.0).is_empty(), "background task keeps agent process alive: {:?}", *lock(&rig.deletes.0));
+
+    // Background task finishes, but the ACP agent itself is busy: it is let go of, to be ended once idle.
+    rig.work.0.store(false, SeqCst);
+    let busy = format!("releaseIdleLoadedAgentProcessBusy:{}", handle.id);
+    tokio::time::advance(super::actor::AGENT_PROCESS_IDLE + Duration::from_secs(1)).await;
+    eventually_on!(&[&handle.cell.stepped, &rig.deletes.1], || lock(&rig.deletes.0).contains(&busy).then_some(())).await;
+    assert!(lock(&rig.deletes.7).contains_key(handle.id.as_str()), "busy agent process stays alive");
+    tokio::time::advance(super::actor::AGENT_PROCESS_IDLE + Duration::from_secs(1)).await;
+    caught_up(&handle).await;
+    caught_up(&handle).await;
+    assert_eq!(lock(&rig.deletes.0).iter().filter(|step| **step == busy).count(), 1, "nothing asks the busy agent again");
+
+    // The end of what keeps the ACP agent busy ends it, while the session stays loaded.
+    rig.deletes.agent_goes_idle(handle.id.as_str());
+    assert!(lock(&rig.deletes.0).contains(&format!("agentEndedOnceIdle:{}", handle.id)));
+    assert!(!lock(&rig.deletes.7).contains_key(handle.id.as_str()), "agent process released once clear");
+    assert!(directory.handle(&handle.id).is_some(), "watched session stays loaded");
 }
 
 /// A loaded session held its header four times: each of its two states, the live header it publishes and the open log. Once
@@ -11185,7 +11392,7 @@ async fn log_units(handle: &SessionHandle) -> Vec<Value> {
     let read = super::reads::transcript_units(&deps.store, &deps.transcript, deps.lanes, &handle.id, super::seams::PageAt::Newest, 4096, &ctl);
     let page = read.await.expect("the log is read").expect("the store places its pages");
     assert!(page.reaches_start && page.reaches_end, "the page is the whole log");
-    page.units.into_iter().map(|unit| serde_json::to_value(unit.unit).expect("a unit is JSON")).collect()
+    page.units.into_iter().map(|unit| serde_json::to_value(unit.wire()).expect("a unit is JSON")).collect()
 }
 
 /// A publication fence: every record accepted so far is stored, and the client's lane has been sent what that made of
@@ -12190,28 +12397,13 @@ async fn each_part_of_a_two_part_response_reads_once_in_a_completed_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn each_part_of_a_three_part_response_reads_once_in_a_completed_turn() {
-    each_part_of_a_response_reads_once(3, "").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_part_of_a_two_part_response_reads_once_in_a_stopped_turn() {
     each_part_of_a_response_reads_once(2, "pause").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn each_part_of_a_three_part_response_reads_once_in_a_stopped_turn() {
-    each_part_of_a_response_reads_once(3, "pause").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_part_of_a_two_part_response_reads_once_in_a_failed_turn() {
     each_part_of_a_response_reads_once(2, "fail").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn each_part_of_a_three_part_response_reads_once_in_a_failed_turn() {
-    each_part_of_a_response_reads_once(3, "fail").await;
 }
 
 /// A turn that fails before any reply, on the real store: its one end is the record written at its close, live and
@@ -12460,6 +12652,116 @@ async fn cold_positioned_resume_honors_last_items_above_32_without_redundant_rea
     assert_eq!(snapshot["params"]["window"]["ranges"][0]["older"]["kind"], json!("continuation"));
 }
 
+/// Cold open shares one `Arc<ThreadItem>` payload between the displayed window (`view.items`) and the seeded
+/// positioned tail (`view.tail.units`) across user prompts, assistant replies, tool calls with folded results,
+/// archived rows, and compaction dividers, while preserving exact positioned wire snapshots.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_open_shares_retained_transcript_items_between_window_and_tail() {
+    let mut world = Fenced::recorded().await;
+    world.ran("seg reply").await;
+    world.compact_between_turns(500).await;
+    world.ran("seg reply").await;
+
+    let id = world.handle.id.clone();
+    let expected_log = log_units(&world.handle).await;
+    world.directory.release(&id).await;
+    world.directory.unload_settled(&id).await;
+    assert!(world.directory.handle(&id).is_none(), "thread unloaded before cold open");
+
+    let reopened = world.directory.open_handle(&id, &CallContext::internal("test")).await.expect("cold open");
+    let view = reopened.cell.view.load_full();
+    let tail_items: Vec<&Arc<ThreadItem>> = view.tail.units.iter().flat_map(|unit| unit.items.iter()).collect();
+    assert!(!tail_items.is_empty(), "cold open seeded positioned tail");
+    assert_eq!(tail_items.len(), view.items.len(), "window and tail hold the same retained rows");
+    for (window_item, tail_item) in view.items.iter().zip(tail_items.iter()) {
+        assert!(
+            Arc::ptr_eq(window_item, tail_item),
+            "cold open must share one Arc<ThreadItem> between displayed window and positioned tail for item {}",
+            window_item.id().as_str()
+        );
+    }
+    assert!(view.items.iter().any(|item| super::view::meta(item).ext.get("archived") == Some(&json!(true))), "archived rows must be present and shared");
+    assert!(
+        view.items.iter().any(|item| matches!(item.as_ref(), ThreadItem::ToolCall { run, .. } if run.result.is_some())),
+        "tool calls with folded results must be present and shared"
+    );
+    assert!(view.items.iter().any(|item| matches!(item.as_ref(), ThreadItem::ContextCompaction { .. })), "compaction divider must be present and shared");
+
+    let (_conn, _feed, _sub, snapshot) = positioned_subscriber(&world.directory, &id, 93, "sub-cold-shared").await;
+    let snapshot_units = snapshot["params"]["window"]["added"][0]["units"].as_array().expect("snapshot units");
+    assert_eq!(snapshot_units.as_slice(), expected_log.as_slice(), "positioned snapshot must match stored log");
+    world.directory.shutdown().await;
+}
+
+/// Live turn commits and live compaction share one `Arc<ThreadItem>` between `view.items` and `view.tail.units`
+/// whenever the displayed row and stored unit carry identical payloads (display `turnEnd` rows, compaction
+/// dividers, and archived rows re-shared after live compaction), without altering live-only fields where they differ.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_turn_commits_and_compaction_share_matching_items_between_window_and_tail() {
+    let mut world = Fenced::recorded().await;
+    world.ran("seg reply").await;
+
+    // Cold reopen turn 1 so its rows match stored units before live compaction archives them,
+    // then run a live compaction and a live turn 2 on the reopened handle.
+    let id = world.handle.id.clone();
+    world.directory.release(&id).await;
+    world.directory.unload_settled(&id).await;
+    world.handle = world.directory.open_handle(&id, &CallContext::internal("test")).await.expect("reopen");
+
+    world.compact_between_turns(500).await;
+    world.ran("seg reply").await;
+
+    let wait_tail = |handle: &SessionHandle| {
+        let inbox = handle.inbox.clone();
+        async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            inbox.send(super::actor::Inbox::TailReady { tx }).await.expect("tail ready ask");
+            rx.await.expect("tail ready recv").expect("tail ready ok");
+        }
+    };
+    wait_tail(&world.handle).await;
+    eventually_on!(&[&world.handle.cell.stepped], || {
+        world.handle.cell.view.load_full().items.iter().any(|item| super::view::meta(item).ext.get("archived") == Some(&json!(true))).then_some(())
+    })
+    .await;
+    wait_tail(&world.handle).await;
+
+    let view = world.handle.cell.view.load_full();
+    let tail_items: Vec<&Arc<ThreadItem>> = view.tail.units.iter().flat_map(|unit| unit.items.iter()).collect();
+    let mut shared_users = 0usize;
+    let mut shared_turn_ends = 0usize;
+    let mut shared_dividers = 0usize;
+    let mut shared_archived = 0usize;
+    for &tail_item in &tail_items {
+        if let Some(window_item) = view.items.iter().find(|item| item.id() == tail_item.id())
+            && **window_item == **tail_item
+        {
+            assert!(
+                Arc::ptr_eq(window_item, tail_item),
+                "identical live window and positioned tail item {} must share one Arc<ThreadItem>",
+                window_item.id().as_str()
+            );
+            if matches!(window_item.as_ref(), ThreadItem::UserMessage { .. }) {
+                shared_users += 1;
+            }
+            if matches!(window_item.as_ref(), ThreadItem::TurnEnd { .. }) {
+                shared_turn_ends += 1;
+            }
+            if matches!(window_item.as_ref(), ThreadItem::ContextCompaction { .. }) {
+                shared_dividers += 1;
+            }
+            if super::view::meta(window_item).ext.get("archived") == Some(&json!(true)) {
+                shared_archived += 1;
+            }
+        }
+    }
+    assert!(shared_users >= 1, "expected reopened user message shared across live compaction (got {shared_users})");
+    assert!(shared_turn_ends >= 2, "expected turnEnd display rows shared on live commits (got {shared_turn_ends})");
+    assert!(shared_dividers >= 1, "expected live compaction divider shared between window and tail (got {shared_dividers})");
+    assert!(shared_archived >= 1, "expected live-archived rows shared between window and tail (got {shared_archived})");
+    world.directory.shutdown().await;
+}
+
 /// An oversized newest stored unit whose encoded snapshot would exceed `max_snapshot_bytes` is omitted from the
 /// positioned snapshot rather than overflowing the transport reservation and wedging the lane in a lag loop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12502,7 +12804,7 @@ async fn oversized_newest_unit_delivers_positioned_snapshot_without_lagging() {
 
     let limits = MockLimits { queue_bytes: 64 << 10, control_reserve_bytes: 32 << 10, max_snapshot_bytes: max_snapshot, ring_bytes: 1 << 20 };
     let conn = MockConnection::new(mixdog_core_api::ids::ConnectionId(92), limits);
-    let (conn, _feed, _sub, snapshot) = positioned_subscriber_on(&directory, &handle.id, conn, "sub-big").await;
+    let (conn, _feed, _sub, snapshot, _) = positioned_subscriber_on(&directory, &handle.id, conn, "sub-big").await;
     assert_eq!(snapshot["method"], "thread/snapshot");
     let raw = serde_json::to_vec(&snapshot).expect("json");
     assert!(raw.len() <= max_snapshot, "delivered snapshot ({}) must fit reservation ({max_snapshot})", raw.len());

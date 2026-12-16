@@ -20,8 +20,7 @@ pub(crate) const NOT_LATEST_ATTEMPT: &str = "The failed attempt is no longer the
 /// `retainedFailedTurnInput`: the failed user message the retry names, resolved against the
 /// durable failure; `None` when the latest message is not a user row.
 pub(crate) fn retained_failed_turn_input(messages: &[Value], message_id: &str, attempt_id: Option<&str>) -> Result<Option<usize>, &'static str> {
-    // The developer rows a request of the failed turn carried answer nothing: the message they follow is the latest.
-    let latest = messages.iter().enumerate().rev().find(|(_, message)| !is_role(message, "system") && !is_role(message, "developer"));
+    let latest = messages.iter().enumerate().rev().find(|(_, message)| !is_role(message, "system"));
     let transcript = latest.and_then(|(_, message)| message.pointer("/meta/transcript"));
     let failed = transcript.and_then(|transcript| transcript.pointer("/completion/status")).and_then(Value::as_str) == Some("failed");
     if message_id.is_empty() || transcript.and_then(|transcript| transcript.get("messageId")).and_then(Value::as_str) != Some(message_id) || !failed {
@@ -81,17 +80,6 @@ mod tests {
         let mut stored = history();
         assert_eq!(rewound(&mut stored, Some(&named), "go").map(dropped), Ok(vec!["c".to_owned()]));
         assert_eq!(stored.len(), 2);
-        // The developer rows the failed turn's request carried go with the prompt they follow, by either retry.
-        let noted = || {
-            let mut rows = history();
-            rows.push(row("d", json!({ "role": "developer", "content": "<persistent_mode>\nKeep going.\n</persistent_mode>" })));
-            rows
-        };
-        for retry in [&bare, &named] {
-            let mut stored = noted();
-            assert_eq!(rewound(&mut stored, Some(retry), "go").map(dropped), Ok(vec!["c".to_owned(), "d".to_owned()]));
-            assert_eq!(stored.len(), 2);
-        }
         let stale = SubmitOptions { retry_turn_id: Some("m2".into()), ..Default::default() };
         assert_eq!(rewound(&mut history(), Some(&stale), "go").map(dropped), Err(NOT_LATEST_EXECUTION));
         assert_eq!(rewound(&mut history(), None, "go").map(dropped), Ok(Vec::new()));

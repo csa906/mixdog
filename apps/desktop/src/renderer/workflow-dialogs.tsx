@@ -52,8 +52,6 @@ export function agentBodyFromBrief(name: string, description: string): string {
     .join('\n\n');
 }
 
-// Reuse the canonical compact route editor so model, effort, and fast mode
-// match the existing options surface instead of drifting in a local copy.
 function RouteControls({
   label,
   route,
@@ -63,11 +61,13 @@ function RouteControls({
   ignoreSavedEffort = false,
   fallbacks,
   providerNames,
+  accountPin = false,
   onChange,
 }: {
   composerParity?: boolean;
   ignoreSavedEffort?: boolean;
   fallbacks?: boolean;
+  accountPin?: boolean;
   label: string;
   route: RecordValue;
   models: DesktopModelOption[];
@@ -85,6 +85,7 @@ function RouteControls({
         composerParity={composerParity}
         ignoreSavedEffort={ignoreSavedEffort}
         fallbacks={fallbacks}
+        accountPin={accountPin}
         route={route}
         onChange={onChange}
       />
@@ -253,7 +254,7 @@ export function AgentEditorDialog({
               disabled={busy}
               onChange={(next) => {
                 setEnabled(next);
-                if (editing && !(next && !(route.provider && route.model))) onToggle?.(next, route);
+                if (editing && (!next || (route.provider && route.model))) onToggle?.(next, route);
               }}
             />
             <button type="button" aria-label={t('Close agent editor')} onClick={onCancel}>
@@ -315,7 +316,8 @@ export function AgentEditorDialog({
                 providerNames={providerNames}
                 disabled={busy}
                 composerParity
-                onChange={(selection) => setRoute(selection as unknown as RecordValue)}
+                accountPin
+                onChange={setRoute}
               />
             </div>
           </div>
@@ -431,8 +433,8 @@ export function RouteEditorDialog({
                 disabled={busy}
                 composerParity={target.modelKind !== 'webSearch'}
                 ignoreSavedEffort={target.modelKind === 'webSearch'}
-                onChange={(selection) => {
-                  const picked = selection as unknown as RecordValue;
+                accountPin={target.modelKind !== 'webSearch'}
+                onChange={(picked) => {
                   setRoute(picked);
                   // An agent left off for want of a model is switched on by picking one.
                   if (usageEditable && !enabled && !routeChainComplete(target.route) && routeChainComplete(picked))

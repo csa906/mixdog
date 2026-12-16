@@ -45,16 +45,15 @@
   .workspace > .session-header,
   .conversation {
     --pane-inset: 24px;
-    /* Keep the smooth pane-relative ramp, but cap the visible composer at
-       800px after the two 24px insets. Transcript and composer retain one
-       reading frame without stretching too far across a wide pane.
-       Container units resolve where the token is spent. The per-device
-       "Chat width" (chat-width-preference.ts) replaces the ramp with its own
-       cap; every spender takes it as a max-width, so a cap wider than the
-       pane just fills the pane. */
-    --pane-column: var(--mx-chat-column, clamp(800px, 80cqi, 848px));
+    /* The reading column is 768px of text (design/mockups/transcript-default-theme),
+       whatever the pane's width: the column adds the two insets the rows and
+       the composer's text spend on each side. Transcript and composer keep one
+       reading frame. The per-device "Chat width" (chat-width-preference.ts)
+       replaces it with its own cap; every spender takes it as a max-width, so
+       a cap wider than the pane just fills the pane. */
+    --pane-column: var(--mx-chat-column, calc(768px + 2 * (var(--pane-inset) + var(--transcript-text-inset))));
     /* var() substitution happens AFTER the cascade, so these two follow
-       --pane-column wherever the ramp puts it. */
+       --pane-column wherever it lands. */
     --pane-scroll-column: calc(var(--pane-column) - var(--mx-scrollbar-gutter));
     --pane-card: calc(var(--pane-column) - 2 * var(--pane-inset));
   }
@@ -72,7 +71,7 @@
 @container studio-pane (min-width: 768px) {
   .studio-shell {
     --pane-inset: 24px;
-    --pane-column: clamp(800px, 80cqi, 848px);
+    --pane-column: calc(768px + 2 * (var(--pane-inset) + var(--transcript-text-inset)));
     --pane-scroll-column: calc(var(--pane-column) - var(--mx-scrollbar-gutter));
     --pane-card: calc(var(--pane-column) - 2 * var(--pane-inset));
   }
@@ -90,7 +89,7 @@
 @container mixdog-pane (min-width: 768px) {
   .studio-shell {
     --pane-inset: 24px;
-    --pane-column: clamp(800px, 80cqi, 848px);
+    --pane-column: calc(768px + 2 * (var(--pane-inset) + var(--transcript-text-inset)));
     --pane-scroll-column: calc(var(--pane-column) - var(--mx-scrollbar-gutter));
     --pane-card: calc(var(--pane-column) - 2 * var(--pane-inset));
   }
@@ -111,7 +110,7 @@
 }
 /* Studio's gallery and the TASK header consume the full pane width.
    Keep this override below the Studio shell so its dock, like the session
-   dock, retains the pane's 800/848px reading column. */
+   dock, retains the pane's reading column (768px of text). */
 .workspace > .session-header,
 .studio-stage-host {
   --pane-column: 100%;
@@ -343,8 +342,27 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) :is(.transcript-shell
   width: 100%;
   pointer-events: none;
 }
-.transcript-virtual-row:has([data-transcript-pending]) {
+.transcript-virtual-row:not([data-disclosure-animating]):has([data-transcript-pending]) {
   min-height: var(--transcript-measured-height, 0px);
+}
+/* A card's height seat (transcript-height-motion.tsx): the box its owner's changes ease, over its content, a formatting
+   root that keeps its children's margins, so the box is exactly as tall as the content it shows. While it eases (or
+   stays shut for its owner to take the content away), what does not fit is cut top to bottom only. */
+.height-seat-content {
+  display: flow-root;
+}
+[data-height-seat][data-disclosure-animating] {
+  overflow-x: visible;
+  overflow-y: clip;
+}
+/* The lead grows above an existing status line, not across its text. */
+.transcript-virtual-row[data-disclosure-animating]:has(> [data-tag="Thinking"]) {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+.transcript-virtual-row-content[data-tag="Thinking"] {
+  flex: none;
 }
 .transcript-virtual-row:has(.live-activity-reasoning) {
   overflow: visible;
@@ -371,7 +389,7 @@ html:is([data-window-material="mica"], [data-mixdog-skin]) :is(.transcript-shell
 .transcript-virtual-row-content[data-tag="UserMessage"] {
   padding-bottom: 36px;
 }
-/* A prompt's foot line (.message-user-foot: its steer line and actions) takes 24px of that room and leaves 12px
+/* A prompt's foot line (.message-user-foot: its actions, send time and steer line) takes 24px of that room and leaves 12px
    under it: the row keeps the same 36px under the bubble whatever the line holds, so a steer line going or
    actions showing moves nothing, and shown actions never touch the row below. */
 .transcript-virtual-row-content[data-tag="UserMessage"]:has(.message-user-foot) {
@@ -529,9 +547,8 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
   width: 8px;
   text-align: center;
 }
-/* Task transcript scale: Codex-like prose keeps paragraphs and lists on a
-   roomier 15/24 reading rhythm. The composer and compaction boundary use the
-   same reading tier; operational rows retain their smaller chrome scale. */
+/* Task transcript scale: prose keeps paragraphs and lists on a
+   15/26 reading rhythm. Operational rows retain their smaller chrome scale. */
 /* 450 optical weight: variable Geist/Pretendard fill Hangul strokes the way
    heavier chat faces do — 400 read thin next to it. */
 /* Reading surface runs Pretendard-first for BOTH scripts: with Geist leading,
@@ -543,7 +560,7 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
 .message-body {
   color: var(--mx-text);
   font-family: var(--mx-font-prose);
-  font-size: var(--mx-font-body);
+  font-size: var(--mx-font-reply);
   font-weight: var(--mx-weight-body);
   line-height: var(--mx-line-prose);
   letter-spacing: 0;
@@ -643,15 +660,46 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
   min-height: 24px;
   display: flex;
   flex-wrap: nowrap;
-  /* Centre — and every text in this row runs at ONE size (see
-     .message-time). Two different type sizes can share a row either by their
-     boxes or by their baselines, never by both, and the leftover fraction
-     snaps the clock a whole device pixel off at 125%/150% scaling. Same size = same box = same baseline. */
+  /* Centre — and every text in this row runs at ONE size. Two different type
+     sizes can share a row either by their boxes or by their baselines, never
+     by both, and the leftover fraction snaps one a whole device pixel off at
+     125%/150% scaling. Same size = same box = same baseline. */
   align-items: center;
   /* Same 7px the status rows and the live band use, so the copy control sits
      on the row's own rhythm instead of a footer-only one. */
   gap: 7px;
   margin-top: 6px;
+  color: var(--mx-text-faint);
+}
+/* The footer stays one line. The status takes the room the others leave, up to its whole phrase, so it gives way
+   first, cut with an ellipsis down to its 16px mark; then the changes pill cuts its label; the time and copy keep
+   their width. */
+.response-footer > .turn-status.complete {
+  flex: 1 1 0;
+  min-width: 16px;
+  max-width: max-content;
+}
+/* The waiting dots hop out of their 3px line box: only the phrase clips. */
+.response-footer > .turn-status.complete > span:not(.turn-status-dots) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The turn's end time: the sent message's time (.message.user .message-time), the size the status beside it takes
+   too; after the status it takes the status detail's quiet middot. */
+.response-time {
+  flex: none;
+  color: var(--mx-text-time);
+  font-size: var(--mx-font-micro);
+  line-height: var(--mx-line-meta);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  user-select: none;
+}
+.turn-status + .response-time::before {
+  content: "\00B7";
+  margin-right: 7px;
   color: var(--mx-text-faint);
 }
 .turn-changes-footer-pill {
@@ -676,6 +724,11 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
   text-overflow: ellipsis;
   cursor: pointer;
 }
+.turn-changes-footer-pill > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .turn-changes-footer-pill:hover {
   background: var(--mx-hover);
   color: var(--mx-text);
@@ -688,19 +741,6 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
    turn (turn-status / compaction divider), so it always carries visible
    content and stays in flow — the 20px gap starts under it. Mid-turn parts
    render no footer at all, so nothing floats over the next row. */
-/* The clock is built exactly like the status row beside it: a 24px box, one
-   20px line inside it, and the SAME type size as the phrase. The 12px metadata
-   tier is what pulled it off the line — a smaller face centred in the same row
-   carries a different baseline, and the remainder landed on a half device
-   pixel at fractional display scaling. It stays quiet through colour instead. */
-.message-time {
-  min-height: 24px;
-  display: inline-flex;
-  align-items: center;
-  font-size: var(--mx-font-ui);
-  line-height: var(--mx-line-ui);
-  white-space: nowrap;
-}
 /* One status slot, 16px lead-in + a 24px row = 40px below the content above
    it: the completion footer here and the live band row (TranscriptList: the
    row above a band takes no step, the band row leads in 16px). Swapping one
@@ -709,6 +749,13 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
 .response-footer-trailing:has(.turn-status) {
   min-height: 24px;
   margin-top: 16px;
+}
+/* A mid-loop reply whose status phrase moved to a later turn keeps only its
+   end time, sitting flush under the message like a user prompt's foot line. */
+.message.assistant .response-footer:has(.response-time):not(:has(.turn-status)),
+.response-footer-trailing:has(.response-time):not(:has(.turn-status)) {
+  min-height: 24px;
+  margin-top: 0;
 }
 /* The footer of a turn with cards follows them (the status line is the last
    thing of the turn), outside the message: same copy control, same rhythm. */
@@ -730,8 +777,8 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
 }
 .message.assistant:hover .response-footer .message-actions,
 .message.assistant:focus-within .response-footer .message-actions,
-.transcript-live-part:hover ~ .response-footer-trailing .message-actions,
-.transcript-live-part:focus-within ~ .response-footer-trailing .message-actions,
+.transcript-live-part:hover ~ [data-height-seat] .response-footer-trailing .message-actions,
+.transcript-live-part:focus-within ~ [data-height-seat] .response-footer-trailing .message-actions,
 .response-footer-trailing:hover .message-actions,
 .response-footer-trailing:focus-within .message-actions,
 .message.assistant .response-footer .message-actions:hover,
@@ -795,9 +842,37 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
   font-size: var(--mx-font-micro);
   opacity: 0.8;
 }
+/* The date above the first message of a local day (transcript-message-time.tsx): the bot chat's day pill
+   (agent-chat.css .mx-chat-day). It is part of that message's row, so the row is measured, pinned and anchored
+   with it. */
+.transcript-day-divider {
+  display: flex;
+  justify-content: center;
+  padding: 4px 0 14px;
+  user-select: none;
+}
+.transcript-day-divider > time {
+  padding: 3px 12px;
+  border-radius: var(--mx-radius-pill);
+  color: var(--mx-text-muted);
+  background: color-mix(in srgb, var(--mx-text) 7%, transparent);
+  font-size: var(--mx-font-micro);
+  line-height: var(--mx-line-meta);
+}
+/* A prompt's send time ends its foot line, always shown, on the bot chat's time ink (.mx-chat-time). */
+.message.user .message-time {
+  flex: none;
+  padding: 0 2px;
+  color: var(--mx-text-time);
+  font-size: var(--mx-font-micro);
+  line-height: var(--mx-line-meta);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  user-select: none;
+}
 /* The one 24px line under a user bubble: the actions (hidden at rest, revealed by the
-   .message hover/focus rule), then the steer line, which ends on the bubble's right edge. Taller touch targets
-   centre on it and hang past it, so it stays 24px. */
+   .message hover/focus rule), the send time, then the steer line, which ends on the bubble's right edge. Taller
+   touch targets centre on it and hang past it, so it stays 24px. */
 .message.user .message-user-foot {
   height: 24px;
   max-width: 100%;
@@ -851,8 +926,10 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
   /* The ✓ ends flush with the bubble's right edge like the ✕ box does. */
   place-items: center end;
 }
+/* Touch: the ✕ takes the compact 28px tier Copy and Undo use, so Copy, ✕ and
+   Send now read as one group; the slot keeps the row's 44px height. */
 .message-steer[data-touch] .message-steer-slot {
-  width: 44px;
+  width: 28px;
   height: 44px;
 }
 /* The ✓ is no tap target: its box stays narrow, so it sits beside the row's actions. */
@@ -889,13 +966,9 @@ html:is([data-mixdog-skin], [data-mixdog-user-theme]) .welcome-logo {
 .message-steer[data-touch] .message-steer-cancel {
   opacity: 1;
 }
-/* The ✕ sits at its tap box's inner end, next to Send now; the rest of the
-   box reaches out to the left, where nothing else is. */
 .message-steer[data-touch] .message-steer-cancel {
-  width: 44px;
-  height: 44px;
-  justify-items: end;
-  padding-right: 2px;
+  width: 28px;
+  height: 28px;
 }
 /* The 44px tap row centres on the 24px foot line, its extra 10px hanging
    past it on each side. */
@@ -936,6 +1009,10 @@ html[data-mixdog-mobile-tabs] .transcript-virtual-row:has(.message-user-foot .me
 /* Phone: the text takes the touch tier; "Send now" is a 44px tap target. */
 html[data-mixdog-mobile-tabs] .message.user .message-steer {
   font-size: 13px;
+}
+/* Phone: the 28px actions rest shown, so the line packs them closer to the time. */
+html[data-mixdog-mobile-tabs] .message.user .message-user-foot {
+  gap: 2px;
 }
 .message-steer[data-touch] .message-steer-action {
   min-height: 44px;
@@ -1008,7 +1085,7 @@ html[data-mixdog-mobile-tabs] .message.user .message-steer {
   }
 }
 .markdown pre {
-  padding: 12px;
+  padding: 14px;
   border: 0;
   /* Content containers share one rounded-10 language (Grok-web cleanliness):
      code blocks, shell output, diffs, and tables all read as quiet cards,
@@ -1019,9 +1096,151 @@ html[data-mixdog-mobile-tabs] .message.user .message-steer {
      inset well. */
   background: transparent;
   box-shadow: 0 0 0 var(--mx-hairline) var(--mx-border-muted);
-  /* Code is an operational tier inside prose: the mono face has a larger
-     optical body, so 13px sits cleanly beside 14px reading text without
-     protruding. */
+  /* Code is an operational tier inside prose: Settings → Theme → Code size,
+     13px by default, at exactly its pixels. */
   font-size: var(--mx-font-code);
   line-height: var(--mx-line-ui);
+}
+
+/* Find in conversation: the terminal find bar (26-editor.css .terminal-find*) at the pane's top right, a quiet scope
+   line under it on the same sheet. Matches are marked on the warning hue so they never read as links or selection. */
+.conversation-find-anchor {
+  position: absolute;
+  top: 6px;
+  right: 10px;
+  z-index: 9;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  max-width: calc(100% - 20px);
+}
+.conversation-find-anchor > .terminal-find {
+  position: static;
+}
+.conversation-find-anchor:has(.conversation-find-scope) > .terminal-find {
+  border-radius: 10px 10px 0 0;
+  box-shadow: none;
+}
+.conversation-find-input {
+  width: 180px;
+  min-width: 0;
+  font-family: var(--mx-font-prose);
+}
+.conversation-find-scope {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: -1px;
+  padding: 6px 10px 7px;
+  border: 1px solid var(--mx-border);
+  border-top-color: var(--mx-border-muted);
+  border-radius: 0 0 10px 10px;
+  background: var(--mx-bg-base);
+  box-shadow: var(--mx-popup-shadow);
+  color: var(--mx-text-muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+.conversation-find-scope button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--mx-accent);
+  font: inherit;
+  cursor: pointer;
+}
+.conversation-find-scope button:hover:not(:disabled) {
+  text-decoration: underline;
+}
+.conversation-find-scope button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+@container conversation-pane (max-width: 520px) {
+  .conversation-find-anchor {
+    left: 8px;
+    right: 8px;
+    max-width: none;
+  }
+  .conversation-find-input {
+    flex: 1;
+    width: auto;
+  }
+}
+/* The phone: a full-width strip under the session header, on the touch tiers. */
+.conversation-find-anchor[data-docked] {
+  top: 0;
+  left: 0;
+  right: 0;
+  max-width: none;
+}
+.conversation-find-anchor[data-docked] > .terminal-find {
+  height: auto;
+  padding: 4px 4px 4px 12px;
+  border-width: 1px 0;
+  border-color: var(--mx-border-muted);
+  border-radius: 0;
+  box-shadow: none;
+}
+.conversation-find-anchor[data-docked] .conversation-find-input {
+  flex: 1;
+  width: auto;
+  height: 36px;
+  font-size: 16px;
+  border-radius: var(--mx-radius-lg);
+}
+.conversation-find-anchor[data-docked] .conversation-find-count {
+  min-width: 0;
+}
+.conversation-find-anchor[data-docked] .terminal-find-button {
+  width: var(--mx-touch-row-main);
+  height: var(--mx-touch-main);
+}
+.conversation-find-anchor[data-docked] .terminal-find-button svg {
+  width: 20px;
+  height: 20px;
+  stroke-width: 1.75px;
+}
+.conversation-find-anchor[data-docked] .conversation-find-scope {
+  margin-top: 0;
+  padding: 4px 12px 6px;
+  border-width: 0 0 1px;
+  border-radius: 0;
+  box-shadow: none;
+}
+::highlight(conversation-find) {
+  background-color: color-mix(in srgb, var(--mx-warning, #ffb52e) 24%, transparent);
+}
+::highlight(conversation-find-current) {
+  background-color: var(--mx-warning, #ffb52e);
+  color: #1d1400;
+}
+/* A folded part holds a match: the row says so and stays folded. */
+.conversation-find-fold-hint {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 20px;
+  margin-inline-start: 6px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  background: color-mix(in srgb, var(--mx-warning) 24%, transparent);
+  color: var(--mx-warning);
+  font: 400 12px / 16px var(--mx-font-prose);
+  white-space: nowrap;
+  vertical-align: middle;
+}
+button.conversation-find-fold-hint {
+  cursor: pointer;
+}
+html[data-mixdog-mobile-tabs] button.conversation-find-fold-hint {
+  min-height: 24px;
+}
+.transcript-virtual-row[data-find-current="fold"] .conversation-find-fold-hint {
+  background: var(--mx-warning);
+  color: #1d1400;
+  font-weight: 600;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mx-warning) 35%, transparent);
 }

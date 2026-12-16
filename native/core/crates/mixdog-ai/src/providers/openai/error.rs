@@ -14,6 +14,8 @@ use mixdog_core_api::domain::provider::ProviderError;
 use mixdog_core_api::domain::provider::TransportFault;
 use serde_json::Value;
 
+use crate::retry::classify::kind_from_status;
+
 const MESSAGE_LIMIT: usize = 200;
 
 pub(super) const CONNECTION_LIMIT: &str = "websocket_connection_limit_reached";
@@ -99,24 +101,9 @@ pub(super) fn kind_from_code(code: &str) -> Option<ErrorKind> {
         | "not_found_error"
         | "model_not_found"
         | "model_not_supported"
-        | "unsupported_parameter" => ErrorKind::InvalidRequest,
-        _ => return None,
-    })
-}
-
-fn kind_from_status(status: u16) -> Option<ErrorKind> {
-    Some(match status {
-        401 => ErrorKind::Auth,
-        402 => ErrorKind::Billing,
-        403 => ErrorKind::Permission,
-        413 => ErrorKind::RequestTooLarge,
-        429 => ErrorKind::RateLimited,
-        529 => ErrorKind::Overloaded,
-        408 | 409 | 425 => ErrorKind::Transient,
-        // Edge-proxy statuses carry no verdict.
-        525 | 526 => return None,
-        400..=499 => ErrorKind::InvalidRequest,
-        500..=599 => ErrorKind::Transient,
+        | "unsupported_parameter"
+        // A persistent deadline that ran out is the request's end, never a failure to send again.
+        | "reasoning_deadline_exceeded" => ErrorKind::InvalidRequest,
         _ => return None,
     })
 }
@@ -129,6 +116,41 @@ fn lowered(value: Option<&Value>) -> Option<String> {
 /// Header lookup, case-insensitive.
 pub(super) fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim())
+}
+
+pub(crate) fn access_denial(code: &str) -> bool {
+    matches!(
+        code,
+        "invalid_workspace_selected"
+            | "codex_workspace_access_denied"
+            | "access_program_not_enabled"
+            | "request_authorization_denied"
+            | "runtime_assertion_invalid"
+            | "runtime_instance_paused"
+            | "runtime_instance_revoked"
+            | "invalid_agent_instance_assertion"
+    )
+}
+
+/// Codex may return the denial in the upgrade headers alone. Never carry the decoded message into the trace.
+pub(super) fn classify_compact_403(response: &ErrorResponse, error: &mut ProviderError) -> bool {
+    use base64::Engine;
+
+    let encoded = header(&response.headers, "x-error-json").filter(|value| !value.is_empty());
+    let authorization = header(&response.headers, "x-openai-authorization-error").filter(|value| !value.is_empty());
+    let denial = |bytes: &[u8]| {
+        let value: Value = serde_json::from_slice(bytes).ok()?;
+        lowered(value.pointer("/detail/code").or_else(|| value.pointer("/error/code"))).filter(|code| access_denial(code))
+    };
+    let code = denial(&response.body).or_else(|| {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded?).ok()?;
+        denial(&bytes)
+    });
+    if let Some(code) = code {
+        error.kind = ErrorKind::Permission;
+        error.code = Some(code);
+    }
+    response.body.is_empty() && encoded.is_none() && authorization.is_none() && error.kind == ErrorKind::Permission && error.should_retry != Some(false)
 }
 
 fn retry_after(headers: &[(String, String)], now_ms: u64) -> Option<Duration> {
@@ -204,10 +226,8 @@ pub(super) fn classify(failure: &Failure<'_>) -> ProviderError {
         .or_else(|| lowered(failure.envelope.and_then(|e| e.get("error"))));
     let kind_type = lowered(failure.error.and_then(|e| e.get("type")));
     let by_code = [code.as_deref(), kind_type.as_deref()].into_iter().flatten().filter_map(kind_from_code).min_by_key(|kind| rank(*kind));
-    let status = failure.status.or_else(|| {
-        let sources: Vec<&Value> = failure.error.into_iter().chain(failure.envelope).collect();
-        typed_status(&sources)
-    });
+    let sources: Vec<&Value> = failure.error.into_iter().chain(failure.envelope).collect();
+    let status = failure.status.or_else(|| typed_status(&sources));
     let kind = by_code.or_else(|| status.and_then(kind_from_status)).unwrap_or(if failure.wire_event && status.is_none() {
         ErrorKind::Transient
     } else {
@@ -227,7 +247,6 @@ pub(super) fn classify(failure: &Failure<'_>) -> ProviderError {
         "false" => Some(false),
         _ => None,
     });
-    let sources: Vec<&Value> = failure.error.into_iter().chain(failure.envelope).collect();
     err.reset_at = reset_at(&sources, failure.now_ms);
     err.message = failure
         .error

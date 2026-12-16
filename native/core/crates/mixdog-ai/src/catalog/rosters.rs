@@ -165,6 +165,7 @@ pub fn roster_files(provider: &str) -> &'static [&'static str] {
         "muse-code-oauth" => &["muse-code-oauth-models.json"],
         "mimo-oauth" => &["mimo-oauth-models.json"],
         "antigravity-oauth" => &["antigravity-oauth-models.json"],
+        "acp-antigravity" => &["acp-antigravity-models.json"],
         "command-code-oauth" => &["command-code-oauth-models.json"],
         "opencode-go-oauth" => &["opencode-go-oauth-models.json"],
         _ => &[],
@@ -173,7 +174,7 @@ pub fn roster_files(provider: &str) -> &'static [&'static str] {
 
 /// `rosterProviders()`: the providers whose roster files differ, in the registry's order (`anthropic` shares
 /// `anthropic-oauth`'s file and is not listed again).
-pub const ROSTER_PROVIDERS: [&str; 9] = [
+pub const ROSTER_PROVIDERS: [&str; 10] = [
     "openai-oauth",
     "anthropic-oauth",
     "gemini",
@@ -181,6 +182,7 @@ pub const ROSTER_PROVIDERS: [&str; 9] = [
     "muse-code-oauth",
     "mimo-oauth",
     "antigravity-oauth",
+    "acp-antigravity",
     "command-code-oauth",
     "opencode-go-oauth",
 ];
@@ -221,10 +223,6 @@ fn extract_rows(raw: Value) -> Vec<Value> {
 fn parse_rows(bytes: &[u8]) -> Vec<Value> {
     let Ok(raw) = serde_json::from_slice::<Value>(bytes) else { return Vec::new() };
     extract_rows(raw)
-}
-
-fn roster_name(roster: super::oauth_cache::Roster) -> &'static str {
-    roster.provider_name()
 }
 
 /// `rowId`: `String(row?.id || row?.name || row?.slug || '').trim()`.
@@ -318,7 +316,7 @@ impl Rosters {
         let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
             if let Some((roster, _)) = oauth {
                 let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-                tracing::warn!("[{}] {file_name} is damaged (not JSON)", roster_name(roster));
+                tracing::warn!("[{}] {file_name} is damaged (not JSON)", roster.provider_name());
             }
             return Arc::from([]);
         };

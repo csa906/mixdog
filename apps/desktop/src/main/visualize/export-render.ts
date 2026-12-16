@@ -3,7 +3,7 @@ import { getSharedOffscreenPartition, type OffscreenRenderHooks } from '../offsc
 import { tagRendererSurface } from '../process-memory-diagnostics';
 import { IGNORED_REQUEST_ERRORS } from './host-page-observer';
 import { isOffscreenOriginUrl } from './offscreen-origins';
-import { isResizeObserverDeferral, localizeProblemText } from './page-problems';
+import { isResizeObserverDeferral, leasePrefixOf, localizeProblemText } from './page-problems';
 
 /** Viewport width the page lays out at, and the tallest/widest PNG taken. */
 const EXPORT_WIDTH = 1280;
@@ -188,10 +188,22 @@ export async function actPageOffscreen<T>(
     capture: (result: T) => boolean;
   }
 ): Promise<{ data: { result: T; png?: Buffer }; problems: string[] }> {
-  return withOffscreenPage(pageUrl, allowNetwork, { ...options, size: options.viewport }, async (window) => {
-    const result = await work((script) => window.webContents.executeJavaScript(script));
-    return options.capture(result) ? { result, png: (await window.webContents.capturePage()).toPNG() } : { result };
-  });
+  return withOffscreenPage(
+    pageUrl,
+    allowNetwork,
+    { ...options, size: options.viewport, navigable: true },
+    async (window, _settled, lease) => {
+      // A same-document change (`history.pushState`) moves the address without a navigation to refuse.
+      const own = () => window.webContents.getURL().startsWith(lease);
+      const result = await work(async (script) => {
+        if (!own()) throw new Error('the page left the address it was opened at before this step');
+        return window.webContents.executeJavaScript(script);
+      });
+      // No picture of another page; the steps' report stands.
+      if (!options.capture(result) || !own()) return { result };
+      return { result, png: (await window.webContents.capturePage()).toPNG() };
+    }
+  );
 }
 
 /** A picture is taken once two captures this far apart match… */
@@ -214,7 +226,8 @@ export function stabilitySample(image: import('electron').NativeImage): Buffer {
   return typeof scaled.toBitmap === 'function' ? scaled.toBitmap() : scaled.toPNG();
 }
 
-const pauseAbortable = (ms: number, signal?: AbortSignal): Promise<void> =>
+/** `sleep` that ends early once `signal` aborts. */
+export const pauseAbortable = (ms: number, signal?: AbortSignal): Promise<void> =>
   new Promise<void>((resolve) => {
     if (signal?.aborted) return resolve();
     const done = () => {
@@ -226,12 +239,10 @@ const pauseAbortable = (ms: number, signal?: AbortSignal): Promise<void> =>
     signal?.addEventListener('abort', done, { once: true });
   });
 
-/** In a page: whether it shows a password field (a sign-in form), which a
- *  card picture must never capture. Walks same-origin iframes (including
- *  `iframe srcdoc`) and statically parses opaque script-less `iframe[srcdoc]`
- *  HTML via `DOMParser` without running scripts in the frame. */
-export const VISIBLE_PASSWORD_SCRIPT = `(() => {
-  const visible = (el, view) => {
+/** In-page helpers both frame checks share: whether an element is visible, whether a frame's sandbox keeps it from
+ *  running script, and a document with every open shadow tree under it (a web component's field is as visible as any
+ *  other). */
+const FRAME_CHECK_HELPERS = `const visible = (el, view) => {
     const box = el.getBoundingClientRect();
     const style = view && view.getComputedStyle ? view.getComputedStyle(el) : getComputedStyle(el);
     return box.width > 0 && box.height > 0 && style.visibility !== 'hidden' && style.display !== 'none' && Number(style.opacity) > 0;
@@ -241,6 +252,18 @@ export const VISIBLE_PASSWORD_SCRIPT = `(() => {
     if (frame.sandbox && typeof frame.sandbox.contains === 'function') return !frame.sandbox.contains('allow-scripts');
     return !/(?:^|\\s)allow-scripts(?:\\s|$)/i.test(frame.getAttribute('sandbox') || '');
   };
+  const scopes = (root) => {
+    const out = [root];
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) out.push(...scopes(el.shadowRoot));
+    return out;
+  };`;
+
+/** In a page: whether it shows a password field (a sign-in form), which a
+ *  card picture must never capture. Walks same-origin iframes (including
+ *  `iframe srcdoc`) and statically parses opaque script-less `iframe[srcdoc]`
+ *  HTML via `DOMParser` without running scripts in the frame. */
+export const VISIBLE_PASSWORD_SCRIPT = `(() => {
+  ${FRAME_CHECK_HELPERS}
   const hasStaticSrcdocPassword = (html, depth = 0) => {
     if (depth > 8 || typeof DOMParser !== 'function') return true;
     const parsed = new DOMParser().parseFromString(String(html || ''), 'text/html');
@@ -251,12 +274,6 @@ export const VISIBLE_PASSWORD_SCRIPT = `(() => {
       }
     }
     return false;
-  };
-  // A document and every open shadow tree under it: a web component's field is as visible as any other.
-  const scopes = (root) => {
-    const out = [root];
-    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) out.push(...scopes(el.shadowRoot));
-    return out;
   };
   const hasPassword = (doc) => {
     if (!doc || typeof doc.querySelectorAll !== 'function') return false;
@@ -297,21 +314,7 @@ function verifyUnscriptedChildrenScript(counts: {
   okOther: number;
 }): string {
   return `(() => {
-    const visible = (el, view) => {
-      const box = el.getBoundingClientRect();
-      const style = view && view.getComputedStyle ? view.getComputedStyle(el) : getComputedStyle(el);
-      return box.width > 0 && box.height > 0 && style.visibility !== 'hidden' && style.display !== 'none' && Number(style.opacity) > 0;
-    };
-    const isScriptDisabled = (frame) => {
-      if (typeof frame.hasAttribute !== 'function' || !frame.hasAttribute('sandbox')) return false;
-      if (frame.sandbox && typeof frame.sandbox.contains === 'function') return !frame.sandbox.contains('allow-scripts');
-      return !/(?:^|\\s)allow-scripts(?:\\s|$)/i.test(frame.getAttribute('sandbox') || '');
-    };
-    const scopes = (root) => {
-      const out = [root];
-      for (const el of root.querySelectorAll('*')) if (el.shadowRoot) out.push(...scopes(el.shadowRoot));
-      return out;
-    };
+    ${FRAME_CHECK_HELPERS}
     let scriptedSrcdoc = 0;
     let scriptedOther = 0;
     let coveredSrcdoc = 0;
@@ -632,10 +635,14 @@ async function withOffscreenPage<T>(
     size?: { width: number; height: number };
     checkPassword?: boolean;
     quietMs?: number;
+    /** The page may navigate within the lease it was loaded from. */
+    navigable?: boolean;
   },
   work: (
     window: import('electron').BrowserWindow,
-    settled: { refused: boolean; image: import('electron').NativeImage | null; stable: boolean }
+    settled: { refused: boolean; image: import('electron').NativeImage | null; stable: boolean },
+    /** The URL prefix of the lease the page was loaded from. */
+    lease: string
   ) => Promise<T>
 ): Promise<{ data: T; problems: string[] }> {
   const roots = options.roots ?? [];
@@ -703,7 +710,10 @@ async function withOffscreenPage<T>(
     };
     unregister = setup.register(contentsId, render);
     contents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    contents.on('will-navigate', (event) => event.preventDefault());
+    const lease = leasePrefixOf(`${origin}${page.pathname}`);
+    contents.on('will-navigate', (event, url) => {
+      if (!(options.navigable && lease && url.startsWith(lease))) event.preventDefault();
+    });
     contents.on('console-message', (event) => {
       const { level, message, lineNumber } = event as unknown as { level: string; message: string; lineNumber: number };
       const problem = exportConsoleProblem(level, message, lineNumber, roots);
@@ -735,7 +745,7 @@ async function withOffscreenPage<T>(
         quietMs: options.quietMs,
         idle: () => open.size === 0,
       });
-      return work(window, settled);
+      return work(window, settled, lease);
     };
     const rendering = draw();
     // The window is destroyed when the deadline wins: a late failure of the

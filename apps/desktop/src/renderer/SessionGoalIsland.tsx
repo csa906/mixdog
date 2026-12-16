@@ -14,7 +14,7 @@ import {
   goalDisplayStatus,
   goalBudgetFraction,
   goalDrawerTimeLabel,
-  goalElapsedHoursMinutesLabel,
+  goalDrawerElapsedLabel,
   goalSegmentTimeLabel,
   goalHasBackgroundWork,
   goalStateKind,
@@ -30,12 +30,7 @@ import { ComposerGoalDialog } from './ComposerGoalDialog';
 import { IslandPanelHead } from './IslandPanelFoot';
 import { useClock } from './use-clock';
 
-export {
-  formatGoalDuration,
-  goalCompletedTimeLabel,
-  goalElapsedLabel,
-  goalTimeLabel,
-} from './session-goal-presentation';
+export { goalCompletedTimeLabel, goalElapsedLabel, goalTimeLabel } from './session-goal-presentation';
 
 const RING_RADIUS = 6.2;
 const RING_LENGTH = 2 * Math.PI * RING_RADIUS;
@@ -271,6 +266,23 @@ function splitTrailingCount(label: string): [string, string] | null {
   return match ? [match[1] ?? '', match[2] ?? ''] : null;
 }
 
+/** A fold button's name with its chevron, the count after it when the label ends in one. */
+function FoldLabel({ label }: { label: string }) {
+  const parts = splitTrailingCount(label);
+  return parts ? (
+    <>
+      <span>{parts[0]}</span>
+      <MxIcon name="chevron-down" size={12} />
+      <span className="session-goal-fold-count">{parts[1]}</span>
+    </>
+  ) : (
+    <>
+      {label}
+      <MxIcon name="chevron-down" size={12} />
+    </>
+  );
+}
+
 /** The step list: remaining rows (the first few, working ones
  *  always, the rest folded) and a fold for the finished and dropped ones. */
 function TodoList({ todo, finishedOpenByDefault }: { todo: TodoSnapshot; finishedOpenByDefault: boolean }) {
@@ -284,10 +296,6 @@ function TodoList({ todo, finishedOpenByDefault }: { todo: TodoSnapshot; finishe
   const doneOpen = showDone ?? (finishedOpenByDefault && remaining.length === 0);
   const remainingLabel = t('Remaining {{n}}', { n: remaining.length });
   const remainingParts = splitTrailingCount(remainingLabel);
-  const restLabel = t('Rest {{n}}', { n: rest.length });
-  const restParts = splitTrailingCount(restLabel);
-  const doneLabel = todoDoneLabel(done);
-  const doneParts = splitTrailingCount(doneLabel);
   return (
     <div className="session-goal-tasks">
       {remaining.length > 0 && (
@@ -315,18 +323,7 @@ function TodoList({ todo, finishedOpenByDefault }: { todo: TodoSnapshot; finishe
                 aria-controls={restListId}
                 onClick={() => setShowRest(!showRest)}
               >
-                {restParts ? (
-                  <>
-                    <span>{restParts[0]}</span>
-                    <MxIcon name="chevron-down" size={12} />
-                    <span className="session-goal-fold-count">{restParts[1]}</span>
-                  </>
-                ) : (
-                  <>
-                    {restLabel}
-                    <MxIcon name="chevron-down" size={12} />
-                  </>
-                )}
+                <FoldLabel label={t('Rest {{n}}', { n: rest.length })} />
               </button>
               <ul id={restListId} className="session-goal-task-list" hidden={!showRest}>
                 <TodoRows items={rest} phases={todo.phases} headings={headings} />
@@ -345,18 +342,7 @@ function TodoList({ todo, finishedOpenByDefault }: { todo: TodoSnapshot; finishe
             aria-controls={doneListId}
             onClick={() => setShowDone(!doneOpen)}
           >
-            {doneParts ? (
-              <>
-                <span>{doneParts[0]}</span>
-                <MxIcon name="chevron-down" size={12} />
-                <span className="session-goal-fold-count">{doneParts[1]}</span>
-              </>
-            ) : (
-              <>
-                {doneLabel}
-                <MxIcon name="chevron-down" size={12} />
-              </>
-            )}
+            <FoldLabel label={todoDoneLabel(done)} />
           </button>
           <ul id={doneListId} className="session-goal-task-list" hidden={!doneOpen}>
             <TodoRows items={done} phases={todo.phases} headings={headings} />
@@ -478,9 +464,8 @@ export function useSessionGoal(snapshot: Snapshot) {
   const backgroundWorking = goalHasBackgroundWork(snapshot, agentWorking);
   const displayStatus = goal ? goalDisplayStatus(goal, snapshot, agentWorking) : 'active';
   const waiting =
-    displayStatus === 'responding' ||
-    (displayStatus === 'active' &&
-      (backgroundWorking || Boolean((snapshot.busy || snapshot.commandBusy) && !snapshot.toolApproval)));
+    displayStatus === 'active' &&
+    (backgroundWorking || Boolean((snapshot.busy || snapshot.commandBusy) && !snapshot.toolApproval));
   // biome-ignore lint/correctness/useExhaustiveDependencies: sessionId and goal id are the reset triggers
   useEffect(() => {
     setError('');
@@ -506,9 +491,7 @@ export function useSessionGoal(snapshot: Snapshot) {
   };
   const progress = todoProgress(todo);
   const kind = goal ? goalStateKind(goal, displayStatus) : todoStateKind(progress);
-  const stateLabel = goal
-    ? goalStateLabel(goal, kind, displayStatus)
-    : t(kind === 'complete' ? 'Complete' : 'In progress');
+  const stateLabel = goal ? goalStateLabel(goal, kind) : t(kind === 'complete' ? 'Complete' : 'In progress');
   const objective = String(goal?.objective || '');
   const shortTitle = String(goal?.title || '');
   return {
@@ -534,7 +517,7 @@ export function useSessionGoal(snapshot: Snapshot) {
     stateLabel,
     objective,
     title: String(goal?.title || objective || t('Goal')),
-    elapsedLabel: goal ? goalElapsedHoursMinutesLabel(goal, clock) : '',
+    elapsedLabel: goal ? goalDrawerElapsedLabel(goal, clock) : '',
     terminal: goal?.status === 'complete' || goal?.status === 'stopped',
     // A stalled Goal (paused, blocked, usage limited, time budget reached)
     // waits for the user and clears like a finished one.
@@ -604,8 +587,6 @@ export function SessionGoalIsland({ snapshot }: { snapshot: Snapshot }) {
 
   useBottomFade(contentRef);
 
-  // The "More" toggle exists only while the 3-line clamp actually hides text.
-  // Measured while clamped; the drawer is display:none when closed (0 height).
   // biome-ignore lint/correctness/useExhaustiveDependencies: objective text, open and expanded are the triggers; the measured element is read through the ref
   useLayoutEffect(
     () => measureOverflow(longTextRef, objectiveExpanded, setObjectiveOverflows),
@@ -634,6 +615,7 @@ export function SessionGoalIsland({ snapshot }: { snapshot: Snapshot }) {
   const budget = goal ? goalBudgetFraction(goal, clock) : null;
   const confirming = confirmStop && !terminal;
   const primary = active ? 'pause' : 'resume';
+  const primaryLabel = t(active ? 'Pause' : 'Resume');
 
   return (
     <div
@@ -853,14 +835,14 @@ export function SessionGoalIsland({ snapshot }: { snapshot: Snapshot }) {
                       className="session-goal-control"
                       data-primary="true"
                       disabled={pending}
-                      aria-label={t(active ? 'Pause' : 'Resume')}
-                      title={t(active ? 'Pause' : 'Resume')}
+                      aria-label={primaryLabel}
+                      title={primaryLabel}
                       onClick={() => {
                         if (!active && exhausted) setEditing({ ...goal });
                         else void control(primary);
                       }}
                     >
-                      {t(active ? 'Pause' : 'Resume')}
+                      {primaryLabel}
                     </button>
                   </>
                 )}

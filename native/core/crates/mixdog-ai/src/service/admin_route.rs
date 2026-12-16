@@ -12,6 +12,8 @@ use mixdog_js::value_to_string;
 use serde_json::Map;
 use serde_json::Value;
 
+use crate::effort::EffortAuto;
+
 use super::routes::normalize_route_chain;
 
 pub const DEFAULT_PROVIDER: &str = "anthropic-oauth";
@@ -27,16 +29,7 @@ pub fn clean(v: Option<&Value>) -> String {
     }
 }
 
-/// JS truthiness of an optional value.
-pub fn truthy(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
-        Some(_) => true,
-    }
-}
+pub use mixdog_js::truthy_opt as truthy;
 
 /// `Number(v)` of an optional value (`Number(undefined)` is NaN).
 pub fn number(v: Option<&Value>) -> f64 {
@@ -72,10 +65,6 @@ fn is_undefined_or_null(v: Option<&Value>) -> bool {
 pub use crate::effort::normalize_effort_input;
 pub use crate::effort::normalize_saved_effort;
 
-fn opt_str(v: Option<String>) -> Value {
-    v.map_or(Value::Null, Value::String)
-}
-
 // context window
 
 /// `normalizeContextTokens`.
@@ -93,22 +82,38 @@ fn positive_tokens(value: Option<&Value>) -> f64 {
 pub fn context_window_range(provider: &str, context_window: Option<&Value>, max_context_window: Option<&Value>) -> (f64, f64) {
     let served = positive_tokens(context_window);
     let max_window = served.max(positive_tokens(max_context_window));
-    if served <= DEFAULT_CONTEXT_WINDOW_CEILING {
-        return (served, max_window);
-    }
     let lower = provider.to_lowercase();
-    // An agent's window is its own: its whole reported window is the default, and a selection goes below it.
-    if lower == "mixdog-local" || lower == "local" || lower.starts_with("acp-") {
+    if lower == "mixdog-local" || lower == "local" {
         return (served, max_window);
     }
-    if js_round(DEFAULT_CONTEXT_WINDOW_CEILING / max_window * 10.0) >= 10.0 {
-        return (served, max_window);
+    (default_context_window(served, max_window), max_window)
+}
+
+pub fn default_context_window(served: f64, max_window: f64) -> f64 {
+    if served <= DEFAULT_CONTEXT_WINDOW_CEILING || js_round(DEFAULT_CONTEXT_WINDOW_CEILING / max_window * 10.0) >= 10.0 {
+        return served;
     }
-    (DEFAULT_CONTEXT_WINDOW_CEILING, max_window)
+    DEFAULT_CONTEXT_WINDOW_CEILING
+}
+
+pub fn acp_context_is_default(route: &Obj) -> bool {
+    if normalize_context_tokens(route.get("contextTokens")).is_some() {
+        return false;
+    }
+    let Some(percent) = clean_context_percent(route.get("contextPercent")) else { return false };
+    match route.get("contextDefaultPercent") {
+        Some(default) => clean_context_percent(Some(default)) == Some(percent),
+        // Before the ceiling, ACP materialized its default as 100% plus the selected window.
+        None => percent == 100.0 && normalize_context_tokens(route.get("selectedContextWindow")).is_some(),
+    }
 }
 
 fn clamp_percent(p: f64) -> f64 {
     p.clamp(10.0, 100.0)
+}
+
+fn window_percent(tokens: f64, max_window: f64) -> f64 {
+    clamp_percent(js_round(tokens / max_window * 10.0) * 10.0)
 }
 
 /// The three fields of `resolveRouteContextState` (`None` = undefined).
@@ -129,33 +134,51 @@ pub fn resolve_route_context_state(route: &Obj, window_meta: Option<&Value>) -> 
     if max_window == 0.0 {
         return ContextState::default();
     }
-    let default_percent = clamp_percent(js_round(default_window / max_window * 10.0) * 10.0);
     if let Some(requested) = normalize_context_tokens(route.get("contextTokens")) {
         let tokens = (max_window * 0.1).ceil().max(requested.min(max_window));
-        if tokens == default_window {
-            return ContextState {
-                context_percent: Some(default_percent),
-                context_default_percent: Some(default_percent),
-                selected_context_window: Some(default_window),
-                context_tokens: None,
-            };
-        }
         return ContextState {
-            context_percent: Some(clamp_percent(js_round(tokens / max_window * 10.0) * 10.0)),
-            context_default_percent: Some(default_percent),
+            context_percent: Some(window_percent(tokens, max_window)),
+            context_default_percent: Some(window_percent(default_window, max_window)),
             selected_context_window: Some(tokens),
-            context_tokens: Some(tokens),
+            context_tokens: (tokens != default_window).then_some(tokens),
         };
     }
-    let requested = number(route.get("contextPercent"));
-    let percent = if requested.is_finite() && requested > 0.0 { clamp_percent(js_round(requested / 10.0) * 10.0) } else { default_percent };
-    let selected = if percent == default_percent { default_window } else { 1.0_f64.max((max_window * percent / 100.0).floor()) };
+    let acp = provider.starts_with("acp-");
+    let automatic = acp && acp_context_is_default(route);
+    let requested = if automatic { None } else { clean_context_percent(route.get("contextPercent")) };
+    context_share_state(default_window, max_window, requested, acp && route.contains_key("contextDefaultPercent"))
+}
+
+pub fn context_share_state(default_window: f64, max_window: f64, requested: Option<f64>, explicit: bool) -> ContextState {
+    let default_percent = window_percent(default_window, max_window);
+    let percent = requested.unwrap_or(default_percent);
+    // A previously explicit share may now land on the default stop (524,288 vs 500,000 on Gemini).
+    let at_default = requested.is_none() || (percent == default_percent && !explicit);
+    let selected = if at_default { default_window } else { 1.0_f64.max((max_window * percent / 100.0).floor()) };
     ContextState {
         context_percent: Some(percent),
         context_default_percent: Some(default_percent),
         selected_context_window: Some(selected),
-        context_tokens: None,
+        context_tokens: (percent == default_percent && selected != default_window).then_some(selected),
     }
+}
+
+pub fn agent_context_selection(route: &Obj, window_meta: Option<&Value>) -> Obj {
+    let state = resolve_route_context_state(route, window_meta);
+    let mut chosen = Obj::new();
+    let percent = state.context_percent.map(jnum).or_else(|| route.get("contextPercent").cloned());
+    let tokens = if state.context_default_percent.is_some() { state.context_tokens.map(jnum) } else { route.get("contextTokens").cloned() };
+    for (key, value) in [("contextPercent", percent), ("selectedContextWindow", state.selected_context_window.map(jnum)), ("contextTokens", tokens)] {
+        if let Some(value) = value.filter(|v| truthy(Some(v))) {
+            chosen.insert(key.into(), value);
+        }
+    }
+    if let Some(default) = state.context_default_percent
+        && clean(route.get("provider")).starts_with("acp-")
+    {
+        chosen.insert("contextDefaultPercent".into(), jnum(default));
+    }
+    chosen
 }
 
 // presets and saved settings
@@ -279,13 +302,18 @@ pub fn model_meta_looks_resolved(meta: Option<&Value>) -> bool {
 
 // resolveRoute
 
+fn canonical_antigravity_provider(provider: &str) -> &str {
+    if provider == "acp-antigravity-cli" { "acp-antigravity" } else { provider }
+}
+
 /// The provider a provider-less Main selector falls to; `is_known(provider, config)` is
 /// `isKnownProvider`.
 pub fn resolve_default_provider(config: &Obj, is_known: &dyn Fn(&str, &Obj) -> bool) -> String {
     let selected = find_preset(config, config.get("default"));
     let configured = clean(selected.and_then(|p| p.get("provider")));
-    if !configured.is_empty() && is_known(&configured, config) {
-        return configured;
+    let canonical = canonical_antigravity_provider(&configured);
+    if !canonical.is_empty() && is_known(canonical, config) {
+        return canonical.to_owned();
     }
     DEFAULT_PROVIDER.to_owned()
 }
@@ -329,52 +357,26 @@ pub fn resolve_route(config: &Obj, request: &Obj, is_known: &dyn Fn(&str, &Obj) 
     let explicit_model = clean(request.get("model"));
     let has_effort = request.contains_key("effort");
     let explicit_effort = if has_effort { normalize_effort_input(request.get("effort"))? } else { None };
-    let fast = request.get("fast");
     let explicit_percent = request.contains_key("contextPercent");
-    let keeps_saved_percent = !request.contains_key("contextTokens");
     let context_tokens = request.get("contextTokens");
-    let has_params = request.contains_key("modelParameters");
 
     let legacy_switch_on = config_default_auto_effort(config);
 
     let build = |provider: String, model: String, preset: Option<&Value>, saved: Obj| -> Obj {
+        let inherited = |key: &str| nullish(saved.get(key), preset.and_then(|p| p.get(key)));
         let tokens = resolve_context_tokens(context_tokens, explicit_percent, &saved, preset);
-        let effort =
-            if has_effort { explicit_effort.clone() } else { normalize_saved_effort(nullish(saved.get("effort"), preset.and_then(|p| p.get("effort")))) };
-        let fast_value = if fast.is_some() {
-            fast == Some(&Value::Bool(true))
-        } else if saved.contains_key("fast") {
-            saved.get("fast") == Some(&Value::Bool(true))
-        } else {
-            preset.is_some_and(|p| p.get("fast") == Some(&Value::Bool(true))) || fast_preference_for(config, &provider, &model)
-        };
-        let effort_auto = crate::effort::EffortAuto::from_request_soft(request, legacy_switch_on)
-            .or_else(|| {
-                crate::effort::EffortAuto::read_explicit(&saved)
-                    .or_else(|| saved.get(crate::effort::EffortAuto::LEGACY_KEY).map(|v| crate::effort::EffortAuto::from_legacy(Some(v), legacy_switch_on)))
-            })
-            .or_else(|| {
-                preset.and_then(|p| {
-                    crate::effort::EffortAuto::read_explicit_value(p)
-                        .or_else(|| p.get(crate::effort::EffortAuto::LEGACY_KEY).map(|v| crate::effort::EffortAuto::from_legacy(Some(v), legacy_switch_on)))
-                })
-            })
-            .unwrap_or_else(|| {
-                if !saved.is_empty() || preset.is_some() {
-                    crate::effort::EffortAuto::from_legacy(None, legacy_switch_on)
-                } else {
-                    crate::effort::EffortAuto::default_for_new()
-                }
-            });
-        let params = if has_params {
-            clean_model_parameters(request.get("modelParameters"))
-        } else {
-            clean_model_parameters(nullish(saved.get("modelParameters"), preset.and_then(|p| p.get("modelParameters"))))
-        };
+        let effort = if has_effort { explicit_effort.clone() } else { normalize_saved_effort(inherited("effort")) };
+        let fast_value = request.get("fast").or_else(|| saved.get("fast")).or_else(|| preset.and_then(|p| p.get("fast"))) == Some(&Value::Bool(true));
+        let effort_auto = EffortAuto::from_request_soft(request, legacy_switch_on)
+            .or_else(|| EffortAuto::read_explicit(&saved))
+            .or_else(|| saved.get(EffortAuto::LEGACY_KEY).map(|v| EffortAuto::from_legacy(Some(v), legacy_switch_on)))
+            .or_else(|| preset.map(|p| EffortAuto::resolve_value(p, legacy_switch_on)))
+            .unwrap_or_else(|| if saved.is_empty() { EffortAuto::default_for_new() } else { EffortAuto::from_legacy(None, legacy_switch_on) });
+        let params = clean_model_parameters(request.get("modelParameters").or_else(|| inherited("modelParameters")));
         let percent = if explicit_percent {
             clean_context_percent(request.get("contextPercent"))
-        } else if keeps_saved_percent {
-            clean_context_percent(nullish(saved.get("contextPercent"), preset.and_then(|p| p.get("contextPercent"))))
+        } else if context_tokens.is_none() {
+            clean_context_percent(inherited("contextPercent"))
         } else {
             None
         };
@@ -382,12 +384,18 @@ pub fn resolve_route(config: &Obj, request: &Obj, is_known: &dyn Fn(&str, &Obj) 
         route.insert("provider".into(), Value::String(provider));
         route.insert("model".into(), Value::String(model));
         route.insert("preset".into(), preset.cloned().unwrap_or(Value::Null));
-        route.insert("effort".into(), opt_str(effort));
+        route.insert("effort".into(), Value::from(effort));
         route.insert("fast".into(), Value::Bool(fast_value));
         effort_auto.write_to(&mut route);
         route.insert("modelParameters".into(), Value::Object(params));
         if let Some(p) = percent {
             route.insert("contextPercent".into(), jnum(p));
+            if clean(route.get("provider")).starts_with("acp-") {
+                let default = if explicit_percent { request.get("contextDefaultPercent") } else { saved.get("contextPercent").map(|_| &Value::Null) };
+                if let Some(default) = default {
+                    route.insert("contextDefaultPercent".into(), default.clone());
+                }
+            }
         }
         if let Some(t) = tokens {
             route.insert("contextTokens".into(), jnum(t));
@@ -398,6 +406,10 @@ pub fn resolve_route(config: &Obj, request: &Obj, is_known: &dyn Fn(&str, &Obj) 
             if let Some(v) = request.get(key) {
                 route.insert(key.into(), v.clone());
             }
+        }
+        let account = request.get("account").or_else(|| preset.and_then(|p| p.get("account")));
+        if let Some(account) = account.and_then(account_id) {
+            route.insert("account".into(), Value::String(account));
         }
         route
     };
@@ -468,7 +480,7 @@ pub fn save_model_settings(config: &mut Obj, route: &Obj, fast_capable: bool) {
     } else if (10.0..=100.0).contains(&requested) && !is_default {
         next.insert("contextPercent".into(), jnum(percent));
         del(&mut next, "contextTokens");
-    } else {
+    } else if route.contains_key("contextPercent") || route.contains_key("contextTokens") {
         del(&mut next, "contextPercent");
         del(&mut next, "contextTokens");
     }
@@ -542,7 +554,56 @@ fn workflow_leaf(route: &Value, fallback: &Value, infer_auto_from_effort: bool) 
     if let Some(t) = tokens {
         out.insert("contextTokens".into(), jnum(t));
     }
+    if let Some(account) = route_account(route) {
+        out.insert("account".into(), Value::String(account));
+    }
     Ok(Some(Value::Object(out)))
+}
+
+/// The provider account a route is pinned to: a non-empty id, else none (`null` and `""` clear a pin).
+pub fn route_account(route: &Value) -> Option<String> {
+    route.get("account").and_then(account_id)
+}
+
+fn account_id(value: &Value) -> Option<String> {
+    value.as_str().map(js_trim).filter(|account| !account.is_empty()).map(str::to_owned)
+}
+
+/// A copy of a route's primary model, as a session is created or a call sent on it: `provider` and
+/// `model` as stored, then what the route sets of effort, `fast`, the effort-auto switch, model
+/// parameters and the account pin. Every copy of a primary goes through here, so a field a route
+/// gains reaches them all. A fallback entry is not a primary and keeps no pin
+/// ([`normalize_workflow_route`] strips it).
+pub fn primary_route_fields(route: &Obj) -> Obj {
+    let mut out = Obj::new();
+    for key in ["provider", "model"] {
+        out.insert(key.into(), route.get(key).cloned().unwrap_or(Value::Null));
+    }
+    if let Some(effort) = route.get("effort").filter(|effort| effort.as_str().is_some_and(|text| !text.is_empty())) {
+        out.insert("effort".into(), effort.clone());
+    }
+    if let Some(fast) = route.get("fast").filter(|fast| fast.is_boolean()) {
+        out.insert("fast".into(), fast.clone());
+    }
+    crate::effort::EffortAuto::carry_field_map(route, &mut out);
+    if let Some(parameters) = route.get("modelParameters").filter(|parameters| parameters.is_object() || parameters.is_array()) {
+        out.insert("modelParameters".into(), parameters.clone());
+    }
+    if let Some(account) = route.get("account").and_then(account_id) {
+        out.insert("account".into(), Value::String(account));
+    }
+    out
+}
+
+/// A catalog route's create-call fields: [`primary_route_fields`] of its primary (the first entry of
+/// a list) when it names a provider and a model, else nothing.
+pub fn catalog_route_params(route: &Value) -> Obj {
+    let leaf = route.as_array().and_then(|list| list.first()).unwrap_or(route);
+    let named = |key: &str| leaf.get(key).and_then(Value::as_str).is_some_and(|text| !text.is_empty());
+    match leaf.as_object() {
+        Some(leaf) if named("provider") && named("model") => primary_route_fields(leaf),
+        _ => Obj::new(),
+    }
 }
 
 fn normalize_workflow_route_with(route: &Value, fallback: &Value, strict: bool, infer_auto_from_effort: bool) -> Result<Option<Value>, String> {
@@ -555,9 +616,17 @@ fn normalize_workflow_route_with(route: &Value, fallback: &Value, strict: bool, 
             None
         }
     };
-    let result = normalize_route_chain(route, &leaf, fallback, strict);
+    let mut result = normalize_route_chain(route, &leaf, fallback, strict);
     if let Some(e) = failure.into_inner() {
         return Err(e);
+    }
+    // An account pin is the primary's alone: a fallback runs on its provider's own account policy.
+    if let Ok(Some(Value::Object(primary))) = &mut result
+        && let Some(Value::Array(fallbacks)) = primary.get_mut("fallbacks")
+    {
+        for entry in fallbacks.iter_mut().filter_map(Value::as_object_mut) {
+            entry.shift_remove("account");
+        }
     }
     result
 }
@@ -619,32 +688,21 @@ pub fn resolve_route_effort_state(
     let route_effort = requested.as_str().map(mixdog_js::js_trim).filter(|e| !e.is_empty());
     let wants_fast = target.get("fast") == Some(&Value::Bool(true));
     let params = target.get("modelParameters").cloned().unwrap_or(Value::Null);
-    if !model_meta_looks_resolved(meta) {
-        let effective = crate::effort::resolve_route_effort(&crate::effort::EffortResolveInput {
-            provider,
-            model,
-            route_effort,
-            provider_effort,
-            model_meta: meta,
-            rejected,
-            fast: wants_fast,
-            model_parameters: Some(&params),
-            ..crate::effort::EffortResolveInput::default()
-        });
-        return (effective.map_or(Value::Null, Value::String), wants_fast);
-    }
-    let meta_val = meta.unwrap_or(&Value::Null);
     let effective = crate::effort::resolve_route_effort(&crate::effort::EffortResolveInput {
         provider,
         model,
         route_effort,
         provider_effort,
-        model_meta: Some(meta_val),
+        model_meta: meta,
         rejected,
         fast: wants_fast,
         model_parameters: Some(&params),
         ..crate::effort::EffortResolveInput::default()
     });
+    if !model_meta_looks_resolved(meta) {
+        return (effective.map_or(Value::Null, Value::String), wants_fast);
+    }
+    let meta_val = meta.unwrap_or(&Value::Null);
     let fast_check_effort = if !wants_fast && route_effort.is_none() && matches!(provider, "cursor-oauth" | "cursor-api") {
         crate::effort::resolve_route_effort(&crate::effort::EffortResolveInput {
             provider,
@@ -785,6 +843,9 @@ pub fn upsert_workflow_preset(presets: &Value, slot: &str, route: &Value) -> Res
     if let Some(p) = route.get("modelParameters") {
         preset.insert("modelParameters".into(), p.clone());
     }
+    if let Some(account) = route_account(&route) {
+        preset.insert("account".into(), Value::String(account));
+    }
     if route.get("fallbacks").and_then(Value::as_array).is_some_and(|f| !f.is_empty()) {
         preset.insert("fallbacks".into(), route["fallbacks"].clone());
     }
@@ -796,8 +857,20 @@ pub fn upsert_workflow_preset(presets: &Value, slot: &str, route: &Value) -> Res
 
 // selection validation and the Lead route
 
-const MODEL_SELECTION_KEYS: [&str; 11] =
-    ["provider", "model", "effort", "fast", "autoEffort", "effortAuto", "modelParameters", "contextPercent", "contextTokens", "fallbacks", "onlyIfEmpty"];
+const MODEL_SELECTION_KEYS: [&str; 12] = [
+    "provider",
+    "model",
+    "effort",
+    "fast",
+    "autoEffort",
+    "effortAuto",
+    "modelParameters",
+    "contextPercent",
+    "contextTokens",
+    "fallbacks",
+    "onlyIfEmpty",
+    "account",
+];
 
 /// `requiredString(value, name, maximum)`.
 fn required_string(value: Option<&Value>, name: &str, maximum: usize) -> Result<String, String> {
@@ -851,6 +924,9 @@ pub fn required_model_selection(value: &Value) -> Result<Obj, String> {
             return Err("selection.contextPercent must be a 10-point percentage from 10 to 100.".into());
         }
     }
+    if defined("account").is_some_and(|a| !(a.is_null() || a.as_str().is_some_and(|s| utf16_len(s) <= 256))) {
+        return Err("selection.account must be an account id or null.".into());
+    }
     let mut fallbacks = None;
     if let Some(list) = defined("fallbacks") {
         let Some(list) = list.as_array().filter(|l| l.len() <= 16) else {
@@ -874,7 +950,7 @@ pub fn required_model_selection(value: &Value) -> Result<Obj, String> {
     if defined("effort").is_some() {
         out.insert("effort".into(), Value::String(required_string(selection.get("effort"), "selection.effort", 64)?));
     }
-    for key in ["fast", "autoEffort", "effortAuto", "modelParameters", "contextPercent", "contextTokens"] {
+    for key in ["fast", "autoEffort", "effortAuto", "modelParameters", "contextPercent", "contextTokens", "account"] {
         if let Some(v) = defined(key) {
             out.insert(key.into(), v.clone());
         }
@@ -943,8 +1019,7 @@ pub fn start_chain_entry(config: &Obj, requested: &Obj, stored: &Obj, is_known: 
     let same_model = clean(selected.get("provider")) == clean(stored.get("provider")) && clean(selected.get("model")) == clean(stored.get("model"));
     let defined = |k: &str| requested.contains_key(k);
     let stored_truthy = |k: &str| stored.get(k).filter(|v| truthy(Some(*v))).cloned();
-    let requests_percent = defined("contextPercent");
-    let requests_tokens = defined("contextTokens");
+    let window = if same_model && !defined("contextPercent") && !defined("contextTokens") { stored } else { requested };
     let effort = if defined("effort") {
         selected.get("effort").cloned()
     } else {
@@ -952,43 +1027,25 @@ pub fn start_chain_entry(config: &Obj, requested: &Obj, stored: &Obj, is_known: 
     };
     let fast = if defined("fast") { selected.get("fast") == Some(&Value::Bool(true)) } else { same_model && stored.get("fast") == Some(&Value::Bool(true)) };
     let legacy_switch_on = config_default_auto_effort(config);
-    let effort_auto = crate::effort::EffortAuto::from_request_soft(requested, legacy_switch_on)
-        .or_else(|| {
-            same_model
-                .then(|| {
-                    crate::effort::EffortAuto::read_explicit(stored).or_else(|| {
-                        stored.get(crate::effort::EffortAuto::LEGACY_KEY).map(|v| crate::effort::EffortAuto::from_legacy(Some(v), legacy_switch_on))
-                    })
-                })
-                .flatten()
-        })
-        .or_else(|| (same_model && !stored.is_empty()).then(|| crate::effort::EffortAuto::from_legacy(None, legacy_switch_on)))
-        .unwrap_or_else(|| crate::effort::EffortAuto::resolve(&selected, legacy_switch_on));
+    let effort_auto = EffortAuto::from_request_soft(requested, legacy_switch_on).unwrap_or_else(|| {
+        let source = if same_model && !stored.is_empty() { stored } else { &selected };
+        EffortAuto::resolve(source, legacy_switch_on)
+    });
     let model_parameters = if defined("modelParameters") {
         selected.get("modelParameters").cloned()
     } else {
         Some(if same_model { stored_truthy("modelParameters").unwrap_or(Value::Object(Obj::new())) } else { Value::Object(Obj::new()) })
     };
-    let percent = if requests_percent {
-        requested.get("contextPercent").cloned()
-    } else if same_model && !requests_tokens {
-        stored.get("contextPercent").cloned()
-    } else {
-        None
-    };
-    let tokens = if requests_tokens {
-        requested.get("contextTokens").cloned()
-    } else if same_model && !requests_percent {
-        stored.get("contextTokens").cloned()
-    } else {
-        None
-    };
     put(&mut selected, "effort", effort);
     put(&mut selected, "fast", Some(Value::Bool(fast)));
     effort_auto.write_to(&mut selected);
     put(&mut selected, "modelParameters", model_parameters);
-    put(&mut selected, "contextPercent", percent);
-    put(&mut selected, "contextTokens", tokens);
+    for key in ["contextPercent", "contextTokens"] {
+        put(&mut selected, key, window.get(key).cloned());
+    }
+    if !defined("account") && same_model {
+        put(&mut selected, "account", stored.get("account").and_then(account_id).map(Value::String));
+    }
     Ok(selected)
 }
 
@@ -1096,5 +1153,33 @@ mod admin_route_tests {
         let cleared = resolve_route(&config, &clear, &|_, _| true).unwrap();
         assert_eq!(cleared.get("routeFallbacks"), Some(&json!([])));
         assert_eq!(cleared.get("routeFallbackSource"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn save_model_settings_keeps_the_saved_window_unless_the_route_names_one() {
+        let saved = |route: Value| {
+            let mut config = obj(json!({ "modelSettings": { "p/m": { "contextPercent": 80 } } }));
+            save_model_settings(&mut config, &obj(route), true);
+            config["modelSettings"]["p/m"].clone()
+        };
+        let kept = saved(json!({ "provider": "p", "model": "m", "effort": "low", "contextDefaultPercent": 20 }));
+        assert_eq!((kept["contextPercent"].clone(), kept["effort"].clone()), (json!(80), json!("low")), "a route naming no window keeps it");
+        assert!(saved(json!({ "provider": "p", "model": "m", "contextPercent": 20, "contextDefaultPercent": 20 })).get("contextPercent").is_none());
+        assert!(saved(json!({ "provider": "p", "model": "m", "contextTokens": null })).get("contextPercent").is_none());
+        assert_eq!(saved(json!({ "provider": "p", "model": "m", "contextPercent": 50, "contextDefaultPercent": 20 }))["contextPercent"], json!(50));
+    }
+
+    #[test]
+    fn resolve_default_provider_normalizes_legacy_acp_antigravity_cli() {
+        let config = obj(json!({
+            "default": "main",
+            "presets": [{ "id": "main", "name": "Main", "provider": "acp-antigravity-cli", "model": "gemini-3-pro" }]
+        }));
+        let is_known = |provider: &str, _: &Obj| provider == "acp-antigravity";
+        assert_eq!(resolve_default_provider(&config, &is_known), "acp-antigravity");
+
+        let route = resolve_route(&config, &obj(json!({ "model": "gemini-3-flash" })), &is_known).unwrap();
+        assert_eq!(route.get("provider"), Some(&json!("acp-antigravity")));
+        assert_eq!(route.get("model"), Some(&json!("gemini-3-flash")));
     }
 }

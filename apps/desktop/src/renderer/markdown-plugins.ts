@@ -1,6 +1,7 @@
 import { decodeString } from 'micromark-util-decode-string';
 import { filePreviewTypeForPath } from '../shared/file-preview';
 import { isOsDocumentExtension, parseLocalFileLocation } from '../shared/local-files';
+import { sessionIdFromLink } from '../shared/session-link';
 import { isLocalMarkdownLink, localMarkdownPath } from './markdown-url';
 
 interface SourcePoint {
@@ -293,7 +294,9 @@ export function htmlLineBreaksToBreaks() {
   };
 }
 
-// mdast-util-to-hast terminates every fenced block with "\n".
+// A fenced block's line endings, normalized in this one place before highlighting (which may or may not run): a
+// carriage return before a line break is no character of the code, as the live reader of a growing block reads it
+// (markdown-document readOn); and mdast-util-to-hast ends every block with "\n".
 export function trimTrailingCodeNewline() {
   return (tree: HastLikeNode) => {
     const visit = (node: HastLikeNode) => {
@@ -301,10 +304,12 @@ export function trimTrailingCodeNewline() {
       if (node.type !== 'element' || node.tagName !== 'pre') return;
       const code = (node.children ?? []).find((child) => child.type === 'element' && child.tagName === 'code');
       const children = code?.children;
-      const last = children?.[children.length - 1];
-      if (!children || !last || last.type !== 'text' || typeof last.value !== 'string') {
-        return;
+      if (!children) return;
+      for (const child of children) {
+        if (child.type === 'text' && typeof child.value === 'string') child.value = child.value.replace(/\r\n/g, '\n');
       }
+      const last = children[children.length - 1];
+      if (last?.type !== 'text' || typeof last.value !== 'string') return;
       last.value = last.value.replace(/\n$/, '');
       if (!last.value) children.pop();
     };
@@ -693,6 +698,49 @@ export function linkedLocalPaths(markdown: string): string[] {
     if (match.groups?.file) add(match.groups.file);
   }
   return [...found];
+}
+
+/** A bare `mixdog://session/…` in prose (GFM links only web addresses), up to whitespace, `<`
+ *  or non-ASCII text (a particle written straight after it). It is linked only when, less
+ *  trailing sentence punctuation, it is a session link as a whole. */
+const PROSE_SESSION_LINK = /(?<![\w-])mixdog:\/\/session\/[\x21-\x3b\x3d-\x7e]*/gi;
+const TRAILING_PUNCTUATION = /[?!.,:;'")\]]+$/;
+
+/** Links the session links written as plain text, each piece placed at its source. Code and
+ *  existing links stay as they are. */
+export function linkifySessionLinks() {
+  return (tree: HastLikeNode, file?: SourceFile) => {
+    const source = sourceOf(file);
+    const visit = (node: HastLikeNode) => {
+      if (!node.children || skipsPathLinks(node) || node.tagName === 'code') return;
+      node.children = node.children.flatMap((child) => {
+        if (child.type !== 'text' || typeof child.value !== 'string') {
+          visit(child);
+          return [child];
+        }
+        const value = child.value;
+        const out: HastLikeNode[] = [];
+        let last = 0;
+        for (const match of value.matchAll(PROSE_SESSION_LINK)) {
+          const link = match[0].replace(TRAILING_PUNCTUATION, '');
+          if (!sessionIdFromLink(link)) continue;
+          const end = match.index + link.length;
+          if (match.index > last) out.push(textSlice(child, last, match.index, source));
+          out.push({
+            type: 'element',
+            tagName: 'a',
+            properties: { href: link },
+            children: [textSlice(child, match.index, end, source)],
+          });
+          last = end;
+        }
+        if (!out.length) return [child];
+        if (last < value.length) out.push(textSlice(child, last, value.length, source));
+        return out;
+      });
+    };
+    visit(tree);
+  };
 }
 
 export function linkifyLocalPaths() {

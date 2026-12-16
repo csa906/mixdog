@@ -709,6 +709,7 @@ impl CustomEndpoint for BuiltEndpoint {
             cancel: CancellationToken::new(),
             implicit_plan_usage: None,
             plan_meters_apply: true,
+            account_pin: None,
         };
         // Node builds the pool only for eligible saved keys (`keyIds`, empty for an input that is
         // keyless or reads its key from the environment); otherwise the primary sends alone.
@@ -1037,8 +1038,7 @@ impl CustomAdmin {
     fn takes_stored_key(&self, id: &str) -> Result<Value, Failure> {
         let entry = existing_entry(&self.host.config.agent(), id)?;
         let config = normalize(&entry).ok();
-        let auth = config.as_ref().and_then(|c| c.get("auth")).or_else(|| entry.get("auth"));
-        if auth.and_then(Value::as_str) == Some("none") {
+        if is_keyless(config.as_ref(), &entry) {
             return Err(Failure::error("this custom provider needs no API key"));
         }
         if let Some(env) = config.as_ref().and_then(|c| c.get("apiKeyEnv")).and_then(Value::as_str).filter(|e| !e.is_empty()) {

@@ -69,10 +69,19 @@ pub trait SetupHost: Send + Sync {
 
 type Building = Shared<BoxFuture<'static, Result<Value, String>>>;
 
+fn flag_pending(mut setup: Value, pending: bool) -> Value {
+    if let Value::Object(map) = &mut setup {
+        map.insert("pendingSecrets".into(), json!(pending));
+    }
+    setup
+}
+
 #[derive(Default)]
 struct State {
     setup: Option<Value>,
     quick: Option<Value>,
+    /// The model-proxy client mode's last answer: never served in place of asking the proxy, only peeked.
+    proxied: Option<Value>,
     pending: Option<(u64, Building)>,
     /// Counts builds, so a finished one knows whether it is still the current one.
     builds: u64,
@@ -113,6 +122,7 @@ impl CachedProviderSetup {
         let mut state = self.state();
         state.setup = None;
         state.quick = None;
+        state.proxied = None;
         state.pending = None;
         state.generation += 1;
     }
@@ -120,9 +130,16 @@ impl CachedProviderSetup {
     /// `cachedProviderSetup({ force, quick })`.
     pub async fn cached(&self, force: bool, quick: bool) -> Result<Value, Failure> {
         let inner = &self.0;
-        // The proxy owns a short cache of its own; a session's indefinite one would hide PC sign-ins.
+        // The proxy owns a short cache of its own; a session's indefinite one would hide PC sign-ins. Its answer is kept for
+        // a peek only.
         if inner.host.model_proxy_client() {
-            return inner.builder.proxy(force).await;
+            let generation = self.state().generation;
+            let setup = inner.builder.proxy(force).await?;
+            let mut state = self.state();
+            if state.generation == generation {
+                state.proxied = Some(setup.clone());
+            }
+            return Ok(setup);
         }
         if !force && let Some(setup) = self.state().setup.clone() {
             return Ok(setup);
@@ -204,11 +221,7 @@ impl CachedProviderSetup {
                 this.0.keychain.await_prewarm().await;
                 let _ = this.cached(false, false).await;
             });
-            let mut flagged = quick;
-            if let Value::Object(map) = &mut flagged {
-                map.insert("pendingSecrets".into(), json!(!ready));
-            }
-            return Ok(inner.overlays.with_catalog_errors(inner.builder.refresh_hidden_favorites(flagged)));
+            return Ok(inner.overlays.with_catalog_errors(inner.builder.refresh_hidden_favorites(flag_pending(quick, !ready))));
         }
         inner.keychain.await_prewarm().await;
         let recovered = inner.keychain.retry(unlock_keychain).await;
@@ -219,13 +232,7 @@ impl CachedProviderSetup {
             let held = self.state().setup.clone();
             let setup = match held {
                 Some(setup) => setup,
-                None => {
-                    let mut quick = inner.builder.build(SetupOptions { check_secrets: false, detect_local: false }).await?;
-                    if let Value::Object(map) = &mut quick {
-                        map.insert("pendingSecrets".into(), json!(true));
-                    }
-                    quick
-                }
+                None => flag_pending(inner.builder.build(SetupOptions { check_secrets: false, detect_local: false }).await?, true),
             };
             let setup = inner.builder.refresh_hidden_favorites(setup);
             return Ok(inner.overlays.with_catalog_errors(inner.overlays.with_live_keychain(setup)));
@@ -243,6 +250,20 @@ impl CachedProviderSetup {
 impl ProviderSetup for CachedProviderSetup {
     async fn get(&self, force: bool, refresh: bool, unlock_keychain: bool, recheck_keychain: bool) -> Result<Value, Failure> {
         self.get_setup(force, refresh, unlock_keychain, recheck_keychain).await
+    }
+
+    fn peek(&self) -> Option<Value> {
+        let (setup, quick, proxied) = {
+            let state = self.state();
+            (state.setup.clone(), state.quick.clone(), state.proxied.clone())
+        };
+        let overlays = &self.0.overlays;
+        match (setup, quick) {
+            (Some(setup), _) => Some(overlays.with_catalog_errors(overlays.with_live_keychain(setup))),
+            (None, Some(quick)) => Some(overlays.with_catalog_errors(flag_pending(quick, true))),
+            // The model-proxy client mode's answer is served as the proxy gave it.
+            (None, None) => proxied,
+        }
     }
 
     fn filled(&self) -> watch::Receiver<u64> {

@@ -15,6 +15,8 @@ import { ProgressSpinner } from './ProgressSpinner';
 import { t } from './i18n';
 import { ZoomFrame, ZoomImage, useImageSize } from './ZoomFrame';
 import { emptyStateHost } from './empty-state-host';
+import { useMediaResume } from './media-resume';
+import { PreviewDownloadStatus, type PreviewDownload } from './preview-download-status';
 
 /** The host's OS app on the desktop; on a paired device the file downloads
  *  (openEditorFileExternally routes it) under the Download / Share label. */
@@ -39,11 +41,20 @@ export function EditorPaneNoticeSurface({ breadcrumbs, children }: { breadcrumbs
   );
 }
 
-export function EditorPaneLoadingSurface({ breadcrumbs }: { breadcrumbs: ReactNode }) {
+export function EditorPaneLoadingSurface({
+  breadcrumbs,
+  download,
+  onCancel,
+}: {
+  breadcrumbs: ReactNode;
+  /** A preview downloading whole before it shows (a paired device without the media lane). */
+  download?: PreviewDownload | null;
+  onCancel?(): void;
+}) {
   return (
     <EditorPaneNoticeSurface breadcrumbs={breadcrumbs}>
       <ProgressSpinner size={16} className="editor-pane-spinner" aria-hidden="true" />
-      <p>{t('Loading…')}</p>
+      {download ? <PreviewDownloadStatus download={download} onCancel={onCancel} /> : <p>{t('Loading…')}</p>}
     </EditorPaneNoticeSurface>
   );
 }
@@ -237,6 +248,7 @@ export function EditorPanePreviewSurface({
   mediaRef,
   onComplete,
   onFail,
+  onRenew,
   onOpen,
 }: {
   breadcrumbs: ReactNode;
@@ -250,6 +262,8 @@ export function EditorPanePreviewSurface({
   mediaRef: RefObject<HTMLMediaElement | null>;
   onComplete(): void;
   onFail(): void;
+  /** Resolves the preview's URL again: its stream failed on a live connection (a lease that ended). */
+  onRenew?(): Promise<unknown>;
   onOpen(): void;
 }) {
   const name = relPath.split('/').at(-1) || relPath;
@@ -257,6 +271,8 @@ export function EditorPanePreviewSurface({
   const zoomable = preview.kind === 'image';
   // The user's own file carries no caption track to offer.
   const Media = preview.kind === 'video' ? 'video' : 'audio';
+  // A playing file goes on where it was when its stream is replaced or its element made again (a reconnect, the app's return).
+  const resume = useMediaResume(zoomKey ?? relPath, { renew: onRenew, onError: onFail });
   const { natural, onNatural } = useImageSize(preview.url);
   const body = (zoom: { scale: number } | null) => (
     <>
@@ -287,12 +303,12 @@ export function EditorPanePreviewSurface({
           key={mediaForeground ? 'foreground' : 'suspended'}
           ref={(node: HTMLMediaElement | null) => {
             mediaRef.current = node;
+            resume(node);
           }}
           src={mediaForeground ? preview.url : undefined}
           controls={mediaForeground}
           preload={mediaForeground ? 'metadata' : 'none'}
           onLoadedMetadata={onComplete}
-          onError={onFail}
         />
       )}
       {error && (

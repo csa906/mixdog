@@ -59,8 +59,23 @@ fn offered(input: Value) -> Value {
     normalize_tool_approval_request(input.as_object().expect("a request"), "1", 0)["remember"].clone()
 }
 
-/// Regression: the row took its scopes from the list it carried and judged the category only without a tool key, so a
-/// payment carrying a tool key kept what it listed and an outbound row with no tool kept scopes nothing could store.
+/// The command a shell card is approved as reaches the row whole: newlines, quotes and spacing as it will run, longer than a
+/// detail line, cut only at the card's own limit; a mail card's detail lines are trimmed and capped as before.
+#[test]
+fn a_shell_cards_command_reaches_the_row_whole() {
+    use mixdog_core_api::domain::approval::ActionKind;
+    use mixdog_tools::policy::OutboundCard;
+    let command = format!("  gh pr merge 7 --body \"it's \\\"done\\\"\"\n<# {} #>\n\tgh pr comment 3 -b 'x'  \n", "y".repeat(300));
+    let card = |command: &str| OutboundCard::build("shell", &json!({ "command": command }), ActionKind::Delete).to_json();
+    let row =
+        |outbound: Value| normalize_tool_approval_request(json!({ "kind": "outbound", "name": "shell", "outbound": outbound }).as_object().unwrap(), "1", 0);
+    assert_eq!(row(card(&command))["outbound"]["details"], json!({ "command": command }));
+    let long = "z".repeat(40_005);
+    assert_eq!(row(card(&long))["outbound"]["details"]["command"], json!("z".repeat(40_000)));
+    let mail = json!({ "category": "email", "target": "t", "account": "a", "payload": "", "editable": [], "details": { "to": format!(" a\n{} ", "b".repeat(250)), "note": "x" } });
+    assert_eq!(row(mail)["outbound"]["details"], json!({ "to": format!("a\n{}", "b".repeat(198)) }));
+}
+
 #[test]
 fn a_row_offers_only_what_its_writer_can_store_whatever_it_lists() {
     let every = json!(["once", "session", "agent", "always"]);
@@ -158,7 +173,7 @@ async fn a_room_reads_and_answers_the_members_approval() {
     eventually_on!(&[&handle.cell.stepped], || directory.member_approval(&handle.id).is_none().then_some(())).await;
 }
 
-/// Regression: browser approvals carry their own `params.request` card, never attach a synthetic
+/// Browser approvals carry their own `params.request` card, never attach a synthetic
 /// tool-approval `params.card`, and never overwrite `tool_approval_result` when resolved.
 #[tokio::test(start_paused = true)]
 async fn a_browser_approval_publishes_no_tool_card() {
@@ -264,7 +279,7 @@ async fn a_browser_approval_publishes_no_tool_card() {
     assert!(result.approved);
 }
 
-/// Regression: an untitled external ACP agent approval preserves its `agent`, `untitled`, `lastingOnly`, and
+/// An untitled external ACP agent approval preserves its `agent`, `untitled`, `lastingOnly`, and
 /// `ApprovalAsk::remember` scopes, leaves `reason` empty instead of `"approval requested by hook"`, and
 /// omits `once` / bare notification-or-remote allows when `lastingOnly` is true.
 #[test]

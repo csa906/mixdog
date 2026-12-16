@@ -13,9 +13,11 @@
 //! permanent delete; a `block` and a hook `deny` still deny.
 //!
 //! Whether a call is outbound is the tool's own typed answer
-//! (`Tool::outbound_kind`), passed in as [`GateCall::kind`].
+//! (`Tool::outbound_kind`, and where a bot acts or a run owns the session
+//! `Tool::bot_outbound_kind`: [`judged_kind`]), passed in as [`GateCall::kind`].
 
 use mixdog_core_api::domain::approval::ActionKind;
+use mixdog_core_api::domain::tool::Tool;
 use mixdog_protocol::ApprovalRemember;
 use serde_json::Value;
 
@@ -88,6 +90,14 @@ pub enum HookAction {
     Deny,
     Ask,
     Rewrite,
+}
+
+/// The kind `tool`'s call with `args` is judged by in the session of `facts`: the tool's own classification, and where a bot
+/// acts or a run owns the session (a schedule, a webhook, a room), the one it makes for those sessions alone
+/// (`Tool::bot_outbound_kind`). An interactive coding session judges a call by the first only, as it always has.
+pub fn judged_kind(facts: &SessionFacts, tool: &dyn Tool, args: &Value) -> Option<ActionKind> {
+    let bot_or_run = facts.acting_bot.is_some() || facts.run.is_some();
+    tool.outbound_kind(args).or_else(|| bot_or_run.then(|| tool.bot_outbound_kind(args)).flatten())
 }
 
 pub struct GateCall<'a> {
@@ -357,20 +367,16 @@ async fn decide_plain(cx: &GateCx<'_>, call: &GateCall<'_>) -> Result<GateVerdic
         tool: call.name.to_owned(),
         target: String::new(),
     };
-    if skips_approval(call.kind, cx.settings) {
-        cx.store.record_audit(base.entry(DEV_ALLOW_ALL_DECISION, "")).await?;
+    if let Some((answered, grant)) = hook_ask_answer(cx, call).await? {
+        let audit = match &grant {
+            Some(action) => base.with_grant(action),
+            None => base,
+        };
+        cx.store.record_audit(audit.entry(answered, "")).await?;
         return Ok(GateVerdict::Run { remembered: false });
     }
-    // Remembered strictly per tool (never a category, never a payment or permanent
-    // delete), never per argument.
     let grant_action = tool_grant_key(call.identity, call.kind);
-    if let Some(action) = &grant_action
-        && let Some(answered) = allowance_for_hook_ask(cx, action).await?
-    {
-        cx.store.record_audit(base.with_grant(action).entry(answered, "")).await?;
-        return Ok(GateVerdict::Run { remembered: false });
-    }
-    let reason = if saves_automation(call.name, call.args) { AUTOMATION_GRANT_REASON.to_owned() } else { reason_of(call.hook_reason, DEFAULT_ASK_REASON) };
+    let reason = hook_ask_reason(call);
     let audit = match &grant_action {
         Some(action) => base.with_grant(action),
         None => base,
@@ -380,6 +386,28 @@ async fn decide_plain(cx: &GateCx<'_>, call: &GateCall<'_>) -> Result<GateVerdic
         request: AskRequest::Approval { agent_id: agent.to_owned(), remember: audit.offered(cx.facts.caller()), grant_action, action_kind: call.kind },
         audit,
     })))
+}
+
+/// What answers a hook's ask on a call no outbound rule covers without a card: the audit decision, and the grant that
+/// answered it; `None` when a card has to ask.
+async fn hook_ask_answer(cx: &GateCx<'_>, call: &GateCall<'_>) -> Result<Option<(&'static str, Option<GrantKey>)>, StoreError> {
+    if skips_approval(call.kind, cx.settings) {
+        return Ok(Some((DEV_ALLOW_ALL_DECISION, None)));
+    }
+    // Remembered strictly per tool (never a category, never a payment or permanent
+    // delete), never per argument.
+    let Some(action) = tool_grant_key(call.identity, call.kind) else { return Ok(None) };
+    Ok(allowance_for_hook_ask(cx, &action).await?.map(|answered| (answered, Some(action))))
+}
+
+fn hook_ask_reason(call: &GateCall<'_>) -> String {
+    if saves_automation(call.name, call.args) { AUTOMATION_GRANT_REASON.to_owned() } else { reason_of(call.hook_reason, DEFAULT_ASK_REASON) }
+}
+
+/// Why a hook's ask on a call no outbound rule covers would be put to the user, judged without auditing anything;
+/// `None` when an allowance answers it.
+pub(crate) async fn unanswered_hook_ask(cx: &GateCx<'_>, call: &GateCall<'_>) -> Result<Option<String>, StoreError> {
+    Ok(hook_ask_answer(cx, call).await?.is_none().then(|| hook_ask_reason(call)))
 }
 
 fn reason_of(hook_reason: Option<&str>, default: &str) -> String {

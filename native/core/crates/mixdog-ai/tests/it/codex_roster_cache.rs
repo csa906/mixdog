@@ -585,6 +585,7 @@ async fn the_row_keeps_what_1_4_5s_normalized_row_carried() {
         "slug": "gpt-6.2-astra", "priority": 3, "visibility": "list", "support_verbosity": true, "default_verbosity": "low",
         "auto_compact_token_limit": 200000, "effective_context_window_percent": 95, "supports_image_generation": false,
         "supported_tools": ["shell", {"type": "apply_patch"}],
+        "model_messages": {"persistent_turn_budget": {"budget_seconds": 3600, "refresh_interval_seconds": 1200, "instructions": "not cached"}},
         "upgrade": {"model": "gpt-6.3-astra", "retirement_at": "2027-01-01T00:00:00Z"},
     }));
     let rig = setup(tempfile::tempdir().unwrap(), Some(vec![astra]), FETCHED_AT);
@@ -600,6 +601,7 @@ async fn the_row_keeps_what_1_4_5s_normalized_row_carried() {
         ("effectiveContextWindowPercent", json!(95)),
         ("supportsImageGeneration", json!(false)),
         ("supportedTools", json!(["shell", "apply_patch"])),
+        ("persistentTurnBudget", json!({"budget_seconds": 3600, "refresh_interval_seconds": 1200})),
         ("upgrade", json!({"model": "gpt-6.3-astra", "retirementAt": "2027-01-01T00:00:00Z"})),
         ("provider", json!("openai-oauth")),
     ] {
@@ -990,115 +992,4 @@ async fn a_pre_fix_roster_without_confirmation_is_not_fresh_even_when_live_versi
     assert_eq!(ids(&listed.rows), ["gpt-fresh"]);
     assert!(listed.saved);
     assert_eq!(fresh.fetches(), 0, "confirmed roster is fresh for the same live version");
-}
-
-/// Two rows of the Codex model catalog: one stating its persistent-mode messages beside another `model_messages` section,
-/// one stating none.
-fn persistent_catalog() -> Vec<Value> {
-    vec![
-        json!({ "slug": "gpt-6.3-astra", "model_messages": {
-            "instructions_template": "You are Codex.",
-            "persistent_instructions": "## Overview\n\nYou are now in persistent mode.",
-            "persistent_turn_budget": {
-                "instructions": "# Instructions\n\nBe extremely persistent.",
-                "deadline_template": "The task deadline is {{ deadline }}.",
-                "budget_seconds": 86400,
-                "refresh_interval_seconds": 43200
-            }
-        }}),
-        json!({ "slug": "gpt-6.2-sol", "model_messages": { "instructions_template": "You are Codex.", "persistent_instructions": null } }),
-    ]
-}
-
-/// What the first row states, read off it by hand.
-fn astra_facts() -> mixdog_ai::persistent::PersistentFacts {
-    mixdog_ai::persistent::PersistentFacts {
-        instructions: Some("## Overview\n\nYou are now in persistent mode.".into()),
-        turn_budget: Some(mixdog_ai::persistent::TurnBudget {
-            instructions: "# Instructions\n\nBe extremely persistent.".into(),
-            deadline_template: "The task deadline is {{ deadline }}.".into(),
-            budget_seconds: 86_400,
-            refresh_interval_seconds: Some(43_200),
-        }),
-    }
-}
-
-fn normalized(rows: &[Value]) -> Vec<ModelRecord> {
-    rows.iter().filter_map(mixdog_ai::providers::openai::models::codex_record).collect()
-}
-
-struct Offline;
-
-#[async_trait]
-impl mixdog_ai::transport::HttpSend for Offline {
-    async fn send(
-        &self,
-        _: mixdog_core_api::domain::provider::WireRequest,
-        _: mixdog_ai::transport::Exchange,
-    ) -> Result<mixdog_ai::transport::HttpResponse, ProviderError> {
-        Err(ProviderError::new(ErrorKind::Transient, DeliveryState::NotSent))
-    }
-}
-
-/// A catalog started cold over `dir` (a process start) whose startup listing is `source`'s.
-async fn started_over(dir: &std::path::Path, source: &ModelSource) -> mixdog_ai::catalog::CatalogService {
-    let metadata = mixdog_ai::catalog::ModelsDevSource::new(Arc::new(Offline), dir.to_path_buf(), io());
-    let catalog = mixdog_ai::catalog::CatalogService::cold_start(mixdog_ai::catalog::CatalogSnapshot::default(), Vec::new(), metadata).await;
-    catalog.refresh_providers(std::slice::from_ref(source)).await;
-    catalog
-}
-
-#[tokio::test]
-async fn a_catalog_rows_persistent_messages_reach_the_catalog_fetched_and_after_a_restart_from_the_roster_file() {
-    let catalog_rows = persistent_catalog();
-    assert_eq!(mixdog_ai::persistent::PersistentFacts::of_catalog_row(&catalog_rows[0]), astra_facts());
-
-    let fetched = setup(tempfile::tempdir().unwrap(), Some(normalized(&catalog_rows)), FETCHED_AT);
-    let catalog = started_over(fetched.dir.path(), &fetched.source).await;
-    assert_eq!(fetched.fetches(), 1);
-    assert_eq!(catalog.persistent_facts("openai-oauth", "gpt-6.3-astra"), astra_facts());
-    assert!(catalog.persistent_facts("openai-oauth", "gpt-6.2-sol").is_empty(), "a row that states none has none");
-    assert!(catalog.persistent_facts("openai-oauth", "gpt-unlisted").is_empty());
-    assert!(catalog.persistent_facts("openai", "gpt-6.3-astra").is_empty(), "another provider lists no such row");
-
-    // The next process, within the TTL: the roster file answers, with the same facts.
-    let restarted = setup(fetched.dir, Some(Vec::new()), FETCHED_AT + HOUR);
-    let catalog = started_over(restarted.dir.path(), &restarted.source).await;
-    assert_eq!(restarted.fetches(), 0, "the roster file answers without a fetch");
-    assert_eq!(catalog.persistent_facts("openai-oauth", "gpt-6.3-astra"), astra_facts());
-    assert!(catalog.persistent_facts("openai-oauth", "gpt-6.2-sol").is_empty());
-}
-
-/// A roster file written before the persistent-mode messages were kept states none for any model: within its TTL it is
-/// not fresh, so the listing fetches again (a failed fetch still shows its rows), and the fetched roster carries them.
-#[tokio::test]
-async fn a_roster_file_that_keeps_no_persistent_messages_is_fetched_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let id = who("acct-a", "0.166.0");
-    let before = json!({
-        "version": 7,
-        "fetchedAt": FETCHED_AT,
-        "account": mixdog_ai::catalog::roster_key(&id).unwrap(),
-        "provenance": "fetched",
-        "clientVersion": "0.166.0",
-        "clientVersionConfirmed": true,
-        "models": [{ "id": "gpt-6.3-astra" }, { "id": "gpt-6.2-sol" }]
-    });
-    std::fs::write(file_of(dir.path(), &id), before.to_string()).unwrap();
-
-    let offline = setup_for(dir, None, FETCHED_AT + HOUR, id.clone());
-    let catalog = started_over(offline.dir.path(), &offline.source).await;
-    assert_eq!(offline.fetches(), 1, "the kept roster is not fresh");
-    assert_eq!(ids(catalog.snapshot().models_of(&ProviderId::from("openai-oauth"))), ["gpt-6.3-astra", "gpt-6.2-sol"], "a failed fetch shows the kept rows");
-    assert!(catalog.persistent_facts("openai-oauth", "gpt-6.3-astra").is_empty());
-
-    let online = setup_for(offline.dir, Some(normalized(&persistent_catalog())), FETCHED_AT + HOUR, id.clone());
-    let catalog = started_over(online.dir.path(), &online.source).await;
-    assert_eq!(online.fetches(), 1, "the listing is fetched again");
-    assert_eq!(catalog.persistent_facts("openai-oauth", "gpt-6.3-astra"), astra_facts());
-
-    let restarted = setup_for(online.dir, Some(Vec::new()), FETCHED_AT + 2 * HOUR, id);
-    let catalog = started_over(restarted.dir.path(), &restarted.source).await;
-    assert_eq!(restarted.fetches(), 0, "the rewritten roster is fresh");
-    assert_eq!(catalog.persistent_facts("openai-oauth", "gpt-6.3-astra"), astra_facts());
 }

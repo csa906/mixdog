@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use mixdog_core_api::domain::tool::ToolPart;
 use mixdog_protocol::JsonValue;
 
+use super::common::fixed_regex as regex;
 use super::read_state::LineRange;
 use super::read_state::merge_ranges;
 
@@ -518,8 +519,8 @@ pub(super) fn intersect_ranges(a: &[LineRange], b: &[LineRange]) -> Vec<LineRang
     merge_ranges(&out)
 }
 
-/// `readRowsForModel`: numbered rows become one `[lines a-b]` marker per consecutive run, followed
-/// by the bare rows. A footer naming exactly the same run adds nothing and is dropped.
+/// `readRowsForModel`: each numbered row `n→text` becomes `n\ttext`. A footer naming exactly the
+/// consecutive run just shown adds nothing and is dropped.
 pub(super) fn rows_for_model(text: &str) -> String {
     if !text.contains(SEP) {
         return text.to_owned();
@@ -538,22 +539,21 @@ pub(super) fn rows_for_model(text: &str) -> String {
             i += 1;
             continue;
         };
-        let mut bodies = vec![lines[i][skip..].to_owned()];
+        let mut rows = vec![format!("{start}\t{}", &lines[i][skip..])];
         i += 1;
         while i < lines.len() {
             match row(lines[i]) {
-                Some((n, skip)) if n == start + bodies.len() as u64 => {
-                    bodies.push(lines[i][skip..].to_owned());
+                Some((n, skip)) if n == start + rows.len() as u64 => {
+                    rows.push(format!("{n}\t{}", &lines[i][skip..]));
                     i += 1;
                 }
                 _ => break,
             }
         }
-        let end = start + bodies.len() as u64 - 1;
+        let end = start + rows.len() as u64 - 1;
         let mark = format!("[lines {start}-{end}]");
         let mark_of_end = format!("[lines {start}-{end} of {end}]");
-        out.push(mark.clone());
-        out.extend(bodies);
+        out.extend(rows);
         if i < lines.len() && (lines[i] == mark || lines[i] == mark_of_end) {
             i += 1;
         }
@@ -587,15 +587,12 @@ impl CBody {
     }
 }
 
-fn regex(cell: &'static std::sync::OnceLock<regex::Regex>, pattern: &str) -> &'static regex::Regex {
-    cell.get_or_init(|| regex::Regex::new(pattern).expect("a fixed pattern"))
-}
-
-/// `classifyResultKind(..) === 'error'`.
+/// Whether `text` reads as an error result.
 pub(super) fn is_error_text(text: &str) -> bool {
     static ERROR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     regex(&ERROR, r"(?i)^(?:error(?:\s+\[code\b|\s*:)|\[error)").is_match(text.trim_start())
 }
+
 fn failed(body: &CBody) -> bool {
     match body {
         CBody::Rich { failed, .. } if *failed => true,
@@ -621,6 +618,7 @@ fn truncated_suffix(text: &str) -> String {
         .map(|c| format!(" (truncated {}L/{}KB)", &c[1], &c[2]))
         .unwrap_or_default()
 }
+
 /// A finished entry: the path to print, its body, which disk read produced it, and the mode (and
 /// `n`) it was asked in.
 pub(super) struct Resolved {
@@ -712,6 +710,41 @@ pub(super) fn text_incomplete(text: &str) -> bool {
         })
 }
 
+/// Only a delivered view can stand in for its batch header. Until settlement the tag can still be withdrawn.
+pub(super) fn compact_batch_views(parts: &mut Vec<ToolPart>, kept: &std::collections::HashSet<&str>) {
+    let Some(ToolPart::Text(first)) = parts.first_mut() else { return };
+    if !first.starts_with("read ") {
+        return;
+    }
+    let redundant = |header: &str, body: &str| {
+        let Some(path) = header.strip_suffix(" [ok]") else { return false };
+        let Some(view) = body.lines().next().filter(|line| kept.contains(line)) else { return false };
+        super::view::view_header_path(view).is_some_and(|shown| shown == path || shown.strip_prefix("./") == Some(path))
+    };
+    if first.contains("\n\n") {
+        let mut ranges = Vec::new();
+        for (at, _) in first.match_indices("\n\n") {
+            let start = at + 2;
+            if let Some((header, body)) = first[start..].split_once('\n')
+                && redundant(header, body)
+            {
+                ranges.push(start..start + header.len() + 1);
+            }
+        }
+        for range in ranges.into_iter().rev() {
+            first.replace_range(range, "");
+        }
+    } else {
+        for i in (1..parts.len()).rev() {
+            if let [ToolPart::Text(header), ToolPart::Text(body)] = &parts[i - 1..=i]
+                && redundant(header, body)
+            {
+                parts.remove(i - 1);
+            }
+        }
+    }
+}
+
 /// `renderBatchResults` when no entry is structured: one string, numbered rows still in it.
 pub(super) fn render_text(results: &[Resolved]) -> String {
     let mut seen: Vec<(usize, String, String, String)> = Vec::new();
@@ -774,11 +807,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rows_for_model_drops_a_footer_that_repeats_its_marker() {
-        assert_eq!(rows_for_model("1→a\n2→b\n[lines 1-2]"), "[lines 1-2]\na\nb");
-        assert_eq!(rows_for_model("1→a\n2→b\n[lines 1-2 of 2]"), "[lines 1-2]\na\nb");
-        assert_eq!(rows_for_model("1→a\n2→b\n[lines 1-2 of 5; offset:3 for more]"), "[lines 1-2]\na\nb\n[lines 1-2 of 5; offset:3 for more]");
-        assert_eq!(rows_for_model("1→a\n3→c\n[lines 1-1; offset:2 for more]"), "[lines 1-1]\na\n[lines 3-3]\nc\n[lines 1-1; offset:2 for more]");
+    fn rows_for_model_numbers_rows_and_drops_a_footer_that_repeats_them() {
+        assert_eq!(rows_for_model("1→a\n2→b\n[lines 1-2]"), "1\ta\n2\tb");
+        assert_eq!(rows_for_model("1→a\n2→b\n[lines 1-2 of 2]"), "1\ta\n2\tb");
+        assert_eq!(rows_for_model("1→a\n2→b\n[lines 1-2 of 5; offset:3 for more]"), "1\ta\n2\tb\n[lines 1-2 of 5; offset:3 for more]");
+        assert_eq!(rows_for_model("1→a\n3→c\n[lines 1-1; offset:2 for more]"), "1\ta\n3\tc\n[lines 1-1; offset:2 for more]");
+        assert_eq!(rows_for_model("41→\tx→y\n42→"), "41\t\tx→y\n42\t", "the text after the first separator is kept as it is");
     }
 
     #[test]

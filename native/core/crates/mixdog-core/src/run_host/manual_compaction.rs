@@ -81,21 +81,6 @@ fn without_thread<V>(prepared: &mut HashMap<(String, String), V>, thread: &str) 
     prepared.retain(|(held, _), _| held != thread);
 }
 
-#[cfg(test)]
-mod prepared_tests {
-    use super::*;
-
-    #[test]
-    fn a_threads_prepared_entries_go_whatever_the_provider_and_others_stay() {
-        let mut prepared: HashMap<(String, String), ()> = HashMap::new();
-        for key in [("a", "p1"), ("a", "p2"), ("b", "p1")] {
-            prepared.insert((key.0.to_owned(), key.1.to_owned()), ());
-        }
-        without_thread(&mut prepared, "a");
-        assert_eq!(prepared.keys().cloned().collect::<Vec<_>>(), [("b".to_owned(), "p1".to_owned())]);
-    }
-}
-
 pub struct HostManualCompaction {
     parts: ManualParts,
     /// Per thread and provider: the lowering whose store facts were read for the pressure being recorded.
@@ -246,9 +231,7 @@ pub(crate) fn committed_header(facts: &CommitFacts, header: &Header, appended: &
     let snapshot = &facts.snapshot;
     let mut working = header.clone();
     if let Some(usage) = &facts.fresh.usage {
-        for (key, value) in usage_totals(&working, usage, input_excludes_cache(&snapshot.provider)) {
-            working.insert(key, value);
-        }
+        working.extend(usage_totals(&working, usage, input_excludes_cache(&snapshot.provider)));
     }
     let appended_rows: Vec<Value> = appended.iter().map(|(_, row)| row.clone()).collect();
     // The rows were stored by the run host through `message_of`; one it cannot read cannot have been appended.
@@ -354,6 +337,16 @@ fn manual_tail(working: &mut Header, now: f64) {
     working.insert("updatedAt".into(), number(now));
 }
 
+/// The failure a manual pass records for a compaction that failed: one on a summary route names that route and its cause,
+/// as a turn's failure does.
+fn failure_message(error: CompactError) -> String {
+    match error {
+        CompactError::Overflow(message) | CompactError::Failed(message) => message,
+        CompactError::RouteFailed(cause, route) => mixdog_ai::service::error_text::compact_route_failure_text(&route.provider, &route.model, &cause),
+        CompactError::Aborted => "compact aborted".to_owned(),
+    }
+}
+
 impl HostManualCompaction {
     fn now(&self) -> f64 {
         self.parts.clock.now_ms() as f64
@@ -382,9 +375,7 @@ impl HostManualCompaction {
         let now = self.now();
         let mut working = header.clone();
         if let Some(usage) = usage {
-            for (key, value) in usage_totals(&working, usage, input_excludes_cache(&snapshot.provider)) {
-                working.insert(key, value);
-            }
+            working.extend(usage_totals(&working, usage, input_excludes_cache(&snapshot.provider)));
         }
         let outcome = with_status(snapshot, &working, messages, |status| failed_compaction(status, plan, false, now, error, fresh_error));
         working.insert("compaction".into(), Value::Object(outcome.compaction));
@@ -504,6 +495,7 @@ impl HostManualCompaction {
             reference_latest_attachments: false,
             active_turn: false,
             latest_user_prefix: "",
+            spent: None,
         };
         if require && !compactor.reduces(&request(true)).await {
             return Ok(Some(plan.no_token_reduction()));
@@ -520,12 +512,12 @@ impl HostManualCompaction {
         };
         let output = match compacted {
             Ok(output) => output,
-            Err(CompactError::Overflow(message) | CompactError::Failed(message) | CompactError::RouteFailed(message, _)) => {
-                return self.record_failure(thread, &snapshot, &session_messages, &plan, None, (&message, Some(&message))).await.map(Some);
-            }
-            Err(CompactError::Aborted) => {
-                // Node records the abort signal's own text (`error.message` of the reason it threw).
-                let message = if cancel.is_aborted() { cancel.reason() } else { "compact aborted".to_owned() };
+            Err(error) => {
+                let message = match error {
+                    // Node records the abort signal's own text (`error.message` of the reason it threw).
+                    CompactError::Aborted if cancel.is_aborted() => cancel.reason(),
+                    error => failure_message(error),
+                };
                 return self.record_failure(thread, &snapshot, &session_messages, &plan, None, (&message, Some(&message))).await.map(Some);
             }
         };
@@ -647,11 +639,9 @@ impl ManualCompaction for HostManualCompaction {
             reference_latest_attachments: false,
             active_turn: false,
             latest_user_prefix: "",
+            spent: None,
         };
-        let output = compactor.compact(request).await.map_err(|error| match error {
-            CompactError::Overflow(message) | CompactError::Failed(message) | CompactError::RouteFailed(message, _) => failed(DOMAIN, message),
-            CompactError::Aborted => failed(DOMAIN, "compact aborted"),
-        })?;
+        let output = compactor.compact(request).await.map_err(|error| failed(DOMAIN, failure_message(error)))?;
         Ok(Some(output.messages.iter().map(row_of).collect()))
     }
 
@@ -726,6 +716,21 @@ impl ManualCompaction for HostManualCompaction {
             native: native_request_tools(&Value::Object(header.clone())),
             agent_mode: super::session_cache_opts::is_agent_mode_session(header),
         })
+    }
+}
+
+#[cfg(test)]
+mod prepared_tests {
+    use super::*;
+
+    #[test]
+    fn a_threads_prepared_entries_go_whatever_the_provider_and_others_stay() {
+        let mut prepared: HashMap<(String, String), ()> = HashMap::new();
+        for key in [("a", "p1"), ("a", "p2"), ("b", "p1")] {
+            prepared.insert((key.0.to_owned(), key.1.to_owned()), ());
+        }
+        without_thread(&mut prepared, "a");
+        assert_eq!(prepared.keys().cloned().collect::<Vec<_>>(), [("b".to_owned(), "p1".to_owned())]);
     }
 }
 

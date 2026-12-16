@@ -269,7 +269,7 @@ function createBrowserHostStorage(
 
 /** What one protocol connection's engine lane hands the browser while the connection is up
  *  (host/browser-engine/index.ts installBrowserEngine). */
-export interface EngineLaneBinding {
+interface EngineLaneBinding {
   ctx: EngineContext;
   leases: Leases;
   /** Where the CDP event router sends a page's events. */
@@ -446,8 +446,8 @@ export function createBrowserHostFoundation(
   // A page shown or hidden changes its facts (`visible`): the engine lane re-reads them.
   const display: typeof trackedDisplay = {
     ...trackedDisplay,
-    setPanelActive(guest, active) {
-      trackedDisplay.setPanelActive(guest, active);
+    setPanelActive(guest, active, pixels = active) {
+      trackedDisplay.setPanelActive(guest, active, pixels);
       devtools.engineLane.visibilityChanged(guest);
     },
     setNativeShown(sessionId, guest) {

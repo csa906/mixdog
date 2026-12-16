@@ -40,57 +40,18 @@ use crate::lspwire::uri_to_path;
 use crate::pathguard::comparable;
 use crate::pathguard::is_within;
 use crate::pathguard::project_entry_path;
+pub use spec::DEFAULT_LANGUAGES;
+pub use spec::Spec;
+pub use spec::default_spec;
+pub use spec::document_language_id;
+use spec::project_specs;
+use spec::resolve_executable;
+
+mod spec;
 
 const IDLE: Duration = Duration::from_secs(30);
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Spec {
-    pub id: String,
-    pub name: String,
-    pub command: String,
-    pub args: Vec<String>,
-    pub project_candidates: Vec<PathBuf>,
-}
-
-fn spec(id: &str, name: &str, command: &str, args: &[&str]) -> Spec {
-    Spec { id: id.into(), name: name.into(), command: command.into(), args: args.iter().map(|a| (*a).into()).collect(), project_candidates: Vec::new() }
-}
-
-/// `SERVER_BY_LANGUAGE`.
-pub fn default_spec(language: &str) -> Option<Spec> {
-    let ts = || spec("typescript-language-server", "TypeScript Language Server", "typescript-language-server", &["--stdio"]);
-    let clangd = || spec("clangd", "clangd", "clangd", &["--background-index"]);
-    Some(match language {
-        "typescript" | "javascript" => ts(),
-        "python" => Spec {
-            project_candidates: vec![PathBuf::from("node_modules").join(".bin").join(if cfg!(windows) {
-                "pyright-langserver.cmd"
-            } else {
-                "pyright-langserver"
-            })],
-            ..spec("pyright", "Pyright", "pyright-langserver", &["--stdio"])
-        },
-        "go" => spec("gopls", "gopls", "gopls", &[]),
-        "rust" => spec("rust-analyzer", "rust-analyzer", "rust-analyzer", &[]),
-        "c" | "cpp" | "objective-c" => clangd(),
-        "ruby" => spec("ruby-lsp", "Ruby LSP", "ruby-lsp", &[]),
-        _ => return None,
-    })
-}
-
-pub const DEFAULT_LANGUAGES: &[&str] = &["typescript", "javascript", "python", "go", "rust", "c", "cpp", "objective-c", "ruby"];
-
-/// The wire language for `didOpen`: Monaco has no JSX languages.
-pub fn document_language_id(rel_path: &str, language_id: &str) -> String {
-    let ext = Path::new(rel_path).extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase()));
-    match (ext.as_deref(), language_id) {
-        (Some(".tsx"), "typescript") => "typescriptreact".into(),
-        (Some(".jsx"), "javascript") => "javascriptreact".into(),
-        _ => language_id.into(),
-    }
-}
 
 fn initialization_options(spec: &Spec) -> Option<Value> {
     (spec.id == "typescript-language-server").then(|| {
@@ -103,149 +64,14 @@ fn initialization_options(spec: &Spec) -> Option<Value> {
     })
 }
 
-#[allow(clippy::disallowed_methods, reason = "a lane-job body: the manager only calls it through its maintenance lane")]
-/// Project servers from `<root>/.mixdog/lsp.json`.
-fn project_specs(root: &Path) -> WsResult<HashMap<String, Spec>> {
-    let path = root.join(".mixdog").join("lsp.json");
-    let meta = match std::fs::metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
-        Err(e) => return Err(e.into()),
-    };
-    if meta.len() > 262_144 {
-        return Err(WsError::invalid("LSP configuration is too large."));
-    }
-    let value: Value = serde_json::from_slice(&std::fs::read(&path)?).map_err(|e| WsError::invalid(e.to_string()))?;
-    let raw = value.get("servers").cloned().unwrap_or(Value::Null);
-    let rows: Vec<Value> = match raw {
-        Value::Array(a) => a,
-        Value::Object(map) => map
-            .into_iter()
-            .map(|(id, server)| {
-                let mut server = server.as_object().cloned().unwrap_or_default();
-                server.insert("id".into(), Value::String(id));
-                Value::Object(server)
-            })
-            .collect(),
-        _ => return Err(WsError::invalid("LSP servers configuration is invalid.")),
-    };
-    if rows.len() > 64 {
-        return Err(WsError::invalid("LSP servers configuration is invalid."));
-    }
-    let mut by_language = HashMap::new();
-    for (index, row) in rows.iter().enumerate() {
-        let (built, languages) = parse_server(root, index, row)?;
-        for language in languages {
-            if !language.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_+.-".contains(c)) {
-                return Err(WsError::invalid(format!("LSP server {} language is invalid.", built.id)));
-            }
-            if by_language.insert(language.clone(), built.clone()).is_some() {
-                return Err(WsError::invalid(format!("LSP language {language} is configured more than once.")));
-            }
-        }
-    }
-    Ok(by_language)
-}
-
-fn config_text(v: Option<&Value>, name: &str, max: usize) -> WsResult<String> {
-    match v.and_then(Value::as_str) {
-        Some(s) if !s.trim().is_empty() && s.len() <= max && !s.contains('\0') => Ok(s.trim().to_owned()),
-        _ => Err(WsError::invalid(format!("{name} is invalid."))),
-    }
-}
-
-fn config_list(v: Option<&Value>, name: &str, max: usize, len: usize) -> WsResult<Vec<String>> {
-    match v.and_then(Value::as_array) {
-        Some(a) if !a.is_empty() && a.len() <= max => a.iter().enumerate().map(|(i, e)| config_text(Some(e), &format!("{name}[{i}]"), len)).collect(),
-        _ => Err(WsError::invalid(format!("{name} is invalid."))),
-    }
-}
-
-/// One `servers` row of the project configuration, and the languages it serves.
-fn parse_server(root: &Path, index: usize, row: &Value) -> WsResult<(Spec, Vec<String>)> {
-    let Some(server) = row.as_object() else { return Err(WsError::invalid(format!("LSP server {index} is invalid."))) };
-    let id = config_text(server.get("id"), &format!("LSP server {index} id"), 128)?;
-    if !id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
-        return Err(WsError::invalid(format!("LSP server {index} id is invalid.")));
-    }
-    let command = config_text(server.get("command"), &format!("LSP server {id} command"), 4096)?;
-    let languages: Vec<String> =
-        config_list(server.get("languages"), &format!("LSP server {id} languages"), 32, 128)?.into_iter().map(|l| l.to_lowercase()).collect();
-    let args = if server.get("args").is_none() { Vec::new() } else { config_list(server.get("args"), &format!("LSP server {id} args"), 64, 4096)? };
-    let candidates =
-        if server.get("candidates").is_none() { Vec::new() } else { config_list(server.get("candidates"), &format!("LSP server {id} candidates"), 32, 4096)? };
-    let mut resolved = Vec::new();
-    for candidate in candidates {
-        if Path::new(&candidate).is_absolute() {
-            return Err(WsError::invalid(format!("LSP server {id} candidate must be project-relative.")));
-        }
-        let target = crate::pathguard::lexical(&root.join(&candidate));
-        if !is_within(root, &target) {
-            return Err(WsError::invalid(format!("LSP server {id} candidate escaped the project.")));
-        }
-        resolved.push(target);
-    }
-    let name = if server.get("name").is_some() { config_text(server.get("name"), &format!("LSP server {id} name"), 128)? } else { id.clone() };
-    Ok((Spec { id, name, command, args, project_candidates: resolved }, languages))
-}
-
-fn variants(path: PathBuf) -> Vec<PathBuf> {
-    if !cfg!(windows) || path.extension().is_some() {
-        return vec![path];
-    }
-    let mut all: Vec<PathBuf> = ["exe", "cmd", "bat"].iter().map(|e| PathBuf::from(format!("{}.{e}", path.display()))).collect();
-    all.push(path);
-    all
-}
-
-#[allow(clippy::disallowed_methods, reason = "a lane-job body: the manager only calls it through its maintenance lane")]
-fn executable(path: &Path) -> bool {
-    path.is_file()
-}
-
-#[allow(clippy::disallowed_methods, reason = "a lane-job body: the manager only calls it through its maintenance lane")]
-fn resolve_executable(spec: &Spec, root: &Path) -> Option<PathBuf> {
-    let command = spec.command.trim_matches('"');
-    let mut candidates: Vec<PathBuf> =
-        spec.project_candidates.iter().map(|c| if c.is_absolute() { c.clone() } else { root.join(c) }).flat_map(variants).collect();
-    let given = Path::new(command);
-    if given.is_absolute() {
-        candidates.extend(variants(given.to_path_buf()));
-    } else if command.contains('/') || command.contains('\\') {
-        let target = crate::pathguard::lexical(&root.join(command));
-        if is_within(root, &target) {
-            candidates.extend(variants(target));
-        }
-    } else {
-        let bins: &[&[&str]] = if cfg!(windows) {
-            &[&["node_modules", ".bin"], &[".venv", "Scripts"], &["venv", "Scripts"]]
-        } else {
-            &[&["node_modules", ".bin"], &[".venv", "bin"], &["venv", "bin"]]
-        };
-        for bin in bins {
-            let mut dir = root.to_path_buf();
-            dir.extend(*bin);
-            candidates.extend(variants(dir.join(command)));
-        }
-    }
-    let mut seen = HashSet::new();
-    for candidate in candidates {
-        if seen.insert(candidate.clone()) && executable(&candidate) {
-            return Some(candidate);
-        }
-    }
-    if given.is_absolute() || command.contains('/') || command.contains('\\') {
-        return None;
-    }
-    let extensions: Vec<&str> = if cfg!(windows) && Path::new(command).extension().is_none() { vec![".exe", ".cmd", ".bat", ""] } else { vec![""] };
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .find_map(|dir| extensions.iter().map(|e| dir.join(format!("{command}{e}"))).find(|c| executable(c)))
-}
-
 /// Receives what the servers say; called from reader tasks, it must not block.
 pub trait LspSink: Send + Sync + 'static {
     fn status(&self, event: Value);
     fn diagnostics(&self, event: Value);
+    /// Publishes diagnostics tagged with the emitting server instance id.
+    fn diagnostics_for_server(&self, _server_id: u64, event: Value) {
+        self.diagnostics(event);
+    }
     /// Removes a closed document's feeds without broadcasting a fake `"stopped"` status.
     fn clear_document(&self, project_path: &str, server: &str, _language_id: &str, rel_path: &str, uri: &str) {
         self.diagnostics(json!({
@@ -253,6 +79,13 @@ pub trait LspSink: Send + Sync + 'static {
             "server": server, "diagnostics": [],
         }));
     }
+    /// Removes a closed document's feeds for one server instance without clearing diagnostics
+    /// currently owned by another server instance.
+    fn clear_document_for_server(&self, _server_id: u64, project_path: &str, server: &str, language_id: &str, rel_path: &str, uri: &str) {
+        self.clear_document(project_path, server, language_id, rel_path, uri);
+    }
+    /// Clears any remaining live diagnostics owned by `server_id` in `project_path` on teardown.
+    fn clear_server_diagnostics(&self, _project_path: &str, _server_id: u64, _server: &str) {}
 }
 
 fn public_state(spec: Option<&Spec>, status: &str, detail: Option<&str>, caps: Option<&Value>) -> Value {
@@ -279,13 +112,33 @@ fn key_is_under(key: &str, root: &Path) -> bool {
     is_within(root, Path::new(key_root))
 }
 
-const DEFAULT_ATTACHMENT_ID: &str = "";
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DocumentScope {
+    Attachment(String),
+    LegacyLanguage(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DocOwner {
+    connection: Option<String>,
+    scope: DocumentScope,
+}
+
+impl DocOwner {
+    fn new(connection: Option<&str>, attachment_id: Option<&str>, language_id: &str) -> Self {
+        let scope = match attachment_id.filter(|id| !id.is_empty()) {
+            Some(id) => DocumentScope::Attachment(id.to_owned()),
+            None => DocumentScope::LegacyLanguage(language_id.to_ascii_lowercase()),
+        };
+        Self { connection: connection.map(str::to_owned), scope }
+    }
+}
 
 struct DocInfo {
     language_id: String,
     rel_path: String,
     server_version: i64,
-    owners: HashSet<String>,
+    owners: HashSet<DocOwner>,
 }
 
 struct PendingRequestGuard<'a> {
@@ -512,6 +365,7 @@ struct Health {
 struct PendingCall {
     id: u64,
     root: PathBuf,
+    owner: Option<String>,
     cancel: tokio_util::sync::CancellationToken,
 }
 
@@ -668,6 +522,29 @@ struct ManagerState {
 }
 
 impl ManagerState {
+    fn language_in_use(&self, comparable_root: &Path, language: &str) -> bool {
+        self.sessions.values().any(|s| {
+            s.comparable_root == comparable_root
+                && s.is_active()
+                && s.language_ids.lock().expect("lsp languages").iter().any(|id| id.eq_ignore_ascii_case(language))
+        })
+    }
+
+    // A project can switch back to a still-running server. Only the selected one owns the language's feed status.
+    fn bind_language(&self, session: &Session, language: &str) -> bool {
+        {
+            let mut languages = session.language_ids.lock().expect("lsp languages");
+            if languages.contains(language) {
+                return false;
+            }
+            languages.insert(language.to_owned());
+        }
+        for other in self.sessions.values().filter(|s| s.id != session.id && s.comparable_root == session.comparable_root) {
+            other.language_ids.lock().expect("lsp languages").retain(|id| !id.eq_ignore_ascii_case(language));
+        }
+        true
+    }
+
     fn is_disposing(&self, root: &Path) -> bool {
         self.disposing_all > 0 || self.disposing_roots.values().any(|r| is_within(r, root))
     }
@@ -688,11 +565,17 @@ impl ManagerState {
         decrement_count(&mut self.pending_opens_by_root, comparable_root);
     }
 
-    fn record_failure(&mut self, key: &str) -> u64 {
-        let count = (self.health.failures.get(key).map_or(0, |f| f.0) + 1).min(6);
+    fn record_failure(&mut self, session: &Session, error: Option<&str>, tail_chars: usize) -> String {
+        let count = (self.health.failures.get(&session.key).map_or(0, |f| f.0) + 1).min(6);
         let delay = (1000u64 << (count - 1)).min(30_000);
-        self.health.failures.insert(key.to_owned(), (count, Instant::now() + Duration::from_millis(delay)));
-        delay
+        self.health.failures.insert(session.key.clone(), (count, Instant::now() + Duration::from_millis(delay)));
+        let tail = session.stderr.lock().expect("lsp stderr").trim().lines().last().map(|l| l.chars().take(tail_chars).collect::<String>());
+        [error.map(str::to_owned), tail, Some(format!("Retrying after {}s.", delay.div_ceil(1000)))].into_iter().flatten().collect::<Vec<_>>().join(" ")
+    }
+
+    fn health_blocks(&self, key: &str) -> bool {
+        let now = Instant::now();
+        self.health.missing_until.get(key).is_some_and(|t| *t > now) || self.health.failures.get(key).is_some_and(|f| f.1 > now)
     }
 }
 
@@ -814,13 +697,21 @@ fn client_capabilities() -> Value {
     })
 }
 
-fn sync_document(session: &Session, input: &DocumentInput, uri: &str) {
-    let owner = input.attachment_id.as_deref().unwrap_or(DEFAULT_ATTACHMENT_ID);
+fn sync_document(session: &Session, owner: DocOwner, input: &DocumentInput, uri: &str) -> bool {
     let mut docs = session.documents.lock().expect("lsp documents");
-    match docs.get_mut(uri) {
+    let current = docs.get_mut(uri);
+    // A delayed upload can arrive after close, even after another pane has reopened the file.
+    if input.kind != "open"
+        && owner.connection.is_some()
+        && matches!(owner.scope, DocumentScope::Attachment(_))
+        && !current.as_ref().is_some_and(|doc| doc.owners.contains(&owner))
+    {
+        return false;
+    }
+    match current {
         None => {
             let server_version = 1;
-            // A restarted server lost its documents; any event on an unopened one becomes didOpen.
+            // Legacy callers can resume a restarted server without a separate open.
             session.conn.notify(
                 "textDocument/didOpen",
                 json!({ "textDocument": {
@@ -830,7 +721,7 @@ fn sync_document(session: &Session, input: &DocumentInput, uri: &str) {
             );
             docs.insert(
                 uri.to_owned(),
-                DocInfo { language_id: input.language_id.clone(), rel_path: input.rel_path.clone(), server_version, owners: HashSet::from([owner.to_owned()]) },
+                DocInfo { language_id: input.language_id.clone(), rel_path: input.rel_path.clone(), server_version, owners: HashSet::from([owner]) },
             );
         }
         Some(_) if input.kind == "save" => {
@@ -838,7 +729,7 @@ fn sync_document(session: &Session, input: &DocumentInput, uri: &str) {
         }
         Some(doc) => {
             if input.kind == "open" {
-                doc.owners.insert(owner.to_owned());
+                doc.owners.insert(owner);
             }
             doc.language_id = input.language_id.clone();
             doc.rel_path = input.rel_path.clone();
@@ -849,6 +740,7 @@ fn sync_document(session: &Session, input: &DocumentInput, uri: &str) {
             );
         }
     }
+    true
 }
 
 fn spawn_request(handle: &ProcessHandle, executable: &Path, spec: &Spec, root: &Path, language_id: &str) -> Option<SpawnRequest> {
@@ -938,10 +830,14 @@ impl LspManager {
     }
 
     fn begin_call(&self, root: &Path) -> CallGuard<'_> {
+        self.begin_call_for(root, None, tokio_util::sync::CancellationToken::new())
+    }
+
+    fn begin_call_for(&self, root: &Path, owner: Option<&str>, cancel: tokio_util::sync::CancellationToken) -> CallGuard<'_> {
         let id = self.next_handle.fetch_add(1, Ordering::SeqCst);
-        let call = Arc::new(PendingCall { id, root: root.to_path_buf(), cancel: tokio_util::sync::CancellationToken::new() });
+        let call = Arc::new(PendingCall { id, root: root.to_path_buf(), owner: owner.map(str::to_owned), cancel });
         let mut state = self.state.lock().expect("lsp state");
-        let registered = if state.is_disposing(root) {
+        let registered = if call.is_cancelled() || state.is_disposing(root) {
             call.cancel.cancel();
             false
         } else {
@@ -1022,18 +918,26 @@ impl LspManager {
         }
     }
 
-    fn clear_document_feeds(&self, project_path: &str, spec: &Spec, uri: &str, language_id: &str, rel_path: &str) {
-        self.sink.clear_document(project_path, &spec.name, language_id, rel_path, uri);
-    }
-
     fn clear_session_documents(&self, session: &Session) {
         let docs: Vec<(String, DocInfo)> = session.documents.lock().expect("lsp documents").drain().collect();
         for (uri, doc) in docs {
-            self.clear_document_feeds(&session.project_path, &session.spec, &uri, &doc.language_id, &doc.rel_path);
+            self.sink.clear_document_for_server(session.id, &session.project_path, &session.spec.name, &doc.language_id, &doc.rel_path, &uri);
+        }
+        self.sink.clear_server_diagnostics(&session.project_path, session.id, &session.spec.name);
+    }
+
+    fn emit_stopped_statuses_locked(&self, state: &mut ManagerState, session: &Session, detail: Option<&str>) {
+        state.states.insert(session.key.clone(), public_state(Some(&session.spec), "stopped", detail, None));
+        let shared_name = !state.is_disposing(&session.root)
+            && state.sessions.values().any(|s| s.comparable_root == session.comparable_root && s.is_active() && s.spec.name == session.spec.name);
+        let status_spec = (!shared_name).then_some(&session.spec);
+        let languages = std::mem::take(&mut *session.language_ids.lock().expect("lsp languages"));
+        for language in languages {
+            self.emit_status_locked(state, (&session.project_path, &session.root, &language), status_spec, "stopped", detail, None, None);
         }
     }
 
-    fn stopped_locked(&self, state: &mut ManagerState, session: &Arc<Session>, language_id: &str) {
+    fn stopped_locked(&self, state: &mut ManagerState, session: &Arc<Session>) {
         if session.closing.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1049,10 +953,8 @@ impl LspManager {
             return;
         }
         self.clear_session_documents(session);
-        let delay = state.record_failure(&session.key);
-        let tail = session.stderr.lock().expect("lsp stderr").trim().lines().last().map(|l| l.chars().take(200).collect::<String>());
-        let detail = [tail, Some(format!("Retrying after {}s.", delay.div_ceil(1000)))].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        self.emit_status_locked(state, (&session.project_path, &session.root, language_id), Some(&session.spec), "stopped", Some(&detail), None, None);
+        let detail = state.record_failure(session, None, 200);
+        self.emit_stopped_statuses_locked(state, session, Some(&detail));
     }
 
     /// A live session of the key, or a started one.
@@ -1072,6 +974,10 @@ impl LspManager {
                     EnsureStep::Cancelled
                 } else if let Some(live) = state.sessions.get(&key).cloned().filter(|s| s.is_active()) {
                     live.cancel_idle();
+                    if state.bind_language(&live, language_id) {
+                        let caps = live.capabilities(language_id, None);
+                        self.emit_status_locked(&mut state, (project_path, root, language_id), Some(&live.spec), "ready", None, Some(&caps), None);
+                    }
                     let open_guard = hold_open.then(|| {
                         *state.active_opens.entry(live.id).or_default() += 1;
                         OpenGuard { manager: self.clone(), session: live.clone(), active: true }
@@ -1081,39 +987,17 @@ impl LspManager {
                     EnsureStep::WaitFlight(other, true)
                 } else if let Some(stopping) = state.stopping.values().find(|s| s.key == key) {
                     EnsureStep::WaitStopping(stopping.done.clone())
+                } else if state.health_blocks(&key) {
+                    EnsureStep::Unavailable
                 } else {
-                    let now = Instant::now();
-                    let health_blocks =
-                        state.health.missing_until.get(&key).is_some_and(|t| *t > now) || state.health.failures.get(&key).is_some_and(|f| f.1 > now);
-                    if health_blocks {
-                        EnsureStep::Unavailable
-                    } else {
-                        let (mine, receiver) = tokio::sync::watch::channel(());
-                        let flight = Arc::new(Starting {
-                            id: self.next_handle.fetch_add(1, Ordering::SeqCst),
-                            done: receiver,
-                            cancel: tokio_util::sync::CancellationToken::new(),
-                            outcome: AtomicU8::new(FLIGHT_PENDING),
-                            session: Mutex::new(None),
-                            #[cfg(test)]
-                            waiter_joined: tokio::sync::Notify::new(),
-                        });
-                        state.starting.insert(key.clone(), flight.clone());
-                        let guard = StartingGuard { manager: self.clone(), key: key.clone(), flight: flight.clone(), _mine: mine };
-                        let manager = self.clone();
-                        let target = StartTarget {
-                            project_path: project_path.to_owned(),
-                            root: root.to_path_buf(),
-                            language_id: language_id.to_owned(),
-                            spec: spec.clone(),
-                            key: key.clone(),
-                        };
-                        let start_flight = flight.clone();
-                        mixdog_rt::spawn("lsp-start", mixdog_rt::TaskClass::Work, async move {
-                            manager.run_start(target, &start_flight, guard).await;
-                        });
-                        EnsureStep::WaitFlight(flight, false)
-                    }
+                    let target = StartTarget {
+                        project_path: project_path.to_owned(),
+                        root: root.to_path_buf(),
+                        language_id: language_id.to_owned(),
+                        spec: spec.clone(),
+                        key: key.clone(),
+                    };
+                    EnsureStep::WaitFlight(self.start_flight_locked(&mut state, target), false)
                 }
             };
             match step {
@@ -1157,6 +1041,27 @@ impl LspManager {
         }
     }
 
+    fn start_flight_locked(self: &Arc<Self>, state: &mut ManagerState, target: StartTarget) -> Arc<Starting> {
+        let (mine, receiver) = tokio::sync::watch::channel(());
+        let flight = Arc::new(Starting {
+            id: self.next_handle.fetch_add(1, Ordering::SeqCst),
+            done: receiver,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            outcome: AtomicU8::new(FLIGHT_PENDING),
+            session: Mutex::new(None),
+            #[cfg(test)]
+            waiter_joined: tokio::sync::Notify::new(),
+        });
+        state.starting.insert(target.key.clone(), flight.clone());
+        let guard = StartingGuard { manager: self.clone(), key: target.key.clone(), flight: flight.clone(), _mine: mine };
+        let manager = self.clone();
+        let start_flight = flight.clone();
+        mixdog_rt::spawn("lsp-start", mixdog_rt::TaskClass::Work, async move {
+            manager.run_start(target, &start_flight, guard).await;
+        });
+        flight
+    }
+
     async fn run_start(self: &Arc<Self>, target: StartTarget, flight: &Starting, guard: StartingGuard) {
         let _guard = guard;
         let StartTarget { project_path, root, language_id, spec, key } = target;
@@ -1166,7 +1071,11 @@ impl LspManager {
                 flight.outcome.store(FLIGHT_CANCELLED, Ordering::SeqCst);
                 return;
             }
-            self.emit_status_locked(&mut state, (&project_path, &root, &language_id), Some(&spec), "starting", None, None, None);
+            if state.language_in_use(&comparable(&root), &language_id) {
+                state.states.insert(key.clone(), public_state(Some(&spec), "starting", None, None));
+            } else {
+                self.emit_status_locked(&mut state, (&project_path, &root, &language_id), Some(&spec), "starting", None, None, None);
+            }
         }
         let (probe_spec, probe_root) = (spec.clone(), root.clone());
         #[cfg(test)]
@@ -1220,7 +1129,7 @@ impl LspManager {
             conn: conn.clone(),
             base_caps: Mutex::new(json!({})),
             registrations: Mutex::default(),
-            language_ids: Mutex::new(HashSet::from([language_id.clone()])),
+            language_ids: Mutex::default(),
             documents: Mutex::default(),
             closing: AtomicBool::new(false),
             killed: AtomicBool::new(false),
@@ -1253,7 +1162,7 @@ impl LspManager {
             }
         };
         *flight.session.lock().expect("lsp starting session") = Some(session.clone());
-        self.attach_io(&session, events, out_rx, &language_id);
+        self.attach_io(&session, events, out_rx);
         if flight.is_cancelled() {
             flight.outcome.store(FLIGHT_CANCELLED, Ordering::SeqCst);
             self.shutdown_cancelled(&session, false).await;
@@ -1290,7 +1199,13 @@ impl LspManager {
                         session.ready.store(true, Ordering::SeqCst);
                         flight.outcome.store(FLIGHT_READY, Ordering::SeqCst);
                         conn.notify("initialized", json!({}));
-                        self.emit_status_locked(&mut state, (&project_path, &root, &language_id), Some(&spec), "ready", None, Some(&caps), None);
+                        // A shared start can finish after all its callers cancelled. Only a live caller may replace an existing language owner.
+                        if state.language_in_use(&session.comparable_root, &language_id) {
+                            state.states.insert(key.clone(), public_state(Some(&spec), "ready", None, Some(&caps)));
+                        } else {
+                            state.bind_language(&session, &language_id);
+                            self.emit_status_locked(&mut state, (&project_path, &root, &language_id), Some(&spec), "ready", None, Some(&caps), None);
+                        }
                         self.schedule_idle_locked(&mut state, &session);
                         None
                     }
@@ -1327,7 +1242,6 @@ impl LspManager {
         session: &Arc<Session>,
         events: Box<dyn mixdog_core_api::domain::common::EventSource<ProcessEvent>>,
         mut out_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-        language_id: &str,
     ) {
         session.reader_started.store(true, Ordering::Release);
         let pm = self.pm.clone();
@@ -1341,7 +1255,6 @@ impl LspManager {
         });
         let this = self.clone();
         let reader_session = session.clone();
-        let reader_language = language_id.to_owned();
         mixdog_rt::spawn("lsp-reader", mixdog_rt::TaskClass::Work, async move {
             struct ExitedGuard(Arc<Session>);
             impl Drop for ExitedGuard {
@@ -1377,7 +1290,7 @@ impl LspManager {
                 let mut state = this.state.lock().expect("lsp state");
                 reader_session.mark_exited();
                 if reader_session.ready.load(Ordering::SeqCst) && !reader_session.closing.load(Ordering::SeqCst) {
-                    this.stopped_locked(&mut state, &reader_session, &reader_language);
+                    this.stopped_locked(&mut state, &reader_session);
                 }
             }
         });
@@ -1393,10 +1306,7 @@ impl LspManager {
     ) -> Option<tokio::sync::watch::Receiver<()>> {
         let done = self.begin_stop_locked(state, session, false, false, None);
         if !flight.is_cancelled() && !state.is_disposing(&session.root) {
-            let delay = state.record_failure(&session.key);
-            let tail = session.stderr.lock().expect("lsp stderr").trim().lines().last().map(|l| l.chars().take(500).collect::<String>());
-            let detail =
-                [Some(error.to_owned()), tail, Some(format!("Retrying after {}s.", delay.div_ceil(1000)))].into_iter().flatten().collect::<Vec<_>>().join(" ");
+            let detail = state.record_failure(session, Some(error), 500);
             self.emit_status_locked(state, (&session.project_path, &session.root, language_id), Some(&session.spec), "error", Some(&detail), None, None);
         }
         done
@@ -1439,10 +1349,13 @@ impl LspManager {
                 if !session.ready.load(Ordering::Acquire) || !state.is_live_session(session) {
                     return;
                 }
-                self.sink.diagnostics(json!({
-                    "projectPath": session.project_path, "relPath": rel, "uri": uri,
-                    "server": session.spec.name, "diagnostics": diagnostics,
-                }));
+                self.sink.diagnostics_for_server(
+                    session.id,
+                    json!({
+                        "projectPath": session.project_path, "relPath": rel, "uri": uri,
+                        "server": session.spec.name, "diagnostics": diagnostics,
+                    }),
+                );
             }
             _ => {}
         }
@@ -1556,10 +1469,7 @@ impl LspManager {
         state.stopping.insert(session.id, Stopping { key: session.key.clone(), root: session.root.clone(), done: done_rx.clone() });
         if emit_stopped {
             self.clear_session_documents(session);
-            let languages: Vec<String> = session.language_ids.lock().expect("lsp languages").iter().cloned().collect();
-            for language in languages {
-                self.emit_status_locked(state, (&session.project_path, &session.root, &language), Some(&session.spec), "stopped", None, None, None);
-            }
+            self.emit_stopped_statuses_locked(state, session, None);
         }
         spawn_stop_task(self.pm.clone(), self.state.clone(), session.clone(), graceful, done_tx);
         Some(done_rx)
@@ -1587,43 +1497,110 @@ impl LspManager {
         wait_optional_closed(done).await;
     }
 
-    fn close_document(self: &Arc<Self>, project_path: &str, root: &Path, spec: &Spec, input: &DocumentInput, uri: &str, call: &mut CallGuard<'_>) -> Value {
-        let key = session_key(root, spec);
+    fn close_session_documents_locked(self: &Arc<Self>, state: &mut ManagerState, session: &Arc<Session>, closed: Vec<(String, DocInfo)>) {
+        if closed.is_empty() {
+            return;
+        }
+        for (uri, doc) in closed {
+            session.conn.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri } }));
+            self.sink.clear_document_for_server(session.id, &session.project_path, &session.spec.name, &doc.language_id, &doc.rel_path, &uri);
+        }
+        self.schedule_idle_locked(state, session);
+    }
+
+    fn release_document_owner_locked(self: &Arc<Self>, state: &mut ManagerState, root: &Path, uri: &str, owner: &DocOwner) {
+        let comparable_root = comparable(root);
+        let sessions: Vec<Arc<Session>> = state.sessions.values().filter(|s| s.comparable_root == comparable_root && s.is_active()).cloned().collect();
+        for session in sessions {
+            let closed = {
+                let mut docs = session.documents.lock().expect("lsp documents");
+                let should_remove = docs.get_mut(uri).is_some_and(|doc| doc.owners.remove(owner) && doc.owners.is_empty());
+                if should_remove { docs.remove(uri) } else { None }
+            };
+            if let Some(doc) = closed {
+                self.close_session_documents_locked(state, &session, vec![(uri.to_owned(), doc)]);
+            }
+        }
+    }
+
+    fn close_document(
+        self: &Arc<Self>,
+        owner: DocOwner,
+        (project_path, root, language_id): (&str, &Path, &str),
+        spec_result: WsResult<Option<Spec>>,
+        uri: &str,
+        call: &mut CallGuard<'_>,
+    ) -> Value {
         let mut state = self.state.lock().expect("lsp state");
         call.finish_locked(&mut state);
         if call.call.is_cancelled() || state.is_disposing(root) {
-            return public_state(Some(spec), "stopped", None, None);
+            let spec = spec_result.ok().flatten();
+            return public_state(spec.as_ref(), "stopped", None, None);
         }
+        self.release_document_owner_locked(&mut state, root, uri, &owner);
+        let spec = match spec_result {
+            Ok(Some(spec)) => spec,
+            Ok(None) => return public_state(None, "unsupported", None, None),
+            Err(error) => {
+                return self.emit_status_locked(&mut state, (project_path, root, language_id), None, "error", Some(&error.message), None, None);
+            }
+        };
+        let key = session_key(root, &spec);
         let Some(session) = state.sessions.get(&key).cloned() else {
-            let fallback = public_state(Some(spec), "stopped", None, None);
+            let fallback = public_state(Some(&spec), "stopped", None, None);
             return state.states.get(&key).cloned().unwrap_or(fallback);
         };
         if !session.is_active() {
-            return public_state(Some(spec), "stopped", None, None);
+            return public_state(Some(&spec), "stopped", None, None);
         }
-        session.language_ids.lock().expect("lsp languages").insert(input.language_id.clone());
-        let owner = input.attachment_id.as_deref().unwrap_or(DEFAULT_ATTACHMENT_ID);
-        let closed = {
-            let mut docs = session.documents.lock().expect("lsp documents");
-            let should_remove = docs.get_mut(uri).is_some_and(|doc| doc.owners.remove(owner) && doc.owners.is_empty());
-            if should_remove { docs.remove(uri) } else { None }
-        };
-        if let Some(doc) = closed {
-            session.conn.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri } }));
-            self.clear_document_feeds(project_path, spec, uri, &doc.language_id, &input.rel_path);
+        if session.idle_task.lock().expect("lsp idle").is_none() {
+            self.schedule_idle_locked(&mut state, &session);
         }
-        self.schedule_idle_locked(&mut state, &session);
-        let caps = session.capabilities(&input.language_id, Some(uri));
-        public_state(Some(spec), "ready", None, Some(&caps))
+        let caps = session.capabilities(language_id, Some(uri));
+        public_state(Some(&spec), "ready", None, Some(&caps))
     }
 
     /// Editor document events (`lsp/document`). An entry the project refuses fails the call and leaves the language's status alone.
     pub async fn document(self: &Arc<Self>, project_path: &str, root: &Path, input: DocumentInput) -> WsResult<Value> {
-        let mut call = self.begin_call(root);
+        self.document_inner(None, project_path, root, input, tokio_util::sync::CancellationToken::new()).await
+    }
+
+    /// Editor document events (`lsp/document`) scoped to a connection/caller `owner`.
+    pub async fn document_for(
+        self: &Arc<Self>,
+        owner: &str,
+        project_path: &str,
+        root: &Path,
+        input: DocumentInput,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> WsResult<Value> {
+        self.document_inner(Some(owner), project_path, root, input, cancel.child_token()).await
+    }
+
+    async fn document_inner(
+        self: &Arc<Self>,
+        owner: Option<&str>,
+        project_path: &str,
+        root: &Path,
+        input: DocumentInput,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> WsResult<Value> {
+        let mut call = self.begin_call_for(root, owner, cancel);
         if call.call.is_cancelled() {
             return Ok(public_state(None, "stopped", None, None));
         }
-        let mut root_open = (input.kind != "close").then(|| self.begin_root_open(root));
+        let doc_owner = DocOwner::new(owner, input.attachment_id.as_deref(), &input.language_id);
+        // A late cleanup must never start a server merely to close a document.
+        if input.kind == "close" {
+            let spec_result = self.spec_for(root, &input.language_id, &call.call.cancel).await;
+            if call.call.is_cancelled() {
+                let spec = spec_result.ok().flatten();
+                return Ok(public_state(spec.as_ref(), "stopped", None, None));
+            }
+            let uri = file_uri(&project_entry_path(root, &input.rel_path)?);
+            return Ok(self.close_document(doc_owner, (project_path, root, &input.language_id), spec_result, &uri, &mut call));
+        }
+        let mut root_open = self.begin_root_open(root);
         let spec = match self.spec_for(root, &input.language_id, &call.call.cancel).await {
             Ok(Some(spec)) => spec,
             Ok(None) => return Ok(public_state(None, "unsupported", None, None)),
@@ -1641,10 +1618,6 @@ impl LspManager {
         }
         let uri = file_uri(&project_entry_path(root, &input.rel_path)?);
         let key = session_key(root, &spec);
-        // A late cleanup must never start a server merely to close a document.
-        if input.kind == "close" {
-            return Ok(self.close_document(project_path, root, &spec, &input, &uri, &mut call));
-        }
         let (session, mut open_guard) = match self.ensure(project_path, root, &input.language_id, &spec, &call.call, true).await {
             EnsureOutcome::Live(session, guard) => (session, guard),
             EnsureOutcome::Cancelled => return Ok(public_state(Some(&spec), "stopped", None, None)),
@@ -1661,26 +1634,45 @@ impl LspManager {
         wait_test_gate(&self.document_post_ensure_gate).await;
         let mut state = self.state.lock().expect("lsp state");
         call.finish_locked(&mut state);
-        if call.call.is_cancelled() || !state.is_live_session(&session) {
-            if let Some(guard) = open_guard.as_mut() {
-                guard.release_locked(&mut state);
-            }
-            if let Some(guard) = root_open.as_mut() {
-                guard.release_locked(&mut state);
-            }
-            return Ok(public_state(Some(&spec), "stopped", None, None));
+        let live = !call.call.is_cancelled() && state.is_live_session(&session) && sync_document(&session, doc_owner, &input, &uri);
+        if live {
+            session.cancel_idle();
         }
-        session.cancel_idle();
-        session.language_ids.lock().expect("lsp languages").insert(input.language_id.clone());
-        sync_document(&session, &input, &uri);
         if let Some(guard) = open_guard.as_mut() {
             guard.release_locked(&mut state);
         }
-        if let Some(guard) = root_open.as_mut() {
-            guard.release_locked(&mut state);
+        root_open.release_locked(&mut state);
+        if !live {
+            return Ok(public_state(Some(&spec), "stopped", None, None));
         }
         let caps = session.capabilities(&input.language_id, Some(&uri));
         Ok(public_state(Some(&spec), "ready", None, Some(&caps)))
+    }
+
+    /// Cancels in-flight document calls and releases open-document ownership held by `owner`.
+    pub fn release_owner(self: &Arc<Self>, owner: &str) {
+        let mut state = self.state.lock().expect("lsp state");
+        for call in state.calls.values() {
+            if call.owner.as_deref() == Some(owner) {
+                call.cancel.cancel();
+            }
+        }
+        let sessions: Vec<Arc<Session>> = state.sessions.values().filter(|s| s.is_active() && !state.is_disposing(&s.root)).cloned().collect();
+        for session in sessions {
+            let closed: Vec<(String, DocInfo)> = {
+                let mut docs = session.documents.lock().expect("lsp documents");
+                let mut doomed = Vec::new();
+                for (uri, doc) in docs.iter_mut() {
+                    doc.owners.retain(|o| o.connection.as_deref() != Some(owner));
+                    if doc.owners.is_empty() {
+                        doomed.push(uri.clone());
+                    }
+                }
+                doomed.sort();
+                doomed.into_iter().filter_map(|uri| docs.remove(&uri).map(|doc| (uri, doc))).collect()
+            };
+            self.close_session_documents_locked(&mut state, &session, closed);
+        }
     }
 
     /// A language-server request (`lsp/request`). An entry the project refuses fails the call; the idle stop is re-armed all the same.
@@ -1695,15 +1687,15 @@ impl LspManager {
     ) -> WsResult<Value> {
         let mut call = self.begin_call(root);
         if call.call.is_cancelled() {
-            return Ok(json!({ "available": false, "status": "stopped", "server": "" }));
+            return Ok(public_state(None, "stopped", None, None));
         }
         let spec = match self.spec_for(root, language_id, &call.call.cancel).await {
             Ok(Some(spec)) => spec,
-            Ok(None) => return Ok(json!({ "available": false, "status": "unsupported", "server": "" })),
-            Err(_) if call.call.is_cancelled() => return Ok(json!({ "available": false, "status": "stopped", "server": "" })),
+            Ok(None) => return Ok(public_state(None, "unsupported", None, None)),
+            Err(_) if call.call.is_cancelled() => return Ok(public_state(None, "stopped", None, None)),
             Err(error) => return Ok(json!({ "available": false, "status": "error", "server": "", "detail": error.message })),
         };
-        let stopped_reply = || json!({ "available": false, "status": "stopped", "server": spec.name });
+        let stopped_reply = || public_state(Some(&spec), "stopped", None, None);
         if call.call.is_cancelled() {
             return Ok(stopped_reply());
         }
@@ -1789,13 +1781,17 @@ impl LspManager {
                 flight.cancel.cancel();
             }
         }
+        let mut stopped_roots = Vec::new();
+        self.stop_sessions_under_locked(&mut state, root, &mut stopped_roots);
+        (DisposeGuard { manager: self, id }, stopped_roots)
+    }
+
+    fn stop_sessions_under_locked(&self, state: &mut ManagerState, root: Option<&Path>, stopped_roots: &mut Vec<String>) {
         let doomed: Vec<Arc<Session>> = state.sessions.values().filter(|s| root.is_none_or(|r| is_within(r, &s.root))).cloned().collect();
-        let mut stopped_roots = Vec::with_capacity(doomed.len());
         for session in doomed {
             stopped_roots.push(session.root.to_string_lossy().into_owned());
-            let _ = self.begin_stop_locked(&mut state, &session, true, true, None);
+            let _ = self.begin_stop_locked(state, &session, true, true, None);
         }
-        (DisposeGuard { manager: self, id }, stopped_roots)
     }
 
     async fn drain_disposal(&self, root: Option<&Path>) -> Vec<String> {
@@ -1805,11 +1801,7 @@ impl LspManager {
                 let mut state = self.state.lock().expect("lsp state");
                 let in_flight: Vec<Arc<Starting>> =
                     state.starting.iter().filter(|(k, _)| root.is_none_or(|r| key_is_under(k, r))).map(|(_, f)| f.clone()).collect();
-                let doomed: Vec<Arc<Session>> = state.sessions.values().filter(|s| root.is_none_or(|r| is_within(r, &s.root))).cloned().collect();
-                for session in doomed {
-                    stopped_roots.push(session.root.to_string_lossy().into_owned());
-                    let _ = self.begin_stop_locked(&mut state, &session, true, true, None);
-                }
+                self.stop_sessions_under_locked(&mut state, root, &mut stopped_roots);
                 let active_stops: Vec<tokio::sync::watch::Receiver<()>> =
                     state.stopping.values().filter(|s| root.is_none_or(|r| is_within(r, &s.root))).map(|s| s.done.clone()).collect();
                 (in_flight, active_stops)
@@ -1859,7 +1851,7 @@ impl LspManager {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use async_trait::async_trait;
     use mixdog_core_api::domain::common::EventSource;
     use mixdog_core_api::domain::process::ExitStatus;
@@ -1882,13 +1874,13 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct ScriptedPm {
+    pub(crate) struct ScriptedPm {
         events: Mutex<HashMap<String, mpsc::UnboundedSender<ProcessEvent>>>,
         receivers: Mutex<HashMap<String, mpsc::UnboundedReceiver<ProcessEvent>>>,
         framers: Mutex<HashMap<String, Framer>>,
         seq: AtomicU64,
-        spawn_count: AtomicU64,
-        spawned_handles: Mutex<Vec<String>>,
+        pub(crate) spawn_count: AtomicU64,
+        pub(crate) spawned_handles: Mutex<Vec<String>>,
         hold_spawn: AtomicBool,
         spawn_arrived: Arc<tokio::sync::Notify>,
         spawn_release: Arc<tokio::sync::Notify>,
@@ -1896,9 +1888,9 @@ mod tests {
         hold_inflight_spawn: AtomicBool,
         inflight_spawn_arrived: Arc<tokio::sync::Notify>,
         inflight_spawn_release: Arc<tokio::sync::Notify>,
-        hold_initialize: AtomicBool,
-        init_arrived: Arc<tokio::sync::Notify>,
-        held_inits: Mutex<Vec<(String, Value)>>,
+        pub(crate) hold_initialize: AtomicBool,
+        pub(crate) init_arrived: Arc<tokio::sync::Notify>,
+        pub(crate) held_inits: Mutex<Vec<(String, Value)>>,
         hold_request: AtomicBool,
         request_arrived: Arc<tokio::sync::Notify>,
         held_requests: Mutex<Vec<(String, Value)>>,
@@ -1906,21 +1898,22 @@ mod tests {
         shutdown_arrived: Arc<tokio::sync::Notify>,
         held_shutdowns: Mutex<Vec<(String, Value)>>,
         hold_exit: AtomicBool,
-        kill_arrived: Arc<tokio::sync::Notify>,
-        killed: Mutex<Vec<String>>,
-        notifications: Mutex<Vec<(String, String)>>,
+        pub(crate) kill_arrived: Arc<tokio::sync::Notify>,
+        pub(crate) killed: Mutex<Vec<String>>,
+        pub(crate) notifications: Mutex<Vec<(String, String)>>,
+        notifications_by_handle: Mutex<Vec<(String, String, String)>>,
         notification_messages: Mutex<Vec<Value>>,
     }
 
     impl ScriptedPm {
-        fn say(&self, handle: &str, message: &Value) {
+        pub(crate) fn say(&self, handle: &str, message: &Value) {
             let seq = self.seq.fetch_add(1, Ordering::SeqCst);
             if let Some(tx) = self.events.lock().unwrap().get(handle) {
                 let _ = tx.send(ProcessEvent::Output { seq, stream: OutputStream::Stdout, bytes: frame(message) });
             }
         }
 
-        fn emit_exit(&self, handle: &str) {
+        pub(crate) fn emit_exit(&self, handle: &str) {
             let seq = self.seq.fetch_add(1, Ordering::SeqCst);
             if let Some(tx) = self.events.lock().unwrap().remove(handle) {
                 let _ = tx.send(ProcessEvent::Exited { seq, exit: ProcessExit { status: ExitStatus::Signal(9), killed: Some(KillReason::Requested) } });
@@ -2018,7 +2011,8 @@ mod tests {
                     && message.get("id").is_none()
                 {
                     let uri = message["params"]["textDocument"]["uri"].as_str().unwrap_or_default().to_owned();
-                    self.notifications.lock().unwrap().push((method.to_owned(), uri));
+                    self.notifications.lock().unwrap().push((method.to_owned(), uri.clone()));
+                    self.notifications_by_handle.lock().unwrap().push((handle.as_str().to_owned(), method.to_owned(), uri));
                     self.notification_messages.lock().unwrap().push(message.clone());
                 }
                 if let (Some(method), Some(id)) = (message["method"].as_str(), message.get("id")) {
@@ -2074,6 +2068,8 @@ mod tests {
         statuses: Mutex<Vec<Value>>,
         diagnostics: Mutex<Vec<Value>>,
         cleared: Mutex<Vec<(String, String, String, String)>>,
+        cleared_for_server: Mutex<Vec<(u64, String, String, String, String)>>,
+        cleared_servers: Mutex<Vec<(String, u64, String)>>,
         timeline: Mutex<Vec<String>>,
     }
 
@@ -2096,6 +2092,13 @@ mod tests {
                 "projectPath": project_path, "relPath": rel_path, "uri": uri,
                 "server": server, "diagnostics": [],
             }));
+        }
+        fn clear_document_for_server(&self, server_id: u64, project_path: &str, server: &str, language_id: &str, rel_path: &str, uri: &str) {
+            self.cleared_for_server.lock().unwrap().push((server_id, server.to_owned(), language_id.to_owned(), rel_path.to_owned(), uri.to_owned()));
+            self.clear_document(project_path, server, language_id, rel_path, uri);
+        }
+        fn clear_server_diagnostics(&self, project_path: &str, server_id: u64, server: &str) {
+            self.cleared_servers.lock().unwrap().push((project_path.to_owned(), server_id, server.to_owned()));
         }
     }
 
@@ -3544,7 +3547,7 @@ mod tests {
         {
             let docs = session.documents.lock().unwrap();
             assert_eq!(docs.len(), 1, "reopened document must stay open after obsolete close");
-            assert_eq!(docs.values().next().unwrap().owners, HashSet::from(["att-2".to_owned()]));
+            assert_eq!(docs.values().next().unwrap().owners, HashSet::from([DocOwner::new(None, Some("att-2"), "scriptlang")]));
         }
         assert!(session.idle_task.lock().unwrap().is_none(), "idle timer must not arm while reopened document is open");
         assert!(sink.cleared.lock().unwrap().is_empty(), "obsolete close must not clear reopened document feeds");
@@ -3720,7 +3723,7 @@ mod tests {
         {
             let docs = s2.documents.lock().unwrap();
             assert_eq!(docs.len(), 1, "Pane A's stale close must not remove Pane B's document on S2");
-            assert_eq!(docs.values().next().unwrap().owners, HashSet::from(["att-b".to_owned()]));
+            assert_eq!(docs.values().next().unwrap().owners, HashSet::from([DocOwner::new(None, Some("att-b"), "scriptlang")]));
         }
         assert!(s2.idle_task.lock().unwrap().is_none(), "stale close must not arm idle shutdown on S2");
         assert!(sink.cleared.lock().unwrap().is_empty(), "stale close must not clear Pane B's diagnostics");
@@ -3934,7 +3937,554 @@ mod tests {
         assert_eq!(changes[1]["params"]["contentChanges"][0]["text"], json!("fresh reopened text"));
         assert_eq!(closes.len(), 0, "deferred close of att-old must not close att-new");
 
-        assert_eq!(session.documents.lock().unwrap().values().next().unwrap().owners, HashSet::from(["att-new".to_owned()]));
+        assert_eq!(session.documents.lock().unwrap().values().next().unwrap().owners, HashSet::from([DocOwner::new(None, Some("att-new"), "scriptlang")]));
+
+        lsp.dispose().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn release_owner_handles_multi_owner_legacy_and_inflight_open_races() {
+        let pm = Arc::new(ScriptedPm::default());
+        let sink = Arc::new(Sink::default());
+        let lsp = LspManager::new(pm.clone(), sink.clone(), mixdog_rt::testing::tokens().maintenance_io);
+
+        let bin_dir = tempfile::tempdir().unwrap();
+        let program = bin_dir.path().join("fake-lsp.bin");
+        std::fs::write(&program, b"").unwrap();
+        let (_dir, root) = write_project(&program.to_string_lossy());
+        let project = root.to_string_lossy().into_owned();
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        fn doc_event(kind: &str, rel: &str, att: Option<&str>) -> DocumentInput {
+            DocumentInput {
+                kind: kind.into(),
+                language_id: "scriptlang".into(),
+                rel_path: rel.into(),
+                content: if kind == "close" { String::new() } else { "x".into() },
+                version: 1,
+                attachment_id: att.map(str::to_owned),
+            }
+        }
+        fn open_doc(rel: &str, att: Option<&str>) -> DocumentInput {
+            doc_event("open", rel, att)
+        }
+        fn close_doc(rel: &str, att: Option<&str>) -> DocumentInput {
+            doc_event("close", rel, att)
+        }
+
+        // Multi-owner isolation with identical attachmentId, legacy None attachmentId, and direct unscoped caller.
+        assert_eq!(lsp.document_for("conn-1", &project, &root, open_doc("shared.script", Some("att-dup")), &cancel).await.unwrap()["status"], "ready");
+        assert_eq!(lsp.document_for("conn-2", &project, &root, open_doc("shared.script", Some("att-dup")), &cancel).await.unwrap()["status"], "ready");
+        assert_eq!(lsp.document_for("conn-1", &project, &root, open_doc("saved.script", Some("att-save")), &cancel).await.unwrap()["status"], "ready");
+        assert_eq!(lsp.document_for("conn-2", &project, &root, open_doc("saved.script", Some("att-save")), &cancel).await.unwrap()["status"], "ready");
+        assert_eq!(lsp.document_for("conn-3", &project, &root, open_doc("legacy.script", None), &cancel).await.unwrap()["status"], "ready");
+        assert_eq!(lsp.document_for("conn-4", &project, &root, open_doc("legacy.script", None), &cancel).await.unwrap()["status"], "ready");
+        assert_eq!(lsp.document(&project, &root, open_doc("direct.script", None)).await.unwrap()["status"], "ready");
+        let session = lsp.state.lock().unwrap().sessions.values().next().unwrap().clone();
+
+        lsp.release_owner("conn-1");
+        lsp.release_owner("conn-3");
+        {
+            let docs = session.documents.lock().unwrap();
+            assert_eq!(docs[&file_uri(&root.join("shared.script"))].owners, HashSet::from([DocOwner::new(Some("conn-2"), Some("att-dup"), "scriptlang")]));
+            assert_eq!(docs[&file_uri(&root.join("saved.script"))].owners, HashSet::from([DocOwner::new(Some("conn-2"), Some("att-save"), "scriptlang")]));
+            assert_eq!(docs[&file_uri(&root.join("legacy.script"))].owners, HashSet::from([DocOwner::new(Some("conn-4"), None, "scriptlang")]));
+            assert_eq!(docs[&file_uri(&root.join("direct.script"))].owners, HashSet::from([DocOwner::new(None, None, "scriptlang")]));
+        }
+        assert!(session.idle_task.lock().unwrap().is_none());
+
+        assert_eq!(lsp.document_for("conn-1b", &project, &root, open_doc("shared.script", Some("att-dup")), &cancel).await.unwrap()["status"], "ready");
+        assert_eq!(lsp.document_for("conn-1b", &project, &root, open_doc("saved.script", Some("att-save")), &cancel).await.unwrap()["status"], "ready");
+        assert_eq!(
+            lsp.document_for("conn-1b", &project, &root, doc_event("change", "shared.script", Some("att-dup")), &cancel).await.unwrap()["status"],
+            "ready"
+        );
+        assert_eq!(
+            lsp.document_for("conn-1b", &project, &root, doc_event("save", "saved.script", Some("att-save")), &cancel).await.unwrap()["status"],
+            "ready"
+        );
+        assert_eq!(lsp.document_for("conn-x", &project, &root, doc_event("change", "shared.script", None), &cancel).await.unwrap()["status"], "ready");
+        assert_eq!(lsp.document_for("conn-2", &project, &root, doc_event("save", "saved.script", None), &cancel).await.unwrap()["status"], "ready");
+        assert_eq!(lsp.document_for("conn-2", &project, &root, close_doc("shared.script", Some("att-dup")), &cancel).await.unwrap()["status"], "ready");
+        assert_eq!(lsp.document_for("conn-2", &project, &root, close_doc("saved.script", Some("att-save")), &cancel).await.unwrap()["status"], "ready");
+        assert_eq!(
+            lsp.document_for("conn-2", &project, &root, doc_event("change", "shared.script", Some("att-dup")), &cancel).await.unwrap()["status"],
+            "stopped"
+        );
+        assert_eq!(
+            lsp.document_for("conn-2", &project, &root, doc_event("save", "saved.script", Some("att-save")), &cancel).await.unwrap()["status"],
+            "stopped"
+        );
+        {
+            let docs = session.documents.lock().unwrap();
+            assert_eq!(docs[&file_uri(&root.join("shared.script"))].owners, HashSet::from([DocOwner::new(Some("conn-1b"), Some("att-dup"), "scriptlang")]));
+            assert_eq!(docs[&file_uri(&root.join("saved.script"))].owners, HashSet::from([DocOwner::new(Some("conn-1b"), Some("att-save"), "scriptlang")]));
+        }
+        session.conn.request("$/testFlush", Value::Null, Duration::from_secs(2), "flush").await.unwrap();
+        assert_eq!(pm.notifications.lock().unwrap().iter().filter(|(m, _)| m == "textDocument/didClose").count(), 0);
+
+        lsp.release_owner("conn-1b");
+        let late = doc_event("change", "shared.script", Some("att-dup"));
+        let _ = lsp.document_for("conn-2", &project, &root, late.clone(), &cancel).await.unwrap();
+        assert!(!session.documents.lock().unwrap().contains_key(&file_uri(&root.join("shared.script"))));
+        let _ = lsp.document_for("conn-2", &project, &root, open_doc("shared.script", Some("replacement")), &cancel).await.unwrap();
+        let _ = lsp.document_for("conn-2", &project, &root, late, &cancel).await.unwrap();
+        let _ = lsp.document_for("conn-2", &project, &root, close_doc("shared.script", Some("replacement")), &cancel).await.unwrap();
+        assert!(!session.documents.lock().unwrap().contains_key(&file_uri(&root.join("shared.script"))), "a late edit cannot pin the replacement");
+        assert_eq!(lsp.document_for("conn-4", &project, &root, close_doc("legacy.script", None), &cancel).await.unwrap()["status"], "ready");
+        assert_eq!(lsp.document(&project, &root, close_doc("direct.script", None)).await.unwrap()["status"], "ready");
+        assert!(session.documents.lock().unwrap().is_empty());
+        assert!(session.idle_task.lock().unwrap().is_some());
+
+        // Post-ensure race: release_owner while an open is paused at document_post_ensure_gate skips sync and rearms idle.
+        let gate_arrived = Arc::new(tokio::sync::Notify::new());
+        let gate_release = Arc::new(tokio::sync::Notify::new());
+        *lsp.document_post_ensure_gate.lock().unwrap() = Some((gate_arrived.clone(), gate_release.clone()));
+        let wait_gate = gate_arrived.notified();
+        let race_open = tokio::spawn({
+            let (lsp, project, root, cancel) = (lsp.clone(), project.clone(), root.clone(), cancel.clone());
+            async move { lsp.document_for("conn-5", &project, &root, open_doc("race.script", Some("att-5")), &cancel).await.unwrap() }
+        });
+        wait_gate.await;
+        assert!(session.idle_task.lock().unwrap().is_none());
+
+        lsp.release_owner("conn-5");
+        *lsp.document_post_ensure_gate.lock().unwrap() = None;
+        gate_release.notify_waiters();
+        let race_reply = race_open.await.unwrap();
+        assert_eq!((race_reply["status"].clone(), race_reply["available"].clone()), (json!("stopped"), json!(false)));
+        assert!(session.documents.lock().unwrap().is_empty());
+        assert!(session.idle_task.lock().unwrap().is_some(), "cancelled post-ensure open must rearm idle");
+        session.conn.request("$/testFlush", Value::Null, Duration::from_secs(2), "flush").await.unwrap();
+        assert!(!pm.notifications.lock().unwrap().iter().any(|(m, u)| m == "textDocument/didOpen" && u == &file_uri(&root.join("race.script"))));
+
+        // In-flight initialize race: releasing one opener must not cancel a live waiter sharing the same start flight.
+        lsp.dispose().await;
+        pm.hold_initialize.store(true, Ordering::SeqCst);
+        let init_arrived = pm.init_arrived.notified();
+        let gone_open = tokio::spawn({
+            let (lsp, project, root, cancel) = (lsp.clone(), project.clone(), root.clone(), cancel.clone());
+            async move { lsp.document_for("conn-6", &project, &root, open_doc("gone.script", Some("att-6")), &cancel).await.unwrap() }
+        });
+        init_arrived.await;
+
+        let flight = lsp.state.lock().unwrap().starting.values().next().unwrap().clone();
+        let waiter_joined = flight.waiter_joined.notified();
+        let live_open = tokio::spawn({
+            let (lsp, project, root, cancel) = (lsp.clone(), project.clone(), root.clone(), cancel.clone());
+            async move { lsp.document_for("conn-7", &project, &root, open_doc("live.script", Some("att-7")), &cancel).await.unwrap() }
+        });
+        waiter_joined.await;
+
+        lsp.release_owner("conn-6");
+        let held = std::mem::take(&mut *pm.held_inits.lock().unwrap());
+        assert_eq!(held.len(), 1);
+        pm.hold_initialize.store(false, Ordering::SeqCst);
+        pm.say(&held[0].0, &json!({ "jsonrpc": "2.0", "id": &held[0].1, "result": { "capabilities": { "hoverProvider": true } } }));
+
+        let gone_reply = gone_open.await.unwrap();
+        let live_reply = live_open.await.unwrap();
+        assert_eq!((gone_reply["status"].clone(), gone_reply["available"].clone()), (json!("stopped"), json!(false)));
+        assert_eq!((live_reply["status"].clone(), live_reply["available"].clone()), (json!("ready"), json!(true)));
+        let session2 = lsp.state.lock().unwrap().sessions.values().next().unwrap().clone();
+        assert_eq!(session2.documents.lock().unwrap().len(), 1);
+        assert_eq!(
+            session2.documents.lock().unwrap()[&file_uri(&root.join("live.script"))].owners,
+            HashSet::from([DocOwner::new(Some("conn-7"), Some("att-7"), "scriptlang")])
+        );
+        session2.conn.request("$/testFlush", Value::Null, Duration::from_secs(2), "flush").await.unwrap();
+        assert!(!pm.notifications.lock().unwrap().iter().any(|(m, u)| m == "textDocument/didOpen" && u == &file_uri(&root.join("gone.script"))));
+
+        lsp.dispose().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_teardown_notifies_clear_server_diagnostics_with_instance_id() {
+        let pm = Arc::new(ScriptedPm::default());
+        let sink = Arc::new(Sink::default());
+        let lsp = LspManager::new(pm.clone(), sink.clone(), mixdog_rt::testing::tokens().maintenance_io);
+
+        let bin_dir = tempfile::tempdir().unwrap();
+        let program = bin_dir.path().join("fake-lsp.bin");
+        std::fs::write(&program, b"").unwrap();
+        let (_dir, root) = write_project(&program.to_string_lossy());
+        let project = root.to_string_lossy().into_owned();
+
+        let open_doc = |rel: &str| DocumentInput {
+            kind: "open".into(),
+            language_id: "scriptlang".into(),
+            rel_path: rel.into(),
+            content: "x".into(),
+            version: 1,
+            attachment_id: None,
+        };
+        let close_doc = |rel: &str| DocumentInput {
+            kind: "close".into(),
+            language_id: "scriptlang".into(),
+            rel_path: rel.into(),
+            content: String::new(),
+            version: 1,
+            attachment_id: None,
+        };
+
+        // Idle stop
+        assert_eq!(lsp.document(&project, &root, open_doc("a.script")).await.unwrap()["status"], "ready");
+        let s1 = lsp.state.lock().unwrap().sessions.values().next().unwrap().clone();
+        assert_eq!(lsp.document(&project, &root, close_doc("a.script")).await.unwrap()["status"], "ready");
+        let armed_gen = s1.idle_generation.load(Ordering::SeqCst);
+        lsp.stop_inner(&s1, Some(armed_gen)).await;
+
+        // Unexpected exit
+        assert_eq!(lsp.document(&project, &root, open_doc("b.script")).await.unwrap()["status"], "ready");
+        let s2 = lsp.state.lock().unwrap().sessions.values().next().unwrap().clone();
+        pm.emit_exit(s2.handle.as_str());
+        s2.wait_exited().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !s2.closing.load(Ordering::SeqCst) {
+            assert!(tokio::time::Instant::now() < deadline, "s2 did not transition to closing");
+            tokio::task::yield_now().await;
+        }
+
+        // Explicit dispose_under
+        lsp.state.lock().unwrap().health.failures.clear();
+        assert_eq!(lsp.document(&project, &root, open_doc("c.script")).await.unwrap()["status"], "ready");
+        let s3 = lsp.state.lock().unwrap().sessions.values().next().unwrap().clone();
+        lsp.dispose_under(&root).await;
+
+        assert_ne!(s1.id, s2.id);
+        assert_ne!(s2.id, s3.id);
+        assert_eq!(
+            *sink.cleared_servers.lock().unwrap(),
+            vec![(project.clone(), s1.id, "Scripted".into()), (project.clone(), s2.id, "Scripted".into()), (project, s3.id, "Scripted".into())]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn close_releases_tracked_owner_across_invalid_unsupported_and_reconfigured_specs() {
+        let pm = Arc::new(ScriptedPm::default());
+        let sink = Arc::new(Sink::default());
+        let lsp = LspManager::new(pm.clone(), sink.clone(), mixdog_rt::testing::tokens().maintenance_io);
+
+        let bin_dir = tempfile::tempdir().unwrap();
+        let program = bin_dir.path().join("fake-lsp.bin");
+        std::fs::write(&program, b"").unwrap();
+        let command = program.to_string_lossy().into_owned();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let nested_root = root.join("nested");
+        std::fs::create_dir_all(root.join(".mixdog")).unwrap();
+        std::fs::create_dir_all(nested_root.join(".mixdog")).unwrap();
+
+        let cfg_path = root.join(".mixdog").join("lsp.json");
+        let nested_cfg_path = nested_root.join(".mixdog").join("lsp.json");
+        let write_servers = |path: &Path, rows: &[(&str, &str, &[&str])]| {
+            let servers: Vec<Value> = rows.iter().map(|(id, name, langs)| json!({ "id": id, "command": command, "languages": langs, "name": name })).collect();
+            std::fs::write(path, json!({ "servers": servers }).to_string()).unwrap();
+        };
+        let doc_event = |kind: &str, language_id: &str, rel: &str, att: Option<&str>| DocumentInput {
+            kind: kind.into(),
+            language_id: language_id.into(),
+            rel_path: rel.into(),
+            content: if kind == "close" { String::new() } else { "x".into() },
+            version: 1,
+            attachment_id: att.map(str::to_owned),
+        };
+        let session_for = |target_root: &Path, server_id: &str| {
+            let cmp = comparable(target_root);
+            lsp.state.lock().unwrap().sessions.values().find(|s| s.comparable_root == cmp && s.spec.id == server_id).unwrap().clone()
+        };
+        let did_closes = || pm.notifications_by_handle.lock().unwrap().iter().filter(|(_, m, _)| m == "textDocument/didClose").cloned().collect::<Vec<_>>();
+
+        let project = root.to_string_lossy().into_owned();
+        let nested_project = nested_root.to_string_lossy().into_owned();
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        // 1. Invalid config: preserves path validation, stale-attachment filtering, multi-owner tracking,
+        // nested-root isolation with identical URI/owner, didClose, diagnostic clearing, idle arming, and error status.
+        write_servers(&cfg_path, &[("server-a", "ServerA", &["scriptlang"])]);
+        write_servers(&nested_cfg_path, &[("server-a", "ServerA", &["scriptlang"])]);
+        for (conn, proj, r, rel, att) in [
+            ("conn-1", &project, &root, "nested/a.script", "att-1"),
+            ("conn-2", &project, &root, "nested/a.script", "att-2"),
+            ("conn-1", &nested_project, &nested_root, "a.script", "att-1"),
+        ] {
+            assert_eq!(lsp.document_for(conn, proj, r, doc_event("open", "scriptlang", rel, Some(att)), &cancel).await.unwrap()["status"], "ready");
+        }
+        let session_root = session_for(&root, "server-a");
+        let session_nested = session_for(&nested_root, "server-a");
+        let shared_uri = file_uri(&nested_root.join("a.script"));
+        assert_eq!(shared_uri, file_uri(&root.join("nested").join("a.script")));
+
+        std::fs::write(&cfg_path, "{ not valid json").unwrap();
+        sink.statuses.lock().unwrap().clear();
+        sink.cleared_for_server.lock().unwrap().clear();
+        pm.notifications_by_handle.lock().unwrap().clear();
+
+        assert!(lsp.document_for("conn-1", &project, &root, doc_event("close", "scriptlang", "../escape.script", Some("att-1")), &cancel).await.is_err());
+        assert!(sink.statuses.lock().unwrap().is_empty());
+
+        let stale = lsp.document_for("conn-1", &project, &root, doc_event("close", "scriptlang", "nested/a.script", Some("att-stale")), &cancel).await.unwrap();
+        assert_eq!((stale["available"].clone(), stale["status"].clone()), (json!(false), json!("error")));
+        assert_eq!(session_root.documents.lock().unwrap()[&shared_uri].owners.len(), 2);
+
+        let partial = lsp.document_for("conn-1", &project, &root, doc_event("close", "scriptlang", "nested/a.script", Some("att-1")), &cancel).await.unwrap();
+        assert_eq!((partial["available"].clone(), partial["status"].clone()), (json!(false), json!("error")));
+        assert_eq!(session_root.documents.lock().unwrap()[&shared_uri].owners, HashSet::from([DocOwner::new(Some("conn-2"), Some("att-2"), "scriptlang")]));
+        assert_eq!(session_nested.documents.lock().unwrap()[&shared_uri].owners, HashSet::from([DocOwner::new(Some("conn-1"), Some("att-1"), "scriptlang")]));
+        assert!(sink.cleared_for_server.lock().unwrap().is_empty());
+        assert!(session_root.idle_task.lock().unwrap().is_none());
+
+        let final_invalid =
+            lsp.document_for("conn-2", &project, &root, doc_event("close", "scriptlang", "nested/a.script", Some("att-2")), &cancel).await.unwrap();
+        assert_eq!((final_invalid["available"].clone(), final_invalid["status"].clone()), (json!(false), json!("error")));
+        assert!(session_root.documents.lock().unwrap().is_empty());
+        assert!(session_root.idle_task.lock().unwrap().is_some());
+        assert_eq!(
+            *sink.cleared_for_server.lock().unwrap(),
+            vec![(session_root.id, "ServerA".into(), "scriptlang".into(), "nested/a.script".into(), shared_uri.clone())]
+        );
+        session_root.conn.request("$/testFlush", Value::Null, Duration::from_secs(2), "flush").await.unwrap();
+        session_nested.conn.request("$/testFlush", Value::Null, Duration::from_secs(2), "flush").await.unwrap();
+        assert_eq!(did_closes(), vec![(session_root.handle.as_str().to_owned(), "textDocument/didClose".into(), shared_uri.clone())]);
+        assert_eq!(session_nested.documents.lock().unwrap()[&shared_uri].owners, HashSet::from([DocOwner::new(Some("conn-1"), Some("att-1"), "scriptlang")]));
+        assert!(session_nested.idle_task.lock().unwrap().is_none());
+        let armed_gen = session_root.idle_generation.load(Ordering::SeqCst);
+        lsp.stop_inner(&session_root, Some(armed_gen)).await;
+        assert!(session_root.closing.load(Ordering::SeqCst));
+
+        // 2. Legacy no-attachment owner on the same root+URI across two languages/servers only releases the closed language's server.
+        write_servers(&cfg_path, &[("server-la", "LangA", &["langa"]), ("server-lb", "LangB", &["langb"])]);
+        assert_eq!(lsp.document(&project, &root, doc_event("open", "langa", "poly.file", None)).await.unwrap()["status"], "ready");
+        assert_eq!(lsp.document(&project, &root, doc_event("open", "langb", "poly.file", None)).await.unwrap()["status"], "ready");
+        let session_la = session_for(&root, "server-la");
+        let session_lb = session_for(&root, "server-lb");
+        let uri_poly = file_uri(&root.join("poly.file"));
+        sink.cleared_for_server.lock().unwrap().clear();
+        pm.notifications_by_handle.lock().unwrap().clear();
+
+        assert_eq!(lsp.document(&project, &root, doc_event("close", "langa", "poly.file", None)).await.unwrap()["status"], "ready");
+        assert!(session_la.documents.lock().unwrap().is_empty());
+        assert!(session_la.idle_task.lock().unwrap().is_some());
+        assert_eq!(session_lb.documents.lock().unwrap()[&uri_poly].owners, HashSet::from([DocOwner::new(None, None, "langb")]));
+        assert!(session_lb.idle_task.lock().unwrap().is_none());
+        assert_eq!(*sink.cleared_for_server.lock().unwrap(), vec![(session_la.id, "LangA".into(), "langa".into(), "poly.file".into(), uri_poly.clone())]);
+        session_la.conn.request("$/testFlush", Value::Null, Duration::from_secs(2), "flush").await.unwrap();
+        session_lb.conn.request("$/testFlush", Value::Null, Duration::from_secs(2), "flush").await.unwrap();
+        assert_eq!(did_closes(), vec![(session_la.handle.as_str().to_owned(), "textDocument/didClose".into(), uri_poly)]);
+        assert_eq!(lsp.document(&project, &root, doc_event("close", "langb", "poly.file", None)).await.unwrap()["status"], "ready");
+        let gen_la = session_la.idle_generation.load(Ordering::SeqCst);
+        let gen_lb = session_lb.idle_generation.load(Ordering::SeqCst);
+        lsp.stop_inner(&session_la, Some(gen_la)).await;
+        lsp.stop_inner(&session_lb, Some(gen_lb)).await;
+
+        write_servers(&cfg_path, &[("shared", "Shared", &["langa", "langb"])]);
+        let legacy = |kind: &str, language: &str| doc_event(kind, language, "poly.file", None);
+        for (conn, lang) in [("first", "langa"), ("second", "langb")] {
+            assert_eq!(lsp.document_for(conn, &project, &root, legacy("open", lang), &cancel).await.unwrap()["status"], "ready");
+        }
+        let shared = session_for(&root, "shared");
+        let uri = file_uri(&root.join("poly.file"));
+        lsp.document_for("first", &project, &root, legacy("close", "langa"), &cancel).await.unwrap();
+        assert_eq!(shared.documents.lock().unwrap()[&uri].owners, HashSet::from([DocOwner::new(Some("second"), None, "langb")]));
+
+        write_servers(&cfg_path, &[("replacement", "Replacement", &["langb"])]);
+        assert_eq!(lsp.document_for("third", &project, &root, legacy("open", "langb"), &cancel).await.unwrap()["status"], "ready");
+        let replacement = session_for(&root, "replacement");
+        sink.statuses.lock().unwrap().clear();
+        pm.emit_exit(replacement.handle.as_str());
+        replacement.wait_exited().await;
+        assert_eq!(lsp.state.lock().unwrap().states[&replacement.key]["status"], "stopped");
+        assert!(sink.statuses.lock().unwrap().iter().any(|e| e["status"] == "stopped" && e["server"] == "Replacement" && e["languageId"] == "langb"));
+        assert!(shared.is_active());
+        write_servers(&cfg_path, &[("alternate", "Alternate", &["langb"])]);
+        lsp.document_for("third", &project, &root, legacy("open", "langb"), &cancel).await.unwrap();
+        let alternate = session_for(&root, "alternate");
+        write_servers(&cfg_path, &[("shared", "Shared", &["langa", "langb"])]);
+        lsp.document_for("second", &project, &root, legacy("open", "langb"), &cancel).await.unwrap();
+        assert_eq!(session_for(&root, "shared").id, shared.id);
+        lsp.document_for("third", &project, &root, legacy("close", "langb"), &cancel).await.unwrap();
+        lsp.stop_inner(&alternate, Some(alternate.idle_generation.load(Ordering::SeqCst))).await;
+        let latest = sink.statuses.lock().unwrap().last().unwrap().clone();
+        assert_eq!((&latest["server"], &latest["status"]), (&json!("Shared"), &json!("ready")));
+
+        write_servers(&cfg_path, &[("late", "Late", &["langb"])]);
+        pm.hold_initialize.store(true, Ordering::SeqCst);
+        let arrived = pm.init_arrived.notified();
+        let cancel_late = tokio_util::sync::CancellationToken::new();
+        let opening = tokio::spawn({
+            let (lsp, project, root, cancel) = (lsp.clone(), project.clone(), root.clone(), cancel_late.clone());
+            let input = legacy("open", "langb");
+            async move { lsp.document_for("late", &project, &root, input, &cancel).await.unwrap() }
+        });
+        arrived.await;
+        let done = lsp.state.lock().unwrap().starting.values().next().unwrap().done.clone();
+        cancel_late.cancel();
+        assert_eq!(opening.await.unwrap()["status"], "stopped");
+        write_servers(&cfg_path, &[("shared", "Shared", &["langa", "langb"])]);
+        lsp.document_for("second", &project, &root, legacy("open", "langb"), &cancel).await.unwrap();
+        pm.hold_initialize.store(false, Ordering::SeqCst);
+        let (handle, id) = pm.held_inits.lock().unwrap().pop().unwrap();
+        pm.say(&handle, &json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } }));
+        wait_closed(done).await;
+        let late = session_for(&root, "late");
+        lsp.stop_inner(&late, Some(late.idle_generation.load(Ordering::SeqCst))).await;
+        assert_eq!(sink.statuses.lock().unwrap().last(), Some(&latest));
+        lsp.document_for("second", &project, &root, legacy("close", "langb"), &cancel).await.unwrap();
+        assert!(shared.documents.lock().unwrap().is_empty());
+        lsp.stop_inner(&shared, Some(shared.idle_generation.load(Ordering::SeqCst))).await;
+
+        // 3. Unsupported config: releases the tracked owner on the originally opened server and arms idle without spawning.
+        write_servers(&cfg_path, &[("server-a", "ServerA", &["scriptlang"])]);
+        assert_eq!(
+            lsp.document_for("conn-1", &project, &root, doc_event("open", "scriptlang", "b.script", Some("att-b")), &cancel).await.unwrap()["status"],
+            "ready"
+        );
+        let session_u = session_for(&root, "server-a");
+        let uri_b = file_uri(&root.join("b.script"));
+        let spawns_before = pm.spawn_count.load(Ordering::SeqCst);
+        write_servers(&cfg_path, &[]);
+        sink.cleared_for_server.lock().unwrap().clear();
+        pm.notifications_by_handle.lock().unwrap().clear();
+
+        let unsupported = lsp.document_for("conn-1", &project, &root, doc_event("close", "scriptlang", "b.script", Some("att-b")), &cancel).await.unwrap();
+        assert_eq!(
+            (unsupported["available"].clone(), unsupported["status"].clone(), unsupported["server"].clone()),
+            (json!(false), json!("unsupported"), json!(""))
+        );
+        assert_eq!(pm.spawn_count.load(Ordering::SeqCst), spawns_before);
+        assert!(session_u.documents.lock().unwrap().is_empty());
+        assert!(session_u.idle_task.lock().unwrap().is_some());
+        assert_eq!(*sink.cleared_for_server.lock().unwrap(), vec![(session_u.id, "ServerA".into(), "scriptlang".into(), "b.script".into(), uri_b.clone())]);
+        session_u.conn.request("$/testFlush", Value::Null, Duration::from_secs(2), "flush").await.unwrap();
+        assert_eq!(did_closes(), vec![(session_u.handle.as_str().to_owned(), "textDocument/didClose".into(), uri_b)]);
+        let armed_gen = session_u.idle_generation.load(Ordering::SeqCst);
+        lsp.stop_inner(&session_u, Some(armed_gen)).await;
+
+        // 4. Reconfigured server (same display name): releases old server before and after replacement starts,
+        // and idle teardown of the old server preserves the live replacement's status and diagnostics while emitting
+        // real stopped statuses for non-superseded languages and on last-server shutdown.
+        write_servers(&cfg_path, &[("server-a", "SharedLSP", &["scriptlang", "extra"])]);
+        for (lang, rel, att) in [("scriptlang", "c.script", "att-c1"), ("scriptlang", "d.script", "att-d1"), ("extra", "x.extra", "att-x1")] {
+            assert_eq!(lsp.document_for("conn-1", &project, &root, doc_event("open", lang, rel, Some(att)), &cancel).await.unwrap()["status"], "ready");
+        }
+        let session_a = session_for(&root, "server-a");
+        let (uri_c, uri_d) = (file_uri(&root.join("c.script")), file_uri(&root.join("d.script")));
+
+        write_servers(&cfg_path, &[("server-b", "SharedLSP", &["scriptlang"])]);
+        let spawns_before = pm.spawn_count.load(Ordering::SeqCst);
+        sink.cleared_for_server.lock().unwrap().clear();
+        pm.notifications_by_handle.lock().unwrap().clear();
+
+        let drifted_stopped = lsp.document_for("conn-1", &project, &root, doc_event("close", "scriptlang", "c.script", Some("att-c1")), &cancel).await.unwrap();
+        assert_eq!(
+            (drifted_stopped["available"].clone(), drifted_stopped["status"].clone(), drifted_stopped["server"].clone()),
+            (json!(false), json!("stopped"), json!("SharedLSP"))
+        );
+        assert_eq!(pm.spawn_count.load(Ordering::SeqCst), spawns_before);
+        assert!(!session_a.documents.lock().unwrap().contains_key(&uri_c));
+        assert!(session_a.idle_task.lock().unwrap().is_none());
+        assert_eq!(*sink.cleared_for_server.lock().unwrap(), vec![(session_a.id, "SharedLSP".into(), "scriptlang".into(), "c.script".into(), uri_c.clone())]);
+        session_a.conn.request("$/testFlush", Value::Null, Duration::from_secs(2), "flush").await.unwrap();
+        assert_eq!(did_closes(), vec![(session_a.handle.as_str().to_owned(), "textDocument/didClose".into(), uri_c)]);
+
+        assert_eq!(
+            lsp.document_for("conn-2", &project, &root, doc_event("open", "scriptlang", "d.script", Some("att-d2")), &cancel).await.unwrap()["status"],
+            "ready"
+        );
+        let session_b = session_for(&root, "server-b");
+        assert_ne!(session_a.id, session_b.id);
+        sink.cleared_for_server.lock().unwrap().clear();
+        pm.notifications_by_handle.lock().unwrap().clear();
+
+        let drifted_ready = lsp.document_for("conn-1", &project, &root, doc_event("close", "scriptlang", "d.script", Some("att-d1")), &cancel).await.unwrap();
+        assert_eq!(
+            (drifted_ready["available"].clone(), drifted_ready["status"].clone(), drifted_ready["server"].clone()),
+            (json!(true), json!("ready"), json!("SharedLSP"))
+        );
+        assert_eq!(
+            lsp.document_for("conn-1", &project, &root, doc_event("close", "extra", "x.extra", Some("att-x1")), &cancel).await.unwrap()["status"],
+            "unsupported"
+        );
+        assert!(session_a.documents.lock().unwrap().is_empty());
+        assert!(session_a.idle_task.lock().unwrap().is_some());
+        assert_eq!(session_b.documents.lock().unwrap()[&uri_d].owners, HashSet::from([DocOwner::new(Some("conn-2"), Some("att-d2"), "scriptlang")]));
+        assert!(session_b.idle_task.lock().unwrap().is_none());
+        session_a.conn.request("$/testFlush", Value::Null, Duration::from_secs(2), "flush").await.unwrap();
+        session_b.conn.request("$/testFlush", Value::Null, Duration::from_secs(2), "flush").await.unwrap();
+        let closed_on_a = did_closes();
+        assert_eq!(closed_on_a.len(), 2);
+        assert!(closed_on_a.iter().all(|(h, _, _)| h == session_a.handle.as_str()));
+
+        sink.statuses.lock().unwrap().clear();
+        sink.cleared_servers.lock().unwrap().clear();
+        let armed_gen_a = session_a.idle_generation.load(Ordering::SeqCst);
+        lsp.stop_inner(&session_a, Some(armed_gen_a)).await;
+        assert!(session_a.closing.load(Ordering::SeqCst));
+        assert_eq!(*sink.cleared_servers.lock().unwrap(), vec![(project.clone(), session_a.id, "SharedLSP".into())]);
+        assert_eq!(lsp.state.lock().unwrap().states[&session_a.key]["status"], "stopped");
+        let a_stop_statuses = sink.statuses.lock().unwrap().clone();
+        assert!(a_stop_statuses.iter().all(|e| e["languageId"] != "scriptlang"), "old server idle stop must not overwrite live replacement status");
+        assert_eq!(
+            a_stop_statuses.iter().map(|e| (e["languageId"].clone(), e["status"].clone(), e["server"].clone())).collect::<Vec<_>>(),
+            vec![(json!("extra"), json!("stopped"), json!(""))],
+            "non-superseded language must still report stopped without matching live sibling display name"
+        );
+
+        // 5. Cancelled close during spec_for under invalid config leaves tracked ownership and status untouched.
+        let close_cancel = tokio_util::sync::CancellationToken::new();
+        *lsp.spec_override.lock().unwrap() = Some(Arc::new({
+            let close_cancel = close_cancel.clone();
+            move |_, _| {
+                close_cancel.cancel();
+                Err(WsError::invalid("broken config"))
+            }
+        }));
+        sink.statuses.lock().unwrap().clear();
+        let close_d = doc_event("close", "scriptlang", "d.script", Some("att-d2"));
+        let cancelled_reply = lsp.document_for("conn-2", &project, &root, close_d, &close_cancel).await.unwrap();
+        *lsp.spec_override.lock().unwrap() = None;
+        assert_eq!((cancelled_reply["available"].clone(), cancelled_reply["status"].clone()), (json!(false), json!("stopped")));
+        assert!(sink.statuses.lock().unwrap().is_empty());
+        assert_eq!(session_b.documents.lock().unwrap()[&uri_d].owners, HashSet::from([DocOwner::new(Some("conn-2"), Some("att-d2"), "scriptlang")]));
+
+        // 6. Pending open suppresses idle on drifted close, rearms idle once done, and last-server idle stop emits full stopped status.
+        let gate_arrived = Arc::new(tokio::sync::Notify::new());
+        let gate_release = Arc::new(tokio::sync::Notify::new());
+        *lsp.document_post_ensure_gate.lock().unwrap() = Some((gate_arrived.clone(), gate_release.clone()));
+        let wait_gate = gate_arrived.notified();
+        tokio::pin!(wait_gate);
+        wait_gate.as_mut().enable();
+        let pending_cancel = tokio_util::sync::CancellationToken::new();
+        let pending_open = tokio::spawn({
+            let (lsp, project, root, pending_cancel) = (lsp.clone(), project.clone(), root.clone(), pending_cancel.clone());
+            let open_e = doc_event("open", "scriptlang", "e.script", Some("att-e"));
+            async move { lsp.document_for("conn-3", &project, &root, open_e, &pending_cancel).await.unwrap() }
+        });
+        wait_gate.await;
+
+        std::fs::write(&cfg_path, "{ still broken").unwrap();
+        let close_opening = lsp.document_for("conn-2", &project, &root, doc_event("close", "scriptlang", "d.script", Some("att-d2")), &cancel).await.unwrap();
+        assert_eq!((close_opening["available"].clone(), close_opening["status"].clone()), (json!(false), json!("error")));
+        assert!(session_b.documents.lock().unwrap().is_empty());
+        assert!(session_b.idle_task.lock().unwrap().is_none());
+
+        pending_cancel.cancel();
+        *lsp.document_post_ensure_gate.lock().unwrap() = None;
+        gate_release.notify_one();
+        assert_eq!(pending_open.await.unwrap()["status"], "stopped");
+        assert!(session_b.idle_task.lock().unwrap().is_some());
+
+        sink.statuses.lock().unwrap().clear();
+        sink.cleared_servers.lock().unwrap().clear();
+        let armed_gen_b = session_b.idle_generation.load(Ordering::SeqCst);
+        lsp.stop_inner(&session_b, Some(armed_gen_b)).await;
+        assert!(session_b.closing.load(Ordering::SeqCst));
+        assert_eq!(*sink.cleared_servers.lock().unwrap(), vec![(project.clone(), session_b.id, "SharedLSP".into())]);
+        assert_eq!(
+            sink.statuses.lock().unwrap().iter().map(|e| (e["languageId"].clone(), e["status"].clone(), e["server"].clone())).collect::<Vec<_>>(),
+            vec![(json!("scriptlang"), json!("stopped"), json!("SharedLSP"))]
+        );
 
         lsp.dispose().await;
     }

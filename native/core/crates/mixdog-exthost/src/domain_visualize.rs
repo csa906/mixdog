@@ -39,8 +39,6 @@ const MAX_SESSION_ID: usize = 256;
 const THUMBNAIL_PREFIX: &str = "data:image/png;base64,";
 const THUMBNAIL_MAX_BYTES: usize = 60 * 1024;
 
-/// A rejected command; the text is the one the desktop's `TypeError` carried.
-type Invalid = &'static str;
 type Checked<T> = Result<T, String>;
 
 /// `Number.isInteger` on a JSON value.
@@ -102,17 +100,14 @@ pub fn required_tab_command(value: &Value) -> Checked<Map<String, Value>> {
     };
     let mut out = Map::new();
     let session = required_session_id(command.get("sessionId"))?;
-    if action == "history" {
-        out.insert("sessionId".into(), json!(session));
-        out.insert("tabId".into(), json!(""));
-        out.insert("action".into(), json!(action));
-        out.insert("entry".into(), json!(required_string(command.get("entry"), "visualize history entry", 64)?));
-        return Ok(out);
-    }
+    let tab = if action == "history" { String::new() } else { required_string(command.get("tabId"), "visualize tab id", 64)? };
     out.insert("sessionId".into(), json!(session));
-    out.insert("tabId".into(), json!(required_string(command.get("tabId"), "visualize tab id", 64)?));
+    out.insert("tabId".into(), json!(tab));
     out.insert("action".into(), json!(action));
     match action {
+        "history" => {
+            out.insert("entry".into(), json!(required_string(command.get("entry"), "visualize history entry", 64)?));
+        }
         "export" => {
             let format = command.get("format").and_then(Value::as_str);
             if !matches!(format, Some("png" | "pdf" | "project")) {
@@ -263,20 +258,19 @@ impl VisualizeService {
         // The page registers or drops the visualize lane (Node's `setRemoteLanes`): it then receives the changes as notifications.
         if action == "lane" {
             let mixdog_core_api::call::Caller::Connection(connection) = &req.ctx.caller else { return Err(unavailable()) };
-            let on = fields.get("on").and_then(Value::as_bool).ok_or_else(|| CoreError::InvalidParams { path: "params".into(), expected: "on".into() })?;
+            let on = fields.get("on").and_then(Value::as_bool).ok_or_else(|| invalid("on"))?;
             panes.set_lane(*connection, on).then_some(()).ok_or_else(unavailable)?;
             return Ok(Reply::Value(json!({})));
         }
         if action == "state" {
             return Ok(Reply::Value(Value::Array(panes.remote_states())));
         }
-        let bad = |message: String| CoreError::InvalidParams { path: "params".into(), expected: message.into() };
-        let session = required_session_id(fields.get("sessionId")).map_err(bad)?;
-        let tab = required_string(fields.get("tabId"), "visualize tab id", 64).map_err(bad)?;
+        let session = required_session_id(fields.get("sessionId")).map_err(invalid)?;
+        let tab = required_string(fields.get("tabId"), "visualize tab id", 64).map_err(invalid)?;
         // `tabOf`: the tab must be open before anything else is read.
         panes.scope(&session, &tab, None).map_err(refused)?;
         let index = |value: Option<&Value>| -> Result<usize, CoreError> {
-            value.and_then(integer).and_then(|n| usize::try_from(n).ok()).filter(|n| *n < MAX_PANES).ok_or_else(|| bad("pane index is invalid.".to_owned()))
+            value.and_then(integer).and_then(|n| usize::try_from(n).ok()).filter(|n| *n < MAX_PANES).ok_or_else(|| invalid("pane index is invalid."))
         };
         let value = match action {
             "paneInline" => panes.inline(&session, &tab, index(fields.get("pane"))?).map_err(refused)?,
@@ -284,6 +278,7 @@ impl VisualizeService {
                 let files = panes.files().ok_or_else(unavailable)?;
                 let index = index(fields.get("pane"))?;
                 let scope = panes.scope(&session, &tab, None).map_err(refused)?;
+                let shown = panes.shown(&session, &tab, index, &scope.panes.get(index).map(|pane| pane.path.clone()).unwrap_or_default());
                 // An Office pane is read as its converted PDF (`remote-visualize.ts:156-165`), still named as the pane it is.
                 match scope.panes.get(index).filter(|pane| pane.kind == "document" && !pane.inline).cloned() {
                     Some(pane) => {
@@ -294,12 +289,12 @@ impl VisualizeService {
                             .to_string_lossy()
                             .replace('\\', "/");
                         let (converted, _) = converted_scope(panes.pages().ok_or_else(unavailable)?, req, &pane.root, &rel, pane.version).await?;
-                        let mut answer = files.file(req, converted, 0).await?;
+                        let mut answer = files.file(req, converted, 0, shown).await?;
                         answer["kind"] = json!("document");
                         answer["rel"] = json!(rel);
                         answer
                     }
-                    None => files.file(req, scope, index).await?,
+                    None => files.file(req, scope, index, shown).await?,
                 }
             }
             "paneRange" => {
@@ -310,9 +305,9 @@ impl VisualizeService {
                     other => Some(index(other)?),
                 };
                 let scope = panes.scope(&session, &tab, scoped).map_err(refused)?;
-                let rel = required_string(fields.get("rel"), "relPath", 4_096).map_err(bad)?;
-                let offset = fields.get("offset").and_then(Value::as_u64).ok_or_else(|| bad("offset is invalid.".to_owned()))?;
-                let length = fields.get("length").and_then(Value::as_u64).ok_or_else(|| bad("length is invalid.".to_owned()))?;
+                let rel = required_string(fields.get("rel"), "relPath", 4_096).map_err(invalid)?;
+                let offset = fields.get("offset").and_then(Value::as_u64).ok_or_else(|| invalid("offset is invalid."))?;
+                let length = fields.get("length").and_then(Value::as_u64).ok_or_else(|| invalid("length is invalid."))?;
                 let rel = rel.replace('\\', "/");
                 match VisualizePanes::document_pane(&scope, &rel) {
                     Some(pane) => {
@@ -329,7 +324,7 @@ impl VisualizeService {
                 let sent = json!({ "pages": options.get("pages").cloned(), "maxWidth": options.get("maxWidth").cloned() });
                 pages.pages(req, root, rel, sent).await?
             }
-            _ => return Err(bad(ACTIONS.to_owned())),
+            _ => return Err(invalid(ACTIONS)),
         };
         Ok(Reply::Value(value))
     }
@@ -358,7 +353,7 @@ fn refused(message: String) -> CoreError {
     CoreError::DomainError { domain: "visualize".into(), code: None, message: Some(message.into()), detail: None }
 }
 
-fn invalid(message: Invalid) -> CoreError {
+fn invalid(message: impl Into<Arc<str>>) -> CoreError {
     CoreError::InvalidParams { path: "params".into(), expected: message.into() }
 }
 
@@ -375,8 +370,7 @@ impl DomainService for VisualizeService {
         }
         let mut fields = req.params.get("input").and_then(Value::as_object).cloned().unwrap_or_default();
         fields.insert("action".into(), json!(action));
-        let valid =
-            required_tab_command(&Value::Object(fields)).map_err(|message| CoreError::InvalidParams { path: "params".into(), expected: message.into() })?;
+        let valid = required_tab_command(&Value::Object(fields)).map_err(invalid)?;
         let relay = req.ctx.origin == Origin::Relay;
         // Outside network for a page is the desktop user's decision alone.
         if relay && action == "network" {
@@ -640,8 +634,10 @@ mod tests {
     }
 
     /// Records what the workspace was asked to read, and stands in for the conversion of an Office file.
+    #[derive(Default)]
     struct Recorder {
         seen: std::sync::Mutex<Vec<(PaneScope, String)>>,
+        shown: std::sync::Mutex<Vec<crate::PaneShown>>,
     }
 
     #[async_trait]
@@ -650,10 +646,237 @@ mod tests {
             self.seen.lock().unwrap().push((scope, rel));
             Ok(json!({ "mime": "application/pdf" }))
         }
-        async fn file(&self, _: &CoreRequest, scope: PaneScope, index: usize) -> Result<Value, CoreError> {
+        async fn file(&self, _: &CoreRequest, scope: PaneScope, index: usize, shown: crate::PaneShown) -> Result<Value, CoreError> {
             self.seen.lock().unwrap().push((scope, index.to_string()));
+            self.shown.lock().unwrap().push(shown);
             Ok(json!({ "kind": "pdf", "mime": "application/pdf", "rel": "converted.pdf" }))
         }
+    }
+
+    /// What a pane's file read hands on to outlive it (a media lease) holds while that pane shows that file: no longer once the
+    /// pane shows another file, the tab closed or the session left the mirror; again once that pane shows the file again.
+    #[tokio::test]
+    async fn a_pane_files_read_holds_only_while_the_pane_shows_that_file() {
+        let (service, _) = rig(json!({}));
+        let panes = Arc::new(VisualizePanes::default());
+        let state = |tabs: Value| json!([{ "sessionId": "s1", "active": "t1", "tabs": tabs }]);
+        let tab = |id: &str, file: &str| {
+            json!({ "id": id, "label": "A", "remoteLabel": "A", "revision": 1, "cwd": "/work/proj",
+                "panes": [{ "kind": "video", "label": "v", "target": file, "path": file, "remoteTarget": "clip" }] })
+        };
+        panes.fold(&state(json!([tab("t1", "/work/proj/clip.mp4"), tab("t2", "/work/proj/clip.mp4")])));
+        let recorder = Arc::new(Recorder::default());
+        panes.bind_files(recorder.clone());
+        let service = service.with_panes(panes.clone());
+        let read = |tab: &str| request(Origin::Relay, json!({ "action": "paneFile", "input": { "sessionId": "s1", "tabId": tab, "pane": 0 } }));
+        service.call(read("t1")).await.unwrap();
+        service.call(read("t2")).await.unwrap();
+        let shown = recorder.shown.lock().unwrap().clone();
+        assert!(shown.iter().all(|shown| (shown.shown)()), "both panes show the file");
+        assert_ne!(shown[0].pane, shown[1].pane, "each pane is named apart");
+
+        panes.fold(&state(json!([tab("t1", "/work/proj/other.mp4"), tab("t2", "/work/proj/clip.mp4")])));
+        assert!(!(shown[0].shown)(), "the pane shows another file");
+        assert!((shown[1].shown)(), "another tab's pane of the file is its own");
+        panes.fold(&state(json!([tab("t1", "/work/proj/clip.mp4")])));
+        assert!((shown[0].shown)(), "the pane shows the file again");
+        assert!(!(shown[1].shown)(), "its tab closed");
+        panes.fold(&json!([]));
+        assert!(!(shown[0].shown)(), "the session left the mirror");
+    }
+
+    /// The workspace's pane reads as the relay host binds them (`relay_files::WorkspacePaneFiles`).
+    struct WorkspaceFiles(Arc<mixdog_workspace::service::WorkspaceService>);
+
+    #[async_trait]
+    impl crate::PaneFiles for WorkspaceFiles {
+        async fn range(&self, _: &CoreRequest, _: PaneScope, _: String, _: u64, _: u64) -> Result<Value, CoreError> {
+            unreachable!("no range read")
+        }
+        async fn file(&self, req: &CoreRequest, scope: PaneScope, index: usize, shown: crate::PaneShown) -> Result<Value, CoreError> {
+            use mixdog_workspace::visualize_pane as ws;
+            let panes = scope
+                .panes
+                .into_iter()
+                .map(|pane| ws::TabPane { kind: pane.kind, path: pane.path, root: pane.root, inline: pane.inline, version: pane.version })
+                .collect();
+            let shown = mixdog_workspace::media_lease::PaneHold { pane: shown.pane, shown: shown.shown };
+            self.0.visualize_pane_file(req, ws::PaneScope { root: scope.root, panes }, index, shown).await
+        }
+    }
+
+    struct NoGit;
+
+    #[async_trait]
+    impl mixdog_workspace::zip::TrackedFiles for NoGit {
+        async fn files(&self, _: &std::path::Path, _: &CancellationToken) -> Option<Vec<String>> {
+            None
+        }
+        async fn ignored(&self, _: &std::path::Path, _: &CancellationToken) -> Option<u64> {
+            None
+        }
+    }
+
+    struct EveryConversation;
+
+    #[async_trait]
+    impl mixdog_workspace::grants::SessionCatalog for EveryConversation {
+        async fn has(&self, _: &str) -> mixdog_workspace::error::WsResult<bool> {
+            Ok(true)
+        }
+    }
+
+    /// A paired phone (`phone-1`, connection 1) reading video panes through the real pane mirror and the workspace's leases, in a
+    /// project holding `clip.mp4` and `other.mp4`.
+    struct Leased {
+        _dir: tempfile::TempDir,
+        work: std::path::PathBuf,
+        workspace: Arc<mixdog_workspace::service::WorkspaceService>,
+        service: VisualizeService,
+        panes: Arc<VisualizePanes>,
+    }
+
+    impl Leased {
+        fn new() -> Self {
+            use mixdog_workspace::service::Deps;
+            let tokens = mixdog_rt::testing::tokens();
+            let dir = tempfile::tempdir().unwrap();
+            let base = mixdog_workspace::pathguard::canonical(dir.path()).unwrap();
+            let work = base.join("proj");
+            std::fs::create_dir_all(&work).unwrap();
+            std::fs::write(work.join("clip.mp4"), b"clip-bytes").unwrap();
+            std::fs::write(work.join("other.mp4"), b"other").unwrap();
+            let (state, _) = mixdog_store::state::CoreState::open(tokens.sqlite_writer_thread, tokens.interactive_io, &base.join("core.sqlite")).unwrap();
+            let workspace = mixdog_workspace::service::WorkspaceService::new(Deps {
+                lanes: mixdog_workspace::lanes::Lanes {
+                    interactive: tokens.interactive_io,
+                    durability: tokens.durability_io,
+                    maintenance: tokens.maintenance_io,
+                    cpu_bulk: tokens.cpu_bulk,
+                },
+                feeds: Arc::new(mixdog_core_api::mock::MockScopedFeeds::new(mixdog_core_api::mock::MockLimits::default())),
+                processes: Arc::new(mixdog_core_api::domain::mock::MockProcessManager::default()),
+                tracked: Arc::new(NoGit),
+                state,
+                recovery_dir: base.join("recovery"),
+                user_data_dir: base.join("userData"),
+                sources: Vec::new(),
+                code_graph: None,
+                turn_review: None,
+                releases: mixdog_workspace::release::FolderReleases::new(),
+                upload_chunk_bytes: mixdog_app_protocol::limits::Limits::default().max_blob_put_chunk_bytes,
+                secret_folders: Vec::new(),
+            })
+            .unwrap();
+            workspace.set_phone_grants(
+                Arc::new(mixdog_workspace::grants::GrantStore::new(Arc::new(mixdog_workspace::transfer::SystemClock), Arc::new(EveryConversation))),
+                Arc::new(|connection: ConnectionId| (connection.0 == 1).then(|| "phone-1".to_owned())),
+            );
+            let (service, _) = rig(json!({}));
+            let panes = Arc::new(VisualizePanes::default());
+            panes.bind_files(Arc::new(WorkspaceFiles(workspace.clone())));
+            let service = service.with_panes(panes.clone());
+            Self { _dir: dir, work, workspace, service, panes }
+        }
+
+        /// Session `s1` with one tab per `(tab id, file)`, each a single video pane of that file.
+        fn show(&self, tabs: &[(&str, &str)]) {
+            let cwd = self.work.to_string_lossy().into_owned();
+            let tabs: Vec<Value> = tabs
+                .iter()
+                .map(|(id, name)| {
+                    let file = self.work.join(name).to_string_lossy().into_owned();
+                    json!({ "id": id, "label": "A", "remoteLabel": "A", "revision": 1, "cwd": cwd,
+                        "panes": [{ "kind": "video", "label": "v", "target": file, "path": file, "remoteTarget": name }] })
+                })
+                .collect();
+            self.panes.fold(&json!([{ "sessionId": "s1", "active": "t1", "tabs": tabs }]));
+        }
+
+        /// The lease id the phone's `paneFile` of tab `tab`'s pane is answered with.
+        async fn lease(&self, tab: &str) -> String {
+            let file =
+                value(&self.service, Origin::Relay, json!({ "action": "paneFile", "input": { "sessionId": "s1", "tabId": tab, "pane": 0 } })).await.unwrap();
+            file["mediaAssetId"].as_str().expect("the paired phone's video pane is leased").to_owned()
+        }
+    }
+
+    /// A paired phone's lease of a video pane, through the real pane mirror and the workspace's lease: it opens, reads and
+    /// delivers while the pane shows the file. Once the pane shows another file, its tab closed or the session left the mirror,
+    /// a delivery already read is not committed, the open stream's next read is refused and the lease opens no more; once the
+    /// pane shows the file again, all of it works again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pane_lease_opens_reads_and_delivers_only_while_the_mirror_shows_its_pane_the_file() {
+        let rig = Leased::new();
+        let shows = || rig.show(&[("t1", "clip.mp4"), ("t2", "other.mp4")]);
+        shows();
+        let asset = rig.lease("t1").await;
+        let leases = rig.workspace.project_leases();
+        let stream = leases.open(&asset, "phone-1").await.expect("the pane shows the file");
+        let commit = stream.lease().expect("a lease").commit;
+        let delivered = std::sync::atomic::AtomicUsize::new(0);
+        let deliver = || {
+            commit(&mut || {
+                delivered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        assert_eq!(stream.read(0, 4).await.unwrap(), b"clip");
+        assert!(deliver(), "delivered while the pane shows the file");
+
+        let gone: [(&str, &dyn Fn()); 3] = [
+            ("the pane shows another file", &|| rig.show(&[("t1", "other.mp4"), ("t2", "other.mp4")])),
+            ("its tab closed", &|| rig.show(&[("t2", "other.mp4")])),
+            ("the session left the mirror", &|| rig.panes.fold(&json!([]))),
+        ];
+        for (why, leave) in gone {
+            let read = stream.read(4, 4).await.unwrap();
+            leave();
+            assert!(!deliver(), "{why}: bytes read while it showed the file are not delivered");
+            assert_eq!(stream.read(4, 4).await.unwrap_err().kind(), std::io::ErrorKind::NotFound, "{why}: the open stream reads no more");
+            assert!(leases.open(&asset, "phone-1").await.is_none(), "{why}: the lease opens no more");
+
+            shows();
+            assert!(leases.open(&asset, "phone-1").await.is_some(), "{why}, then shown again: the lease opens");
+            assert_eq!(stream.read(4, 4).await.unwrap(), read, "{why}, then shown again: the stream reads on");
+            assert!(deliver(), "{why}, then shown again: it delivers");
+        }
+        assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    /// One phone showing the same video in two tabs holds one lease per pane, through the real mint: closing or switching one
+    /// pane leaves the other's lease opening, reading and delivering, and neither id passes on the other pane's showing (open,
+    /// read and commit). A pane resolved again keeps its own lease.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_panes_showing_one_file_hold_their_own_leases_and_one_closing_or_switching_leaves_the_other() {
+        let rig = Leased::new();
+        let leases = rig.workspace.project_leases();
+        rig.show(&[("t1", "clip.mp4"), ("t2", "clip.mp4")]);
+        let (a, b) = (rig.lease("t1").await, rig.lease("t2").await);
+        let stream_a = leases.open(&a, "phone-1").await.expect("pane A shows the file");
+        let stream_b = leases.open(&b, "phone-1").await.expect("pane B shows the file");
+        let (commit_a, commit_b) = (stream_a.lease().expect("a lease").commit, stream_b.lease().expect("a lease").commit);
+
+        rig.show(&[("t1", "clip.mp4")]);
+        assert!(leases.open(&a, "phone-1").await.is_some(), "B's tab closing leaves A's lease opening");
+        assert_eq!(stream_a.read(0, 4).await.unwrap(), b"clip", "B's tab closing leaves A's stream reading");
+        assert!(commit_a(&mut || ()), "B's tab closing leaves A's deliveries");
+        assert!(leases.open(&b, "phone-1").await.is_none(), "B's id does not pass on A's showing");
+        assert!(stream_b.read(0, 4).await.is_err(), "B's stream does not read on A's showing");
+        assert!(!commit_b(&mut || ()), "B's deliveries are not committed on A's showing");
+
+        rig.show(&[("t1", "other.mp4"), ("t2", "clip.mp4")]);
+        assert_eq!(rig.lease("t2").await, b, "B resolved again keeps its lease");
+        assert!(leases.open(&a, "phone-1").await.is_none(), "A's id does not pass on B's showing");
+        assert!(stream_a.read(0, 4).await.is_err(), "A's stream does not read on B's showing");
+        assert!(!commit_a(&mut || ()), "A's deliveries are not committed on B's showing");
+        assert!(leases.open(&b, "phone-1").await.is_some(), "A switching leaves B's lease opening");
+        assert_eq!(stream_b.read(4, 6).await.unwrap(), b"-bytes", "A switching leaves B's stream reading");
+        assert!(commit_b(&mut || ()), "A switching leaves B's deliveries");
+
+        rig.show(&[("t1", "clip.mp4"), ("t2", "clip.mp4")]);
+        assert_ne!(a, b, "each pane holds its own lease");
+        assert_eq!(rig.lease("t1").await, a, "A resolved again keeps its lease");
+        assert!(leases.open(&a, "phone-1").await.is_some() && leases.open(&b, "phone-1").await.is_some(), "both show the file again");
     }
 
     struct Converts;
@@ -680,7 +903,7 @@ mod tests {
             "tabs": [{ "id": "t1", "label": "A", "remoteLabel": "A", "revision": 1, "cwd": "/work/proj",
                 "panes": [{ "kind": "document", "label": "d", "target": "/work/proj/deck.pptx", "path": "/work/proj/deck.pptx", "remoteTarget": "deck.pptx" }] }]
         }]));
-        let recorder = Arc::new(Recorder { seen: std::sync::Mutex::default() });
+        let recorder = Arc::new(Recorder::default());
         panes.bind_files(recorder.clone());
         panes.bind_pages(Arc::new(Converts));
         let service = service.with_panes(panes);

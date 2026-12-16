@@ -20,16 +20,16 @@ use mixdog_agent::text_only::{MediaText, TextOnlyInput, TextOnlyModel};
 use mixdog_ai::providers::anthropic::ModelCaps;
 use mixdog_ai::providers::custom::reasoning::{EFFORT_LEVELS as CUSTOM_EFFORT_LEVELS, is_custom_provider_name};
 use mixdog_ai::providers::local::PROVIDER_ID as LOCAL_PROVIDER;
-use mixdog_ai::service::effort_configuration::{UnsupportedEfforts, UpdateMode, custom_auto_effort_capable, effort_configuration_mode};
+use mixdog_ai::service::effort_configuration::{
+    UnsupportedEfforts, UpdateMode, antigravity_cli_auto_effort_capable, custom_auto_effort_capable, effort_configuration_mode,
+};
 use mixdog_core_api::domain::provider::ProviderAdapter;
 use serde_json::{Map, Value, json};
 
 use super::hop_host::HopWiring;
 
-/// The levels of every route that is not a custom one.
+/// The ordinary levels shared by first-party routes.
 const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
-/// [`EFFORTS`] of a route that serves the persistent effort.
-const PERSISTENT_ROUTE_EFFORTS: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", mixdog_ai::effort::PERSISTENT_EFFORT];
 
 /// The session fields the configuration reads.
 pub struct TurnRoute<'a> {
@@ -86,8 +86,8 @@ pub struct ProviderFacts {
     /// Stored endpoint effort rejection entry for `(provider, model)`, if any.
     pub rejected: Option<mixdog_ai::effort::RejectionEntry>,
     pub gates: AnthropicEffortGates,
-    /// The route's wire value for a session effort name: [`official_wire`], or the row's own
-    /// mapping for a custom route.
+    /// The route's wire value for a session effort name: the identity for the official
+    /// Responses routes, the row's own mapping for a custom one.
     pub wire: WireEffort,
 }
 
@@ -136,31 +136,23 @@ pub fn turn_effort_configuration_mode(
         row.insert("id".into(), json!(route.model));
         custom_auto_effort_capable(route.provider, protocol.as_ref(), &Value::Object(row))
     };
-    let mode = effort_configuration_mode(route.provider, &json!(route.model), &Value::Object(opts), unsupported, codex_declared);
+    let opts_value = Value::Object(opts);
+    let antigravity_cli = antigravity_cli_auto_effort_capable(route.provider, &opts_value)
+        && facts.cached_model.as_ref().is_some_and(|row| {
+            let options = mixdog_ai::effort::effort_options_for(route.provider, row, facts.rejected.as_ref());
+            !mixdog_ai::effort::auto_effort_ladder(&options).is_empty()
+        });
+    let mode = effort_configuration_mode(route.provider, &json!(route.model), &opts_value, unsupported, codex_declared);
     match mode {
         Some(mode) if custom || !is_custom_provider_name(route.provider) => Some(update_mode(mode)),
-        _ if custom => Some(EffortMode::Custom),
+        _ if custom || antigravity_cli => Some(EffortMode::Custom),
         _ => None,
     }
 }
 
-fn efforts_for(mode: EffortMode, provider: &str) -> &'static [&'static str] {
-    if mode == EffortMode::Custom || is_custom_provider_name(provider) {
-        &CUSTOM_EFFORT_LEVELS
-    } else if mixdog_ai::effort::serves_persistent(provider) {
-        &PERSISTENT_ROUTE_EFFORTS
-    } else {
-        &EFFORTS
-    }
-}
-
-/// [`ProviderFacts::wire`] of a route that is not a custom one.
-pub fn official_wire(provider: &str) -> WireEffort {
-    if mixdog_ai::effort::serves_persistent(provider) {
-        Arc::new(|effort| Some(mixdog_ai::effort::persistent_wire(effort).to_owned()))
-    } else {
-        Arc::new(|effort| Some(effort.to_owned()))
-    }
+fn efforts_for(mode: EffortMode, provider: &str) -> impl Iterator<Item = &'static str> {
+    let levels: &[&'static str] = if mode == EffortMode::Custom || is_custom_provider_name(provider) { &CUSTOM_EFFORT_LEVELS } else { &EFFORTS };
+    levels.iter().copied().chain((provider == "openai-oauth").then_some(mixdog_ai::effort::PERSISTENT_EFFORT))
 }
 
 /// `normalizedEffort(provider, model, effort)`; `None` is Node's `null`.
@@ -193,12 +185,8 @@ fn normalized_effort(provider: &str, model: &str, effort: Option<&str>, model_pa
 }
 
 fn valid_snapshot(value: &EffortSnapshot, provider: &str, model: &str, mode: EffortMode) -> bool {
-    let allowed = efforts_for(mode, provider);
-    value.provider == provider
-        && value.model == model_key(model)
-        && value.mode == mode
-        && allowed.contains(&value.initial_effort.as_str())
-        && allowed.contains(&value.effort.as_str())
+    let allowed = |effort: &str| efforts_for(mode, provider).any(|level| level == effort);
+    value.provider == provider && value.model == model_key(model) && value.mode == mode && allowed(&value.initial_effort) && allowed(&value.effort)
 }
 
 /// `prepareTurnEffortConfiguration(session, provider, turnEffort)`: the turn's snapshot, or
@@ -214,7 +202,7 @@ pub fn prepare_turn_effort_configuration(
 ) -> Option<EffortSnapshot> {
     let mode = turn_effort_configuration_mode(route, facts, unsupported, codex_declared)?;
     let effort = normalized_effort(route.provider, route.model, turn_effort.or(route.effort), route.model_parameters, facts)?;
-    if !efforts_for(mode, route.provider).contains(&effort.as_str()) {
+    if !efforts_for(mode, route.provider).any(|level| level == effort) {
         return None;
     }
     let first = route.messages.iter().filter_map(|m| m.effort.as_ref()).find(|s| valid_snapshot(s, route.provider, route.model, mode));
@@ -266,7 +254,7 @@ pub fn wire_effort(route: &TurnRoute<'_>, facts: &ProviderFacts, snapshot: &Effo
             provider: route.provider.to_owned(),
             model: route.model.to_owned(),
             mode: Some(snapshot.mode),
-            allowed: efforts_for(snapshot.mode, route.provider).iter().map(|e| (*e).to_owned()).collect(),
+            allowed: efforts_for(snapshot.mode, route.provider).map(str::to_owned).collect(),
             seed: Some(snapshot.clone()),
             wire: facts.wire.clone(),
         },
@@ -332,11 +320,12 @@ fn messages_of(session: &Value) -> Vec<AgentMessage> {
 /// The route's explicit effort: top-level `effort` when present, else `preset.effort` (matching
 /// `assemble::resolve_request_effort_with` and `admin_route::resolve_route_effort_state`).
 fn route_effort_of(updated: &Value) -> Option<&str> {
-    if updated.as_object().is_some_and(|map| map.contains_key("effort")) {
-        updated.get("effort").and_then(Value::as_str).map(mixdog_js::js_trim).filter(|e| !e.is_empty())
+    let effort = if updated.as_object().is_some_and(|map| map.contains_key("effort")) {
+        updated.get("effort")
     } else {
-        updated.get("preset").and_then(|preset| preset.get("effort")).and_then(Value::as_str).map(mixdog_js::js_trim).filter(|e| !e.is_empty())
-    }
+        updated.get("preset").and_then(|preset| preset.get("effort"))
+    };
+    effort.and_then(Value::as_str).map(mixdog_js::js_trim).filter(|e| !e.is_empty())
 }
 
 impl HopWiring for RouteWirer {
@@ -419,6 +408,24 @@ mod tests {
     }
 
     #[test]
+    fn a_subscription_switch_into_and_out_of_persistent_preserves_the_initial_effort() {
+        let facts =
+            ProviderFacts { cached_model: Some(json!({"id": "gpt-6.3-astra", "reasoningLevels": ["high", "persistent"]})), ..ProviderFacts::plain(json!({})) };
+        let parameters = json!({});
+        let snapshot = |messages: &[AgentMessage], effort| {
+            let route = TurnRoute { provider: "openai-oauth", model: "gpt-6.3-astra", effort: Some(effort), model_parameters: &parameters, messages };
+            prepare_turn_effort_configuration(&route, &facts, None, &UnsupportedEfforts::default(), &|_| Some(true)).unwrap()
+        };
+        let mut first = AgentMessage::user("start");
+        first.effort = Some(snapshot(&[], "high"));
+        let mut next = AgentMessage::user("continue");
+        let on = snapshot(&[first], "persistent");
+        assert_eq!((on.initial_effort.as_str(), on.effort.as_str()), ("high", "persistent"));
+        next.effort = Some(on);
+        assert_eq!(snapshot(&[next], "high").effort, "high");
+    }
+
+    #[test]
     fn absent_effort_defaults_to_high_clamped_for_responses_and_anthropic() {
         let parameters = json!({});
         let unsupported = UnsupportedEfforts::default();
@@ -464,32 +471,6 @@ mod tests {
         let explicit_route = TurnRoute { provider: "openai-oauth", model: "gpt-6.2-sol", effort: Some("low"), model_parameters: &parameters, messages: &[] };
         let explicit_snap = prepare_turn_effort_configuration(&explicit_route, &oai_facts, None, &unsupported, &|_| Some(true)).unwrap();
         assert_eq!(explicit_snap.effort.as_str(), "low");
-    }
-
-    #[test]
-    fn the_subscription_route_stamps_the_persistent_effort_and_wires_it_as_disabled() {
-        let parameters = json!({});
-        let unsupported = UnsupportedEfforts::default();
-        let facts = ProviderFacts {
-            cached_model: Some(json!({ "id": "gpt-6.3-astra", "provider": "openai-oauth", "reasoningLevels": ["low", "high", "max", "persistent"] })),
-            wire: official_wire("openai-oauth"),
-            ..ProviderFacts::plain(json!({}))
-        };
-        let route = TurnRoute { provider: "openai-oauth", model: "gpt-6.3-astra", effort: Some("persistent"), model_parameters: &parameters, messages: &[] };
-        let first = prepare_turn_effort_configuration(&route, &facts, None, &unsupported, &|_| Some(true)).unwrap();
-        assert_eq!((first.mode, first.initial_effort.as_str(), first.effort.as_str()), (EffortMode::Responses, "persistent", "persistent"));
-
-        // The next turn at another effort still starts the conversation from the persistent one.
-        let mut stamped = AgentMessage::user("");
-        stamped.effort = Some(first);
-        let messages = [stamped];
-        let later = TurnRoute { effort: Some("high"), messages: &messages, ..route };
-        let next = prepare_turn_effort_configuration(&later, &facts, None, &unsupported, &|_| Some(true)).unwrap();
-        assert_eq!((next.initial_effort.as_str(), next.effort.as_str()), ("persistent", "high"));
-
-        assert_eq!((facts.wire)("persistent").as_deref(), Some("disabled"));
-        assert_eq!((facts.wire)("high").as_deref(), Some("high"));
-        assert_eq!(official_wire("openai")("persistent").as_deref(), Some("persistent"), "no other route renames it");
     }
 
     #[test]
@@ -635,5 +616,29 @@ mod tests {
         let seed = effort_wiring.expect("update-capable GPT route has effort wiring").route.seed.expect("seed snapshot");
         assert_eq!(seed.initial_effort, "low", "projection must seed from preset.effort, not default high");
         assert_eq!(seed.effort, "low");
+    }
+
+    #[test]
+    fn native_antigravity_tiered_model_takes_per_request_auto_effort() {
+        let unsupported = UnsupportedEfforts::default();
+        let codex = |_: &str| None;
+        let params = json!({});
+        let route = TurnRoute { provider: "acp-antigravity", model: "gemini-4-neon", effort: Some("high"), model_parameters: &params, messages: &[] };
+        let tiered = ProviderFacts {
+            cached_model: Some(json!({ "id": "gemini-4-neon", "reasoningLevels": ["low", "high"] })),
+            ..ProviderFacts::plain(json!({}))
+        };
+        assert_eq!(turn_effort_configuration_mode(&route, &tiered, &unsupported, &codex), Some(EffortMode::Custom));
+        let snap = prepare_turn_effort_configuration(&route, &tiered, Some("low"), &unsupported, &codex).expect("judged effort snapshot");
+        assert_eq!((snap.mode, snap.effort.as_str()), (EffortMode::Custom, "low"));
+
+        let untiered = ProviderFacts { cached_model: Some(json!({ "id": "claude-opus-5-5" })), ..ProviderFacts::plain(json!({})) };
+        assert_eq!(turn_effort_configuration_mode(&route, &untiered, &unsupported, &codex), None);
+
+        let disabled = ProviderFacts {
+            cached_model: Some(json!({ "id": "gemini-4-neon", "reasoningLevels": ["low", "high"] })),
+            ..ProviderFacts::plain(json!({ "effortConfigurationEnabled": false }))
+        };
+        assert_eq!(turn_effort_configuration_mode(&route, &disabled, &unsupported, &codex), None);
     }
 }

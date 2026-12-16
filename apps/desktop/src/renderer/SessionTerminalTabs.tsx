@@ -18,10 +18,12 @@ import {
   renameSessionTerminalTab,
   selectSessionTerminalTab,
   subscribeSessionTerminalTabs,
+  takePendingTerminalInput,
   type SessionTerminalTab,
   terminalRootLabel,
 } from './session-terminal-tabs';
 import { requestTerminalFocus } from './terminal-command-request';
+import { forgetTerminalRun } from './terminal-run-status';
 import {
   cachedShellProfiles,
   loadShellProfiles,
@@ -94,7 +96,7 @@ export function terminalTabTitles(
   );
 }
 
-// ⋯ = "open a new tab with this shell" (the former chevron picker).
+// ⋯ = "open a new tab with this shell".
 function shellMenuActions(
   shells: ShellProfilesState,
   defaultShellLabel: string,
@@ -114,6 +116,7 @@ function shellMenuActions(
     return [{ id: 'shell-none', label: t('No shells detected'), disabled: true, onSelect() {} }];
   }
   return [
+    { id: 'shell-heading', label: t('New tab'), disabled: true, onSelect() {} },
     { id: 'shell-default', label: defaultShellLabel, icon: Plus, onSelect: () => openTab('') },
     ...shells.profiles.map((profile) => ({
       id: `shell-${profile.id}`,
@@ -370,6 +373,7 @@ export function SessionTerminalTabs({
     // Dispose after the pane has unmounted so its cleanup cannot re-persist
     // the disposed terminal's view state.
     setTimeout(() => void disposeTerminalPane(id), 0);
+    forgetTerminalRun(sessionId, id);
   };
   const [menu, setMenu] = useState<ScmContextMenuState | null>(null);
   const [renamingId, setRenamingId] = useState('');
@@ -407,6 +411,7 @@ export function SessionTerminalTabs({
           id: 'restart',
           label: t('Restart'),
           onSelect: () => {
+            takePendingTerminalInput(id);
             selectSessionTerminalTab(sessionId, id);
             setRestartingId(id);
             requestTerminalFocus(sessionId, id);

@@ -33,18 +33,26 @@ pub trait AgentRoutes: Send + Sync + 'static {
     fn admits(&self, provider: &str) -> Option<Result<(), String>>;
 }
 
+fn not_found(name: &str) -> String {
+    format!("Provider \"{name}\" not found or not enabled")
+}
+
+fn admit_agent(agents: Option<&dyn AgentRoutes>, name: &str, canonical: &str) -> Option<Result<(), String>> {
+    agents.and_then(|agents| agents.admits(name).or_else(|| (canonical != name).then(|| agents.admits(canonical)).flatten()))
+}
+
 /// Admits the route provider `name` of a new session: an agent's when it is ready, else a registered provider.
 /// The provider adapter is `None` on an agent's route.
 pub fn admit_route(providers: &ProviderRegistry, agents: Option<&dyn AgentRoutes>, name: &str) -> Result<Option<Arc<dyn ProviderAdapter>>, String> {
     let canonical = canonical_route_provider(name);
-    if let Some(admitted) = agents.and_then(|agents| agents.admits(name).or_else(|| (canonical != name).then(|| agents.admits(&canonical)).flatten())) {
+    if let Some(admitted) = admit_agent(agents, name, &canonical) {
         return admitted.map(|()| None);
     }
     providers
         .registered_for_route(&canonical)
         .or_else(|| (canonical != name).then(|| providers.registered_for_route(name)).flatten())
         .map(Some)
-        .ok_or_else(|| format!("Provider \"{name}\" not found or not enabled"))
+        .ok_or_else(|| not_found(name))
 }
 
 /// Async route admission that resolves ACP agents, already-registered HTTP adapters, cold usable OAuth providers
@@ -56,11 +64,11 @@ pub async fn admit_route_async(
     name: &str,
 ) -> Result<Option<Arc<dyn ProviderAdapter>>, String> {
     let canonical = canonical_route_provider(name);
-    if let Some(admitted) = agents.and_then(|agents| agents.admits(name).or_else(|| (canonical != name).then(|| agents.admits(&canonical)).flatten())) {
+    if let Some(admitted) = admit_agent(agents, name, &canonical) {
         return admitted.map(|()| None);
     }
     if provider_switched_off(config, name) || (canonical != name && provider_switched_off(config, &canonical)) {
-        return Err(format!("Provider \"{name}\" not found or not enabled"));
+        return Err(not_found(name));
     }
     if let Some(adapter) = providers.try_get(&canonical).await.map_err(|error| error.message)? {
         return Ok(Some(adapter));
@@ -79,7 +87,7 @@ pub async fn admit_route_async(
             return Ok(Some(adapter));
         }
     }
-    Err(format!("Provider \"{name}\" not found or not enabled"))
+    Err(not_found(name))
 }
 
 /// Recomputes `contextPercent`, `selectedContextWindow`, and `contextTokens` for a bound fallback preset
@@ -106,7 +114,10 @@ pub fn apply_fallback_to_preset(base: &Value, candidate: &Value) -> Value {
         "effortAuto",
         "modelParameters",
         "contextPercent",
+        "contextDefaultPercent",
+        "selectedContextWindow",
         "contextTokens",
+        "account",
         "modelDisplay",
         "display",
         "displayName",
@@ -129,7 +140,7 @@ pub fn apply_fallback_to_preset(base: &Value, candidate: &Value) -> Value {
     if let Some(params) = candidate.get("modelParameters").filter(|value| value.is_object()) {
         out.insert("modelParameters".into(), params.clone());
     }
-    for key in ["contextPercent", "contextTokens"] {
+    for key in ["contextPercent", "contextDefaultPercent", "contextTokens"] {
         if let Some(value) = candidate.get(key).filter(|value| truthy(Some(value))) {
             out.insert(key.into(), value.clone());
         }
@@ -137,9 +148,9 @@ pub fn apply_fallback_to_preset(base: &Value, candidate: &Value) -> Value {
     Value::Object(out)
 }
 
-async fn is_exhausted(adapter: Option<&Arc<dyn ProviderAdapter>>, model: &str) -> bool {
+async fn is_exhausted(adapter: Option<&Arc<dyn ProviderAdapter>>, model: &str, account_pin: Option<&str>) -> bool {
     match adapter {
-        Some(adapter) => adapter.quota_eligibility(model).await == Some(false),
+        Some(adapter) => adapter.quota_eligibility(model, account_pin).await == Some(false),
         None => false,
     }
 }
@@ -157,15 +168,28 @@ fn config_provider_model_window(config: &Map<String, Value>, raw_provider: &str,
         .cloned()
 }
 
+fn set_context_window(leaf: &mut Map<String, Value>, window: f64, context: &Map<String, Value>) {
+    leaf.insert("selectedContextWindow".into(), mixdog_ai::service::admin_route::jnum(window));
+    if let Some(default) = context.get("contextDefaultPercent") {
+        leaf.insert("contextDefaultPercent".into(), default.clone());
+        if let Some(percent) = context.get("contextPercent") {
+            leaf.insert("contextPercent".into(), percent.clone());
+        }
+    }
+    match normalize_context_tokens(context.get("contextTokens")) {
+        Some(tokens) => {
+            leaf.insert("contextTokens".into(), mixdog_ai::service::admin_route::jnum(tokens));
+        }
+        None => {
+            leaf.shift_remove("contextTokens");
+        }
+    }
+}
+
 fn primary_fallback_leaf(spec: &PrepareSpec, config: &Map<String, Value>, primary_windows: &dyn RouteWindows) -> Map<String, Value> {
     let mut primary = route_leaf(Some(&spec.preset));
     if let Some(window) = normalize_context_tokens(spec.context.get("selectedContextWindow")) {
-        primary.insert("selectedContextWindow".into(), mixdog_ai::service::admin_route::jnum(window));
-        if let Some(tokens) = normalize_context_tokens(spec.context.get("contextTokens")) {
-            primary.insert("contextTokens".into(), mixdog_ai::service::admin_route::jnum(tokens));
-        } else {
-            primary.shift_remove("contextTokens");
-        }
+        set_context_window(&mut primary, window, &spec.context);
         return primary;
     }
     if let Some(window) = normalize_context_tokens(spec.preset.get("selectedContextWindow")) {
@@ -174,12 +198,7 @@ fn primary_fallback_leaf(spec: &PrepareSpec, config: &Map<String, Value>, primar
     }
     let resolved = context_selection(&spec.preset, primary_windows);
     if let Some(window) = normalize_context_tokens(resolved.get("selectedContextWindow")) {
-        primary.insert("selectedContextWindow".into(), mixdog_ai::service::admin_route::jnum(window));
-        if let Some(tokens) = normalize_context_tokens(resolved.get("contextTokens")) {
-            primary.insert("contextTokens".into(), mixdog_ai::service::admin_route::jnum(tokens));
-        } else if primary.contains_key("contextTokens") {
-            primary.shift_remove("contextTokens");
-        }
+        set_context_window(&mut primary, window, &resolved);
         return primary;
     }
     let raw_provider = spec.preset.get("provider").and_then(Value::as_str).map(mixdog_js::js_trim).unwrap_or_default();
@@ -190,14 +209,9 @@ fn primary_fallback_leaf(spec: &PrepareSpec, config: &Map<String, Value>, primar
         && let Some(meta) = config_provider_model_window(config, raw_provider, &canonical, model)
         && let Some(route) = spec.preset.as_object()
     {
-        let state = mixdog_ai::service::admin_route::resolve_route_context_state(route, Some(&meta));
-        if let Some(window) = state.selected_context_window {
-            primary.insert("selectedContextWindow".into(), mixdog_ai::service::admin_route::jnum(window));
-            if let Some(tokens) = state.context_tokens {
-                primary.insert("contextTokens".into(), mixdog_ai::service::admin_route::jnum(tokens));
-            } else if primary.contains_key("contextTokens") {
-                primary.shift_remove("contextTokens");
-            }
+        let resolved = mixdog_ai::service::admin_route::agent_context_selection(route, Some(&meta));
+        if let Some(window) = normalize_context_tokens(resolved.get("selectedContextWindow")) {
+            set_context_window(&mut primary, window, &resolved);
         }
     }
     primary
@@ -235,15 +249,18 @@ pub async fn admit_stamped_header(
     on_fallback: impl Fn(&Value, &PrepareSpec) -> (Map<String, Value>, Value),
 ) -> Result<AdmittedHeader, String> {
     let provider_windows = ProviderWindows(providers);
-    admit_stamped_header_with_windows(spec, providers, agents, config, &provider_windows, on_fallback).await
+    admit_stamped_header_with_windows(spec, providers, agents, config, &provider_windows, true, on_fallback).await
 }
 
+/// [`admit_stamped_header`] over `primary_windows`. Without `quota_diverts` a primary that is admitted is kept even out of
+/// quota: the session is started on its first ready route once created (`SessionDirectory::start_on_ready_route`).
 pub async fn admit_stamped_header_with_windows(
     spec: &PrepareSpec,
     providers: &ProviderRegistry,
     agents: Option<&dyn AgentRoutes>,
     config: &Map<String, Value>,
     primary_windows: &dyn RouteWindows,
+    quota_diverts: bool,
     on_fallback: impl Fn(&Value, &PrepareSpec) -> (Map<String, Value>, Value),
 ) -> Result<AdmittedHeader, String> {
     let field = |key: &str| spec.preset.get(key).filter(|value| truthy(Some(value)));
@@ -259,28 +276,19 @@ pub async fn admit_stamped_header_with_windows(
 
     match admit_route_async(providers, agents, config, &primary_provider).await {
         Ok(adapter) => {
-            if fallbacks.is_empty() || !is_exhausted(adapter.as_ref(), &primary_model).await {
+            let pin = spec.preset.get("account").and_then(Value::as_str);
+            if fallbacks.is_empty() || !quota_diverts || !is_exhausted(adapter.as_ref(), &primary_model, pin).await {
                 let header = stamped_header(spec, |_| Ok(()))?;
                 return Ok(AdmittedHeader { header, provider: adapter });
             }
-            failures.push(json!({
-                "provider": primary_provider,
-                "model": primary_model,
-                "kind": "quota_exhausted",
-                "error": "usage limit reached",
-            }));
+            failures.push(quota_exhausted(&primary_provider, &primary_model));
             primary_exhausted = Some(adapter);
         }
         Err(error) => {
             if fallbacks.is_empty() {
                 return Err(error);
             }
-            failures.push(json!({
-                "provider": primary_provider,
-                "model": primary_model,
-                "kind": "provider_unavailable",
-                "error": error,
-            }));
+            failures.push(unavailable(&primary_provider, &primary_model, &error));
             primary_error = Some(error);
         }
     }
@@ -300,28 +308,16 @@ pub async fn admit_stamped_header_with_windows(
         }
         match admit_route_async(providers, agents, config, &cand_provider).await {
             Ok(adapter) => {
-                if !is_exhausted(adapter.as_ref(), &cand_model).await {
+                if !is_exhausted(adapter.as_ref(), &cand_model, None).await {
                     let header = stamp_fallback_choice(spec, config, primary_windows, candidate, idx, failures, &on_fallback)?;
                     return Ok(AdmittedHeader { header, provider: adapter });
                 }
                 if first_exhausted.is_none() {
                     first_exhausted = Some((idx, candidate.clone(), adapter, failures.clone()));
                 }
-                failures.push(json!({
-                    "provider": cand_provider,
-                    "model": cand_model,
-                    "kind": "quota_exhausted",
-                    "error": "usage limit reached",
-                }));
+                failures.push(quota_exhausted(&cand_provider, &cand_model));
             }
-            Err(error) => {
-                failures.push(json!({
-                    "provider": cand_provider,
-                    "model": cand_model,
-                    "kind": "provider_unavailable",
-                    "error": error,
-                }));
-            }
+            Err(error) => failures.push(unavailable(&cand_provider, &cand_model, &error)),
         }
     }
 
@@ -333,7 +329,15 @@ pub async fn admit_stamped_header_with_windows(
         let header = stamp_fallback_choice(spec, config, primary_windows, &candidate, idx, saved_failures, &on_fallback)?;
         return Ok(AdmittedHeader { header, provider: adapter });
     }
-    Err(primary_error.unwrap_or_else(|| format!("Provider \"{primary_provider}\" not found or not enabled")))
+    Err(primary_error.unwrap_or_else(|| not_found(&primary_provider)))
+}
+
+fn quota_exhausted(provider: &str, model: &str) -> Value {
+    json!({ "provider": provider, "model": model, "kind": "quota_exhausted", "error": "usage limit reached" })
+}
+
+fn unavailable(provider: &str, model: &str, error: &str) -> Value {
+    json!({ "provider": provider, "model": model, "kind": "provider_unavailable", "error": error })
 }
 
 struct ProviderWindows<'a>(&'a ProviderRegistry);
@@ -404,7 +408,13 @@ pub fn stamped_header(spec: &PrepareSpec, admit: impl FnOnce(&str) -> Result<(),
     header.insert("fast".into(), json!(preset.get("fast") == Some(&Value::Bool(true))));
     mixdog_ai::effort::EffortAuto::carry_field(preset, &mut header);
     header.insert("modelParameters".into(), preset.get("modelParameters").filter(|value| value.is_object()).cloned().unwrap_or_else(|| json!({})));
+    if let Some(account) = preset.get("account").and_then(Value::as_str).filter(|account| !account.is_empty()) {
+        header.insert("account".into(), json!(account));
+    }
     header.insert("contextPercent".into(), context_percent(context("contextPercent")));
+    if provider.starts_with("acp-") && context("contextPercent").is_some() {
+        header.insert("contextDefaultPercent".into(), context("contextDefaultPercent").cloned().unwrap_or(Value::Null));
+    }
     if let Some(tokens) = normalize_context_tokens(context("contextTokens")) {
         header.insert("contextTokens".into(), json!(tokens as i64));
     }
@@ -444,7 +454,7 @@ impl DispatchSessions for SessionDispatch {
         let provider_windows = ProviderWindows(&self.providers);
         let windows: &dyn RouteWindows = self.windows.as_deref().unwrap_or(&provider_windows);
         let AdmittedHeader { mut header, provider } =
-            admit_stamped_header_with_windows(&spec, &self.providers, self.agents.as_deref(), &config, windows, |bound_preset, spec| {
+            admit_stamped_header_with_windows(&spec, &self.providers, self.agents.as_deref(), &config, windows, true, |bound_preset, spec| {
                 (rebind_fallback_context(bound_preset, windows), resolve_runtime_spec(bound_preset, &spec.agent))
             })
             .await?;

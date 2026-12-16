@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mixdog_ai::service::admin_route::Obj;
-use mixdog_ai::service::admin_route::resolve_route_context_state;
+use mixdog_ai::service::admin_route::agent_context_selection;
 use mixdog_ai::service::admin_route::truthy;
 use mixdog_rt::TaskClass;
 use serde_json::Value;
@@ -306,24 +306,35 @@ impl SpawnFlowImpl {
             Some(info) => info.effective_cwd.clone(),
             None => self.worker_cwd(args, caller_cwd, context),
         };
-        let prompt = resolve_prompt(args, &worker_cwd, &*self.env).await?;
+        let prompt = resolve_prompt(args, &context.caller_id(), &worker_cwd, &*self.env).await?;
         Ok(SpawnPlan { config, agent, agent_perm, preset_name, preset, tag, claim: Arc::new(claim), worker_cwd, prompt, isolated })
+    }
+
+    /// The Lead's execution root for `context`, and whether the Lead's worktree locks it.
+    fn lead_root(&self, caller_cwd: Option<&str>, context: &SpawnContext) -> (String, bool) {
+        let owners = [context.owner_id(), context.caller_id()];
+        let locked = self.admission.workspace_cwd_lock(&owners).filter(|l| !l.is_empty());
+        let current = self.env.current_dir();
+        let is_locked = locked.is_some();
+        let base_source = locked
+            .or_else(|| caller_cwd.filter(|c| !c.is_empty()).map(str::to_owned))
+            .or_else(|| Some(self.default_cwd.clone()).filter(|d| !d.is_empty()))
+            .unwrap_or_else(|| current.clone());
+        (resolve_path(&current, &base_source), is_locked)
     }
 
     /// Workers share their Lead's execution root. While the Lead runs in its worktree that
     /// root is locked: neither `args.cwd` nor an inherited cwd can send a worker elsewhere.
     fn worker_cwd(&self, args: &Value, caller_cwd: Option<&str>, context: &SpawnContext) -> String {
-        let owners = [context.owner_id(), context.caller_id()];
-        let locked = self.admission.workspace_cwd_lock(&owners).filter(|l| !l.is_empty());
-        let current = self.env.current_dir();
-        let base_source = locked
-            .clone()
-            .or_else(|| caller_cwd.filter(|c| !c.is_empty()).map(str::to_owned))
-            .or_else(|| Some(self.default_cwd.clone()).filter(|d| !d.is_empty()))
-            .unwrap_or_else(|| current.clone());
-        let base_cwd = resolve_path(&current, &base_source);
+        let (base_cwd, locked) = self.lead_root(caller_cwd, context);
         let requested = clean(args.get("cwd"));
-        if locked.is_none() && !requested.is_empty() { resolve_path(&base_cwd, &requested) } else { base_cwd }
+        if !locked && !requested.is_empty() { resolve_path(&base_cwd, &requested) } else { base_cwd }
+    }
+
+    async fn remove_copy(&self, worker_id: Option<&str>) {
+        if let (Some(worker_id), Some(iso)) = (worker_id, self.isolation.as_ref()) {
+            let _ = iso.remove_worker(worker_id, &CancellationToken::new()).await;
+        }
     }
 
     /// `spawnSessionSpec`: the normalized in-process agent session spec.
@@ -359,6 +370,7 @@ impl SpawnFlowImpl {
             spec.insert("isolatedWorkerId".into(), info.worker_id.clone().into());
             spec.insert("isolatedWorktreeRoot".into(), info.worktree_root.clone().into());
             spec.insert("isolatedBuildDir".into(), info.build_dir.clone().into());
+            spec.insert("isolatedSourceCwd".into(), info.source_cwd.clone().into());
         }
         spec.insert("mcpScopeId".into(), self.mcp_scope_id.clone().map_or(Value::Null, Value::from));
         spec
@@ -372,19 +384,7 @@ impl SpawnFlowImpl {
         let provider = clean(preset.get("provider"));
         let model = clean(preset.get("model"));
         let meta = self.world.route_window_meta(&provider, &model);
-        let state = resolve_route_context_state(&route, meta.as_ref());
-        let window_known = state.context_default_percent.is_some();
-        let num = |v: f64| mixdog_ai::service::admin_route::jnum(v);
-        let mut chosen = Obj::new();
-        let percent = state.context_percent.map(num).or_else(|| route.get("contextPercent").cloned());
-        let window = state.selected_context_window.map(num);
-        let tokens = state.context_tokens.map(num).or_else(|| if window_known { None } else { route.get("contextTokens").cloned() });
-        for (key, value) in [("contextPercent", percent), ("selectedContextWindow", window), ("contextTokens", tokens)] {
-            if let Some(value) = value.filter(|v| truthy(Some(v))) {
-                chosen.insert(key.into(), value);
-            }
-        }
-        chosen
+        agent_context_selection(&route, meta.as_ref())
     }
 
     async fn create_spawned_session(&self, plan: &SpawnPlan, spec: &Obj) -> Result<Created, String> {
@@ -522,16 +522,7 @@ impl SpawnFlowImpl {
         let resolved_cfg = if missing("model") || missing("provider") { Some(self.resolve_spawn_config(args).await) } else { None };
         let resolved = resolved_cfg.as_ref().and_then(|cfg| cfg.preset.as_ref()).and_then(|res| res.as_ref().ok()).map(|s| &s.preset);
         let meta = pending_spawn_meta(args, resolved, options.respawned);
-        let start = StartContext {
-            caller_session_id: Some(notify.caller_id()).filter(|c| !c.is_empty()),
-            owner_session_id: Some(notify.owner_id()).filter(|c| !c.is_empty()),
-            client_host_pid: notify.client_host_pid,
-            hop: (notify.hop > 0).then(|| serde_json::json!(notify.hop)),
-            tool_call_id: notify.tool_call_id.clone(),
-            turn_id: notify.turn_id.clone(),
-            parent_task_id: notify.parent_task_id.clone(),
-            owns_worker_session: true,
-        };
+        let start = StartContext::of(notify, true);
         let (flow, args, caller_cwd, context) = (self.clone(), args.clone(), caller_cwd.to_owned(), context.clone());
         let respawned = options.respawned;
         let isolated = options.isolated;
@@ -541,9 +532,7 @@ impl SpawnFlowImpl {
             .start_job_admitted("spawn", meta, start, move |job, owner_context| async move {
                 let _copy_guard = copy_guard;
                 if job.is_cancelled() {
-                    if let (Some(worker_id), Some(iso)) = (&cleanup_worker, flow.isolation.as_ref()) {
-                        let _ = iso.remove_worker(worker_id, &CancellationToken::new()).await;
-                    }
+                    flow.remove_copy(cleanup_worker.as_deref()).await;
                     return Ok(None);
                 }
                 let prepared = {
@@ -558,9 +547,7 @@ impl SpawnFlowImpl {
                     {
                         Ok(prepared) => prepared,
                         Err(err) => {
-                            if let (Some(worker_id), Some(iso)) = (&cleanup_worker, flow.isolation.as_ref()) {
-                                let _ = iso.remove_worker(worker_id, &CancellationToken::new()).await;
-                            }
+                            flow.remove_copy(cleanup_worker.as_deref()).await;
                             return Err(err);
                         }
                     }
@@ -685,15 +672,7 @@ impl SpawnFlow for Arc<SpawnFlowImpl> {
     }
 
     fn active_lead_cwd(&self, caller_cwd: &str, caller: &Caller) -> String {
-        let ctx: SpawnContext = caller.into();
-        let owners = [ctx.owner_id(), ctx.caller_id()];
-        let locked = self.admission.workspace_cwd_lock(&owners).filter(|l| !l.is_empty());
-        let current = self.env.current_dir();
-        let base_source = locked
-            .or_else(|| (!caller_cwd.is_empty()).then(|| caller_cwd.to_owned()))
-            .or_else(|| (!self.default_cwd.is_empty()).then(|| self.default_cwd.clone()))
-            .unwrap_or_else(|| current.clone());
-        resolve_path(&current, &base_source)
+        self.lead_root(Some(caller_cwd), &caller.into()).0
     }
 }
 

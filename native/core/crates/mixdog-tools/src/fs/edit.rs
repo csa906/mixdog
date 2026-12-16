@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use mixdog_core_api::domain::common::AbsPath;
+use mixdog_core_api::domain::fs::EntryKind;
 use mixdog_core_api::domain::fs::FileStat;
 use mixdog_core_api::domain::fs::FsErrorKind;
 use mixdog_core_api::domain::fs::ReadRange;
@@ -15,14 +16,22 @@ use mixdog_core_api::domain::tool::ToolError;
 use mixdog_core_api::domain::tool::ToolErrorCode;
 use mixdog_core_api::domain::tool::ToolOutcome;
 use mixdog_core_api::domain::tool::ToolOutput;
+use mixdog_core_api::domain::tool::ToolPart;
 use mixdog_core_api::domain::tool::ToolSpec;
 use mixdog_core_api::turn_review::ReviewContent;
-use mixdog_js::js_object_keys;
 use mixdog_protocol::JsonValue;
 
 use super::common::*;
-use super::edit_plan::apply;
-use super::edit_plan::dialect;
+use super::edit_lines::LineEdits;
+use super::edit_lines::NoView;
+use super::edit_lines::Planned;
+use super::edit_lines::apply;
+use super::edit_lines::echo_note;
+use super::edit_lines::line_edits;
+use super::edit_lines::plan;
+use super::edit_lines::refusal;
+use super::edit_lines::ungutter;
+use super::edit_plan::replace;
 use super::edit_plan::same_strings_error;
 use super::os_error::read_message;
 use super::os_error::write_message;
@@ -30,9 +39,32 @@ use super::patch_review::append_syntax_warning;
 use super::patch_review::check_edit_syntax;
 use super::patch_review::committed_edit;
 use super::patch_review::note_edit;
+use super::patch_review::with_card_diff;
 use super::read_state::FileVersion;
 use super::read_state::ReadState;
+use super::view::Found;
+use super::view::Hash;
+use super::view::MAX_VIEW_FILE_BYTES;
+use super::view::RESULT_INLINE_MAX;
+use super::view::Shown;
+use super::view::Source;
+use super::view::ViewStore;
+use super::view::all_shown;
+use super::view::both;
+use super::view::compose;
+use super::view::digest_bytes;
+use super::view::header;
+use super::view::rows_around;
+use super::view::rows_written;
+use super::view::splice_map;
+use super::view::tag_below;
+use super::view::text_lines;
 use crate::orch::util::spec_from_def;
+
+/// The key the session's views of `abs` are kept under, as `read` keys them.
+fn view_key(abs: &AbsPath) -> String {
+    super::read_state::canonical_key(&fwd(abs.as_path()))
+}
 
 const EDIT_SPEC: &str = include_str!("specs/edit.json");
 
@@ -43,6 +75,8 @@ const STALE_DURING_EDIT: &str = "changed on disk during the edit; read it again"
 
 pub struct EditTool {
     spec: ToolSpec,
+    /// The definition while the line-edit setting is on.
+    line_spec: ToolSpec,
     /// What the session remembers of its files; an edit tells it what it wrote.
     state: Option<std::sync::Arc<ReadState>>,
 }
@@ -52,7 +86,186 @@ impl EditTool {
         let mut spec = spec_from_def(EDIT_SPEC, false, &["fs-write"]);
         // The names other agent CLIs give the same string replacement (`STR_REPLACE_NAMES`), in any case.
         spec.aliases = STR_REPLACE_ALIASES.iter().map(|name| (*name).to_owned()).collect();
-        Self { spec, state: None }
+        let line_spec = super::edit_lines::edit_line_spec(&spec);
+        Self { spec, line_spec, state: None }
+    }
+
+    /// The session's line views while the line-edit setting is on.
+    fn views(&self) -> Option<&ViewStore> {
+        self.state.as_deref().map(ReadState::views).filter(|views| views.enabled())
+    }
+
+    /// [`digest_bytes`] of the bytes an edit writes, when a view of them is kept: line edits are on and the file is no larger
+    /// than a read keeps a view of.
+    fn written_digest(&self, written: &[u8]) -> Option<Hash> {
+        (self.views().is_some() && written.len() as u64 <= MAX_VIEW_FILE_BYTES).then(|| digest_bytes(written))
+    }
+
+    /// Notes the text an edit wrote as a view of the file and names it under the result's first line. `before` is the text
+    /// the edit replaced (`None` for a new file); `raw` is [`Self::written_digest`] of the bytes written; `versions` the
+    /// file's identity on disk before and after. `splices` are the byte ranges of `before` a string edit replaced
+    /// ([`super::edit_plan::Replaced`]): the view's rows are what results showed of the lines it kept at their numbers.
+    /// `None` is an edit whose caller wrote the whole text: every line is a row of the view, and no line of the text
+    /// before is one of its lines. The result prints no row, so it delivers none: the rows serve a call that names the
+    /// view, and a call that names none only those earlier responses had delivered.
+    #[allow(clippy::too_many_arguments)]
+    fn tag_written(
+        &self,
+        ctx: &ToolContext,
+        abs: &AbsPath,
+        shown: &str,
+        before: Option<&str>,
+        after: &str,
+        raw: Option<Hash>,
+        versions: (Option<FileVersion>, Option<FileVersion>),
+        splices: Option<&[(usize, usize, usize)]>,
+        output: &mut ToolOutput,
+    ) {
+        let Some(views) = self.views() else { return };
+        let (scope, key) = (ctx.thread_id.to_string(), view_key(abs));
+        let wrote_all = splices.is_none();
+        // A text too large for a view is not split into lines: what searches showed of the file before and what edits
+        // made of it say nothing of it now.
+        let Some(raw) = raw else {
+            views.keep_searched(&scope, &key, &[], versions.0, versions.1);
+            views.forget_steps(&scope, &key);
+            return;
+        };
+        let lines = std::sync::Arc::new(text_lines(after));
+        // The lines a string edit kept are followed only through a text small enough for a view; otherwise, as after a
+        // file written whole, the text before is not split into lines.
+        let splices = splices.filter(|_| before.is_some_and(|text| text.len() as u64 <= MAX_VIEW_FILE_BYTES));
+        let old = splices.and(before).map(text_lines).unwrap_or_default();
+        let map = splices.map(|splices| splice_map(&old, &lines, splices));
+        views.keep_searched(&scope, &key, map.as_deref().unwrap_or_default(), versions.0, versions.1);
+        if map.is_none() {
+            views.forget_steps(&scope, &key);
+        }
+        let rows = match &map {
+            None if wrote_all => all_shown(&lines),
+            None => Shown::default(),
+            Some(map) => views.latest_read(&scope, &key).filter(|view| *view.lines == old).map(|view| view.carried(map)).unwrap_or_default(),
+        };
+        // Noted before the view of what it wrote is: a text seen that the last edit did not make ends what the edits say.
+        if let Some(map) = &map {
+            views.record_step(&scope, &key, &old, &lines, map);
+        }
+        let Some(tag) = views.record(&scope, &key, std::sync::Arc::clone(&lines), raw, &rows, Source::Result) else { return };
+        if let (Some(map), Some(now)) = (&map, ctx.options.response) {
+            views.carry(&scope, &key, &old, &tag, map, now);
+        }
+        if let Some(ToolPart::Text(text)) = output.parts.first_mut() {
+            text.push('\n');
+            text.push_str(&header(shown, &tag));
+        }
+    }
+
+    /// `edit` by lines: `ops`, numbered in the view `tag`, written where that view's lines stand in the file now.
+    async fn call_lines(&self, ctx: &ToolContext, args: &JsonValue, views: &ViewStore, edits: LineEdits) -> ToolOutcome {
+        let abs = resolve_write_target(ctx, self.target(ctx, args)?).await?;
+        let shown = display_path(abs.as_path(), &ctx.cwd);
+        let full = abs.as_path().display().to_string();
+        let locked = lock_edit_target(ctx, &abs).await?;
+        let stat = stat_target(ctx, &abs, &full).await?;
+        let pre = FileVersion::of(&stat);
+        let (bytes, content, codec) = read_text(ctx, &abs, &full).await?;
+        // No view is kept of a larger file, so no result names its lines by number: it is not split into lines for one.
+        if bytes.len() as u64 > MAX_VIEW_FILE_BYTES {
+            return Err(fail(
+                ToolErrorCode::Conflict { matches: 0 },
+                format!("Error: {full} is larger than edit by lines takes ({MAX_VIEW_FILE_BYTES} bytes); change it with old_string/new_string"),
+            ));
+        }
+        let (scope, key) = (ctx.thread_id.to_string(), view_key(&abs));
+        let cur = std::sync::Arc::new(text_lines(&content));
+        let raw = digest_bytes(&bytes);
+        let named = edits.view.is_some();
+        let wanted: Vec<(u64, u64)> = edits.ops.iter().map(|op| op.kind.span()).collect();
+        // Without a tag the numbers can only be those a read, a search or an edit's result showed the model, and only where
+        // the line shown is still the file's line at that number. The model has received a result only once a later
+        // response is made, so a result of this response serves no such edit; a refusal's rows serve only under its tag.
+        let unnamed = match (&edits.view, ctx.options.response) {
+            (None, Some(now)) => views.unnamed(&scope, &key, &cur, raw, pre, now, &wanted),
+            _ => None,
+        };
+        let read = if edits.view.is_none() && unnamed.is_none() { views.newest_read(&scope, &key, &cur, raw) } else { None };
+        let view = match (&edits.view, unnamed, &read, ctx.options.response) {
+            (None, Some(view), ..) => Ok(view),
+            (None, None, Some(Ok(read)), _) => Err(NoView::Unnumbered(read.tag.as_str())),
+            (None, None, Some(Err(tag)), _) => Err(NoView::Missing(Some(tag.as_str()))),
+            (None, None, None, _) if views.latest(&scope, &key).is_some() => Err(NoView::NotRead),
+            (None, None, None, _) => Err(NoView::Missing(None)),
+            (Some(Err(given)), ..) => Err(NoView::NotATag(given)),
+            (Some(Ok(tag)), ..) => match views.lookup(&scope, &key, tag, &cur, raw) {
+                Found::Held(view) => Ok(views.with_searched(&scope, &key, *view, &cur, raw, pre, ctx.options.response, &wanted)),
+                Found::Changed => Err(NoView::Changed(tag)),
+                Found::Unknown => Err(NoView::Unknown(tag)),
+            },
+        };
+        let ops = match &view {
+            Ok(view) => ungutter(view, edits.ops)?,
+            Err(_) => edits.ops,
+        };
+        let via = view.as_ref().ok().and_then(|view| views.via(&scope, &key, view, &cur));
+        let mapped = match plan(view.as_ref().map_err(|why| *why), named, &shown, &cur, via.as_deref(), &ops) {
+            Planned::Apply(mapped) => mapped,
+            Planned::Refuse { reasons, spans, whole, known } => {
+                let (rows, seen) = rows_around(&cur, &spans, &whole, super::common::output_max_bytes());
+                let kept = bytes.len() as u64 <= MAX_VIEW_FILE_BYTES;
+                let tag_now = if kept { views.record(&scope, &key, std::sync::Arc::clone(&cur), raw, &seen, Source::Result) } else { None };
+                let text = refusal(&reasons, &shown, tag_now.as_deref(), &rows, known);
+                let expected = edits.view.as_ref().and_then(|view| view.as_ref().ok()).cloned().unwrap_or_default();
+                return Err(fail(ToolErrorCode::Stale { expected, actual: tag_now.unwrap_or_default() }, text));
+            }
+        };
+        let applied = apply(&content, &mapped);
+        if applied.text == content {
+            return Err(fail(ToolErrorCode::Conflict { matches: 0 }, format!("Error: the edits leave {full} unchanged")));
+        }
+        let after = encode_text(&applied.text, codec);
+        let written = self.written_digest(&after);
+        let next = std::sync::Arc::new(text_lines(&applied.text));
+        let (rows, written_rows) = rows_written(&next, &applied.changed);
+        let echo = echo_note(&next, &applied.changed);
+        // The rows of a view the call named go with its lines where this session's edits left them. A call that named none
+        // took its numbers from rows results delivered, which are carried as those results' rows below.
+        let carried = match (view, &via) {
+            (Ok(view), Some(via)) if named => view.carried(&compose(via, &applied.map)),
+            _ => Shown::default(),
+        };
+        let count = ops.len();
+        let before = std::sync::Arc::new(content);
+        let mut output = text_output(format!("Updated {shown} ({count} edit{})", if count == 1 { "" } else { "s" }));
+        output.edit_before = Some(std::sync::Arc::clone(&before));
+        let observed = Observed { stat, bytes, pre: self.state.as_ref().and(pre) };
+        let mut out = commit_replacement(ctx, self.state.as_deref(), &abs, &full, observed, after, output).await?;
+        let post = version_now(ctx, &abs).await;
+        drop(locked);
+        views.keep_searched(&scope, &key, &applied.map, pre, post);
+        // Recorded as delivered only once the text is known to reach the model whole, and only the rows it prints. The
+        // rows results had delivered of the text replaced are rows of the new view where the edit left the line at its
+        // number.
+        if written.is_some() {
+            views.record_step(&scope, &key, &cur, &next, &applied.map);
+        }
+        let tag =
+            written.and_then(|written| views.record(&scope, &key, std::sync::Arc::clone(&next), written, &both(carried, written_rows.clone()), Source::Result));
+        if let (Some(tag), Some(now)) = (&tag, ctx.options.response) {
+            views.carry(&scope, &key, &cur, tag, &applied.map, now);
+        }
+        if let Some(ToolPart::Text(text)) = out.parts.first_mut() {
+            let above = format!("{text}\n{rows}");
+            *text = match (&tag, echo) {
+                (Some(tag), echo) => tag_below(&above, &header(&shown, tag), echo.as_deref().unwrap_or_default()),
+                (None, Some(echo)) => format!("{above}\n{echo}"),
+                (None, None) => above,
+            };
+            if let (Some(tag), Some(response)) = (&tag, ctx.options.response) {
+                let printed = if text.encode_utf16().count() <= RESULT_INLINE_MAX { written_rows } else { Shown::default() };
+                views.deliver(&scope, &key, tag, &printed, response, ctx.call_id.as_str());
+            }
+        }
+        Ok(finish_edit_syntax(ctx, abs, shown, Some(before), applied.text, out).await)
     }
 
     /// The read state shared with `read`, keyed by the call's thread.
@@ -89,10 +302,9 @@ fn string_args(args: &JsonValue) -> Result<(&str, &str), ToolError> {
     }
     match chosen {
         [Some(JsonValue::String(old)), Some(JsonValue::String(new))] => Ok((old, new)),
-        _ => {
-            let keys = args.as_object().map(|m| js_object_keys(m).into_iter().map(String::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-            Err(invalid("old_string", "required", format!("Error: edit requires string old_string and new_string (got keys: {keys})")))
-        }
+        // No `old_string` is an empty one: the call creates the file or fills an empty one, and overwrites nothing.
+        [None, Some(JsonValue::String(new))] => Ok(("", new)),
+        _ => Err(invalid("old_string", "required", format!("Error: edit requires string old_string and new_string (got keys: {})", given_keys(args)))),
     }
 }
 
@@ -109,21 +321,178 @@ fn preserves_trailing_blanks(path: &AbsPath) -> bool {
     name.ends_with(".md") || name.ends_with(".mdx") || name.ends_with(".diff") || name.ends_with(".patch")
 }
 
+#[derive(Clone, Copy)]
+enum Op {
+    Delete,
+    Move,
+    Overwrite,
+}
+
+/// The `op` a call names, refused unless the other arguments take that op's shape; `to` is only `move`'s.
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+fn op_arg(args: &JsonValue) -> Result<Option<Op>, ToolError> {
+    let present = |key: &str| args.get(key).is_some_and(|v| !v.is_null());
+    let op = match args.get("op") {
+        None | Some(JsonValue::Null) if present("to") => return Err(invalid("to", "shape", "Error: edit takes `to` only with op \"move\"")),
+        None | Some(JsonValue::Null) => return Ok(None),
+        Some(JsonValue::String(op)) if op == "delete" => Op::Delete,
+        Some(JsonValue::String(op)) if op == "move" => Op::Move,
+        Some(JsonValue::String(op)) if op == "overwrite" => Op::Overwrite,
+        Some(_) => return Err(invalid("op", "enum", "Error: edit op must be \"delete\", \"move\" or \"overwrite\"")),
+    };
+    let (takes, complete, shape) = match op {
+        Op::Delete => ("", true, "op \"delete\" takes file_path only"),
+        Op::Move => ("to", arg_str(args, "to").is_some_and(|to| !mixdog_js::js_trim(to).is_empty()), "op \"move\" takes file_path and to"),
+        Op::Overwrite => ("new_string", arg_str(args, "new_string").is_some(), "op \"overwrite\" takes file_path and new_string (the whole new content)"),
+    };
+    let stray = ["old_string", "old_str", "new_string", "new_str", "replace_all", "to"].into_iter().any(|key| key != takes && present(key));
+    if stray || !complete {
+        return Err(invalid("op", "shape", format!("Error: edit {shape} (got keys: {})", given_keys(args))));
+    }
+    Ok(Some(op))
+}
+
+/// The whole of an existing file and its text, refused as `edit` refuses it.
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+async fn read_text(ctx: &ToolContext, abs: &AbsPath, full: &str) -> Result<(Vec<u8>, String, Codec), ToolError> {
+    let bytes = match guarded(ctx, "edit", ctx.files.read(ctx.io.interactive, abs.clone(), ReadRange::default())).await? {
+        Ok(b) => b.bytes,
+        Err(e) if e.kind == FsErrorKind::NotFound => {
+            return Err(missing_file(full));
+        }
+        Err(e) if e.kind == FsErrorKind::IsADirectory => {
+            return Err(unreadable(full, "EISDIR: illegal operation on a directory, read"));
+        }
+        // Node `readEditTarget`: the failed read's own message (a file held open without sharing is EBUSY;
+        // a denied read is EPERM on Windows, as libuv names ERROR_ACCESS_DENIED, and EACCES elsewhere).
+        Err(e) => return Err(unreadable(full, &read_message(&e, abs.as_path()))),
+    };
+    let (content, codec) = decode_text(&bytes).map_err(|reason| {
+        fail(
+            ToolErrorCode::NotText { reason },
+            format!(
+                "Error: cannot edit {}: its bytes are not decidable text (invalid UTF-8, malformed UTF-16 with an odd trailing byte, or NUL bytes without a consistent UTF-16 pattern), so any edit would alter bytes outside the replacement. Convert the encoding first.",
+                fwd(abs.as_path())
+            ),
+        )
+    })?;
+    Ok((bytes, content, codec))
+}
+
+/// The identity on disk of `abs` now.
+async fn version_now(ctx: &ToolContext, abs: &AbsPath) -> Option<FileVersion> {
+    ctx.files.stat(ctx.io.interactive, abs.clone()).await.ok().and_then(|stat| FileVersion::of(&stat))
+}
+
+/// The stat of `abs`, refused as `edit` refuses a target it cannot read.
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+async fn stat_target(ctx: &ToolContext, abs: &AbsPath, full: &str) -> Result<FileStat, ToolError> {
+    match guarded(ctx, "edit", ctx.files.stat(ctx.io.interactive, abs.clone())).await? {
+        Ok(stat) => Ok(stat),
+        Err(e) if e.kind == FsErrorKind::NotFound => Err(missing_file(full)),
+        Err(e) => Err(unreadable(full, &read_message(&e, abs.as_path()))),
+    }
+}
+
+/// The stat of `abs`, which an op needs to be an existing regular file.
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+async fn existing_file(ctx: &ToolContext, abs: &AbsPath, full: &str) -> Result<FileStat, ToolError> {
+    let stat = stat_target(ctx, abs, full).await?;
+    if stat.kind == EntryKind::File { Ok(stat) } else { Err(unreadable(full, "not a regular file")) }
+}
+
+impl EditTool {
+    /// The call's `file_path`; an empty one is no target (Node tests the argument's truthiness).
+    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+    fn target<'a>(&self, ctx: &ToolContext, args: &'a JsonValue) -> Result<&'a str, ToolError> {
+        arg_str(args, "file_path")
+            .filter(|p| !p.is_empty())
+            .or_else(|| arg_str(args, "path").filter(|p| !p.is_empty()))
+            .ok_or_else(|| invalid("file_path", "required", crate::foreign::refusal(ctx.options.called_as.as_deref().unwrap_or(&self.spec.name))))
+    }
+
+    /// The file deleted, moved to `to`, or overwritten with `new_string`. A delete or a move runs as `apply_patch` runs one.
+    async fn call_op(&self, ctx: &ToolContext, args: &JsonValue, op: Op) -> ToolOutcome {
+        let abs = resolve_write_target(ctx, self.target(ctx, args)?).await?;
+        let shown = display_path(abs.as_path(), &ctx.cwd);
+        let full = abs.as_path().display().to_string();
+        let (text, warnings, locked) = match op {
+            Op::Overwrite => return self.overwrite(ctx, abs, shown, &full, arg_str(args, "new_string").unwrap_or_default()).await,
+            Op::Delete => {
+                let locked = lock_edit_target(ctx, &abs).await?;
+                existing_file(ctx, &abs, &full).await?;
+                let warnings = super::patch::delete_or_move(ctx, self.state.clone(), &abs, None).await?;
+                (format!("Deleted {shown}"), warnings, locked)
+            }
+            Op::Move => {
+                let dest = resolve_write_target(ctx, arg_str(args, "to").unwrap_or_default()).await?;
+                // Both paths are held before either changes, as `apply_patch` holds a rename's.
+                let locked = lock_patch_targets(ctx, &[abs.clone(), dest.clone()]).await?;
+                existing_file(ctx, &abs, &full).await?;
+                let warnings = super::patch::delete_or_move(ctx, self.state.clone(), &abs, Some(&dest)).await?;
+                (format!("Moved {shown} → {}", display_path(dest.as_path(), &ctx.cwd)), warnings, locked)
+            }
+        };
+        drop(locked);
+        Ok(with_card_diff(ctx, text_output(format!("{text}{warnings}"))))
+    }
+
+    /// The identity on disk of `abs` before an edit (`was`) and now, by which the rows searches showed of it are kept;
+    /// neither while line edits are off.
+    async fn versions(&self, ctx: &ToolContext, abs: &AbsPath, was: Option<FileVersion>) -> (Option<FileVersion>, Option<FileVersion>) {
+        if self.views().is_none() {
+            return (None, None);
+        }
+        (was, version_now(ctx, abs).await)
+    }
+
+    /// `new_string` as the whole content of an existing file, committed as an `edit` that matched all of it.
+    async fn overwrite(&self, ctx: &ToolContext, abs: AbsPath, shown: String, full: &str, new: &str) -> ToolOutcome {
+        let locked = lock_edit_target(ctx, &abs).await?;
+        let stat = stat_target(ctx, &abs, full).await?;
+        let was = FileVersion::of(&stat);
+        let pre = self.state.as_ref().and(was);
+        let (bytes, content, codec) = read_text(ctx, &abs, full).await?;
+        let next = super::edit_plan::whole_file_eol(&content, new);
+        let after = encode_text(&next, codec);
+        let written = self.written_digest(&after);
+        let before = std::sync::Arc::new(content);
+        let mut output = text_output(format!("Updated {shown} (whole file)"));
+        output.edit_before = Some(std::sync::Arc::clone(&before));
+        let mut out = commit_replacement(ctx, self.state.as_deref(), &abs, full, Observed { stat, bytes, pre }, after, output).await?;
+        let versions = self.versions(ctx, &abs, was).await;
+        drop(locked);
+        self.tag_written(ctx, &abs, &shown, Some(before.as_str()), &next, written, versions, None, &mut out);
+        Ok(finish_edit_syntax(ctx, abs, shown, Some(before), next, out).await)
+    }
+}
+
 #[async_trait]
 impl Tool for EditTool {
     fn spec(&self) -> &ToolSpec {
-        &self.spec
+        if self.views().is_some() { &self.line_spec } else { &self.spec }
     }
 
     async fn call(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
+        if let Some(views) = self.views()
+            && let Some(edits) = line_edits(&args)?
+        {
+            return self.call_lines(ctx, &args, views, edits).await;
+        }
+        let given = |key: &str| args.get(key).is_some_and(|v| !v.is_null());
+        if self.views().is_none() && (given("view") || given("edits")) && !["old_string", "old_str", "op"].into_iter().any(given) {
+            return Err(invalid(
+                "edits",
+                "off",
+                "Error: edit by lines is off (setting agent.lineEdit.enabled; a change applies once Mixdog restarts); change the file with old_string/new_string",
+            ));
+        }
+        if let Some(op) = op_arg(&args)? {
+            return self.call_op(ctx, &args, op).await;
+        }
         let (old, new) = string_args(&args)?;
         let replace_all = replace_all_arg(&args);
-        // An empty target is no target (Node tests the argument's truthiness).
-        let raw = arg_str(&args, "file_path")
-            .filter(|p| !p.is_empty())
-            .or_else(|| arg_str(&args, "path").filter(|p| !p.is_empty()))
-            .ok_or_else(|| invalid("file_path", "required", crate::foreign::refusal(ctx.options.called_as.as_deref().unwrap_or(&self.spec.name))))?;
-        let abs = resolve_write_target(ctx, raw).await?;
+        let abs = resolve_write_target(ctx, self.target(ctx, &args)?).await?;
         let shown = display_path(abs.as_path(), &ctx.cwd);
         let full = abs.as_path().display().to_string();
 
@@ -131,36 +500,17 @@ impl Tool for EditTool {
         let stat = match guarded(ctx, "edit", ctx.files.stat(ctx.io.interactive, abs.clone())).await? {
             Ok(stat) => stat,
             Err(e) if e.kind == FsErrorKind::NotFound && old.is_empty() => {
-                let out = create(ctx, self.state.as_deref(), &abs, &shown, &full, new).await?;
+                let mut out = create(ctx, self.state.as_deref(), &abs, &shown, &full, new).await?;
                 drop(locked);
+                self.tag_written(ctx, &abs, &shown, None, new, self.written_digest(new.as_bytes()), (None, None), None, &mut out);
                 return Ok(finish_edit_syntax(ctx, abs, shown, None, new.to_owned(), out).await);
             }
             Err(e) if e.kind == FsErrorKind::NotFound => return Err(missing_file(&full)),
             Err(e) => return Err(unreadable(&full, &read_message(&e, abs.as_path()))),
         };
-        let pre = self.state.as_ref().and_then(|_| FileVersion::of(&stat));
-        let existing = guarded(ctx, "edit", ctx.files.read(ctx.io.interactive, abs.clone(), ReadRange::default())).await?;
-        let bytes = match existing {
-            Ok(b) => b.bytes,
-            Err(e) if e.kind == FsErrorKind::NotFound => {
-                return Err(missing_file(&full));
-            }
-            Err(e) if e.kind == FsErrorKind::IsADirectory => {
-                return Err(unreadable(&full, "EISDIR: illegal operation on a directory, read"));
-            }
-            // Node `readEditTarget`: the failed read's own message (a file held open without sharing is EBUSY;
-            // a denied read is EPERM on Windows, as libuv names ERROR_ACCESS_DENIED, and EACCES elsewhere).
-            Err(e) => return Err(unreadable(&full, &read_message(&e, abs.as_path()))),
-        };
-        let (content, codec) = decode_text(&bytes).map_err(|reason| {
-            fail(
-                ToolErrorCode::NotText { reason },
-                format!(
-                    "Error: cannot edit {}: its bytes are not decidable text (invalid UTF-8, malformed UTF-16 with an odd trailing byte, or NUL bytes without a consistent UTF-16 pattern), so any edit would alter bytes outside the replacement. Convert the encoding first.",
-                    fwd(abs.as_path())
-                ),
-            )
-        })?;
+        let was = FileVersion::of(&stat);
+        let pre = self.state.as_ref().and(was);
+        let (bytes, content, codec) = read_text(ctx, &abs, &full).await?;
         if old.is_empty() {
             if !content.is_empty() {
                 return Err(fail(
@@ -174,35 +524,35 @@ impl Tool for EditTool {
                 return Err(fail(ToolErrorCode::Conflict { matches: 0 }, format!("Error: cannot create {full}: file exists (already empty)")));
             }
             let after = encode_text(new, codec);
+            let written = self.written_digest(&after);
             let observed = Observed { stat, bytes, pre };
-            let out = commit_replacement(ctx, self.state.as_deref(), &abs, &full, observed, after, text_output(format!("Updated {shown} (filled empty file)")))
-                .await?;
+            let mut out =
+                commit_replacement(ctx, self.state.as_deref(), &abs, &full, observed, after, text_output(format!("Updated {shown} (filled empty file)")))
+                    .await?;
+            let versions = self.versions(ctx, &abs, was).await;
             drop(locked);
+            self.tag_written(ctx, &abs, &shown, Some(content.as_str()), new, written, versions, None, &mut out);
             return Ok(finish_edit_syntax(ctx, abs, shown, Some(std::sync::Arc::new(content)), new.to_owned(), out).await);
         }
         if old == new {
             return Err(same_strings_error(Some(&shown), &content, old));
         }
-        // Dialect normalization is skipped for a same-anchor batch member: its occurrence count is bound to the original
-        // old_string (`adaptStrReplace`).
-        let occupation = ctx.options.edit_occurrence;
-        let (old, new, dialect_typographic) = match occupation {
-            Some(_) => (old.to_owned(), new.to_owned(), false),
-            None => dialect(&content, preserves_trailing_blanks(&abs), old.to_owned(), new.to_owned(), replace_all)?,
-        };
-        if old == new {
-            return Err(same_strings_error(Some(&shown), &content, &old));
-        }
-        let (next, applied, applied_typographic) = apply(&content, &old, &new, replace_all, codec.encoding == Encoding::Utf8, occupation, Some(&shown))?;
+        let utf8 = codec.encoding == Encoding::Utf8;
+        let replaced =
+            replace(&content, preserves_trailing_blanks(&abs), old, new, replace_all, utf8, ctx.options.edit_occurrence, Some(&shown), self.views().is_some())?;
+        let (next, applied) = (replaced.text, replaced.count);
         let after = encode_text(&next, codec);
+        let written = self.written_digest(&after);
         let observed = Observed { stat, bytes, pre };
-        let note = if dialect_typographic || applied_typographic { " (matched after typographic normalization)" } else { "" };
+        let note = if replaced.typographic { " (matched after typographic normalization)" } else { "" };
         let text = format!("Updated {shown} ({applied} replacement{}){note}", if applied == 1 { "" } else { "s" });
         let before_arc = std::sync::Arc::new(content);
         let mut output = text_output(text);
         output.edit_before = Some(std::sync::Arc::clone(&before_arc));
-        let out = commit_replacement(ctx, self.state.as_deref(), &abs, &full, observed, after, output).await?;
+        let mut out = commit_replacement(ctx, self.state.as_deref(), &abs, &full, observed, after, output).await?;
+        let versions = self.versions(ctx, &abs, was).await;
         drop(locked);
+        self.tag_written(ctx, &abs, &shown, Some(before_arc.as_str()), &next, written, versions, Some(&replaced.splices), &mut out);
         Ok(finish_edit_syntax(ctx, abs, shown, Some(before_arc), next, out).await)
     }
 }
@@ -388,10 +738,7 @@ impl Tool for WriteTool {
         // Node tests existence (existsSync), not readability: a target that cannot be read is still "Updated".
         let existed = stat.is_some();
         let size = stat.as_ref().map(|s| s.len);
-        let pre = match &self.state {
-            Some(_) => stat.and_then(|s| FileVersion::of(&s)),
-            None => None,
-        };
+        let pre = self.state.as_ref().and(stat.and_then(|s| FileVersion::of(&s)));
         // A file that exists but could not be read has no pre-image: the review lists it as changed and offers no undo.
         let before = if ctx.review.is_some() {
             match (ctx.files.read(ctx.io.interactive, abs.clone(), ReadRange::default()).await, size) {
@@ -408,12 +755,9 @@ impl Tool for WriteTool {
             let _ = guarded(ctx, "write", ctx.files.create_dir(ctx.io.durability, parent, true)).await?;
         }
         let request = WriteRequest { path: abs.clone(), content: contents.as_bytes().to_vec(), precondition: WritePrecondition::Unconditional };
-        match write_guarded(ctx, "write", request).await? {
-            Ok(_) => {}
-            Err(e) => {
-                return Err(fs_failure_worded(&e, &full, format!("Error: write failed ({})", write_message(&e, abs.as_path()))));
-            }
-        }
+        write_guarded(ctx, "write", request)
+            .await?
+            .map_err(|e| fs_failure_worded(&e, &full, format!("Error: write failed ({})", write_message(&e, abs.as_path()))))?;
         if let Some(state) = &self.state {
             note_edit(ctx, state, &abs, pre, contents.as_bytes()).await;
         }

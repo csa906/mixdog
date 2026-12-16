@@ -339,17 +339,17 @@ impl LaneExec {
     /// Queues `job` (FIFO); it waits there for a thread. Refused only when the queue holds its far
     /// bound, the lane has no healthy worker, or it shut down.
     pub(crate) fn submit(&self, job: QueuedJob) -> Result<(), LaneFull> {
-        match self.admit(job, Mode::Queue) {
-            Entered::Admitted | Entered::Waiting(_) => Ok(()),
-            Entered::Refused(full) => Err(full),
-            Entered::Wedged | Entered::ShutDown => Err(LaneFull { lane: self.kind }),
-        }
+        self.submit_as(job, Mode::Queue)
     }
 
     /// [`Self::submit`] only when a thread takes the job now (an idle one, or one the lane may
     /// still start): never queues behind other work.
     pub(crate) fn try_submit(&self, job: QueuedJob) -> Result<(), LaneFull> {
-        match self.admit(job, Mode::Now) {
+        self.submit_as(job, Mode::Now)
+    }
+
+    fn submit_as(&self, job: QueuedJob, mode: Mode) -> Result<(), LaneFull> {
+        match self.admit(job, mode) {
             Entered::Admitted | Entered::Waiting(_) => Ok(()),
             Entered::Refused(full) => Err(full),
             Entered::Wedged | Entered::ShutDown => Err(LaneFull { lane: self.kind }),
@@ -1559,7 +1559,7 @@ pub(crate) fn slow_wait_line(tool: &str, lane: LaneKind, waited: Duration, ran: 
 fn run_job(stats: &LaneStats, job: QueuedJob) {
     let waited = job.enqueued_at().elapsed();
     stats.queue_wait.record(waited);
-    let slow = if waited >= SLOW_WAIT { job.tool().map(|tool| (tool, job.lane())) } else { None };
+    let slow = if waited >= SLOW_WAIT { job.tool().map(|tool| (tool.to_owned(), job.lane())) } else { None };
     let started = Instant::now();
     // Counted before the job is answered: the answer resolves its handle, and whoever awaited it reads the count.
     let cancelled = job.is_cancelled();
@@ -1568,7 +1568,7 @@ fn run_job(stats: &LaneStats, job: QueuedJob) {
     }
     let outcome = catch_unwind(AssertUnwindSafe(move || job.run()));
     if let Some((tool, lane)) = slow {
-        crate::node_stderr!("{}", slow_wait_line(tool, lane, waited, started.elapsed()));
+        crate::node_stderr!("{}", slow_wait_line(&tool, lane, waited, started.elapsed()));
     }
     match outcome {
         Ok(JobRun::Completed) => {

@@ -86,6 +86,10 @@ const usageApi = {
 };
 
 const text = (node) => node?.textContent ?? null;
+/** One loop turn: every microtask a step queued has run. A roster read starts synchronously from the dashboard
+ *  publication or in the previous read's promise chain (usage-account-pools.ts), never on a timer, so a read not asked
+ *  by then is not asked. */
+const macrotask = () => act(async () => new Promise((resolve) => setImmediate(resolve)));
 const claudeRow = () => document.querySelector('[data-usage-provider="claude"]');
 
 async function mountPanel(t, props = {}) {
@@ -134,7 +138,7 @@ test('expanded: one block per account with no index badge, name, email, in-use d
   );
   assert.deepEqual(
     accounts.map((account) => text(account.querySelector('.sidebar-usage-account-limit'))),
-    [null, 'Resets in 2d 2h', null]
+    [null, 'Resets in 2d 02h', null]
   );
   // Each account repeats the existing meter grammar for its own windows.
   assert.deepEqual(
@@ -186,66 +190,8 @@ test('expanded: only the runtime limit state turns an account red, and only with
     [...claudeRow().querySelectorAll('.sidebar-usage-account')].map((account) =>
       text(account.querySelector('.sidebar-usage-account-limit'))
     ),
-    [null, 'Resets in 2d 2h', null]
+    [null, 'Resets in 2d 02h', null]
   );
-});
-
-// An agent started from an account pool lists its accounts on its own dashboard
-// row; the roster the row names only says which one is selected.
-test('expanded: an agent started from an account pool lists each account with its own quota', async (t) => {
-  const api = {
-    async invokeCapability({ args }) {
-      return {
-        value:
-          args[0] === 'antigravity-oauth'
-            ? { selectedId: 'second', auto: true, accounts: [{ id: 'default' }, { id: 'second' }] }
-            : roster([]),
-      };
-    },
-  };
-  await mountPanel(t, { accountsExpanded: true, api });
-  await act(async () => {
-    publishUsageDashboard({
-      rows: [
-        {
-          id: 'acp-antigravity-cli',
-          group: 'acp',
-          authenticated: true,
-          accountPool: 'antigravity-oauth',
-          windows: [{ label: '5H', usedPct: 12 }],
-          accounts: [
-            { id: 'default', label: 'one@example.test', windows: [{ label: '5H', usedPct: 12 }] },
-            {
-              id: 'second',
-              label: 'two@example.test',
-              windows: [
-                { label: '5H', usedPct: 40 },
-                { label: '7D', usedPct: 70 },
-              ],
-            },
-          ],
-        },
-      ],
-    });
-  });
-  const agentRow = () => document.querySelector('[data-usage-provider="antigravity-acp"]');
-  await waitFor(() => agentRow()?.querySelector('.sidebar-usage-account-inuse'));
-  const accounts = [...agentRow().querySelectorAll('.sidebar-usage-account')];
-  assert.deepEqual(
-    accounts.map((account) => text(account.querySelector('.sidebar-usage-account-name'))),
-    ['one@example.test', 'two@example.test']
-  );
-  assert.deepEqual(
-    accounts.map((account) =>
-      [...account.querySelectorAll('.sidebar-usage-meter')].map((meter) => text(meter.querySelector('b')))
-    ),
-    [['12%'], ['40%', '70%']]
-  );
-  assert.deepEqual(
-    accounts.map((account) => account.querySelector('.sidebar-usage-account-inuse') !== null),
-    [false, true]
-  );
-  assert.equal(text(agentRow().querySelector('.sidebar-usage-account-count')), '2 accounts');
 });
 
 // ── Shared account reads ────────────────────────────────────────────────
@@ -306,12 +252,11 @@ test('account reads: users share one request per provider and only account provi
   // Two users, one provider that has accounts: a single read in flight.
   assert.deepEqual(asked, ['mimo-oauth']);
   await act(async () => release());
-  // Watchers that joined the first read do not cause a follow-up read.
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  // Watchers that joined the first read do not cause a follow-up read: it would start in the read's own promise chain.
+  await macrotask();
   assert.deepEqual(asked, ['mimo-oauth']);
   assert.deepEqual([...document.querySelectorAll('[data-probe]')].map(text), ['mimo-oauth#1|', 'mimo-oauth#1|']);
   // A new quota result for the provider rereads once for everyone.
-  await new Promise((resolve) => setTimeout(resolve, 5));
   await act(async () => {
     publishUsageDashboard(oauthDashboard('mimo-oauth', 10));
   });
@@ -372,7 +317,7 @@ test("account reads: a dashboard publication that leaves the provider's own row 
       publishUsageDashboard(both(pct));
     });
   }
-  await act(async () => new Promise((resolve) => setTimeout(resolve, 30)));
+  await macrotask();
   assert.equal(asked.length, 1);
   // A window later the next publication rereads even with its row unchanged:
   // accounts changed on another device show up only in the roster.
@@ -388,7 +333,7 @@ test("account reads: a dashboard publication that leaves the provider's own row 
   await act(async () => {
     publishUsageDashboard(both(7));
   });
-  await act(async () => new Promise((resolve) => setTimeout(resolve, 30)));
+  await macrotask();
   assert.equal(asked.length, 2, 'once per window');
   // Its own row changing still rereads.
   await act(async () => {
@@ -484,11 +429,24 @@ test('rail: expanded accounts get their own slot with an index badge, the slot l
 });
 
 test('rail: scrolling without a data change does not rebuild entries or tooltips', async (t) => {
+  // Every roster the rail reads lands before the count starts: a late one is a data change.
+  let reading = 0;
+  const api = {
+    async invokeCapability(request) {
+      reading += 1;
+      try {
+        return await usageApi.invokeCapability(request);
+      } finally {
+        reading -= 1;
+      }
+    },
+  };
   await mountRail(t, {
     stored: { usageAccountsExpanded: true, usageRailSlotsThree: true, usageRailSlotsAll: false },
+    api,
   });
-  await waitFor(() => pinKeys().length === 3 && document.querySelector('.rail-usage-pin-mark > sup'));
-  await act(async () => new Promise((resolve) => setTimeout(resolve, 100)));
+  await waitFor(() => reading === 0 && pinKeys().length === 3 && document.querySelector('.rail-usage-pin-mark > sup'));
+  await macrotask();
   // Tooltips name each window ('weekly'): every entry built formats them.
   const original = i18next.t;
   let weekly = 0;
@@ -758,4 +716,87 @@ test('opening the account picker moves focus into its popup at the end of the pa
   const popup = document.querySelector('[role="dialog"][aria-label="Accounts and priority"]');
   assert.ok(popup);
   assert.ok(popup.contains(document.activeElement), 'focus is inside the popup');
+});
+
+test('acp-antigravity loads multi-account roster in SidebarUsage (collapsed, expanded, picker) and ActivityRail', async (t) => {
+  const { root } = installTestDom(t, { expose: ['HTMLElement', 'Node', 'Element'], rootId: 'root' });
+  Object.defineProperty(window.HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => 2000 });
+  globalThis.ResizeObserver = class {
+    observe() {}
+    disconnect() {}
+  };
+  const requested = [];
+  const acpApi = {
+    async invokeCapability({ capability, args }) {
+      assert.equal(capability, 'getProviderAccounts');
+      requested.push(args[0]);
+      if (args[0] === 'acp-antigravity') {
+        return {
+          value: roster([
+            { id: 'ag-1', label: 'Work', email: 'work@mixdog.test', usage: { windows: [{ label: '7D', usedPct: 35 }] } },
+            { id: 'ag-2', label: 'Personal', email: 'personal@mixdog.test', usage: { windows: [{ label: '7D', usedPct: 75 }] } },
+          ]),
+        };
+      }
+      return { value: { selectedId: null, accounts: [] } };
+    },
+  };
+  publishUsageDashboard({
+    rows: [
+      {
+        id: 'acp-antigravity',
+        label: 'Antigravity ACP',
+        group: 'oauth',
+        authenticated: true,
+        windows: [{ label: '7D', usedPct: 35 }],
+      },
+    ],
+  });
+
+  // Collapsed SidebarUsage: fetches acp-antigravity accounts and renders the picker trigger with account count.
+  const acpRow = () => document.querySelector('[data-usage-provider="antigravity-acp"]');
+  await act(async () => root.render(React.createElement(SidebarUsage, { api: acpApi })));
+  await waitFor(() => acpRow()?.querySelector('.provider-account-picker-trigger.has-label'));
+  assert.ok(requested.includes('acp-antigravity'));
+  assert.equal(text(acpRow().querySelector('.provider-account-picker-trigger.has-label')), 'Work · 2 accounts');
+
+  // Expanded SidebarUsage: renders each acp-antigravity account row and keeps the account picker button.
+  await act(async () => root.render(React.createElement(SidebarUsage, { api: acpApi, accountsExpanded: true })));
+  await waitFor(() => acpRow()?.querySelectorAll('.sidebar-usage-account').length === 2);
+  assert.equal(text(acpRow().querySelector('.sidebar-usage-account-count')), '2 accounts');
+  assert.ok(acpRow().querySelector('.provider-account-picker-trigger'));
+  assert.deepEqual(
+    [...acpRow().querySelectorAll('.sidebar-usage-account-name')].map(text),
+    ['Work', 'Personal']
+  );
+  assert.deepEqual(
+    [...acpRow().querySelectorAll('.sidebar-usage-account .sidebar-usage-meter b')].map(text),
+    ['35%', '75%']
+  );
+
+  // ActivityRail with expanded accounts: loads acp-antigravity roster and expands both account slots.
+  const settings = { usagePinned: true, usageAccountsExpanded: true, usageRailShortLong: false, usageRailSlotsAll: true };
+  window.mixdogDesktop = {
+    readActivityRailPins: async () => null,
+    subscribeActivityRailPins: () => () => {},
+    readSettings: async () => ({ ...settings }),
+    updateSetting: async (key, value) => {
+      settings[key] = value;
+      return { ...settings };
+    },
+  };
+  await act(async () =>
+    root.render(
+      React.createElement(ActivityRail, {
+        settingsOpen: false,
+        onOpenSettings() {},
+        usageApi: acpApi,
+        navigationItems: [],
+        activeNavigationId: null,
+        onSelectNavigation() {},
+      })
+    )
+  );
+  await waitFor(() => pinKeys().length === 2);
+  assert.deepEqual(pinKeys(), ['antigravity-acp:ag-1', 'antigravity-acp:ag-2']);
 });

@@ -334,14 +334,14 @@ impl ThreadScmService {
             }
             .map_err(review_error)?;
             if let Some(directory) = &self.directory {
-                match crate::session::turn_snapshot::turn_changes_outcome_from_reply(&reply) {
-                    crate::session::turn_snapshot::TurnChangesOutcome::Ready(changes) => {
-                        directory.update_turn_end_changes(&thread, checkpoint_id.clone(), changes).await;
-                    }
-                    crate::session::turn_snapshot::TurnChangesOutcome::Missing => {
-                        directory.update_turn_end_changes(&thread, checkpoint_id.clone(), None).await;
-                    }
-                    crate::session::turn_snapshot::TurnChangesOutcome::Unchanged => {}
+                use crate::session::turn_snapshot::TurnChangesOutcome;
+                let changes = match crate::session::turn_snapshot::turn_changes_outcome_from_reply(&reply) {
+                    TurnChangesOutcome::Ready(changes) => Some(changes),
+                    TurnChangesOutcome::Missing => Some(None),
+                    TurnChangesOutcome::Unchanged => None,
+                };
+                if let Some(changes) = changes {
+                    directory.update_turn_end_changes(&thread, checkpoint_id.clone(), changes).await;
                 }
             }
             Ok(JsonValue::Object(reply))
@@ -362,6 +362,16 @@ impl DomainService for ThreadScmService {
     }
 
     async fn call(&self, req: CoreRequest) -> Result<Reply, CoreError> {
+        self.workspaces.serving(self.answer(req)).await
+    }
+
+    fn notify(&self, _: Method, _: JsonValue, _: ConnectionId) -> Admit {
+        Admit::Accepted
+    }
+}
+
+impl ThreadScmService {
+    async fn answer(&self, req: CoreRequest) -> Result<Reply, CoreError> {
         match req.method.as_str() {
             GET_BRANCH_MENU => {
                 let params: ThreadGetBranchMenuParams = decode(&req)?;
@@ -392,10 +402,6 @@ impl DomainService for ThreadScmService {
             }
             other => Err(wrong_method("thread workspace", other)),
         }
-    }
-
-    fn notify(&self, _: Method, _: JsonValue, _: ConnectionId) -> Admit {
-        Admit::Accepted
     }
 }
 
@@ -439,6 +445,6 @@ impl crate::session::NewThreadPlace for ScmNewThreadPlace {
     }
 
     async fn enter_worktree(&self, thread: &ThreadId, worktree: &JsonValue, input: Option<&JsonValue>, cancel: &CancellationToken) -> Result<(), CoreError> {
-        self.scm.enter_new_thread_worktree(thread, worktree, input, cancel).await
+        self.scm.workspaces.serving(self.scm.enter_new_thread_worktree(thread, worktree, input, cancel)).await
     }
 }

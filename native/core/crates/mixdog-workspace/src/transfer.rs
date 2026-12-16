@@ -118,8 +118,12 @@ struct LeaseTimes {
 
 /// An unredeemed grant lives this long (`FILE_DOWNLOAD_GRANT_TTL_MS`).
 pub const GRANT_TTL_MS: i64 = 60_000;
-/// A phone's transfer ends this long after its last read (`FILE_DOWNLOAD_LEASE_IDLE_MS`).
-pub const LEASE_IDLE_MS: i64 = 2 * 60_000;
+/// A phone's transfer ends this long after its last read: long enough for a phone that went to the background, or lost its
+/// connection, to come back on any connection of its device and read on from the offset it holds (`FILE_DOWNLOAD_LEASE_IDLE_MS`
+/// was two minutes).
+pub const LEASE_IDLE_MS: i64 = 10 * 60_000;
+/// A phone's transfer read within this long is in progress; one its phone left longer gives its place to the device's next.
+const LEASE_ACTIVE_MS: i64 = 2 * 60_000;
 /// A phone's transfer ends this long after it began, however active (`FILE_DOWNLOAD_LEASE_MAX_MS`).
 pub const LEASE_MAX_MS: i64 = 30 * 60_000;
 /// Largest downloadable file, inclusive (`FILE_DOWNLOAD_MAX_BYTES`).
@@ -139,6 +143,21 @@ fn download(code: &'static str, message: &str) -> WsError {
 /// What a phone is told when the file is no longer the version it was offered.
 fn download_changed() -> WsError {
     download("file-download:changed", "The file changed on the host.")
+}
+
+fn download_too_large() -> WsError {
+    download("file-download:too-large", "Files larger than 256 MB cannot be downloaded.")
+}
+
+fn file_gone() -> WsError {
+    download("file-download:not-found", "The file no longer exists.")
+}
+
+fn missing(error: std::io::Error) -> WsError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => file_gone(),
+        _ => WsError::from(error),
+    }
 }
 
 /// The conversation a download names has left the host's catalog.
@@ -717,10 +736,6 @@ impl Transfers {
         drop(gone);
     }
 
-    fn generation(&self, owner: &str, session: &str) -> u64 {
-        self.generations.lock().expect("generations").of(owner, session)
-    }
-
     /// Ends every grant and phone transfer whose time is up (Node's `sweep`: run at the start of every call, and by the sweeper).
     fn sweep_downloads(&self) {
         let _reporting = Reporting(self);
@@ -934,7 +949,7 @@ impl Transfers {
         let metadata = file_version(&file)?;
         let size = metadata.size;
         if size > DOWNLOAD_MAX_BYTES {
-            return Err(download("file-download:too-large", "Files larger than 256 MB cannot be downloaded."));
+            return Err(download_too_large());
         }
         let version = version_string(&metadata);
         let name = sanitized_file_name(&name);
@@ -972,7 +987,7 @@ impl Transfers {
 
     /// The revocation generation of `owner` and `session`, read before the file work of a call that checks it again afterwards.
     pub fn mark(&self, owner: &str, session: &str) -> u64 {
-        self.generation(owner, session)
+        self.generations.lock().expect("generations").of(owner, session)
     }
 
     /// Consumes the grant (once) into one transfer.
@@ -996,10 +1011,17 @@ impl Transfers {
         let gate = self.generations.lock().expect("generations");
         gate.still_authorized(owner, &grant.session, mark)?;
         let mut reads = self.reads.lock().expect("transfer reads");
-        if reads.values().filter(|r| r.owner == owner && r.lease.is_some()).count() >= MAX_LEASES_PER_DEVICE {
-            return Err(download("file-download:busy", "Too many downloads are in progress on this device."));
-        }
         let at = self.now_ms();
+        let held: Vec<(String, i64)> =
+            reads.iter().filter(|(_, r)| r.owner == owner).filter_map(|(id, r)| r.lease.map(|times| (id.clone(), times.idle_until))).collect();
+        if held.len() >= MAX_LEASES_PER_DEVICE {
+            // The device's transfer left longest makes room when its phone left it; four in progress are too many.
+            let (left, idle_until) = held.into_iter().min_by_key(|(_, idle_until)| *idle_until).expect("at the cap");
+            if idle_until - LEASE_IDLE_MS + LEASE_ACTIVE_MS > at {
+                return Err(download("file-download:busy", "Too many downloads are in progress on this device."));
+            }
+            reads.remove(&left);
+        }
         let times = LeaseTimes { expires_at: at + LEASE_MAX_MS, idle_until: at + LEASE_IDLE_MS };
         let transfer_id = new_id();
         // The id the media lane serves this transfer's file by: Node's lease id, which is what `resolveMedia` found the lease with.
@@ -1372,41 +1394,26 @@ impl Transfers {
         if target.exists() {
             return Err(WsError::new(Reason::AlreadyExists, "An entry with that name already exists in the target folder."));
         }
-        let parent = target.parent().ok_or_else(|| WsError::invalid("Path is invalid."))?;
-        std::fs::create_dir_all(parent)?;
-        let id = new_id();
-        let temp = parent.join(format!(".{id}.part"));
-        let file = File::options().write(true).create_new(true).open(&temp)?;
-        self.writes
-            .lock()
-            .expect("transfer writes")
-            .insert(id.clone(), Upload { owner: owner.to_owned(), temp, target, file, size, written: 0, unique: false, writing: false, fed: self.clock.now() });
-        self.armed.notify_one();
-        Ok(id)
+        let parent = target.parent().ok_or_else(|| WsError::invalid("Path is invalid."))?.to_path_buf();
+        self.begin_upload(owner, &parent, target, size, false)
     }
 
     /// `serverUploadBegin(name, size, scope)`: an upload into the staging folder `dir`, published at
     /// commit under `name`, or `name (2).ext`... when that is taken.
     pub fn begin_staged(&self, owner: &str, dir: &Path, name: &str, size: u64) -> WsResult<String> {
         self.sweep_idle();
+        self.begin_upload(owner, dir, dir.join(upload_file_name(name)), size, true)
+    }
+
+    fn begin_upload(&self, owner: &str, dir: &Path, target: PathBuf, size: u64, unique: bool) -> WsResult<String> {
         std::fs::create_dir_all(dir)?;
         let id = new_id();
         let temp = dir.join(format!(".{id}.part"));
         let file = File::options().write(true).create_new(true).open(&temp)?;
-        self.writes.lock().expect("transfer writes").insert(
-            id.clone(),
-            Upload {
-                owner: owner.to_owned(),
-                temp,
-                target: dir.join(upload_file_name(name)),
-                file,
-                size,
-                written: 0,
-                unique: true,
-                writing: false,
-                fed: self.clock.now(),
-            },
-        );
+        self.writes
+            .lock()
+            .expect("transfer writes")
+            .insert(id.clone(), Upload { owner: owner.to_owned(), temp, target, file, size, written: 0, unique, writing: false, fed: self.clock.now() });
         self.armed.notify_one();
         Ok(id)
     }
@@ -1551,8 +1558,6 @@ impl Drop for Reporting<'_> {
         self.0.report();
     }
 }
-
-pub type SharedTransfers = Arc<Transfers>;
 
 fn not_local() -> WsError {
     download("file-download:not-a-file", "Only files on this PC can be downloaded.")
@@ -1739,7 +1744,7 @@ fn prove_opened(file: &File, location: &Path) -> WsResult<()> {
     }
     verify_location(file, location)?;
     if file.metadata()?.len() > DOWNLOAD_MAX_BYTES {
-        return Err(download("file-download:too-large", "Files larger than 256 MB cannot be downloaded."));
+        return Err(download_too_large());
     }
     Ok(())
 }
@@ -1786,10 +1791,6 @@ fn open_read_only(path: &Path) -> std::io::Result<File> {
 /// to be the file at that path (an ancestor swapped for a link between resolving and opening opens another file and is `changed`).
 /// `between` is called after the path is resolved and before it is opened.
 fn open_regular(path: &Path, between: &dyn Fn(&str)) -> WsResult<(PathBuf, File)> {
-    let missing = |error: std::io::Error| match error.kind() {
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => download("file-download:not-found", "The file no longer exists."),
-        _ => WsError::from(error),
-    };
     if is_network_path(&path.to_string_lossy()) {
         return Err(not_local());
     }
@@ -1831,7 +1832,7 @@ fn refuse_windows_name(path: &str) -> WsResult<()> {
     let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit() && stem.as_bytes()[3] != b'0');
     if (last.ends_with('.') && last != "." && last != "..") || device {
-        return Err(download("file-download:not-found", "The file no longer exists."));
+        return Err(file_gone());
     }
     Ok(())
 }
@@ -1884,10 +1885,6 @@ fn left_project(in_project: bool, project: Option<&Path>, real: &Path) -> WsResu
 /// A folder a conversation names (`authorizeFolderZip`, before the zip): absolute, or relative to its folder; it must be a folder, its
 /// real place on this PC, and inside the project it may not leave it. The real folder is what is zipped.
 pub fn phone_folder(path: &str, cwd: &str, project: Option<&Path>, project_given: Option<&Path>) -> WsResult<PathBuf> {
-    let missing = |error: std::io::Error| match error.kind() {
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => download("file-download:not-found", "The file no longer exists."),
-        _ => WsError::from(error),
-    };
     let requested = requested_session_path(path, cwd)?;
     if !std::fs::metadata(&requested).map_err(missing)?.is_dir() {
         return Err(download("file-download:not-a-file", "Only a folder can be downloaded as a zip."));
@@ -2315,10 +2312,13 @@ mod tests {
         t.sweep_idle();
         assert!(!part.exists(), "the abandoned upload's partial file is removed by the timer's sweep alone");
     }
-    /// A grant of `owner` on `session` for a file of `dir`, made as the service makes one.
+    /// A grant of `owner` on `session` for a file of `dir`, made as the service makes one. The file is written once: granting it again
+    /// leaves it as it is, as a phone's authorize does, so a transfer of it already open keeps the version it was leased.
     fn grant_of(t: &Transfers, dir: &Path, owner: &str, session: &str) -> Authorized {
         let path = dir.join("a.bin");
-        std::fs::write(&path, b"0123456789abcdef").unwrap();
+        if !path.exists() {
+            std::fs::write(&path, b"0123456789abcdef").unwrap();
+        }
         let opened = open_session_download(&path.to_string_lossy(), "", None, None, &|_| {}).unwrap();
         t.authorize(owner, session, t.mark(owner, session), opened).unwrap()
     }
@@ -2632,6 +2632,48 @@ mod tests {
         assert!(t.read_media(&lease, 0, 4).is_ok());
         t.revoke_owner("device:phone");
         assert!(t.read_media(&lease, 0, 4).is_err(), "unpaired");
+    }
+
+    /// A phone that went to the background (longer than the two minutes a transfer used to wait) comes back on another connection of
+    /// its device and reads on from the offset it holds; another device reads nothing of it, and an unpair ends it.
+    #[test]
+    fn a_transfer_waits_for_its_phone_to_come_back_and_is_read_on_from_its_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let manual = Manual::new();
+        let t = Transfers::with_clock(manual.clone(), UPLOAD_IDLE);
+        let leased = t.begin_grant("device:phone-1", &grant_of(&t, dir.path(), "device:phone-1", "s1").grant_id).unwrap();
+        let read = |owners: &[&str], offset: u64| t.read_range(owners, &leased.transfer_id, offset, 4, Some(&leased.version)).map(|range| range.data);
+        assert_eq!(read(&["device:phone-1", "connection:1"], 0).unwrap(), STANDARD.encode(b"0123"));
+        manual.advance(5 * 60_000);
+        t.sweep_downloads();
+        assert_eq!(read(&["device:phone-1", "connection:7"], 4).unwrap(), STANDARD.encode(b"4567"), "read on from its offset on the new connection");
+        assert!(read(&["device:phone-2", "connection:2"], 8).is_err(), "another device");
+        manual.advance(LEASE_IDLE_MS as u64 - 1);
+        assert_eq!(read(&["device:phone-1", "connection:8"], 8).unwrap(), STANDARD.encode(b"89ab"));
+        manual.advance(LEASE_IDLE_MS as u64 - 1);
+        t.sweep_downloads();
+        t.revoke_owner("device:phone-1");
+        assert!(read(&["device:phone-1", "connection:9"], 12).is_err(), "unpaired while it waited, unread, for its phone");
+    }
+
+    /// A device holds four transfers at once: one its phone left (unread for two minutes) gives its place to a new one, and four in
+    /// progress refuse a fifth.
+    #[test]
+    fn a_transfer_its_phone_left_makes_room_and_four_in_progress_refuse_a_fifth() {
+        let dir = tempfile::tempdir().unwrap();
+        let manual = Manual::new();
+        let t = Transfers::with_clock(manual.clone(), UPLOAD_IDLE);
+        let begin = || t.begin_grant("device:p", &grant_of(&t, dir.path(), "device:p", "s1").grant_id);
+        let held: Vec<Leased> = (0..4).map(|_| begin().unwrap()).collect();
+        assert_eq!(begin().unwrap_err().reason.code(), "file-download:busy");
+        manual.advance(LEASE_ACTIVE_MS as u64);
+        for leased in &held[1..] {
+            range_of(&t, "device:p", leased).unwrap();
+        }
+        let fifth = begin().unwrap();
+        assert!(range_of(&t, "device:p", &held[0]).is_err(), "the one its phone left gave its place");
+        assert!(range_of(&t, "device:p", &fifth).is_ok());
+        assert_eq!(begin().unwrap_err().reason.code(), "file-download:busy", "four in progress");
     }
 
     /// Whether `path` is open anywhere in this process: Windows refuses an open that shares with nobody while any handle is open; elsewhere

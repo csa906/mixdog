@@ -1,5 +1,4 @@
-// Transparent names for existing callback/record shapes; no ownership or ordering change.
-type EncodedBundle = (EncodedRecord, Vec<Shown>, Option<Record>, Vec<ThreadItem>);
+type EncodedBundle = (EncodedRecord, Vec<SharedShown>, Option<Record>, Vec<Arc<ThreadItem>>);
 type ActorAgentCompletion = (Option<Arc<dyn Fn(&TurnResult) + Send + Sync>>, oneshot::Sender<RunOutcome>);
 type DraftQueueEntry = (super::turn_draft::DraftWrite, Option<oneshot::Sender<Result<(), RunError>>>);
 
@@ -95,6 +94,7 @@ use tokio::sync::watch;
 
 use super::SessionDeps;
 use super::StartHold;
+use super::completions;
 use super::control::ActiveRun;
 use super::control::ControlCell;
 use super::control::Ctl;
@@ -112,12 +112,8 @@ use super::outbox::Entry;
 use super::outbox::Outbox;
 use super::outbox::Ready;
 use super::outbox::answers_a_client;
-use super::prompt_history;
-/// The notice a safety refusal ends a turn with (`completeTurn`, `turn.mjs`); the desktop translates it by this text.
-const REFUSAL_NOTICE: &str = "The model refused to respond (safety refusal) — retry or rephrase your prompt.";
-
-use super::completions;
 use super::pending;
+use super::prompt_history;
 use super::run::DrainRequest;
 use super::run::DrainStage;
 use super::run::InputState;
@@ -138,6 +134,8 @@ use super::state::Change;
 use super::state::Display;
 use super::state::Queued;
 use super::state::SessionState;
+use super::state::SharedShown;
+use super::state::ShownRef;
 use super::state::priority_rank;
 use super::stop::Facts as PromptFacts;
 use super::stop::PromptState;
@@ -153,7 +151,11 @@ use mixdog_core_base::support::coded;
 use mixdog_core_goal::goal::js::Goal;
 use mixdog_core_ports::ports::threads::Section;
 
+/// The notice a safety refusal ends a turn with (`completeTurn`, `turn.mjs`); the desktop translates it by this text.
+const REFUSAL_NOTICE: &str = "The model refused to respond (safety refusal) — retry or rephrase your prompt.";
+
 mod compaction_reminder;
+mod display_rows;
 mod draft;
 #[cfg(test)]
 mod early_result_tests;
@@ -163,6 +165,7 @@ mod goal;
 #[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "test setup")]
 mod head_follow_tests;
 mod lifecycle;
+mod loop_state;
 mod mutation;
 mod offload_prune;
 mod producer;
@@ -170,17 +173,21 @@ mod project_move;
 #[cfg(test)]
 mod prompt_start_tests;
 mod prompts;
+#[cfg(test)]
+mod provisional_tool_call_tests;
 mod queue;
 #[cfg(test)]
 mod race_tests;
 mod recovery;
 mod run_end;
+mod run_shown;
 #[cfg(test)]
 mod show_rule_tests;
 mod status;
 #[cfg(test)]
 mod step_publication_tests;
 mod turn_ops;
+mod turn_start;
 mod undo_ops;
 mod units;
 mod work_stop;
@@ -208,6 +215,10 @@ pub(super) const IDLE_EVICT: Duration = Duration::from_secs(10 * 60);
 /// The same for a worker (an agent task's session): nobody opens it again once its result is handed back, and a loaded thread
 /// holds its window, feed ring and model context. Codex unloads a thread nobody follows after 60 s (`thread_unload_delay`).
 pub(super) const WORKER_IDLE_EVICT: Duration = Duration::from_secs(60);
+/// How long an external (ACP) agent process may sit idle before it is released while its session stays loaded:
+/// long enough to avoid cold-respawn thrashing during active back-and-forth turns, short enough that idle open tabs
+/// do not pin dedicated agent server process trees indefinitely.
+pub(super) const AGENT_PROCESS_IDLE: Duration = Duration::from_secs(10 * 60);
 /// `STATUS_SETTLE_MS` (`session-status-scheduler.mjs:14`): the beat a status pass waits after its
 /// first mark, here the load's.
 pub(super) const STATUS_SETTLE: Duration = Duration::from_millis(16);
@@ -346,7 +357,9 @@ impl HeaderMoves {
             held,
             todo: moved(&["todo"]),
             cwd,
-            route: moved(&["provider", "model", "effort", "autoEffort", "effortAuto", "fast", "modelParameters", "selectedContextWindow"]) || cwd || held,
+            route: moved(&["provider", "model", "effort", "autoEffort", "effortAuto", "fast", "modelParameters", "selectedContextWindow", "account"])
+                || cwd
+                || held,
             choice: moved(&["contextPercent", "contextTokens"]),
             project_move: moved(&[super::thread_settings::PENDING_PROJECT_MOVE, super::thread_settings::PROJECT_MOVE_FAILED]),
         }
@@ -425,6 +438,21 @@ pub(crate) struct RewindPreview {
     pub text: String,
 }
 
+/// The refusal of what a pending undo blocks.
+fn undo_pending() -> CoreError {
+    super::undo::undo_error(mixdog_protocol::UndoErrorCode::UndoPending, "An undo operation is pending on this thread.")
+}
+
+/// The refusal of a start an undo claimed the thread from.
+fn undo_cancelled() -> CoreError {
+    coded("session", TURN_STOPPED, "Cancelled by undo.")
+}
+
+/// The refusal of a start whose queued work left the queue before it ran ([`SessionActor::left_queue`]).
+fn left_queue_refusal() -> CoreError {
+    coded("session", TURN_STOPPED, "The queued entry left the queue before the turn started.")
+}
+
 pub(super) fn history_conflict() -> CoreError {
     CoreError::PreconditionFailed {
         precondition: mixdog_core_api::error::Precondition::Revision {
@@ -451,7 +479,6 @@ pub(crate) enum GoalCheck {
     Decision(mixdog_core_goal::goal::Continuation),
 }
 
-/// A turn whose input row's facts are being read (`start_run_with`).
 /// A turn start waiting for the failed turn's provenance (`failedTurnProvenance`, `ask-session.mjs:199`).
 pub(crate) struct RetryWait {
     input: TurnInput,
@@ -630,6 +657,8 @@ struct RunSlot {
     /// When the run began (`askStartedAt`) and the input row's `meta.transcript` (`transcriptMeta`): what a
     /// failure record that no end item states is built from.
     started_at: i64,
+    /// The start of the loop the run belongs to ([`super::turn_loop`]).
+    loop_started_at: i64,
     transcript: Value,
     /// The turn's review: its end names the checkpoint the review records under.
     review: super::turn_snapshot::TurnSnapshot,
@@ -660,6 +689,8 @@ struct FailedClose<'a> {
     /// The turn's last model row, which the completion is recorded on.
     last: Option<&'a ItemRecord>,
     started_at: i64,
+    /// How the turn's end leaves its loop.
+    turn_loop: super::turn_loop::LoopEnd,
     /// The input row's `meta.transcript` (`transcriptMeta`).
     transcript: &'a Value,
     live: &'a mut super::live_end::LiveCounts,
@@ -696,10 +727,25 @@ struct DoneClose<'a> {
     /// The turn's last model row: the final reply, whose completion names the turn's verb.
     last: Option<&'a ItemRecord>,
     started_at: i64,
+    /// How the turn's end leaves its loop.
+    turn_loop: super::turn_loop::LoopEnd,
     /// The input row's `meta.transcript` (`transcriptMeta`).
     transcript: &'a Value,
     live: &'a mut super::live_end::LiveCounts,
     changes: Option<&'a mixdog_protocol::TurnEndChanges>,
+}
+
+/// A coded notice's `code`, `params` and non-blank `detail`, written into the toast or transcript row that shows it.
+fn notice_fields(row: &mut Value, notice: &mixdog_agent::env::NoticePayload) {
+    if !notice.code.is_empty() {
+        row["code"] = json!(notice.code);
+    }
+    if !notice.params.is_empty() {
+        row["params"] = json!(notice.params);
+    }
+    if let Some(detail) = notice.detail.as_deref().filter(|s| !s.trim().is_empty()) {
+        row["detail"] = json!(detail);
+    }
 }
 
 fn invalid(path: &str, expected: &str) -> CoreError {
@@ -779,6 +825,8 @@ pub(super) struct Taken {
     /// `entry.pastedImages` and `entry.pastedTexts` (the options' maps), as queued: references or inline.
     pasted_images: Option<Value>,
     pasted_texts: Option<Value>,
+    /// The key of each pasted image tied to an image of the prompt, and the position that image was sent at.
+    image_positions: Vec<(String, usize)>,
     /// The `file` parts of the prompt (`entry.content`), as queued.
     files: Vec<Value>,
 }
@@ -796,13 +844,9 @@ impl Taken {
                 .unwrap_or_default(),
         };
         let files = queued.entry["message"].as_array().map(|parts| parts.iter().filter(|part| part["type"] == "file").cloned().collect()).unwrap_or_default();
-        Self {
-            id: queued.qid.clone(),
-            text,
-            pasted_images: queued.entry.pointer("/options/pastedImages").cloned(),
-            pasted_texts: queued.entry.pointer("/options/pastedTexts").cloned(),
-            files,
-        }
+        let pasted_images = queued.entry.pointer("/options/pastedImages").cloned();
+        let image_positions = super::prompt_submission::sent_image_positions(&queued.entry["message"], pasted_images.as_ref().unwrap_or(&Value::Null));
+        Self { id: queued.qid.clone(), text, pasted_images, pasted_texts: queued.entry.pointer("/options/pastedTexts").cloned(), image_positions, files }
     }
 }
 
@@ -832,25 +876,16 @@ pub(super) fn queued_is(qid: &str, entry: &Value, selected: &str) -> bool {
     qid == selected || entry.pointer("/options/clientSubmissionId").and_then(Value::as_str) == Some(selected)
 }
 
-/// JavaScript truthiness of a queued value (`if (buffer)`).
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null | Value::Bool(false) => false,
-        Value::String(text) => !text.is_empty(),
-        Value::Number(number) => number.as_f64().is_some_and(|n| n != 0.0),
-        _ => true,
-    }
-}
+use mixdog_js::truthy;
 
 /// `mergePastedField`: the entries' maps in one, an entry's falsy value skipped; `null` when empty.
 fn merged_pasted(taken: &[Taken], field: impl Fn(&Taken) -> Option<&Value>) -> Value {
     let mut out = serde_json::Map::new();
     for entry in taken {
-        if let Some(Value::Object(map)) = field(entry) {
-            for (key, buffer) in map {
-                if truthy(buffer) {
-                    out.insert(key.clone(), buffer.clone());
-                }
+        let Some(Value::Object(map)) = field(entry) else { continue };
+        for (key, buffer) in map {
+            if truthy(buffer) {
+                out.insert(key.clone(), buffer.clone());
             }
         }
     }
@@ -861,11 +896,25 @@ pub(super) fn restored_reply(taken: &[Taken], current_text: Option<&str>) -> Val
     let present = |text: &&str| !mixdog_js::js_trim(text).is_empty();
     let queued_text = taken.iter().map(|entry| entry.text.as_str()).filter(present).collect::<Vec<_>>().join("\n");
     let combined = [queued_text.as_str(), current_text.unwrap_or("")].into_iter().filter(present).collect::<Vec<_>>().join("\n");
+    let mut images = merged_pasted(taken, |entry| entry.pasted_images.as_ref());
+    // Each image carries the place it was sent at (`order`), the taken entries one after another: an object keyed by ids
+    // lists them numerically, and the composer puts them back in this order. A client that reads no `order` keeps the map's.
+    if let Value::Object(map) = &mut images {
+        let mut offset = 0;
+        for entry in taken {
+            for (key, at) in &entry.image_positions {
+                if let Some(Value::Object(image)) = map.get_mut(key) {
+                    image.insert("order".into(), json!(offset + at));
+                }
+            }
+            offset += entry.image_positions.iter().map(|(_, at)| at + 1).max().unwrap_or(0);
+        }
+    }
     let mut reply = json!({
         "count": taken.len(),
         "ids": taken.iter().map(|entry| entry.id.as_str()).filter(|id| !id.is_empty()).collect::<Vec<_>>(),
         "text": combined,
-        "pastedImages": merged_pasted(taken, |entry| entry.pasted_images.as_ref()),
+        "pastedImages": images,
         "pastedTexts": merged_pasted(taken, |entry| entry.pasted_texts.as_ref()),
     });
     let files: Vec<Value> = taken.iter().flat_map(|entry| entry.files.iter().cloned()).collect();
@@ -874,10 +923,6 @@ pub(super) fn restored_reply(taken: &[Taken], current_text: Option<&str>) -> Val
     }
     reply
 }
-
-// `fixtures/desktop/queue/restore-queued-twin.json`: Node's `restoreQueued` (`take-entries.mjs`), recorded by
-// `record-restore-queued.mjs` over a queue, the blobs on disk and the composer's text. Each case is the
-// queue as a Node entry; here it is the queue entry the core keeps (`message`, `options.pasted*`).
 
 /// What a mutation appends.
 struct Plan {
@@ -898,6 +943,34 @@ enum PlanKind {
     StartWake(Vec<super::state::Queued>, Option<OpRef>, String),
     /// Records with their class, display and accept-time notes, then view-only changes.
     Records(Vec<(Record, Class, Display, Vec<Note>)>, Vec<Change>),
+    /// [`Self::Records`] of a change that removes the turns it names from the history ([`SessionActor::remove_turns_loop`]).
+    Removal(Vec<(Record, Class, Display, Vec<Note>)>, Vec<Change>, Removed),
+}
+
+/// The turns a history change removes.
+enum Removed {
+    /// Every turn, those older than the rows in view included.
+    All,
+    Turns(std::collections::HashSet<String>),
+}
+
+impl Removed {
+    fn takes(&self, turn: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Turns(turns) => turns.contains(turn),
+        }
+    }
+}
+
+/// The open loop a history change took along with the turn that opened it, until that change's write settles
+/// ([`SessionActor::remove_turns_loop`]).
+struct RemovedLoop {
+    open: super::turn_loop::OpenLoop,
+    closing: Option<super::turn_loop::Closing>,
+    /// The entry of the header's letting go of the loop, written in the change's unit: stored once it leaves the outbox released,
+    /// withdrawn with the change when it fails.
+    entry: u64,
 }
 
 /// The device and the composer's claim travel with a queue entry until it becomes a turn (`start_next_queued`).
@@ -1013,10 +1086,19 @@ pub(crate) enum Inbox {
     /// `onGoalStatusChange`: the thread's visible Goal changed.
     GoalChanged(Option<Goal>),
     /// A completion as the session's listeners receive it (`{content, meta}`): shown as a live
-    /// card when the card gates admit it.
+    /// card when the card gates admit it. `expect_notification` is true only when a matching
+    /// [`Self::TaskNotification`] is queued behind it.
     CompletionCard {
         content: String,
         meta: Value,
+        expect_notification: bool,
+    },
+    /// A visualize open a session working for this one drew in its panel: its card `key`, stored once as `row`; `stored`
+    /// is told when that record is durable.
+    OwnerOpen {
+        key: String,
+        row: Value,
+        stored: oneshot::Sender<Result<(), RunError>>,
     },
     /// The setup tool's desktop request `id` (`notifySessionUi(.., { kind: 'setup-ui', id })`,
     /// taken by the session store's `setup-ui` action): the thread shows it as `setupUiRequest`
@@ -1046,11 +1128,18 @@ pub(crate) enum Inbox {
         /// Answered once the queued entry is durable (Node's `settlePendingMessageWrites` after
         /// `enqueuePendingMessage`), or once the same entry, already queued, is.
         durable: Option<oneshot::Sender<Result<(), RunError>>>,
+        /// The report's hold on the turn loops waiting on its job: the entry it queues keeps it while it runs unasked.
+        hold: Option<mixdog_core_api::work_provenance::WorkLease>,
     },
     /// An agent status signal (`agent_activity.rs`): `named`, the job board's, a job of this thread was added or finished;
     /// otherwise one from a source that names no session.
     AgentActivity {
         named: bool,
+    },
+    /// Work this thread launched, or descended from work it did, stopped holding its turn loop `at`, or the thread was
+    /// published and may have missed such a release while it loaded ([`super::turn_loop`]).
+    LoopWorkReleased {
+        at: Option<i64>,
     },
     /// The receipts of the executions a producer still holds for this session ([`SessionActor::receipts_due`]). It
     /// arrives here, behind every [`Inbox::TaskNotification`] sent before the producers were asked: a completion a
@@ -1215,6 +1304,8 @@ pub(crate) enum Inbox {
     /// the prune the turn stopped runs, as a turn's end runs it (`run_ended`).
     #[cfg(test)]
     AskEnded,
+    #[cfg(test)]
+    Listened(oneshot::Sender<Vec<(String, Option<String>)>>),
     /// The idle deadline, come now: a test on the real clock does not wait out [`IDLE_EVICT`]. The unload is decided as the
     /// deadline's is: a thread that is watched, working or busy stays.
     #[cfg(any(test, feature = "test-support"))]
@@ -1224,6 +1315,8 @@ pub(crate) enum Inbox {
     IdleRelease(oneshot::Sender<()>),
     /// Cold-record release: unloads an idle thread only if no `for_use` open promoted it.
     ColdRelease(oneshot::Sender<()>),
+    /// A cold record open was promoted to `for_use`: start its deferred display and Goal work.
+    PromotedForUse,
 }
 
 /// A route move waiting for its new route's context status: applied, with those figures, when the read returns.
@@ -1267,13 +1360,13 @@ impl Drop for DecisionEnd {
 /// A crashed run's id, what it left, and the end it is closed with when it stores its end as a record.
 pub(crate) type RecoveredRun = (String, super::seams::CrashedRows, Option<serde_json::Map<String, Value>>);
 
-/// Results of lane jobs the actor submitted.
 /// State-change update to apply durably to stored `turndone` rows.
 pub(crate) enum TurnChangesPatch {
     Checkpoint { checkpoint_id: String, changes: Option<mixdog_protocol::TurnEndChanges> },
     ClearAll,
 }
 
+/// Results of lane jobs the actor submitted.
 #[allow(
     clippy::large_enum_variant,
     reason = "Keep the established actor completion message and encoded record by value; boxing changes the mailbox representation and allocates on every encoded result"
@@ -1299,7 +1392,6 @@ pub(in crate::session) enum JobDone {
     /// The carry of a Project move the actor began ended ([`project_move`]).
     ProjectMoved(Result<(), CoreError>),
     /// What the runs the process died in leave, by run id ([`SessionActor::recover`]).
-    /// Each crashed run with what it left, and the end it is closed with when it stores its end as a record.
     Recovered(Vec<RecoveredRun>),
     /// A send of submission `id` got its answer ([`Submissions::admit`]): `answer` when it succeeded, its receipt.
     SubmissionSettled {
@@ -1349,6 +1441,8 @@ pub(in crate::session) enum JobDone {
     UnitsRead(Box<units::UnitsRead>),
     /// The recovery's records are durable (or failed): requests are served again.
     RecoveryDone(Result<(), RunError>),
+    /// A closing of the open loop written to be shown once stored was not stored: the closing it owed (see `loop_closing`).
+    LoopClosingFailed(super::turn_loop::Closing),
     /// A prompt-history append job ended: the list as the writer saw it, and the appends that did
     /// not land (the write failed, or the lane refused or dropped the job).
     PromptFlushed {
@@ -1468,6 +1562,10 @@ pub(in crate::session) enum JobDone {
     HeadEnded(u64, Option<std::path::PathBuf>),
     /// The idle deadline found the thread quiet; `working`: its background work still runs.
     IdleChecked {
+        working: bool,
+    },
+    /// The external agent process idle deadline checked background work; `working`: background work still runs.
+    AgentProcessIdleChecked {
         working: bool,
     },
     /// A turn operation's answer (`session/turn_ops.rs`) for the request that asked.
@@ -1729,6 +1827,27 @@ pub(super) struct ProvisionalToolIdentity {
     pub(super) item_id: mixdog_core_api::ids::ItemId,
     pub(super) started_at: Option<i64>,
     pub(super) at: Option<i64>,
+    pub(super) input_ready_at: Option<i64>,
+}
+
+impl ProvisionalToolIdentity {
+    fn of(id: &mixdog_core_api::ids::ItemId, started_at: Option<i64>, meta: &mixdog_protocol::ItemMeta) -> Self {
+        Self { item_id: id.clone(), started_at, at: meta.at, input_ready_at: meta.ext.get("inputReadyAt").and_then(Value::as_i64) }
+    }
+
+    /// A stored call's card takes the id and the start times its provisional card showed.
+    pub(super) fn stamp(&self, id: &mut mixdog_core_api::ids::ItemId, started_at: &mut Option<i64>, meta: &mut mixdog_protocol::ItemMeta) {
+        *id = self.item_id.clone();
+        if self.started_at.is_some() {
+            *started_at = self.started_at;
+        }
+        if self.at.is_some() {
+            meta.at = self.at;
+        }
+        if let Some(ready) = self.input_ready_at {
+            meta.ext.insert("inputReadyAt".into(), Value::from(ready));
+        }
+    }
 }
 
 pub(crate) struct SessionActor {
@@ -1791,6 +1910,8 @@ pub(crate) struct SessionActor {
     /// Provisional tool-call identities (`call_id -> ProvisionalToolIdentity`) preserved across assistant
     /// commits and later stored-record rereads (`UnitJob::Record` on tool results, `Tail`, `Held`, `Demand`).
     provisional_tool_identities: std::collections::HashMap<String, ProvisionalToolIdentity>,
+    /// The arguments the model is streaming for provisional cards, shown on them once a frame ([`Self::push_frame`]).
+    tool_args: super::tool_args_preview::ToolArgsPreviews,
     /// Tool call IDs whose assistant record has been durably stored, mapping to `(ordinal, assistant_iid)`,
     /// so late duplicate `ItemStarted` notifications cannot recreate a provisional live card, partial rewinds
     /// retain pre-rewind entries, and amending a tool-result row can re-read its call card. In-flight records
@@ -1894,6 +2015,22 @@ pub(crate) struct SessionActor {
     head_released: Option<std::path::PathBuf>,
     /// `stats.turns`: the turns this thread closed with an end (`publishTurnClose`), which `pickDoneVerb` reads.
     turns_closed: usize,
+    /// The session's open turn loop, as the header keeps it ([`super::turn_loop`]); `None` while none is open.
+    turn_loop: Option<super::turn_loop::OpenLoop>,
+    /// Something that may let go of the open loop happened (work released, the queue or the header changed, the session
+    /// opened): it is checked once no turn holds the session ([`SessionActor::settle_idle_loop`]).
+    loop_check: bool,
+    /// The loop a turn's end closed, owed its closing row until that end carries it.
+    loop_closing: Option<super::turn_loop::Closing>,
+    /// A write that let go of the open loop in the header (a closing; a history change that took no loop aside) was withdrawn: the
+    /// loop is taken back as the header keeps it ([`SessionActor::loop_as_stored`]).
+    loop_withdrawn: bool,
+    /// The loop a history change took along with the turn that opened it, while that change is not stored
+    /// ([`SessionActor::remove_turns_loop`]).
+    loop_removed: Option<RemovedLoop>,
+    /// The holds the queue keeps, by entry: the reports it took in ([`Inbox::TaskNotification`]) and the sends an earlier
+    /// runtime queued on this worker, each kept while its entry runs unasked ([`SessionActor::keep_queue_holds`]).
+    queue_holds: std::collections::HashMap<String, Vec<mixdog_core_api::work_provenance::WorkLease>>,
     /// state.stats (usage totals), folded from each model call's usage event.
     stats: super::stats::SessionStats,
     steer_marked: Vec<QueuedId>,
@@ -2006,6 +2143,8 @@ pub(crate) struct SessionActor {
     idle_evict_at: Option<tokio::time::Instant>,
     /// When a watched thread, off the idle clock, is looked at for having gone quiet ([`Self::on_rest`]).
     rest_at: Option<tokio::time::Instant>,
+    /// When an idle external (ACP) agent process is checked for release while this session stays loaded.
+    agent_idle_at: Option<tokio::time::Instant>,
     /// Loaded by an open (a read, a status pass, a carried mark), and no turn has run since: what a sidebar's read loads.
     only_read: bool,
     /// The completion receipts held when the producers were last asked what they still hold, while their answer is awaited:
@@ -2184,127 +2323,12 @@ pub(crate) struct SessionActor {
     /// This runtime's identity among every runtime of the process ([`RUNTIMES`]), minted at boot: its start and stop name it,
     /// since a reopened thread's runtime can start before the earlier one's stop lands.
     runtime: u64,
+    /// Last field: decrements the directory's live-actor count only after all actor-owned state drops.
+    _lifetime: super::residency::ActorLifetimeGuard,
 }
 
 /// The runtimes started in this process: each actor's identity is the next count.
 static RUNTIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn input_row(
-    (iid, turn): (&mixdog_core_api::ids::ItemId, &TurnId),
-    op: Option<OpRef>,
-    body: Value,
-    facts: RowFacts,
-    input: &TurnInput,
-    has_submitter: bool,
-    hidden: bool,
-) -> ItemRecord {
-    let shown = display_text(input);
-    let shown_blank = has_submitter && !facts.visible && facts.prompt.is_none() && !shown.is_empty();
-    let listed = facts.visible || shown_blank;
-    ItemRecord {
-        iid: id(iid.as_str()),
-        turn: Some(id(turn.as_str())),
-        role: Some(Text::try_from("user").expect("short")),
-        form: Form::Message,
-        model: true,
-        visible: listed && !hidden,
-        archive: None,
-        op,
-        prompt: facts.prompt.or_else(|| shown_blank.then_some(shown)).filter(|_| !hidden).map(Slot::Inline),
-        refs: Vec::new().try_into().expect("empty list fits"),
-        body: Slot::Inline(body),
-    }
-}
-
-fn prompt_state(input: &TurnInput, submitter: Option<&Submitter>, wake: bool) -> Arc<PromptState> {
-    Arc::new(PromptState::new(PromptFacts {
-        text: display_text(input),
-        ids: input.options.as_ref().and_then(|options| options.client_submission_id.clone()).filter(|id| !id.is_empty()).into_iter().collect(),
-        device: submitter.map(|submitter| submitter.device.clone()).unwrap_or_default(),
-        restorable: submitter.is_some_and(|submitter| submitter.restorable) && !wake,
-        committed: false,
-        shown_commit: None,
-        entry: json!({ "message": input.prompt, "options": input.options }),
-        user_stopped: false,
-        reclaim: None,
-    }))
-}
-
-struct TurnLaunch {
-    turn: TurnId,
-    admitted_pick: Option<Value>,
-    input: TurnInput,
-    input_iid: mixdog_core_api::ids::ItemId,
-    input_body: Value,
-    input_rx: watch::Receiver<InputState>,
-    token: CancellationToken,
-    cancel: mixdog_agent::cancel::Cancel,
-    shown: Arc<watch::Sender<bool>>,
-    review: super::turn_snapshot::TurnSnapshot,
-    agent_turn: Option<super::seams::AgentTurn>,
-    skill_selection: Option<String>,
-    goal_reminder: Option<super::goal_reminder::GoalReminder>,
-    notice: super::prompt_notice::CarriedNotice,
-    unattended: bool,
-}
-
-struct TurnTask {
-    warm: super::turn_warm::WarmNote,
-    hooks: Arc<dyn super::lifecycle_hooks::LifecycleHooks>,
-    thread: ThreadId,
-    /// The header as the turn began: the state's allocation, held and not copied.
-    header: Arc<mixdog_store::schema::record::Header>,
-    review: super::turn_snapshot::TurnSnapshot,
-    cancel: mixdog_agent::cancel::Cancel,
-    ctl: mpsc::Sender<Ctl>,
-    inbox: mpsc::WeakSender<Inbox>,
-    turn: TurnId,
-}
-
-impl TurnTask {
-    async fn run(
-        self,
-        admission: impl std::future::Future<Output = Result<Box<dyn Send>, mixdog_scm::error::ScmFailure>>,
-        future: impl std::future::Future<Output = RunOutcome>,
-    ) {
-        let Self { warm, hooks, thread, header, review, cancel, ctl, inbox, turn } = self;
-        let warm = warm.begin().await;
-        let (outcome, admitted) = match admission.await {
-            Ok(guard) => (future.await, Some(guard)),
-            Err(mixdog_scm::error::ScmFailure::Cancelled) => (RunOutcome::Interrupted, None),
-            Err(failure) => {
-                let message = super::worktree::thrown_message(&failure);
-                (RunOutcome::Failed(TurnError { message, data: json!({}), provider_error: None }), None)
-            }
-        };
-        let failure = match &outcome {
-            RunOutcome::Completed(_) => None,
-            RunOutcome::Failed(error) => Some(mixdog_mcp::hooks::stop_failure_type(&error.message)),
-            RunOutcome::Interrupted => Some("unknown"),
-        };
-        if let Some(error_type) = failure {
-            tokio::spawn(async move { hooks.stop_failure(&thread, &header, error_type).await });
-        }
-        let changes = review
-            .finish_with_late(
-                &cancel,
-                Some(Box::new(move |checkpoint_id, changes| {
-                    if let Some(inbox) = inbox.upgrade() {
-                        drop(mixdog_rt::spawn("turn-end-changes-late", TaskClass::Work, async move {
-                            let (tx, _rx) = oneshot::channel();
-                            let _ = inbox
-                                .send(Inbox::UpdateTurnEndChanges { patch: TurnChangesPatch::Checkpoint { checkpoint_id, changes: Some(changes) }, tx })
-                                .await;
-                        }));
-                    }
-                })),
-            )
-            .await;
-        drop(warm);
-        let _ = ctl.send(Ctl::RunEnded { turn, outcome, changes }).await;
-        drop(admitted);
-    }
-}
 
 async fn sleep_until(deadline: Option<tokio::time::Instant>) {
     match deadline {
@@ -2385,6 +2409,7 @@ impl SessionActor {
         state: SessionState,
         surface: watch::Sender<Arc<SessionSurface>>,
         ch: ActorChannels,
+        lifetime: super::residency::ActorLifetimeGuard,
     ) -> Self {
         // The owner's start is stamped by the first session of the process (`PENDING_PROCESS_START_MS`).
         pending::owner_started_ms(deps.clock.now_ms());
@@ -2393,6 +2418,9 @@ impl SessionActor {
         let stats = super::stats::SessionStats::opened(state.header.get("usageReadout"));
         #[cfg(any(test, feature = "test-support"))]
         let (prompt_marks, record_marks) = (cell.prompt_marks.clone(), cell.record_marks.clone());
+        // The idle period of the external agent the thread kept while unloaded goes on, on this load's clock.
+        let agent_idle_at = ch.directory.upgrade().and_then(|directory| directory.take_agent_idle_due(&id));
+        let turn_loop = super::turn_loop::kept(&state.header, state.window.iter().map(|row| row.item.as_ref()));
         Self {
             goal_watch,
             surface,
@@ -2439,6 +2467,7 @@ impl SessionActor {
             tail_next: acked_end,
             calls: Arc::default(),
             provisional_tool_identities: Default::default(),
+            tool_args: Default::default(),
             committed_tool_calls: Default::default(),
             committed_tool_calls_prune_at: 0,
             late_turn_changes: Default::default(),
@@ -2485,6 +2514,12 @@ impl SessionActor {
             head_task: None,
             head_released: None,
             turns_closed: 0,
+            turn_loop,
+            loop_check: true,
+            loop_closing: None,
+            loop_withdrawn: false,
+            loop_removed: None,
+            queue_holds: std::collections::HashMap::new(),
             stats,
             steer_marked: Vec::new(),
             sending_steers: Default::default(),
@@ -2530,6 +2565,7 @@ impl SessionActor {
             opened: None,
             idle_evict_at: None,
             rest_at: None,
+            agent_idle_at,
             only_read: false,
             receipts_asked: None,
             receipts_shed_at: None,
@@ -2610,6 +2646,7 @@ impl SessionActor {
             usage_incremental: false,
             runtime: 0,
             deps,
+            _lifetime: lifetime,
         }
     }
 
@@ -2651,6 +2688,7 @@ impl SessionActor {
                 _ = sleep_until(deadline), if deadline.is_some() => { self.stepping(); self.on_deadline() }
                 _ = sleep_until(self.idle_evict_at), if self.idle_evict_at.is_some() => { self.stepping(); self.on_idle_evict() }
                 _ = sleep_until(self.rest_at), if self.rest_at.is_some() => { self.stepping(); self.on_rest() }
+                _ = sleep_until(self.agent_idle_at), if self.agent_idle_at.is_some() => { self.stepping(); self.on_agent_process_idle() }
                 _ = sleep_until(self.frames.due()), if self.frames.due().is_some() => {
                     self.stepping();
                     let flushed = self.frames.flush();
@@ -2680,6 +2718,9 @@ impl SessionActor {
                 self.pump();
             }
             if self.publish_undo_scope() {
+                self.pump();
+            }
+            if self.settle_idle_loop() {
                 self.pump();
             }
             let flushed = if self.outbox.is_empty() { self.frames.chain_end() } else { None };
@@ -2739,6 +2780,7 @@ impl SessionActor {
                 }
                 self.opened = Some(ready);
                 self.normalize_stale_compacting();
+                self.let_go_of_closed_loop();
                 self.recover();
                 if !self.recovering {
                     self.recovery_ended();
@@ -2753,6 +2795,9 @@ impl SessionActor {
         self.deps.runtime_hooks.started(&self.id, self.runtime);
         self.load_persisted_prompts();
         self.publish_undo_scope();
+        // An open loop the header kept is let go of now when nothing holds it any more (what died with an earlier process).
+        self.adopt_earlier_work();
+        self.settle_idle_loop();
         self.pump();
         self.cell.queue_holds_work.store(self.queue_holds_work(), SeqCst);
         // Nobody watches it until a client attaches (a worker, a headless run never does): it starts on the idle clock.
@@ -2819,8 +2864,6 @@ impl SessionActor {
         }
     }
 
-    // ───────────── accept, encode, hand off, release ─────────────
-
     /// Applies `change` to the projected state and appends it to the outbox; a durable record
     /// goes to cpu-interactive for its encode.
     fn accept_record(&mut self, record: Record, class: Class, display: Display, notes: Vec<Note>, effects: Vec<Effect>) {
@@ -2836,6 +2879,10 @@ impl SessionActor {
     fn accept_record_with_final(&mut self, record: Record, class: Class, display: Display, notes: Vec<Note>, effects: Vec<Effect>, turn_final: bool) -> u64 {
         if matches!(&record, Record::Queue(queue) if matches!(queue.action, QueueAction::Enqueue | QueueAction::Prioritize)) {
             self.restored_queue = false;
+        }
+        // What runs unasked from the queue, and whether a completion wakes a turn (the header's options), hold the open loop.
+        if matches!(&record, Record::Queue(_) | Record::Meta(_)) {
+            self.loop_check = true;
         }
         let record = Arc::new(record);
         // Rows leave the model context with a compaction or a rewind; a call enters it with the assistant row that makes it.
@@ -3060,7 +3107,8 @@ impl SessionActor {
     fn publish_live_header(&self) {
         // With no book waiting the live header is the stored one: the cell holds the state's allocation, not a copy of it.
         let Some(unsaved) = &self.usage_unsaved else {
-            return self.cell.header.store(self.acked.header.clone());
+            self.cell.header.store(self.acked.header.clone());
+            return self.cell.note_route();
         };
         let mut header = Header::clone(&self.acked.header);
         for key in &unsaved.unset {
@@ -3070,6 +3118,7 @@ impl SessionActor {
             header.insert(key.clone(), value.clone());
         }
         self.cell.header.store(Arc::new(header));
+        self.cell.note_route();
     }
 
     /// A view-only change, released in order with the records around it.
@@ -3097,8 +3146,11 @@ impl SessionActor {
             }
             Change::ItemStarted { turn, mut item } => {
                 if let ThreadItem::ToolCall { id, run, meta, .. } = &mut item {
+                    // The card now carries the subject of the arguments the model completed: a preview would only go back.
+                    self.tool_args.forget(id);
                     if let Some(call_id) = run.call_id.as_deref()
-                        && (self.tool_call_committed_or_in_flight(call_id)
+                        && (self.early_results.contains_key(call_id)
+                            || self.tool_call_committed_or_in_flight(call_id)
                             || self
                                 .projected
                                 .window
@@ -3122,26 +3174,27 @@ impl SessionActor {
                                 if live_run.call_id != run.call_id {
                                     replaced_call_id = live_run.call_id.clone();
                                 }
-                                Some((live_run.started_at, live_meta.at))
+                                Some(ProvisionalToolIdentity::of(live_id, live_run.started_at, live_meta))
                             }
                             _ => None,
                         })
-                        .or_else(|| {
-                            run.call_id.as_deref().and_then(|cid| self.provisional_tool_identities.get(cid)).map(|identity| (identity.started_at, identity.at))
-                        });
+                        .or_else(|| run.call_id.as_deref().and_then(|cid| self.provisional_tool_identities.get(cid)).cloned());
                     if let Some(old_call_id) = replaced_call_id {
                         self.provisional_tool_identities.remove(&old_call_id);
                     }
                     let now = self.deps.clock.now_ms();
                     run.live = Some(true);
                     run.completed_count = Some(0);
-                    run.started_at = existing.and_then(|(started, _)| started).or(run.started_at).or(Some(now));
-                    meta.at = existing.and_then(|(_, at)| at).or(meta.at).or(Some(now));
+                    run.started_at = existing.as_ref().and_then(|prior| prior.started_at).or(run.started_at).or(Some(now));
+                    meta.at = existing.as_ref().and_then(|prior| prior.at).or(meta.at).or(Some(now));
+                    if !meta.ext.contains_key("inputStreaming") {
+                        let ready = existing.and_then(|prior| prior.input_ready_at).unwrap_or(now);
+                        meta.ext.insert("inputReadyAt".into(), Value::from(ready));
+                    }
                     meta.turn_id.get_or_insert_with(|| turn.clone());
                     meta.ext.insert("provisional".into(), Value::Bool(true));
                     if let Some(call_id) = run.call_id.as_deref() {
-                        self.provisional_tool_identities
-                            .insert(call_id.to_owned(), ProvisionalToolIdentity { item_id: id.clone(), started_at: run.started_at, at: meta.at });
+                        self.provisional_tool_identities.insert(call_id.to_owned(), ProvisionalToolIdentity::of(id, run.started_at, meta));
                     }
                     for note in &mut notes {
                         if note.method == "item/started" {
@@ -3203,7 +3256,7 @@ impl SessionActor {
                         } else if live
                             && let Some(identity) = self.projected.live.iter().find_map(|live_item| match &live_item.item {
                                 ThreadItem::ToolCall { id, run, meta, .. } if run.result.is_none() && run.call_id.as_deref() == Some(call_id) => {
-                                    Some(ProvisionalToolIdentity { item_id: id.clone(), started_at: run.started_at, at: meta.at })
+                                    Some(ProvisionalToolIdentity::of(id, run.started_at, meta))
                                 }
                                 _ => None,
                             })
@@ -3224,7 +3277,15 @@ impl SessionActor {
                 };
                 // The record's unit: its rows as a page of the log reads them, from this commit and no later read.
                 let mut unit: Vec<ThreadItem> = match stored.as_ref().unwrap_or(&record) {
-                    Record::Item(logged) if logged.visible => deps.transcript.rows_as(lane, logged, end).into_iter().map(|(item, _)| item).collect(),
+                    Record::Item(logged) if logged.visible => deps
+                        .transcript
+                        .items_as(lane, logged, end)
+                        .into_iter()
+                        .filter_map(|shown| match shown {
+                            Shown::Item(item) => Some(item),
+                            Shown::Update(_) => None,
+                        })
+                        .collect(),
                     _ => Vec::new(),
                 };
                 if !provisional_calls.is_empty() {
@@ -3232,13 +3293,7 @@ impl SessionActor {
                         if let ThreadItem::ToolCall { id, run, meta, .. } = item
                             && let Some(identity) = run.call_id.as_deref().and_then(|cid| provisional_calls.get(cid))
                         {
-                            *id = identity.item_id.clone();
-                            if identity.started_at.is_some() {
-                                run.started_at = identity.started_at;
-                            }
-                            if identity.at.is_some() {
-                                meta.at = identity.at;
-                            }
+                            identity.stamp(id, &mut run.started_at, meta);
                         }
                     }
                 }
@@ -3248,6 +3303,7 @@ impl SessionActor {
                 {
                     meta.ext.insert("turnFinal".into(), json!(true));
                 }
+                let unit: Vec<Arc<ThreadItem>> = unit.into_iter().map(Arc::new).collect();
                 if !shown {
                     return (encoded, Vec::new(), unit);
                 }
@@ -3279,13 +3335,7 @@ impl SessionActor {
                                     && run.result.is_none()
                                     && let Some(identity) = run.call_id.as_deref().and_then(|cid| provisional_calls.get(cid))
                                 {
-                                    *id = identity.item_id.clone();
-                                    if identity.started_at.is_some() {
-                                        run.started_at = identity.started_at;
-                                    }
-                                    if identity.at.is_some() {
-                                        meta.at = identity.at;
-                                    }
+                                    identity.stamp(id, &mut run.started_at, meta);
                                 }
                                 Shown::Item(item)
                             }
@@ -3300,6 +3350,16 @@ impl SessionActor {
                 {
                     meta.ext.insert("turnFinal".into(), json!(true));
                 }
+                let shown: Vec<SharedShown> = shown
+                    .into_iter()
+                    .map(|entry| match entry {
+                        Shown::Item(item) => {
+                            let shared = unit.iter().find(|u| u.id() == item.id() && ***u == item).cloned().unwrap_or_else(|| Arc::new(item));
+                            SharedShown::Item(shared)
+                        }
+                        Shown::Update(item) => SharedShown::Update(Arc::new(item)),
+                    })
+                    .collect();
                 (encoded, shown, unit)
             });
             result.map(|(encoded, shown, unit)| (encoded, shown, stored, unit))
@@ -3339,14 +3399,14 @@ impl SessionActor {
             }
             JobDone::PromptPersisted(persisted) => {
                 let persisted = self.redacted_prompts(&persisted);
-                self.accept_view(Change::PromptPersisted(persisted), Vec::new())
+                self.accept_view(Change::PromptPersisted(prompt_history::shared(persisted)), Vec::new())
             }
             JobDone::Archived(ordinals) => self.show_archived(ordinals),
             JobDone::UnitsRead(read) => self.units_read(*read),
             JobDone::PromptFlushed { list, unwritten } => {
                 if let Some(list) = list {
                     let list = self.redacted_prompts(&list);
-                    self.accept_view(Change::PromptPersisted(list), Vec::new());
+                    self.accept_view(Change::PromptPersisted(prompt_history::shared(list)), Vec::new());
                 }
                 let next = self.prompt_appends.flushed(unwritten);
                 self.run_prompt_step(next);
@@ -3411,11 +3471,7 @@ impl SessionActor {
             }
             JobDone::CommitFacts { turn, item, turn_final, facts, ack, .. } => {
                 if self.active(&turn) {
-                    // A response commits as one message under its first segment's id, whose rows are its segments'
-                    // (`meta.segments`): each of them is this commit's.
-                    let segments = item.body.pointer("/meta/segments").and_then(Value::as_array).into_iter().flatten();
-                    let named = segments.filter_map(|segment| segment.get("id").and_then(Value::as_str)).map(mixdog_core_api::ids::ItemId::from);
-                    self.committed_texts.extend(std::iter::once(item.iid.clone()).chain(named));
+                    self.note_committed_texts(&item);
                 }
                 self.mark_committing(&turn, &item);
                 self.commit_with_facts(turn, item, turn_final, facts, ack);
@@ -3425,6 +3481,17 @@ impl SessionActor {
                     tracing::warn!("[session] the recovered turn of {} could not be saved: {error:?}", self.id.as_str());
                 }
                 self.recovery_ended();
+            }
+            JobDone::LoopClosingFailed(closing) => {
+                // The loop stays open as the header keeps it ([`Self::loop_as_stored`] may have taken it back already), its closing
+                // owed as it was until it settles again.
+                if self.turn_loop.is_none() {
+                    self.turn_loop = super::turn_loop::stored(&self.projected.header);
+                }
+                if self.loop_closing.is_none() && self.turn_loop.as_ref().is_some_and(|open| open.turn == closing.turn && open.started_at == closing.started_at)
+                {
+                    self.loop_closing = Some(closing);
+                }
             }
             JobDone::CommitUnread { turn, item, ack, error, .. } => {
                 self.mark_committing(&turn, &item);
@@ -3473,53 +3540,7 @@ impl SessionActor {
                     self.start_next_queued();
                 }
             }
-            JobDone::UndoFlightEnded => {
-                self.undo_in_flight = false;
-                self.undo_cancel = None;
-                self.undo_abort_starting = false;
-                self.publish_flags();
-                for tx in self.undo_flight_waiters.drain(..) {
-                    let _ = tx.send(());
-                }
-                // If an undo-to-point ended without rewinding history (e.g. NeedsAttention after
-                // partial file revert), sync stored TurnEnd.changes for its remaining checkpoints.
-                if let Some(durable) = super::undo::pending_undo_from_header(&self.acked.header)
-                    && !durable.conversation_cut
-                    && !durable.checkpoints.is_empty()
-                    && let Some(inbox) = self.ch.inbox.upgrade()
-                {
-                    let (review, thread) = (self.deps.turn_review.clone(), self.id.clone());
-                    let checkpoints: Vec<String> = durable.checkpoints.into_iter().map(|cp| cp.checkpoint_id).collect();
-                    drop(mixdog_rt::spawn("undo-turn-changes-sync", TaskClass::Work, async move {
-                        for checkpoint_id in checkpoints {
-                            let patch = match super::turn_snapshot::read_turn_changes_outcome(&review, thread.as_str(), &checkpoint_id).await {
-                                super::turn_snapshot::TurnChangesOutcome::Ready(changes) => Some(TurnChangesPatch::Checkpoint { checkpoint_id, changes }),
-                                super::turn_snapshot::TurnChangesOutcome::Missing => Some(TurnChangesPatch::Checkpoint { checkpoint_id, changes: None }),
-                                super::turn_snapshot::TurnChangesOutcome::Unchanged => None,
-                            };
-                            if let Some(patch) = patch {
-                                let (tx, rx) = oneshot::channel();
-                                if inbox.send(Inbox::UpdateTurnEndChanges { patch, tx }).await.is_ok() {
-                                    let _ = rx.await;
-                                }
-                            }
-                        }
-                    }));
-                }
-                if !self.deleting && !self.pending_undo_blocking() {
-                    let committed = self
-                        .projected
-                        .sections
-                        .pending_undo
-                        .as_ref()
-                        .and_then(|p| p.receipt.as_ref())
-                        .is_some_and(|r| r.outcome == mixdog_app_protocol::v2::thread::UndoOutcome::Committed);
-                    if !committed {
-                        self.start_next_queued();
-                    }
-                    self.try_unload();
-                }
-            }
+            JobDone::UndoFlightEnded => self.undo_flight_ended(),
             JobDone::TurnEndRowsForAmend { rows, patch, tx } => {
                 self.turn_end_amending = false;
                 match (patch, rows) {
@@ -3592,6 +3613,7 @@ impl SessionActor {
             }
             JobDone::HeadEnded(seq, released) => self.head_ended(seq, released),
             JobDone::IdleChecked { working } => self.idle_checked(working),
+            JobDone::AgentProcessIdleChecked { working } => self.agent_process_idle_checked(working),
             JobDone::GoalDecision(decision) => self.goal_decision(decision),
             JobDone::GoalEntryChecked { entry, seen } => self.goal_entry_checked(entry, seen),
             JobDone::SteerGoalsChecked { turn, request, reply, mut checked, seen } => {
@@ -3612,6 +3634,14 @@ impl SessionActor {
         }
     }
 
+    /// A response commits as one message under its first segment's id, whose rows are its segments' (`meta.segments`): each
+    /// of them is this commit's ([`Self::committed_texts`]).
+    fn note_committed_texts(&mut self, item: &ItemCommit) {
+        let segments = item.body.pointer("/meta/segments").and_then(Value::as_array).into_iter().flatten();
+        let named = segments.filter_map(|segment| segment.get("id").and_then(Value::as_str)).map(mixdog_core_api::ids::ItemId::from);
+        self.committed_texts.extend(std::iter::once(item.iid.clone()).chain(named));
+    }
+
     fn lookup_answered(&mut self, id: String, req: CoreRequest, tx: Waiter, found: Result<Option<Value>, CoreError>) {
         self.submission_lookup = None;
         match found {
@@ -3626,12 +3656,7 @@ impl SessionActor {
                 }
                 self.submission_looked = None;
             }
-            Err(error) => {
-                if let Some(op) = &req.op {
-                    self.ops.failed(op, &error);
-                }
-                let _ = tx.send(Err(error));
-            }
+            Err(error) => self.fail_op(&req, tx, error),
         }
     }
 
@@ -3642,7 +3667,7 @@ impl SessionActor {
                     && let Change::Record { display, .. } = &mut entry.change
                     && !shown.is_empty()
                 {
-                    *display = Display::Items(shown);
+                    *display = Display::Shared(shown);
                 }
                 self.outbox.encoded(id, encoded, stored, unit);
                 if self.outbox.has_unsaved() || self.outbox.awaits_retry() {
@@ -3650,13 +3675,7 @@ impl SessionActor {
                 }
             }
             Err(error) => {
-                for entry in self.outbox.remove_unit(id) {
-                    let gone = entry.id;
-                    self.fail_entry(entry, &error);
-                    for dependent in self.outbox.remove_needing(gone) {
-                        self.fail_entry(dependent, &error);
-                    }
-                }
+                self.fail_unit(id, &error);
                 self.rebuild_projected();
             }
         }
@@ -3744,11 +3763,9 @@ impl SessionActor {
         if self.pending_undo_blocking() || self.undo_abort_starting {
             self.undo_abort_starting = false;
             self.submitter = None;
-            self.retry_provenance = None;
-            self.retry_prior = None;
-            self.retry_hidden = false;
+            self.forget_retry();
             self.wake_undo_idle_waiters();
-            self.refuse_start(reply, &coded("session", TURN_STOPPED, "Cancelled by undo."));
+            self.refuse_start(reply, &undo_cancelled());
             return;
         }
         self.wake_undo_idle_waiters();
@@ -3756,8 +3773,6 @@ impl SessionActor {
         self.retry_prior = prior;
         self.start_run_with(DeferredStart { input, body, op_ref, reply, prompt, wake, retried: false, work });
     }
-
-    // ───────────── the Goal lane ─────────────
 
     /// Hands encoded records to the durability task in order, releases what is ready, and
     /// publishes the released frames and the storage state.
@@ -3772,10 +3787,20 @@ impl SessionActor {
         }
         let (notes, header_moved) = self.release_ready();
         self.publish_released(notes, header_moved);
+        // A history change that took a loop is stored: the loop is gone with the turn that opened it.
+        if !self.loop_removal_pending() {
+            self.loop_removed = None;
+        }
         self.begin_due_move();
         self.follow_move_hold();
         if !self.starts_gated() {
-            if let Some(start) = self.deferred_start.take() {
+            // The loop settles before a start the gate held resumes: one nothing holds any more (its work ended while the start
+            // waited) closes as of then, and the turn opens a loop of its own rather than joining it.
+            let deferred = self.deferred_start.take();
+            if deferred.is_some() || (self.drain_held && !self.drain_gated()) {
+                self.settle_idle_loop();
+            }
+            if let Some(start) = deferred {
                 self.start_run_with(start);
             } else if !self.drain_gated() && std::mem::take(&mut self.drain_held) {
                 self.start_next_queued();
@@ -3817,13 +3842,7 @@ impl SessionActor {
             // is delivered the same way before anything released after its record (the runtime leaving `compacting`).
             let closing = self.outbox.closes_turn_next();
             if closing.is_some() || self.closing_pending > 0 {
-                if !notes.is_empty() {
-                    fold_room_view(&mut notes);
-                    self.publish(std::mem::take(&mut notes));
-                }
-                self.releasing = false;
-                self.next_unit_job();
-                self.releasing = true;
+                self.publish_then_read_line(&mut notes);
                 // Marked once for each terminal record: one withdrawn since leaves the next turn's its own mark.
                 if closing.is_some() && self.closing_pending == 0 && self.close_marked != closing && (self.unit_reading || !self.unit_jobs.is_empty()) {
                     self.close_marked = closing;
@@ -3839,13 +3858,7 @@ impl SessionActor {
             // neither the queue nor the rows. What is released so far goes out first, then the line; a read in flight holds
             // the dequeue for the pump that follows it.
             if self.outbox.dequeue_unit_next() && self.line_busy() {
-                if !notes.is_empty() {
-                    fold_room_view(&mut notes);
-                    self.publish(std::mem::take(&mut notes));
-                }
-                self.releasing = false;
-                self.next_unit_job();
-                self.releasing = true;
+                self.publish_then_read_line(&mut notes);
                 if self.line_busy() {
                     break;
                 }
@@ -3871,6 +3884,7 @@ impl SessionActor {
         }
         if self.outbox.is_empty() {
             self.projected.share_window(&self.acked);
+            self.projected.share_prompts(&self.acked);
         }
         if !self.writes_landed.is_empty() {
             let (landed, waiting): (Vec<_>, Vec<_>) =
@@ -3881,6 +3895,17 @@ impl SessionActor {
             }
         }
         (notes, header_moved)
+    }
+
+    /// What [`Self::release_ready`] released so far goes out, then the line of unit reads takes its next job.
+    fn publish_then_read_line(&mut self, notes: &mut Vec<Note>) {
+        if !notes.is_empty() {
+            fold_room_view(notes);
+            self.publish(std::mem::take(notes));
+        }
+        self.releasing = false;
+        self.next_unit_job();
+        self.releasing = true;
     }
 
     fn publish_released(&mut self, mut notes: Vec<Note>, header_moved: bool) {
@@ -3913,7 +3938,7 @@ impl SessionActor {
             self.mark_archived();
         }
         if let Some(ordinal) = ordinal {
-            self.stored(&entry.change, &entry.unit, ordinal);
+            self.stored(&entry.change, entry.unit, ordinal);
         }
         for effect in entry.effects {
             self.effect_done(effect);
@@ -3924,11 +3949,8 @@ impl SessionActor {
     fn saved(&mut self, entry: &Entry, ordinal: Option<u64>) {
         let Some(ordinal) = ordinal else { return };
         self.acked_end = self.acked_end.max(ordinal + 1);
-        if let Change::Record { display: Display::Items(shown), .. } = &entry.change {
-            for item in shown.iter().filter_map(|shown| match shown {
-                Shown::Item(item) => Some(item),
-                Shown::Update(_) => None,
-            }) {
+        if let Change::Record { display, .. } = &entry.change {
+            for item in display.iter_shown().filter_map(ShownRef::into_item) {
                 for state in [&mut self.acked, &mut self.projected] {
                     if let Some(row) = state.window.iter_mut().find(|row| row.item.id() == item.id()) {
                         row.ordinal = Some(ordinal);
@@ -3992,7 +4014,18 @@ impl SessionActor {
             // A record committed and not yet sent that the rewind removed is no occurrence of the new lineage.
             self.unit_jobs.retain(|job| !matches!(job, units::UnitJob::Unit(unit) if unit.ordinal >= rewind.to_ordinal));
         }
+        // An earlier result can still be in the outbox when the withdrawal is queued.
+        if let Change::LiveEnded(id) = &entry.change
+            && let Some(ThreadItem::ToolCall { run, .. }) = self.acked.live.iter().find(|live| live.item.id() == id).map(|live| &live.item)
+            && let Some(call_id) = run.call_id.as_deref()
+        {
+            self.early_results.remove(call_id);
+            Arc::make_mut(&mut self.calls).released(call_id);
+        }
         self.acked.apply(&entry.change, ordinal);
+        if let Change::Archived(ordinals) = &entry.change {
+            self.share_archived_with_tail(ordinals);
+        }
         // A room member's handed-off questions moved: its room is published again once this view
         // is out (`noteMemberRows`).
         if asked(&self.acked) != asked_before && mixdog_core_base::rooms::ids::room_member_of_session(self.id.as_str()).is_some() {
@@ -4043,7 +4076,7 @@ impl SessionActor {
             }
         }
         if let Some(ordinal) = ordinal {
-            self.stored(&entry.change, &entry.unit, ordinal);
+            self.stored(&entry.change, entry.unit, ordinal);
         }
         self.derived_notes(&entry.change, &title, &queue_rows, browser_approval_resolved, notes);
         // The list is replaced whole when an entry moves it: the same list is no change, with nothing compared.
@@ -4063,12 +4096,15 @@ impl SessionActor {
     }
 
     fn fold_shown_items(&mut self, change: &Change, ordinal: Option<u64>, notes: &mut Vec<Note>) {
-        let Change::Record { record, display: Display::Items(shown) } = change else { return };
+        let Change::Record { record, display } = change else { return };
+        if !display.has_items() {
+            return;
+        }
         match &**record {
             Record::Item(row) => {
-                for shown in shown {
+                for shown in display.iter_shown() {
                     match shown {
-                        Shown::Item(item) => {
+                        ShownRef::Item(item, _) => {
                             let folded = match item {
                                 ThreadItem::ToolCall { run, .. } => {
                                     run.call_id.as_ref().and_then(|call| self.early_results.remove(call)).and_then(|(_, update)| self.fold_early(&update))
@@ -4082,7 +4118,7 @@ impl SessionActor {
                                 projected.ordinal = Some(ordinal);
                             }
                         }
-                        Shown::Update(update) => {
+                        ShownRef::Update(update) => {
                             if let ThreadItem::ToolCall { run, .. } = update
                                 && let Some(call) = &run.call_id
                             {
@@ -4097,9 +4133,9 @@ impl SessionActor {
                 }
             }
             Record::Amend(_) => {
-                for shown in shown {
+                for shown in display.iter_shown() {
                     match shown {
-                        Shown::Update(update @ ThreadItem::ToolCall { run, .. }) => {
+                        ShownRef::Update(update @ ThreadItem::ToolCall { run, .. }) => {
                             if let Some(call) = &run.call_id {
                                 self.early_results.remove(call);
                             }
@@ -4115,7 +4151,7 @@ impl SessionActor {
                                 ));
                             }
                         }
-                        Shown::Update(update @ ThreadItem::TurnEnd { .. }) => {
+                        ShownRef::Update(update @ ThreadItem::TurnEnd { .. }) => {
                             let item = self.acked.shown_for(update).map_or_else(|| update.clone(), |merged| (*merged).clone());
                             let turn_id = match &item {
                                 ThreadItem::TurnEnd { meta, .. } => meta.turn_id.clone().unwrap_or_else(|| TurnId::from("")),
@@ -4132,14 +4168,15 @@ impl SessionActor {
     }
 
     fn tell_visible_items(&self, change: &Change, notes: &mut Vec<Note>) {
-        if let Change::Record { record, display: Display::Items(shown) } = change
+        if let Change::Record { record, display } = change
+            && display.has_items()
             && let Record::Item(row) = &**record
             && row.visible
         {
-            for shown in shown {
-                let Shown::Item(item) = shown else { continue };
-                let told = self.acked.window.iter().find(|held| held.item.id() == item.id()).map_or_else(|| item.clone(), |held| (*held.item).clone());
-                notes.push(item_completed(&self.id, row, &told));
+            for shown in display.iter_shown() {
+                let ShownRef::Item(item, _) = shown else { continue };
+                let told = self.acked.window.iter().find(|held| held.item.id() == item.id()).map_or(item, |held| held.item.as_ref());
+                notes.push(item_completed(&self.id, row, told));
             }
         }
     }
@@ -4223,7 +4260,8 @@ impl SessionActor {
             | Section::Command(_)
             | Section::Toasts(_)
             | Section::ActiveTools(_)
-            | Section::SetupChanged(_) => self.runtime_note(),
+            | Section::SetupChanged(_)
+            | Section::TurnLoop(_) => self.runtime_note(),
             Section::Route(_) | Section::TurnEffort(_) => note("thread/route/updated", t, self.acked.route()),
             Section::Context(_) => note("thread/context/updated", t, self.acked.context()),
             Section::Todo(v) => note("thread/todo/updated", t, v),
@@ -4321,6 +4359,7 @@ impl SessionActor {
             Effect::Decided(_) => {}
             Effect::Draft(write, ack) => self.draft_push(write, ack),
             Effect::WakeNotification { qid, task_id } => self.wake_queued_notification(&qid, task_id.as_deref()),
+            Effect::ChainUndo { .. } => {}
         }
     }
 
@@ -4404,13 +4443,68 @@ impl SessionActor {
     /// `thread/frame`: one of Node's publications of the session's state (`phone_frame.rs`). None once a delete closed the thread:
     /// Node's host dropped a deleted session's subscription and projection (`forgetDeletedSession`, `session-host-lifecycle.ts` at
     /// b6f10295a), so the turn the delete stopped published no further state to a phone.
-    fn push_frame(&self, flushed: Option<bool>, notes: &mut Vec<Note>) {
+    fn push_frame(&mut self, flushed: Option<bool>, notes: &mut Vec<Note>) {
         let Some(structure_changed) = flushed else { return };
         if self.deleting {
             return;
         }
+        let previews = self.tool_args_shown();
+        let structure_changed = structure_changed || !previews.is_empty();
+        notes.extend(previews);
         let params = mixdog_app_protocol::v2::thread::ThreadFrameParams { thread_id: self.id.clone(), structure_changed };
         notes.push(Note::new("thread/frame", &params));
+    }
+
+    /// The provisional cards whose streamed arguments changed since the last frame, each as its `item/started` with a bounded
+    /// preview of them for input. Display only: the card the session keeps, stores and replays has none of them.
+    fn tool_args_shown(&mut self) -> Vec<Note> {
+        let live = &self.projected.live;
+        let changed = self.tool_args.take_changed(|item| provisional_card(live, item).is_some());
+        changed
+            .into_iter()
+            .filter_map(|(item, preview)| {
+                let card = provisional_card(live, &item)?;
+                let mut shown = card.item.clone();
+                if let ThreadItem::ToolCall { input, .. } = &mut shown {
+                    *input = preview;
+                }
+                let params = ItemNotificationParams { thread_id: self.id.clone(), turn_id: card.turn.clone(), item: shown, room_view: None };
+                Some(Note::new("item/started", &params))
+            })
+            .collect()
+    }
+
+    /// What a started call shows of its streaming arguments, for its card while it is a provisional one the session shows.
+    pub(super) fn on_tool_args(&mut self, turn: &TurnId, item: mixdog_core_api::ids::ItemId, preview: Value) {
+        if !self.active(turn) || provisional_card(&self.projected.live, &item).is_none() {
+            return;
+        }
+        self.tool_args.set(item, preview);
+        self.frames.mark(super::phone_frame::Mark::default(), tokio::time::Instant::now());
+    }
+
+    /// The view's items, each provisional card with the preview of its streaming arguments for input: a snapshot taken
+    /// now shows what the last frame told.
+    fn items_with_previews(&self) -> Option<Arc<[Arc<ThreadItem>]>> {
+        if self.tool_args.is_empty() {
+            return None;
+        }
+        let items = SessionView::items_of(&self.acked);
+        Some(
+            items
+                .iter()
+                .map(|item| match self.tool_args.current(item.id()) {
+                    Some(preview) if provisional_card(&self.acked.live, item.id()).is_some() => {
+                        let mut shown = (**item).clone();
+                        if let ThreadItem::ToolCall { input, .. } = &mut shown {
+                            *input = preview.clone();
+                        }
+                        Arc::new(shown)
+                    }
+                    _ => item.clone(),
+                })
+                .collect(),
+        )
     }
 
     fn publish_notes(&mut self, mut notes: Vec<Note>) {
@@ -4512,7 +4606,7 @@ impl SessionActor {
             self.deps.transcript.summary(&self.id, &super::archive_trees::resolved_header(&self.deps.archive, self.id.as_str(), &self.acked.header)),
             &self.acked,
             self.storage(),
-            None,
+            self.items_with_previews(),
         );
         let units = if self.calls.is_empty() { Arc::from(self.tail.as_slice()) } else { self.tail.iter().map(|unit| self.settled_unit(unit)).collect() };
         view.tail = super::view::StoredTail { units, older: self.tail_older, next: self.tail_next, budget: self.feed.frame_budget() };
@@ -4581,15 +4675,9 @@ impl SessionActor {
                     TurnChangesPatch::Checkpoint { checkpoint_id, .. } => Some(checkpoint_id.clone()),
                     TurnChangesPatch::ClearAll => None,
                 };
-                match mixdog_core_base::support::on_lane_wait(lanes.io, &token, move |lane| {
-                    store.turn_end_rows_for_amend(lane, &thread, checkpoint_id.as_deref())
-                })
-                .await
-                {
-                    Ok(Ok(read)) => Ok(read),
-                    Ok(Err(err)) => Err(err),
-                    Err(err) => Err(err),
-                }
+                mixdog_core_base::support::on_lane_wait(lanes.io, &token, move |lane| store.turn_end_rows_for_amend(lane, &thread, checkpoint_id.as_deref()))
+                    .await
+                    .and_then(|read| read)
             } else {
                 Ok(Vec::new())
             };
@@ -4694,8 +4782,6 @@ impl SessionActor {
             self.cell.shown_changed.send_modify(|seq| *seq += 1);
         }
     }
-
-    // ───────────── durability ─────────────
 
     fn settle_save_notice(&self, was_outstanding: bool) {
         if was_outstanding && !self.save_risk.outstanding() {
@@ -4839,8 +4925,6 @@ impl SessionActor {
         }
     }
 
-    // ───────────── control lane ─────────────
-
     fn on_ctl(&mut self, ctl: Ctl) {
         match ctl {
             Ctl::Approval { turn, ask, reply } => {
@@ -4884,6 +4968,7 @@ impl SessionActor {
                 // deadline decided before the client's attach is counted is void ([`Self::idle_checked`]).
                 self.arm_idle_evict();
                 self.arm_rest();
+                self.arm_agent_idle();
                 let refresh_cancelled = self.sync_resumed_tools();
                 let restored = std::mem::take(&mut self.restored_queue);
                 if !refresh_cancelled && (restored || !self.projected.queued_rows().is_empty()) {
@@ -5047,8 +5132,6 @@ impl SessionActor {
         self.acked.header.get("pendingRoute").is_some_and(Value::is_object)
     }
 
-    // ───────────── producers ─────────────
-
     /// A row's facts (`user_facts`) read the prompt-attachment store: an interactive-io lane job whose answer comes back
     /// as `done(Ok((body, facts)))`. A full lane is waited out, never refused: the row (a reply, a turn's input) is not lost
     /// to a busy lane; `done(Err)` names the lane when the job can never run.
@@ -5097,7 +5180,7 @@ impl SessionActor {
             let identity = self.provisional_tool_identities.get(&call_id).cloned().or_else(|| {
                 self.projected.live.iter().find_map(|live| match &live.item {
                     ThreadItem::ToolCall { id, run, meta, .. } if run.result.is_none() && run.call_id.as_deref() == Some(call_id.as_str()) => {
-                        Some(ProvisionalToolIdentity { item_id: id.clone(), started_at: run.started_at, at: meta.at })
+                        Some(ProvisionalToolIdentity::of(id, run.started_at, meta))
                     }
                     _ => None,
                 })
@@ -5107,6 +5190,9 @@ impl SessionActor {
             entry.insert("itemId".into(), Value::String(identity.item_id.as_str().to_owned()));
             if let Some(started_at) = identity.started_at {
                 entry.insert("startedAt".into(), Value::from(started_at));
+            }
+            if let Some(ready) = identity.input_ready_at {
+                entry.insert("inputReadyAt".into(), Value::from(ready));
             }
             if let Some(at) = identity.at {
                 entry.insert("at".into(), Value::from(at));
@@ -5131,9 +5217,6 @@ impl SessionActor {
             return;
         }
         let is_assistant = item.role.as_deref() == Some("assistant");
-        // A developer row is the runtime's own note beside what the request ends with: the turn's last model row, which
-        // a failure is recorded on and a retry resends, stays the row it follows.
-        let is_note = item.role.as_deref() == Some("developer");
         if is_assistant {
             self.stamp_provisional_tool_identities(&mut item.body);
         }
@@ -5169,7 +5252,6 @@ impl SessionActor {
             Ok(record) => {
                 if let (Record::Item(row), Some(run)) = (&record, self.run.as_mut())
                     && row.model
-                    && !is_note
                 {
                     run.last_model = Some(row.clone());
                 }
@@ -5193,6 +5275,11 @@ impl SessionActor {
         self.turn_held() || self.turn_pending()
     }
 
+    /// The launch provenance this process keeps, once attached.
+    fn provenance(&self) -> Option<Arc<dyn mixdog_core_api::work_provenance::WorkProvenance>> {
+        self.ch.directory.upgrade().and_then(|dir| super::directory::SessionDirectory::over(dir).provenance())
+    }
+
     /// True when an undo-to-point operation is active or in `NeedsAttention` and must block
     /// new turns, queue drains, completion wakes, goal continuations, and idle deletes.
     pub(super) fn pending_undo_blocking(&self) -> bool {
@@ -5211,11 +5298,7 @@ impl SessionActor {
 
     /// True when launch provenance durably suppresses completion wakes for `(task_id, qid)`.
     pub(super) fn completion_suppressed_by_provenance(&self, task_id: Option<&str>, qid: Option<&str>) -> bool {
-        self.ch
-            .directory
-            .upgrade()
-            .and_then(|dir| super::directory::SessionDirectory::over(dir).provenance())
-            .is_some_and(|prov| prov.is_completion_suppressed(self.id.as_str(), task_id, qid))
+        self.provenance().is_some_and(|prov| prov.is_completion_suppressed(self.id.as_str(), task_id, qid))
     }
 
     /// Clears a settled (non-blocking) undo receipt once new conversation work supersedes it.
@@ -5238,17 +5321,7 @@ impl SessionActor {
                 if let Some(receipt) = durable.public.receipt.as_mut()
                     && receipt.cut_position.take().is_some()
                 {
-                    let mut set = serde_json::Map::new();
-                    set.insert(super::undo::PENDING_UNDO_KEY.to_owned(), serde_json::to_value(&durable).expect("DurablePendingUndo serializes"));
-                    let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(HeaderChange { set, ..Default::default() }) });
-                    let note = Note::new(
-                        "thread/pendingUndo/updated",
-                        &mixdog_app_protocol::v2::thread::ThreadSectionParams::<Option<mixdog_app_protocol::v2::thread::PendingUndoState>> {
-                            thread_id: self.id.clone(),
-                            value: Some(durable.public),
-                        },
-                    );
-                    self.accept_record(meta, Class::Control, Display::None, vec![note], Vec::new());
+                    self.store_pending_undo(Some(durable));
                 }
                 return;
             }
@@ -5267,30 +5340,11 @@ impl SessionActor {
             // The receipt stays what the operation was: recovery and a same-id retry both read its outcome.
             let superseded = receipt.cut_position.take().is_some() | receipt.restored_prompt.take().is_some();
             if superseded {
-                let mut set = serde_json::Map::new();
-                set.insert(super::undo::PENDING_UNDO_KEY.to_owned(), serde_json::to_value(&durable).expect("DurablePendingUndo serializes"));
-                let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(HeaderChange { set, ..Default::default() }) });
-                let note = Note::new(
-                    "thread/pendingUndo/updated",
-                    &mixdog_app_protocol::v2::thread::ThreadSectionParams::<Option<mixdog_app_protocol::v2::thread::PendingUndoState>> {
-                        thread_id: self.id.clone(),
-                        value: Some(durable.public),
-                    },
-                );
-                self.accept_record(meta, Class::Control, Display::None, vec![note], Vec::new());
+                self.store_pending_undo(Some(durable));
             }
             return;
         }
-        let change = HeaderChange { unset: vec![super::undo::PENDING_UNDO_KEY.to_owned()], ..Default::default() };
-        let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(change) });
-        let note = Note::new(
-            "thread/pendingUndo/updated",
-            &mixdog_app_protocol::v2::thread::ThreadSectionParams::<Option<mixdog_app_protocol::v2::thread::PendingUndoState>> {
-                thread_id: self.id.clone(),
-                value: None,
-            },
-        );
-        self.accept_record(meta, Class::Control, Display::None, vec![note], Vec::new());
+        self.store_pending_undo(None);
     }
 
     /// A Project move being carried out holds an admitted start; one only recorded does not: the move waits for the start
@@ -5303,6 +5357,7 @@ impl SessionActor {
             || self.carrying()
             || self.prune_holds()
             || self.pending_undo_blocking()
+            || self.loop_removal_pending()
             || self.resumed_tools.as_ref().is_some_and(|gate| gate.is_holding() || gate.is_cancelled())
     }
 
@@ -5461,6 +5516,18 @@ impl SessionActor {
         let ThreadItem::ToolCall { run, .. } = &update else { return };
         let Some(call) = run.call_id.clone() else { return };
         if self.acked.shown_for(&update).is_none() {
+            // A positioned reader still holds this call as a loose row, not a stored unit.
+            if let Some(live) = self.acked.live.iter_mut().find(|live| super::seams::updates(&live.item, &update)) {
+                live.item = super::seams::merge_update(&live.item, &update);
+                if let Some(projected) = self.projected.live.iter_mut().find(|entry| entry.item.id() == live.item.id()) {
+                    projected.item = live.item.clone();
+                }
+                self.tool_args.forget(live.item.id());
+                notes.push(Note::new(
+                    "item/started",
+                    &ItemNotificationParams { thread_id: self.id.clone(), turn_id: live.turn.clone(), item: live.item.clone(), room_view: None },
+                ));
+            }
             self.early_results.insert(call, (row.clone(), update));
             return;
         }
@@ -5648,15 +5715,7 @@ impl SessionActor {
             toast["owner"] = json!(owner);
         }
         if let Some(notice) = notice {
-            if !notice.code.is_empty() {
-                toast["code"] = json!(notice.code);
-            }
-            if !notice.params.is_empty() {
-                toast["params"] = json!(notice.params);
-            }
-            if let Some(detail) = notice.detail.as_deref().filter(|s| !s.trim().is_empty()) {
-                toast["detail"] = json!(detail);
-            }
+            notice_fields(&mut toast, notice);
         }
         let mut toasts = self.projected.sections.runtime.as_ref().map(|runtime| runtime.toasts.clone()).unwrap_or_default();
         toasts.push(toast);
@@ -5737,309 +5796,6 @@ impl SessionActor {
             }
             let note = Note::new("item/completed", &ItemNotificationParams { thread_id: self.id.clone(), turn_id: turn.clone(), item, room_view: None });
             self.accept_view(Change::LiveEnded(id), vec![note]);
-        }
-    }
-
-    /// A run's notice, live-only line or notification (`RunPort::notice`, `usage`, `compact_event`).
-    fn run_shown(&mut self, turn: TurnId, shown: RunShown) {
-        match shown {
-            RunShown::Notice { text, tone, notice } => {
-                let text = super::live_rows::polish_notice_text(&text);
-                if text.is_empty() {
-                    return;
-                }
-                self.notice_with(Some(&turn), &text, tone.as_str(), notice.as_ref());
-            }
-            // A finished thinking row is a record of the turn that is no message of it: it reads the same live, in a
-            // snapshot, in any window and after a reload, and the model's context holds none of it.
-            RunShown::Reasoning(item) => {
-                if let ThreadItem::Reasoning { id, content, .. } = item.as_ref() {
-                    self.show_reasoning(&turn, id.as_str(), content);
-                }
-            }
-            RunShown::TextSettled(item) => {
-                self.settled_texts.push(item.clone());
-                // The streamed text as it stands: the live item the deltas built (none when nothing streamed into it). Whether
-                // it shows is decided at its show (`Change::Settled`): the run hands its rows and its shown events on apart, so
-                // its reply's commit may be ahead of it, and then that commit's row, or its failure, decides. A segment of only
-                // whitespace settles as no row, as at the turn's close: a restore drops it.
-                if let Some(text) = self
-                    .projected
-                    .live
-                    .iter()
-                    .find(|live| live.item.id() == &item)
-                    .filter(
-                        |live| !matches!(&live.item, ThreadItem::AgentMessage { text: mixdog_protocol::MaybeBlob::Inline(text), .. } if text.trim().is_empty()),
-                    )
-                    .map(|live| live.item.clone())
-                {
-                    self.accept_view(Change::Settled { turn, item: text }, Vec::new());
-                }
-            }
-            RunShown::DisplaySettled { segments, reasoning, ack } => {
-                // The draft's message ends first, as at an assistant commit (`mark_committing`), written whole without it: the
-                // rows after it wait for that write (`Effect::Draft` with its ack), so a recovery never takes the attempt's
-                // text into the model's history; a process that dies between them loses the display rows instead. None of it is
-                // an answer: a prompt only its text committed is the user's to take back again.
-                let marks = self.deps.sensitive.clone();
-                let ended = self.run.as_mut().and_then(|run| {
-                    run.prompt.shown_settled();
-                    run.journal.message_committed();
-                    run.journal
-                        .written()
-                        .then(|| super::turn_draft::DraftWrite::Append { rid: run.turn.as_str().to_owned(), body: run.journal.reset(&*marks, &self.id) })
-                });
-                match ended {
-                    Some(ended) => self.accept_view_with(Change::Barrier, Vec::new(), vec![Effect::Draft(ended, Some(ack))]),
-                    None => drop(ack.send(Ok(()))),
-                }
-                for (id, text) in segments {
-                    // Blank text is no row, as at a settle before a tool call: its item ends with nothing stored, and a client's
-                    // live row of it ends on its completion, which folds to no row.
-                    if text.trim().is_empty() {
-                        let ended = self.projected.live.iter().find(|live| live.item.id() == &id).map(|live| live.item.clone());
-                        let notes = ended
-                            .map(|item| {
-                                Note::new(
-                                    "item/completed",
-                                    &ItemNotificationParams { thread_id: self.id.clone(), turn_id: turn.clone(), item, room_view: None },
-                                )
-                            })
-                            .into_iter()
-                            .collect();
-                        self.accept_view(Change::LiveEnded(id), notes);
-                        continue;
-                    }
-                    self.committed_texts.push(id.clone());
-                    self.show_stored(Some(&turn), id.as_str(), json!({ "kind": "assistant", "id": id.as_str(), "text": text }));
-                }
-                // The thinking it was still showing came after all its text.
-                if let Some((id, text)) = reasoning {
-                    self.show_reasoning(&turn, id.as_str(), &[text]);
-                }
-                self.withdraw_live_tool_calls(&turn);
-            }
-            RunShown::Usage(report) => self.shown_usage(report),
-            RunShown::Call(mark) => self.shown_call(mark),
-            RunShown::Check(check) => {
-                if let Some(books) = self.deps.compaction.books(&self.id, &self.projected.header) {
-                    let change = super::usage_books::check_change(&self.projected.header, &check, &books, self.deps.clock.now_ms() as f64);
-                    self.defer_header(change);
-                }
-            }
-            RunShown::Settled(settled) => self.shown_settled(settled),
-            RunShown::SearchUsage(usage) => {
-                let note =
-                    Note::new("thread/tokenUsage/updated", &mixdog_app_protocol::v2::thread::TokenUsageUpdatedParams { thread_id: self.id.clone(), usage });
-                self.accept_view(Change::Barrier, vec![note]);
-            }
-            RunShown::Stage { stage, detail } => {
-                // The retained spinner takes the stage; the event stays for its readers (the CLI's exec feed).
-                if let Some(fields) = super::spinner::stage_fields(self.spinner(), &stage, detail.as_ref(), self.deps.clock.now_ms()) {
-                    self.patch_spinner(fields);
-                }
-                let note =
-                    Note::new("thread/stage/updated", &mixdog_app_protocol::v2::thread::ThreadStageUpdatedParams { thread_id: self.id.clone(), stage, detail });
-                self.accept_view(Change::Barrier, vec![note]);
-            }
-            RunShown::ModelRequest { request_index, phase, tool_calls } => {
-                let params = mixdog_app_protocol::v2::thread::ModelRequestUpdatedParams {
-                    thread_id: self.id.clone(),
-                    turn_id: turn.clone(),
-                    request_id: format!("model_request_{request_index}"),
-                    request_index,
-                    phase,
-                    duration_ms: None,
-                    usage: None,
-                    tool_calls,
-                };
-                self.accept_view(Change::Barrier, vec![Note::new("thread/modelRequest/updated", &params)]);
-            }
-            RunShown::ToolBatch { request_index, phase, iteration, calls, duration_ms } => {
-                let params = mixdog_app_protocol::v2::thread::ToolBatchUpdatedParams {
-                    thread_id: self.id.clone(),
-                    turn_id: turn.clone(),
-                    batch_id: format!("tool_batch_{request_index}"),
-                    phase,
-                    iteration,
-                    calls,
-                    duration_ms,
-                };
-                self.accept_view(Change::Barrier, vec![Note::new("thread/toolBatch/updated", &params)]);
-            }
-            RunShown::ToolStream => self.stream_heartbeat(),
-            RunShown::CompactUsage(report) => {
-                let now = self.deps.clock.now_ms();
-                let usage = super::live_rows::compact_usage_delta(self.id.as_str(), &report, now);
-                // `persistIterationMetrics` marks the turn's usage incremental, as for any call.
-                self.usage_incremental = true;
-                let change = super::usage_books::compact_usage_change(&self.projected.header, report.input_excludes_cache, &usage, now as f64);
-                self.accept_header(change);
-                let mut usage = usage;
-                usage["usageMetricsTurnId"] = self.projected.header.get("usageMetricsTurnId").cloned().unwrap_or(json!(0));
-                usage["usageMetricsEpoch"] = self.projected.header.get("usageMetricsEpoch").cloned().unwrap_or(json!(0));
-                let note =
-                    Note::new("thread/tokenUsage/updated", &mixdog_app_protocol::v2::thread::TokenUsageUpdatedParams { thread_id: self.id.clone(), usage });
-                self.accept_view(Change::Barrier, vec![note]);
-            }
-            RunShown::Pass(pass) => {
-                if matches!(pass.stage, mixdog_agent::env::PassStage::Done { changed: true, .. }) {
-                    self.context_compacted();
-                }
-                if let Some(books) = self.deps.compaction.books(&self.id, &self.projected.header) {
-                    let change = super::usage_books::pass_change(&self.projected.header, &pass, &books, self.deps.clock.now_ms() as f64);
-                    self.accept_header(change);
-                }
-            }
-            RunShown::Compact(event) => {
-                // A pass that changed the context writes the compaction record, whose divider is the one row it shows.
-                if super::live_rows::compact_changed(&event) && !self.agent_mode() {
-                    return;
-                }
-                let label = super::live_rows::compact_event_label(&event);
-                match event.status {
-                    // A pass that changed nothing says nothing happened: no client shows it once the pass has ended.
-                    mixdog_agent::env::CompactStatus::Skipped | mixdog_agent::env::CompactStatus::NoChange => return,
-                    // A failed pass is told where it failed, as a record of the turn.
-                    mixdog_agent::env::CompactStatus::Failed => {
-                        let id = new_id();
-                        self.show_stored(Some(&turn), &id, json!({ "kind": "statusdone", "id": id, "label": label }));
-                        return;
-                    }
-                    mixdog_agent::env::CompactStatus::Compacted => {}
-                }
-                let item = super::transcript::compact_marker_item(&new_id(), turn.as_str(), label);
-                // A pass that changed the context marks where the turn began: the rows above it
-                // are what the compaction took (`archiveItemsForCompaction`).
-                let before = super::live_rows::compact_changed(&event).then(|| self.run.as_ref().map(|run| run.input_item.clone())).flatten();
-                self.show_live(turn, item, before);
-            }
-        }
-    }
-
-    /// An agent's report of its context between model calls: the context's reading follows it, and no usage figure moves.
-    fn shown_context(&mut self, used: u64) {
-        let now = self.deps.clock.now_ms();
-        self.stats.measured(used as f64, now);
-        let set = [("lastContextTokens", json!(used)), ("lastContextTokensUpdatedAt", json!(now)), ("lastContextTokensStaleAfterCompact", json!(false))]
-            .into_iter()
-            .map(|(key, value)| (key.to_owned(), value))
-            .collect();
-        self.defer_header(Some(HeaderChange { set, unset: Vec::new(), patch: Default::default() }));
-        if let Some(run) = self.run.as_mut() {
-            run.journal.context(Some(used));
-        }
-        self.publish_stats();
-    }
-
-    fn shown_usage(&mut self, report: super::run::UsageReport) {
-        let context_only = report.usage.raw.as_ref().filter(|raw| raw.get("context_only") == Some(&Value::Bool(true)));
-        if let Some(used) = context_only.and_then(|raw| raw.get("context_tokens")).and_then(Value::as_u64) {
-            return self.shown_context(used);
-        }
-        if let Some(run) = self.run.as_mut() {
-            run.live.usage(report.usage.output_tokens);
-        }
-        let now = self.deps.clock.now_ms();
-        let usage = super::live_rows::usage_delta(self.id.as_str(), &report, now);
-        self.stats.fold(&usage);
-        self.usage_incremental = true;
-        let books = self.deps.compaction.books(&self.id, &self.projected.header);
-        let pressure_usage = mixdog_agent::compact::pressure::with_prompt_cache_evidence(&self.projected.header, &usage, &report.usage);
-        let change = super::usage_books::usage_change(
-            &self.projected.header,
-            report.input_excludes_cache,
-            &pressure_usage,
-            &report.outgoing,
-            &report.send_tools,
-            books.as_ref(),
-            (report.sent_at_ms as f64, now as f64),
-        );
-        let change = super::usage_books::with_tail_book(change, report.tail_book.as_ref());
-        if let (Some(run), Some(reading)) = (self.run.as_mut(), change.as_ref().and_then(|change| change.set.get("lastContextTokens"))) {
-            if reading.is_null() {
-                run.journal.context(None);
-            } else if let Some(tokens) = reading.as_u64() {
-                run.journal.context(Some(tokens));
-            }
-        }
-        self.defer_header(change);
-        let usage: serde_json::Map<String, Value> =
-            usage.as_object().into_iter().flatten().filter(|(key, _)| *key != "sendTools").map(|(key, value)| (key.clone(), value.clone())).collect();
-        let note = Note::new(
-            "thread/tokenUsage/updated",
-            &mixdog_app_protocol::v2::thread::TokenUsageUpdatedParams { thread_id: self.id.clone(), usage: Value::Object(usage) },
-        );
-        self.accept_view(Change::Barrier, vec![note]);
-        self.publish_stats();
-        let Some(run) = self.run.as_mut() else { return };
-        let had = run.live_call.next();
-        let (input, output) = self.stats.tokens();
-        let (input, output) = (input.saturating_sub(run.tokens_at_start.0), output.saturating_sub(run.tokens_at_start.1));
-        if had {
-            self.patch_spinner([("liveCall", Value::Null)]);
-        }
-        self.patch_spinner([("inputTokens", json!(input)), ("outputTokens", json!(output))]);
-    }
-
-    fn shown_settled(&mut self, settled: super::run::Settled) {
-        let books = self.deps.compaction.books(&self.id, &self.projected.header);
-        let now = self.deps.clock.now_ms();
-        let change = super::usage_books::settled_change(&self.projected.header, &settled, self.usage_incremental, books.as_ref(), now as f64);
-        self.accept_header(change);
-        let (estimated_tokens, turn_effort) = super::usage_books::gateway_facts(&self.projected.header, &settled, books.as_ref());
-        self.deps.gateway_usage.record_ask(&super::gateway_usage::Ask {
-            header: &self.projected.header,
-            usage: &settled.usage,
-            response_model: &settled.response_model,
-            tool_calls_total: settled.tool_calls_total,
-            message_count: settled.transcript.len(),
-            estimated_tokens,
-            turn_effort,
-            duration_ms: (now - settled.asked_at_ms) as f64,
-            transport_timing: None,
-        });
-    }
-
-    fn shown_call(&mut self, mark: super::run::CallMark) {
-        match mark {
-            super::run::CallMark::Streaming => {
-                let thinking = self.spinner().and_then(|spinner| spinner.get("thinking")).and_then(Value::as_bool) == Some(true);
-                let mode = if thinking { "thinking" } else { "responding" };
-                if self.spinner().and_then(|spinner| spinner.get("mode")).and_then(Value::as_str) != Some(mode) {
-                    self.patch_spinner([("mode", json!(mode))]);
-                }
-            }
-            super::run::CallMark::ToolCall => {
-                if self.run.as_mut().is_some_and(|run| run.live_call.withdraw()) {
-                    self.patch_spinner([("liveCall", Value::Null)]);
-                }
-                self.patch_spinner([("mode", json!("tool-use"))]);
-            }
-            super::run::CallMark::TaskWait(waiting) => {
-                let mode = self.spinner().and_then(|spinner| spinner.get("mode")).and_then(Value::as_str);
-                if waiting && mode != Some("task-wait") {
-                    self.patch_spinner([("mode", json!("task-wait"))]);
-                } else if !waiting && mode == Some("task-wait") {
-                    self.patch_spinner([("mode", json!("tool-use"))]);
-                }
-            }
-            super::run::CallMark::ToolApproval => {
-                if self.spinner().and_then(|spinner| spinner.get("mode")).and_then(Value::as_str) != Some("tool-approval") {
-                    self.patch_spinner([("mode", json!("tool-approval"))]);
-                }
-            }
-            super::run::CallMark::ToolPhaseCompleted => {
-                // The model takes the turn back: what it streams next is timed afresh, as a call after a usage report is. A
-                // run whose model reports its usage once, at the turn's end (an agent outside the loop), has no report in between.
-                if self.run.as_mut().is_some_and(|run| run.live_call.next()) {
-                    self.patch_spinner([("liveCall", Value::Null)]);
-                }
-                let mode = self.spinner().and_then(|spinner| spinner.get("mode")).and_then(Value::as_str);
-                if mode.is_some_and(|mode| mode != "requesting") {
-                    self.patch_spinner([("mode", json!("requesting"))]);
-                }
-            }
         }
     }
 
@@ -6174,18 +5930,29 @@ impl SessionActor {
         self.accept_record(record, Class::Control, Display::None, Vec::new(), vec![Effect::PublishApproval(pending)]);
     }
 
-    // ───────────── inbox ─────────────
-
     fn on_inbox(&mut self, msg: Inbox) {
         match msg {
             Inbox::GoalChanged(goal) => self.goal_changed(goal),
-            Inbox::CompletionCard { content, meta } => self.completion_card(&content, &meta),
+            Inbox::CompletionCard { content, meta, expect_notification } => self.completion_card(&content, &meta, expect_notification),
+            Inbox::OwnerOpen { key, row, stored } => self.owner_open(key, row, stored),
             Inbox::SetupUiRequest { id, window } => self.setup_ui_request(id, window),
             Inbox::SetupUiSettled { id } => self.setup_ui_settled(&id),
-            Inbox::TaskNotification { surface, task_id, status, text, origin, hop, live, durable } => {
-                self.task_notification(&surface, task_id, status, text, origin, hop, live, durable)
+            Inbox::TaskNotification { surface, task_id, status, text, origin, hop, live, durable, hold } => {
+                self.task_notification(&surface, task_id, status, text, origin, hop, live, durable, hold)
             }
-            Inbox::AgentActivity { named } => self.agent_activity(named),
+            Inbox::AgentActivity { named } => {
+                // What holds the open loop is shown by kind: an agent of it may have moved on.
+                self.loop_check |= self.turn_loop.is_some();
+                self.agent_activity(named)
+            }
+            Inbox::LoopWorkReleased { at } => {
+                if let Some(open) = self.turn_loop.as_mut().or(self.loop_removed.as_mut().map(|removed| &mut removed.open)) {
+                    if let Some(at) = at {
+                        open.ended(at);
+                    }
+                    self.loop_check = true;
+                }
+            }
             Inbox::CompletionsHeld(held) => self.receipts_listed(held),
             Inbox::SensitiveCarried => {
                 self.redact_prompts();
@@ -6267,7 +6034,7 @@ impl SessionActor {
             Inbox::QuotaFacts { tx } => {
                 let _ = tx.send(self.resume_check());
             }
-            Inbox::WindowDemand { params, cancel, tx } => self.unit_job(units::UnitJob::Demand(Box::new(units::WindowAsk { params, cancel, tx }))),
+            Inbox::WindowDemand { params, cancel, tx } => self.unit_job(units::UnitJob::Demand(Box::new(units::WindowAsk::new(params, cancel, tx)))),
             Inbox::TailReady { tx } => self.tail_ready(tx),
             Inbox::UpdateTurnEndChanges { patch, tx } => self.update_turn_end_changes(patch, tx),
             Inbox::QuotaCancelled { tx } => {
@@ -6297,6 +6064,12 @@ impl SessionActor {
                 self.cell.ask_marked.store(false, SeqCst);
                 self.run_deferred_prune();
             }
+            #[cfg(test)]
+            Inbox::Listened(tx) => {
+                let mut entries: Vec<(String, Option<String>)> = self.listened.iter().map(|(id, card)| (id.clone(), card.clone())).collect();
+                entries.sort();
+                let _ = tx.send(entries);
+            }
             #[cfg(any(test, feature = "test-support"))]
             Inbox::IdleDue => self.on_idle_evict(),
             Inbox::IdleRelease(ack) => {
@@ -6310,6 +6083,13 @@ impl SessionActor {
                     self.cold_acks.push(ack);
                     self.on_idle_evict();
                 }
+            }
+            Inbox::PromotedForUse => {
+                if self.status_passes == 0 {
+                    self.read_context_display();
+                }
+                self.refresh_goal();
+                self.schedule_goal_continuation();
             }
             Inbox::StoredPatch { req, tx, attempt } => self.stored_patch(req, tx, attempt),
             Inbox::Request { req, tx } => {
@@ -6347,120 +6127,79 @@ impl SessionActor {
         }
     }
 
-    /// `pushAsyncAgentResponse` behind Node's card gates (`execution-delivery.mjs`): the completion's card, a new row or
-    /// the last inbound agent card extended. The card is a record of its own from the moment it shows (a display record,
-    /// amended when a later completion extends it), so it is one occurrence where it showed, live and reopened; the
-    /// completion's queued copy names it, and the row its turn stores shows nothing beside it.
-    fn completion_card(&mut self, content: &str, meta: &Value) {
-        let Some(card) = self.cards.admit(content, meta) else { return };
-        let shown = if card { self.store_card(content, meta) } else { None };
-        // The listener queues this completion's model copy itself, with no row of its own
-        // (`suppressDisplay`): its card (or the earlier one it would duplicate) stands for it.
-        if let Some(execution) = meta.get("execution_id").and_then(Value::as_str).filter(|e| !e.is_empty()) {
-            self.listened.insert(execution.to_owned(), shown);
+    /// The card `key` of a visualize open a session working for this one drew in its panel. The header holds every card the
+    /// thread keeps, the pending ones included, so a card told again is no second one: that telling is answered once what
+    /// is stored before it, the first telling's record included, is durable.
+    fn owner_open(&mut self, key: String, row: Value, stored: oneshot::Sender<Result<(), RunError>>) {
+        if super::owner_opens::entry(&self.projected.header, &key).is_some() {
+            self.outbox.push(None, Change::Barrier, Vec::new(), vec![Effect::ItemAck(stored)]);
+            return;
+        }
+        // A row of a valid id always makes a record; `stored`, dropped otherwise, tells its waiter it was not stored.
+        let Some([(meta, _), (row, shown)]) = self.owner_open_records(&key, row, 0) else { return };
+        self.outbox.begin_unit(false);
+        self.accept_record(meta, Class::Normal, Display::None, Vec::new(), Vec::new());
+        self.accept_record(row, Class::Normal, shown, Vec::new(), vec![Effect::ItemAck(stored)]);
+        self.outbox.end_unit();
+    }
+
+    /// The records of card `key`: its header entry, then its `generation`th row.
+    fn owner_open_records(&self, key: &str, mut row: Value, generation: u64) -> Option<[(Record, Display); 2]> {
+        let iid = super::owner_opens::row_id(key, generation);
+        row["id"] = json!(iid);
+        let change = super::owner_opens::kept(key, &row, self.acked_end, generation);
+        let (record, shown) = Self::display_record(None, &iid, row)?;
+        Some([(Record::Meta(MetaRecord { op: None, change: Slot::Inline(change) }), Display::None), (Record::Item(record), Display::Items(shown))])
+    }
+
+    /// What a rewind to `to` makes of the cards whose rows it takes (those written at or after it): a card whose turn the
+    /// rewind keeps is shown again by a new row, one of a turn it takes (`cut` of the card's turn) leaves the header.
+    pub(super) fn owner_opens_after_rewind(&self, to: u64, cut: &dyn Fn(Option<&str>) -> bool) -> Vec<(Record, Display)> {
+        let mut gone = Vec::new();
+        let mut records = Vec::new();
+        for (key, entry) in super::owner_opens::entries(&self.projected.header) {
+            if entry.since < to {
+                continue;
+            }
+            if cut(entry.owner_turn()) {
+                gone.push(key.to_owned());
+            } else {
+                records.extend(self.owner_open_records(key, entry.row.clone(), entry.generation + 1).into_iter().flatten());
+            }
+        }
+        if !gone.is_empty() {
+            let change = super::owner_opens::forgotten(gone);
+            records.insert(0, (Record::Meta(MetaRecord { op: None, change: Slot::Inline(change) }), Display::None));
+        }
+        records
+    }
+
+    /// [`Self::owner_opens_after_rewind`], accepted after the rewind, with [`Self::skill_grants_after_rewind`].
+    pub(super) fn reshow_owner_opens(&mut self, to: u64, cut: &dyn Fn(Option<&str>) -> bool) {
+        let grants = self.skill_grants_after_rewind(cut);
+        for (record, display) in grants.into_iter().map(|record| (record, Display::None)).chain(self.owner_opens_after_rewind(to, cut)) {
+            self.accept_record(record, Class::Normal, display, Vec::new(), Vec::new());
         }
     }
 
-    /// The card of a completion, stored as the completion itself (the row is built from it on every read): its id.
-    fn store_card(&mut self, content: &str, meta: &Value) -> Option<String> {
-        let previous = match self.projected.live.last() {
-            Some(live) => Some(live.item.clone()),
-            None => self.projected.window.back().map(|row| (*row.item).clone()),
-        };
-        let completion = super::transcript::Completion { content, meta };
-        let id = new_id();
-        let now = self.deps.clock.now_ms();
-        let (row, extends) = super::transcript::agent_response_row(&completion, &id, previous.as_ref(), now)?;
-        if !extends {
-            self.show_stored(None, &id, super::transcript::stored_card(&completion, &id, now))?;
-            return Some(id);
-        }
-        // The card extended is a record: an amend adds this completion to it, and the row in view is replaced where it stands.
-        let id = row.get("id").and_then(Value::as_str)?.to_owned();
-        let iid = text(&id, "itemId").ok()?;
-        let mut card = super::transcript::row_item(row.clone(), &super::transcript::RowCtx { turn: None, message: None, counts_prompt: false, source: None });
-        super::reads::mark_history_position(&mut card, &id, 0);
-        let note =
-            Note::new("item/completed", &ItemNotificationParams { thread_id: self.id.clone(), turn_id: TurnId::from(""), item: card.clone(), room_view: None });
-        let body = super::transcript::stored_extension(&completion, now);
-        let amend = Record::Amend(AmendRecord { iid, op: None, refs: Vec::new().try_into().expect("empty list fits"), body: Slot::Inline(body) });
-        let entry = self.accept_record_entry(amend, Class::Normal, Display::None, Vec::new(), Vec::new());
-        self.accept_view_after(Some(entry), Change::Card(card), vec![note], Vec::new());
-        Some(id)
+    /// The record by which a rewind forgets the user's invocations of skills reserved for them made in the turns it takes
+    /// (`cut`); `None` when it takes none of them.
+    pub(super) fn skill_grants_after_rewind(&self, cut: &dyn Fn(Option<&str>) -> bool) -> Option<Record> {
+        let change = super::skill_grants::after_rewind(&self.projected.header, cut)?;
+        Some(Record::Meta(MetaRecord { op: None, change: Slot::Inline(change) }))
     }
 
-    /// A row the transcript keeps that is no message of the conversation (a notice, a completion's card): a display
-    /// record of its own, shown as it is stored, which a reopen reads back where it stands. Its outbox entry.
-    fn show_stored(&mut self, turn: Option<&TurnId>, id: &str, row: Value) -> Option<u64> {
-        self.show_stored_then(turn, id, row, Vec::new()).ok()
-    }
-
-    /// [`Self::show_stored`] with `effects` that run when the record is released; they are handed back when no record
-    /// can be made of the row.
-    fn show_stored_then(&mut self, turn: Option<&TurnId>, id: &str, row: Value, effects: Vec<Effect>) -> Result<u64, Vec<Effect>> {
-        let Some((record, shown)) = Self::display_record(turn, id, row) else { return Err(effects) };
-        Ok(self.accept_record_entry(Record::Item(record), Class::Normal, Display::Items(shown), Vec::new(), effects))
-    }
-
-    /// A turn's end, stored as a record of the turn ([`TurnEndForm::Display`]): the end row the transcript holds when
-    /// the turn closes, which every reader shows from this record and from no message of the turn.
-    fn store_end(&mut self, turn: &TurnId, row: serde_json::Map<String, Value>, effects: Vec<Effect>) -> Result<u64, Vec<Effect>> {
-        let id = row.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
-        self.show_stored_then(Some(turn), &id, Value::Object(row), effects)
-    }
-
-    fn display_record(turn: Option<&TurnId>, id: &str, row: Value) -> Option<(ItemRecord, Vec<Shown>)> {
-        let record = ItemRecord {
-            iid: text(id, "itemId").ok()?,
-            turn: turn.map(|turn| text(turn.as_str(), "turnId")).transpose().ok()?,
-            role: None,
-            form: Form::Display,
-            model: false,
-            visible: true,
-            archive: None,
-            op: None,
-            prompt: None,
-            refs: Vec::new().try_into().expect("empty list fits"),
-            body: Slot::Inline(row),
-        };
-        let Slot::Inline(body) = &record.body else { return None };
-        let shown = super::transcript::display_item(&record, body).map(Shown::Item).into_iter().collect();
-        Some((record, shown))
-    }
-
-    /// A notice the user reads in the transcript (`pushNotice(text, tone, {transcript: true})`): `{kind: 'notice', id,
-    /// text, tone}`, stored, of `turn` when a turn says it; `text` is already polished. Its row's id.
-    fn notice(&mut self, turn: Option<&TurnId>, text: &str, tone: &str) -> Option<String> {
-        self.notice_with(turn, text, tone, None)
-    }
-
-    /// A coded transcript notice storing `code`, `params`, and optional raw `detail` beside the English fallback `text`.
-    pub(super) fn notice_coded(&mut self, turn: Option<&TurnId>, text: &str, tone: &str, notice: mixdog_agent::env::NoticePayload) -> Option<String> {
-        self.notice_with(turn, text, tone, Some(&notice))
-    }
-
-    fn notice_with(&mut self, turn: Option<&TurnId>, text: &str, tone: &str, notice: Option<&mixdog_agent::env::NoticePayload>) -> Option<String> {
-        let id = new_id();
-        let mut row = json!({ "kind": "notice", "id": id, "text": text, "tone": tone });
-        if let Some(notice) = notice {
-            if !notice.code.is_empty() {
-                row["code"] = json!(notice.code);
-            }
-            if !notice.params.is_empty() {
-                row["params"] = json!(notice.params);
-            }
-            if let Some(detail) = notice.detail.as_deref().filter(|s| !s.trim().is_empty()) {
-                row["detail"] = json!(detail);
-            }
-        }
-        self.show_stored(turn, &id, row)?;
-        Some(id)
-    }
-
-    /// Whether a card stands for the completion's row `body`: the row then shows nothing. The row names the card for as
-    /// long as its record is in the history ([`Self::with_facts`]).
-    fn card_stands(&self, body: &Value) -> bool {
-        body.pointer(CARD_ID).is_some_and(Value::is_string)
+    /// The turns a rewind to ordinal `to` takes of the rows in view: those shown and those not yet stored (a running turn's rows
+    /// can be in only one of the two). Every cleanup of what those turns leave (the loop one of them opened, the user's invocations
+    /// of skills, the cards of work they launched) goes by this one set.
+    pub(super) fn turns_from(&self, to: u64) -> std::collections::HashSet<String> {
+        self.projected
+            .window
+            .iter()
+            .chain(&self.acked.window)
+            .filter(|row| row.ordinal.is_none_or(|ordinal| ordinal >= to))
+            .filter_map(|row| super::view::meta(&row.item).turn_id.as_ref().map(|turn| turn.as_str().to_owned()))
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6474,9 +6213,10 @@ impl SessionActor {
         hop: u32,
         live: bool,
         durable: Option<oneshot::Sender<Result<(), RunError>>>,
+        hold: Option<mixdog_core_api::work_provenance::WorkLease>,
     ) {
         // The listener's card for this completion is this notification's to use, whether or not it queues anything.
-        let listened = self.listened.remove(&task_id);
+        let listened = self.listened.remove(mixdog_js::js_trim(&task_id));
         // A closing or closed owner never queues a completion (`notification-bus.mjs` `notifySessionCompletion`: `if
         // (!open) return handled`): the close cancels the session's shells, and their completions must not enqueue
         // model work for it.
@@ -6527,6 +6267,11 @@ impl SessionActor {
             }
             return;
         }
+        // The entry keeps the report's hold while it runs unasked ([`Self::keep_queue_holds`]).
+        if let Some(hold) = hold {
+            self.queue_holds.entry(qid.clone()).or_default().push(hold);
+            self.loop_check = true;
+        }
         // The same completion queued twice is one entry; its waiter follows that enqueue.
         if self.projected.queue.iter().any(|q| q.qid == qid) {
             if durable.is_some() {
@@ -6548,21 +6293,6 @@ impl SessionActor {
         if live && self.run.is_none() {
             self.start_next_queued();
         }
-    }
-
-    // ───────────── runs ─────────────
-
-    /// The run's input row and `run{started}` (appended after it, so it is durable only after
-    /// its input, FORMAT.md §5.2), then the run task.
-    fn start_run(&mut self, input: TurnInput, originals_missing: u32, op_ref: Option<OpRef>, reply: Option<Effect>, prompt: Option<String>, typed: bool) {
-        let mut body = self.deps.transcript.user_message(&input, originals_missing);
-        if typed {
-            pending::record_typed(&mut body);
-        }
-        // A direct start's identity is allocated here, at its admission, not when its input row is read.
-        let submissions = submission_id(&input).map(str::to_owned).into_iter().collect();
-        let work = self.work_of(new_id(), Vec::new(), submissions, &input, false);
-        self.start_run_with(DeferredStart { input, body, op_ref, reply, prompt, wake: false, retried: false, work });
     }
 
     /// `awaitPreviousTurnDurable` (`ask-turn-open.mjs:41`), which every ask passes: the previous turn's records
@@ -6602,2812 +6332,17 @@ impl SessionActor {
             && !self.quota_stopped()
     }
 
-    /// [`Self::start_run`] over an input row already built. `wake`: a completion wake, which
-    /// continues the turn that launched the worker (`ask('', {continueTurn: true})`).
-    fn start_run_with(&mut self, start: DeferredStart) {
-        let DeferredStart { input, mut body, op_ref, reply, prompt, wake, retried: _, work } = start;
-        // A turn ran: the thread keeps `idleEvictMs` from here on (`arm_idle_evict`).
-        self.only_read = false;
-        if !work.qids.is_empty() {
-            self.restored_queue = false;
-        }
-        // Work a user Stop froze never runs, whichever stage resumes it (a deferred start released, a provenance read back): it
-        // finishes its disposition instead.
-        if let Some(sid) = self.stop_or_latched(&work) {
-            return self.finish_stopped_start(work, reply, &sid);
-        }
-        // Queued work whose entries left the queue while deferred (e.g. deleted or handed back to the composer) never starts.
-        if !work.qids.is_empty() && work.qids.iter().all(|qid| !self.projected.queue.iter().any(|q| q.qid == *qid)) {
-            self.submitter = None;
-            self.retry_provenance = None;
-            self.retry_prior = None;
-            self.retry_hidden = false;
-            self.refuse_start(reply, &coded("session", TURN_STOPPED, "The queued entry left the queue before the turn started."));
-            self.start_next_queued();
-            return;
-        }
-        // A guess of the next message is of the conversation this turn moves on from.
-        let (cancel_side, stale_waiters) = self.side_asks.turn_starts();
-        if cancel_side {
-            self.deps.side.cancel(&self.id);
-        }
-        for (op, tx) in stale_waiters {
-            self.effect_done(Effect::Reply { op, tx: Some(tx), value: json!({ "text": "" }) });
-        }
-        if self.admitted_pick.as_ref().is_none_or(|(id, _)| id != &work.id) {
-            self.admitted_pick = Some((work.id.clone(), self.acked.header.get("pendingRoute").cloned()));
-        }
-        // A kickoff (a runtime's own turn) reaches the model only: no user bubble (`submission.mjs:17-20`, `suppressDisplay`), however
-        // it starts (a submit, or a Stop's requeue drained from the queue).
-        if input.options.as_ref().and_then(|options| options.kickoff) == Some(true) {
-            self.retry_hidden = true;
-        }
-        // Every turn waits here for the previous turn to land: records a failed barrier left unsaved are written again
-        // first (the fresh save), and the turn starts once they land and is refused if they do not.
-        if self.starts_gated() {
-            self.promote_resumed_tools();
-            let unsaved = self.outbox.has_unsaved();
-            self.retry_due = unsaved;
-            self.deferred_start = Some(DeferredStart { input, body, op_ref, reply, prompt, wake, retried: unsaved, work });
-            return;
-        }
-        // Compact before a held Desktop pick takes effect, using the still-seated route.
-        // Reuse the scheduled-compaction gate, so no other turn or second idle clear can
-        // start on the old route while the summary is in flight.
-        let cleared = std::mem::take(&mut self.idle_cleared);
-        let pre_switch_compacted = self.pre_switch_compacted.as_ref() == Some(&work.id);
-        use turn_ops::RouteSwitchCompaction;
-        let pick = self.admitted_pick.as_ref().and_then(|(_, pick)| pick.as_ref());
-        let switch = if cleared || pre_switch_compacted { RouteSwitchCompaction::NotNeeded } else { self.route_switch_compaction(pick) };
-        if switch == RouteSwitchCompaction::Compact {
-            self.pre_switch_compacted = Some(work.id.clone());
-            self.deferred_start = Some(DeferredStart { input, body, op_ref, reply, prompt, wake, retried: false, work });
-            self.run_scheduled_compaction(false);
-            return;
-        }
-        // An idle clear here would still ask on the quota-blocked route the pick is escaping.
-        if !cleared
-            && !pre_switch_compacted
-            && switch != RouteSwitchCompaction::QuotaBlocked
-            && let Some(gate) = self.idle_gate(&input, wake)
-        {
-            self.deferred_start = Some(DeferredStart { input, body, op_ref, reply, prompt, wake, retried: false, work });
-            self.check_idle_clear(gate);
-            return;
-        }
-        if self.retry_provenance.is_none()
-            && let Some(options) = input.options.as_ref()
-            && (options.retry_failed_turn == Some(true) || options.retry_turn_id.is_some())
-        {
-            let retry_turn_id = options.retry_turn_id.clone().filter(|id| !id.is_empty());
-            self.read_retry_provenance(DeferredStart { input, body, op_ref, reply, prompt, wake, retried: false, work }, retry_turn_id);
-            return;
-        }
-        // A worker's turn (`SessionTurns`): its input row carries the handoff content and the
-        // submission it answers, as `askSession` stamps them (`askTurns.started` submissionIds).
-        let agent = self.claim_agent(wake, work.submissions.first().map_or("", String::as_str), &mut body);
-        // A routine fire's queued turn (`routine-home-turn.mjs`): its input row carries the
-        // fire's content, the submission and the marker row's trigger; it starts "committed".
-        let routine = self.claim_routine(wake, &input, &mut body);
-        // `stampTurnHop(session, transcriptMeta)` (`ask-turn-execute.mjs:171`): the turn takes the
-        // hop and bot chain of the submission that starts it; a wake carries none.
-        self.cell.turn_chain.stamp(body.pointer("/meta/transcript"));
-        // The input row's facts read the prompt-attachment store first; no other turn starts
-        // meanwhile.
-        self.pre_switch_compacted = None;
-        let admitted_pick = self.admitted_pick.take().and_then(|(_, pick)| pick);
-        self.starting = true;
-        self.undo_start_seq += 1;
-        self.starting_wake = wake;
-        #[cfg(any(test, feature = "test-support"))]
-        self.cell.start_fence("read");
-        self.runs_begun += 1;
-        self.pending_work = Some(work.clone());
-        self.with_facts(body, move |read| match read {
-            Ok((body, facts)) => {
-                JobDone::InputFacts(Box::new(InputStart { work, admitted_pick, input, body, facts, op_ref, reply, prompt, wake, agent, routine }))
-            }
-            Err(error) => JobDone::InputUnread { reply, error },
-        });
-    }
-
-    fn read_retry_provenance(&mut self, start: DeferredStart, retry_turn_id: Option<String>) {
-        let DeferredStart { input, mut body, op_ref, reply, prompt, wake, retried: _, work } = start;
-        let context = ModelContext {
-            store: self.deps.store.clone(),
-            sensitive: self.deps.sensitive.clone(),
-            lanes: self.deps.lanes,
-            thread: self.id.clone(),
-            input: mixdog_core_api::ids::ItemId::from(String::new()),
-        };
-        let jobs = self.jobs_tx.clone();
-        self.starting = true;
-        self.undo_start_seq += 1;
-        self.starting_wake = wake;
-        self.pending_work = Some(work.clone());
-        tokio::spawn(async move {
-            let messages: Vec<Value> = context.read().await.map(|rows| rows.into_iter().map(|(_, m)| m).collect()).unwrap_or_default();
-            let provenance = super::quota_lane::failed_provenance(&messages, retry_turn_id.as_deref());
-            let prior = super::quota_lane::retained_retry_input(&messages)
-                .filter(|retained| Some(retained.message_id.as_str()) == retry_turn_id.as_deref())
-                .map(|retained| retained.prior());
-            if retry_turn_id.is_none()
-                && let Some(trigger) = super::failed_prompt::repeated_routine_trigger(&messages, &body["content"])
-            {
-                body["meta"]["transcript"]["routineTrigger"] = trigger;
-            }
-            let _ = jobs.send(JobDone::RetryProvenance(Box::new(RetryWait { input, body, op_ref, reply, prompt, wake, provenance, prior, work })));
-        });
-    }
-
-    /// A worker turn of submission `submission` waits to start, and it is a wake ([`TurnKind::Wake`]).
-    fn waiting_wake(&self, submission: Option<&str>) -> bool {
-        let waiting = self.cell.agent_starts.lock().unwrap_or_else(|p| p.into_inner());
-        submission.and_then(|submission| waiting.get(submission)).is_some_and(|start| start.turn.kind == TurnKind::Wake)
-    }
-
-    /// The worker turn of `submission` this run is: a completion wake takes a worker's wake start, whose input row is the
-    /// completions; any other run takes any other start, whose content is its input row's.
-    fn claim_agent(&self, wake: bool, submission: &str, body: &mut Value) -> Option<super::control::AgentStart> {
-        let agent = {
-            let mut waiting = self.cell.agent_starts.lock().unwrap_or_else(|p| p.into_inner());
-            match waiting.get(submission) {
-                Some(start) if (start.turn.kind == TurnKind::Wake) == wake => waiting.remove(submission),
-                _ => None,
-            }
-        }?;
-        if !wake {
-            body["content"] = agent.content.clone();
-        }
-        let submission = &agent.turn.hooks.submission_id;
-        if !submission.is_empty() {
-            body["meta"]["transcript"]["submissionIds"] = json!([submission]);
-        }
-        Some(agent)
-    }
-
-    fn claim_routine(&self, wake: bool, input: &TurnInput, body: &mut Value) -> Option<super::control::RoutineStart> {
-        if wake {
-            return None;
-        }
-        let submission = input.options.as_ref().and_then(|options| options.client_submission_id.clone()).unwrap_or_default();
-        let routine = self.cell.routine_starts.lock().unwrap_or_else(|p| p.into_inner()).remove(&submission)?;
-        body["content"] = routine.content.clone();
-        body["meta"]["transcript"]["submissionIds"] = json!([submission]);
-        if let Some(trigger) = &routine.trigger {
-            body["meta"]["transcript"]["routineTrigger"] = trigger.clone();
-        }
-        for (key, value) in &routine.meta {
-            body["meta"]["transcript"][key] = value.clone();
-        }
-        if let Some(sender) = routine.sender {
-            body["meta"]["transcript"]["sender"] = json!(sender);
-        }
-        if let Some(agent) = &routine.from_agent {
-            body["meta"]["transcript"]["fromAgent"] = json!(agent);
-        }
-        if let Some(hop) = routine.hop {
-            body["meta"]["transcript"]["hop"] = json!(hop);
-        }
-        if !routine.bot_chain.is_empty() {
-            body["meta"]["transcript"]["botChain"] = json!(routine.bot_chain);
-        }
-        if let Some(room_row) = &routine.room_row {
-            body["meta"]["transcript"]["roomRow"] = json!(room_row);
-        }
-        Some(routine)
-    }
-
-    /// A turn that does not start: its waiter hears why (never a dropped reply), and the sends that joined it hear the drop.
-    /// The start's end is a busy change (`updateEntryBusy`'s `onBusyChange`): the idle clock starts over.
-    fn refuse_start(&mut self, reply: Option<Effect>, error: &CoreError) {
-        if let Some(Effect::Reply { op, tx, .. }) = reply {
-            if let Some(op) = &op {
-                self.ops.failed(op, error);
-            }
-            if let Some(tx) = tx {
-                let _ = tx.send(Err(error.clone()));
-            }
-        }
-        self.try_unload();
-    }
-
-    fn stamp_input_meta(&self, body: &mut Value, input: &TurnInput, submitter: Option<&Submitter>) {
-        let route = super::live_end::route_meta(
-            self.acked.header.get("provider").and_then(Value::as_str).unwrap_or_default(),
-            self.acked.header.get("model").and_then(Value::as_str).unwrap_or_default(),
-        );
-        let workflow = self.acked.header.get("workflow");
-        let route_agent = ["name", "id"]
-            .into_iter()
-            .find_map(|key| workflow.and_then(|w| w.get(key)).and_then(Value::as_str).filter(|name| !name.is_empty()))
-            .map(|name| mixdog_js::js_trim(name).to_owned())
-            .unwrap_or_default();
-        if let Some(meta) = body.pointer_mut("/meta/transcript").and_then(Value::as_object_mut) {
-            meta.entry("at").or_insert_with(|| json!(self.deps.clock.now_ms()));
-            if let Some(submission) = submission_id(input) {
-                meta.entry("clientSubmissionId").or_insert_with(|| json!(submission));
-            }
-            if let Some(submitter) = submitter.filter(|submitter| !submitter.device.is_empty()) {
-                meta.entry("device").or_insert_with(|| json!(submitter.device));
-            }
-            meta.entry("attemptId").or_insert_with(|| json!(new_id()));
-            for (key, value) in route {
-                meta.entry(key).or_insert(value);
-            }
-            if !route_agent.is_empty() {
-                meta.entry("agent").or_insert_with(|| json!(route_agent));
-            }
-            persisted_user_order(meta);
-        }
-    }
-
-    fn mint_transcript_epoch(&mut self) {
-        let named = self.projected.header.get("transcriptEpoch").and_then(Value::as_str).is_some();
-        if !named || self.transcript_rewritten {
-            self.transcript_rewritten = false;
-            let mut set = serde_json::Map::new();
-            set.insert("transcriptEpoch".into(), json!(new_id()));
-            let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(HeaderChange { set, ..Default::default() }) });
-            self.accept_record(meta, Class::Normal, Display::None, Vec::new(), Vec::new());
-        }
-    }
-
-    fn record_goal_reminder(&mut self, shown: Option<Goal>) -> Option<super::goal_reminder::GoalReminder> {
-        let (goal_reminder, change) = super::goal_reminder::snapshot(
-            &self.projected.header,
-            shown,
-            &mixdog_core_ports::ports::todo_list::list_of(&self.projected.header),
-            self.deps.clock.now_ms(),
-        );
-        if !change.set.is_empty() || !change.unset.is_empty() {
-            let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(change) });
-            self.accept_record(meta, Class::Normal, Display::None, Vec::new(), Vec::new());
-        }
-        goal_reminder
-    }
-
-    fn stamp_retry(&mut self, body: &mut Value) {
-        if let Some(Some(provenance)) = self.retry_provenance.take() {
-            body["meta"]["provenance"] = provenance;
-        }
-        if let Some(prior) = self.retry_prior.take() {
-            body["meta"]["transcript"]["messageId"] = json!(prior.message_id);
-            body["meta"]["transcript"]["previousCompletions"] = Value::Array(prior.completions);
-            for (key, value) in prior.reminders {
-                body["meta"][key.as_str()] = value;
-            }
-            if prior.typed {
-                pending::record_typed(body);
-            }
-        }
-    }
-
-    fn announce_turn_start(&mut self, turn: &TurnId, input_body: &Value, prompt: Option<String>) {
-        if let Some(run) = self.run.as_mut() {
-            let body = run.journal.open();
-            let rid = run.turn.as_str().to_owned();
-            self.draft_push(super::turn_draft::DraftWrite::Append { rid, body }, None);
-        }
-        let submission_ids: Vec<String> = input_body
-            .pointer("/meta/transcript/submissionIds")
-            .and_then(Value::as_array)
-            .map(|ids| ids.iter().filter_map(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned).collect())
-            .unwrap_or_default();
-        let start = TurnStart { turn_id: turn.as_str().to_owned(), started_at_ms: self.deps.clock.now_ms(), submission_ids };
-        for listener in self.cell.turn_listeners() {
-            listener.turn_started(start.clone());
-        }
-        if let Some(prompt) = prompt {
-            self.persist_prompt(prompt);
-        }
-    }
-
-    /// [`Self::start_run_with`] once the input row's facts are read.
-    fn start_run_read(&mut self, start: InputStart, shown: Option<Goal>) {
-        self.starting = false;
-        // The turn takes what completions are queued at its boundaries; one left when it ends is handed on again.
-        self.cell.wake_handoff.store(0, SeqCst);
-        let submitter = self.submitter.take();
-        // A delete closed the thread meanwhile: the turn never starts, and its waiter hears so.
-        if self.deleting {
-            self.pending_work = None;
-            self.wake_undo_idle_waiters();
-            self.refuse_start(start.reply, &CoreError::ThreadClosing { thread_id: self.id.clone() });
-            return;
-        }
-        // An undo claimed the thread while this turn was `starting`: abort it cleanly and wake the undo.
-        if self.pending_undo_blocking() || self.undo_abort_starting {
-            self.undo_abort_starting = false;
-            self.pending_work = None;
-            self.retry_provenance = None;
-            self.retry_prior = None;
-            self.retry_hidden = false;
-            self.wake_undo_idle_waiters();
-            self.refuse_start(start.reply, &coded("session", TURN_STOPPED, "Cancelled by undo."));
-            return;
-        }
-        // A Stop froze this start while its row was read: the late read finishes the cancellation and never runs the model.
-        if let Some(sid) = self.stop_or_latched(&start.work) {
-            self.pending_work = None;
-            self.wake_undo_idle_waiters();
-            return self.finish_stopped_start(start.work, start.reply, &sid);
-        }
-        // Queued work whose entries left the queue while its row was read (e.g. deleted or handed back) never starts.
-        if !start.work.qids.is_empty() && start.work.qids.iter().all(|qid| !self.projected.queue.iter().any(|q| q.qid == *qid)) {
-            self.pending_work = None;
-            self.retry_provenance = None;
-            self.retry_prior = None;
-            self.retry_hidden = false;
-            self.wake_undo_idle_waiters();
-            self.refuse_start(start.reply, &coded("session", TURN_STOPPED, "The queued entry left the queue before the turn started."));
-            self.start_next_queued();
-            return;
-        }
-        // Honour `starts_gated()` if a non-undo gate (clear, compaction, move, prune, unsaved barrier) opened while reading facts.
-        if self.starts_gated() {
-            let InputStart { work, admitted_pick, input, body, op_ref, reply, prompt, wake, agent, routine, .. } = start;
-            if let Some(agent) = agent {
-                let sub = agent.turn.hooks.submission_id.clone();
-                self.cell.agent_starts.lock().unwrap_or_else(|p| p.into_inner()).insert(sub, agent);
-            }
-            if let Some(routine) = routine
-                && let Some(sub) = input.options.as_ref().and_then(|o| o.client_submission_id.clone())
-            {
-                self.cell.routine_starts.lock().unwrap_or_else(|p| p.into_inner()).insert(sub, routine);
-            }
-            if admitted_pick.is_some() {
-                self.admitted_pick = Some((work.id.clone(), admitted_pick));
-            }
-            self.submitter = submitter;
-            self.pending_work = None;
-            let unsaved = self.outbox.has_unsaved();
-            self.retry_due = unsaved;
-            self.deferred_start = Some(DeferredStart { input, body, op_ref, reply, prompt, wake, retried: unsaved, work });
-            self.wake_undo_idle_waiters();
-            return;
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        self.cell.start_fence("check");
-        // The start gate (`StopLatches`): the run's work is registered as running under the lock a latch from outside the actor
-        // takes, so a latch either came first (the start is refused here and never runs) or sees this run and aborts it through
-        // the run's own cancel, created here and handed to the run below. Nothing between this point and the spawn yields.
-        let turn = TurnId::from(new_id());
-        let token = CancellationToken::new();
-        let cancel = mixdog_agent::cancel::Cancel::from_token_with_parent_tools(&token, self.cell.parent_tools_snapshot());
-        if !self.cell.stop_latches.begin(&self.id, &turn, &start.work.identities(), &cancel) {
-            let sid = self.stop_or_latched(&start.work).expect("a latched start is frozen");
-            return self.finish_stopped_start(start.work, start.reply, &sid);
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        self.cell.start_fence("gate");
-        let InputStart { work, admitted_pick, input, mut body, facts, op_ref, reply, prompt, wake, agent, routine } = start;
-        // Any new non-retry turn (user, agent/internal, wake, or a manually resumed Goal step)
-        // supersedes a quota-stopped turn; retries finish their own resume entry via `finish_resume`.
-        let is_retry = input.options.as_ref().is_some_and(|options| options.retry_failed_turn == Some(true) || options.retry_turn_id.is_some());
-        if !is_retry {
-            self.supersede_quota_resume();
-        }
-        let goal_reminder = self.record_goal_reminder(shown);
-        // `bumpUsageMetricsTurnId` (`whileTurnDispatched`): the turn's usage counts under a new id.
-        self.usage_incremental = false;
-        let mut op_ref = op_ref;
-        let value = json!({ "kind": "started", "turnId": turn });
-        if let Some(op) = &mut op_ref {
-            op.result = Json::try_from(value.clone()).ok();
-        }
-        let input_iid = mixdog_core_api::ids::ItemId::from(new_id());
-        // Every turn (including a completion wake) gets its own distinct checkpoint so every
-        // `turndone` independently seals and fixes its own change card. A start that names a
-        // submission id uses it; any other turn (including a wake) uses its input item id.
-        // Wake turns do not pre-stamp `meta.transcript.checkpointId` before `review.start`, so a
-        // wake blocked before its review begins leaves no orphan `checkpointId` on its end row.
-        let checkpoint = super::window::derive_turn_checkpoint_id(submission_id(&input), input_iid.as_str()).unwrap_or("");
-        if !wake
-            && !checkpoint.is_empty()
-            && let Some(meta) = body.pointer_mut("/meta/transcript").and_then(Value::as_object_mut)
-        {
-            meta.insert("checkpointId".into(), Value::String(checkpoint.to_owned()));
-        }
-        self.stamp_input_meta(&mut body, &input, submitter.as_ref());
-        self.sync_turn_chain();
-        self.mint_transcript_epoch();
-        let review = super::turn_snapshot::TurnSnapshot::new(self.deps.turn_review.clone(), self.id.as_str(), checkpoint);
-        self.stamp_retry(&mut body);
-        let input_body = body.clone();
-        let hidden = std::mem::take(&mut self.retry_hidden);
-        let prompt = if hidden { None } else { prompt };
-        let answer = match reply {
-            Some(Effect::Reply { op, tx, .. }) => Some(Effect::Reply { op, tx, value }),
-            _ => None,
-        };
-        let (row_effects, answer): (Vec<Effect>, _) = if hidden { (answer.into_iter().collect(), None) } else { (Vec::new(), answer) };
-        let input_display = if hidden { Display::None } else { self.row_display(Some("user"), &input_body) };
-        let mut input_row = input_row((&input_iid, &turn), op_ref, body, facts, &input, submitter.is_some(), hidden);
-        input_row.visible &= !self.card_stands(&input_body);
-        let last_model = Some(input_row.clone());
-        // `applyTurnContextMeta`: the turn starts with the window figures the live provider's rows give the model now.
-        let window = self.deps.route_change.turn_window(&self.projected.header);
-        if !window.set.is_empty() || !window.unset.is_empty() {
-            self.accept_header(Some(window));
-        }
-        // The input row and the turn's start are one unit, so one revision shows both (`drain.mjs` `presentBatch` then `runTurn`'s
-        // `set({ busy, spinner })`, one flush): a client never holds the accepted prompt's row with the session idle. The start
-        // shows once durable (its waiter hears a failure), so the row shows with it, and a refused start withdraws both.
-        self.outbox.begin_unit(false);
-        // The turn stores its end as a record of its own, and is marked so before a row of it is projected.
-        self.starting_end = Some((turn.clone(), TurnEndForm::Display));
-        // Dequeue queued work (drained user prompts and completion wakes) in the same atomic outbox unit as its
-        // input row and start record, so a crash or failed write leaves it queued instead of dropping it.
-        for qid in &work.qids {
-            if self.projected.queue.iter().any(|q| q.qid == *qid) {
-                self.accept_record(dequeue(qid), Class::Control, Display::None, Vec::new(), Vec::new());
-            }
-        }
-        self.accept_record(Record::Item(input_row), Class::Normal, input_display, Vec::new(), row_effects);
-        // `startUsageMetricsTurn` goes out with the turn's first save (the user message's), not the debounce: a process
-        // killed before that save keeps neither.
-        self.accept_header(super::usage_books::turn_started(&self.projected.header));
-        let started = Record::Run(RunRecord {
-            rid: id(turn.as_str()),
-            phase: RunPhase::Started,
-            attribution: None,
-            attempt: None,
-            end: Some(TurnEndForm::Display),
-            at: Some(self.deps.clock.now_ms()),
-            op: None,
-            detail: None,
-        });
-        let mut effects = vec![Effect::InputDurable];
-        effects.extend(answer);
-        let (input_tx, input_rx) = watch::channel(InputState::Pending);
-        // A registration for the turn's life, not a job in flight.
-        let jobs = self.jobs_tx.downgrade();
-        let marks = self.deps.sensitive.on_marked(
-            &self.id,
-            Box::new(move || {
-                if let Some(jobs) = jobs.upgrade() {
-                    let _ = jobs.send(JobDone::SensitiveMarked);
-                }
-            }),
-        );
-        let caller_watchdog = agent.as_ref().is_some_and(|start| start.turn.caller_watchdog);
-        let (agent_turn, agent) = match agent {
-            Some(start) => (Some(start.turn.clone()), Some((start.turn.hooks.on_terminal_result.clone(), start.done))),
-            None => (None, None),
-        };
-        let notice = super::prompt_notice::CarriedNotice::default();
-        let mut skill_selection = None;
-        let agent = match routine {
-            Some(routine) => {
-                skill_selection = routine.skill_selection;
-                (routine.on_start)();
-                Some((None, routine.done))
-            }
-            None => agent,
-        };
-        let unattended = (agent.is_some() && !caller_watchdog) || super::goal_lane::automatic(&input_body);
-        let prompt_state = prompt_state(&input, submitter.as_ref(), wake);
-        // The run is the busy session's running work, which a confirmed stop's abort cancels.
-        let core_abort = self.hold_core().run(&token);
-        let shown = Arc::new(watch::channel(false).0);
-        #[cfg(any(test, feature = "test-support"))]
-        self.ledger(format!("run:admitted:{}", work.id));
-        self.reset_wake_state();
-        self.run = Some(RunSlot {
-            journal: Default::default(),
-            prompt: prompt_state.clone(),
-            turn: turn.clone(),
-            work,
-            injected: Vec::new(),
-            stop: None,
-            interrupt_end: None,
-            provider: self.acked.header.get("provider").and_then(Value::as_str).unwrap_or_default().to_owned(),
-            route_meta: super::live_end::route_meta(
-                self.acked.header.get("provider").and_then(Value::as_str).unwrap_or_default(),
-                self.acked.header.get("model").and_then(Value::as_str).unwrap_or_default(),
-            ),
-            input_item: input_iid.clone(),
-            automatic: super::goal_lane::automatic(&input_body),
-            wake,
-            hidden,
-            tool_calls: 0,
-            cancel: cancel.clone(),
-            token: token.clone(),
-            input: input_tx,
-            start_failed: false,
-            goal_reminder: goal_reminder.as_ref().map(|reminder| reminder.revision),
-            notice: notice.clone(),
-            agent,
-            joined: Vec::new(),
-            _marks: marks,
-            last_model,
-            typed_input: None,
-            started_at: self.deps.clock.now_ms(),
-            transcript: input_body.pointer("/meta/transcript").cloned().unwrap_or(Value::Null),
-            review: review.clone(),
-            live: Default::default(),
-            verb: super::live_end::done_verb(self.turns_closed),
-            live_call: Default::default(),
-            tokens_at_start: self.stats.tokens(),
-            shown: shown.clone(),
-            _core_abort: core_abort,
-        });
-        self.sync_wake_pending();
-        // `onGoalTurnStarted`: the turn takes the Goal's open clock segment.
-        let (goals, thread) = (self.deps.goals.clone(), self.id.clone());
-        self.goal_call(Box::pin(async move { JobDone::GoalSeen(goals.turn_started(&thread).await.ok()) }));
-        // `heavyRuntimeWarmupArm()` (`turn-open.mjs:22`): the runtime's first turn arms the warm;
-        // `setActiveTurnCount(+1)` wakes the parked warmups.
-        self.turn_prewarm_armed = !std::mem::replace(&mut self.first_turn_prewarm_done, true);
-        self.deps.code_graph_prewarm.wake();
-        // A worker starts no sub-agents of its own.
-        if !super::close::is_worker(&self.acked.header) {
-            self.deps.deletion.agent_turn_under_way(self.id.as_str());
-        }
-        // `beginBrowserTurn`: the browser host keeps the session's pages out of reclaim while the turn is live.
-        self.deps.snapshots.turn_begun(&self.id);
-        self.cell.publish_run(Some(Arc::new(ActiveRun {
-            turn: turn.clone(),
-            cancel: cancel.clone(),
-            steers: Default::default(),
-            prompt: prompt_state,
-            unsaved_messages: Default::default(),
-            signals: Arc::default(),
-        })));
-        // Told once the run reads as running: whoever finds the turn counted on its row finds it running, so no
-        // listing takes the row for the settled outcome of a turn that has only begun.
-        self.deps.turn_starts.turn_started(&self.id, &turn);
-        // After both: a close's hide of this session is conditional on the run and the release that just changed.
-        super::archive_trees::restore_at_turn_start(&self.deps, &self.id, &self.projected.header);
-        let _started = self.accept_record_entry(started, Class::Control, Display::None, Vec::new(), effects);
-        self.starting_end = None;
-        self.outbox.end_unit();
-        self.announce_turn_start(&turn, &input_body, prompt);
-        self.spawn_turn_run(TurnLaunch {
-            turn,
-            admitted_pick,
-            input,
-            input_iid,
-            input_body,
-            input_rx,
-            token,
-            cancel,
-            shown,
-            review,
-            agent_turn,
-            skill_selection,
-            goal_reminder,
-            notice,
-            unattended,
-        });
-    }
-
-    /// Wires `RunPort`, workspace admission, `RunStart`, and `TurnTask` for an admitted turn and spawns `session-run`.
-    fn spawn_turn_run(&mut self, launch: TurnLaunch) {
-        let TurnLaunch {
-            turn,
-            admitted_pick,
-            input,
-            input_iid,
-            input_body,
-            input_rx,
-            token,
-            cancel,
-            shown,
-            review,
-            agent_turn,
-            skill_selection,
-            goal_reminder,
-            notice,
-            unattended,
-        } = launch;
-        // `noteTurnForCacheWarm` (`ask-session.mjs:313`) runs in the run's task, below.
-        let model_context = ModelContext {
-            store: self.deps.store.clone(),
-            sensitive: self.deps.sensitive.clone(),
-            lanes: self.deps.lanes,
-            thread: self.id.clone(),
-            input: input_iid.clone(),
-        };
-        let warm = super::turn_warm::WarmNote {
-            port: self.deps.warm.clone(),
-            thread: self.id.clone(),
-            input: super::turn_warm::warm_input(input.options.as_ref(), &input_body),
-            ready: input_rx.clone(),
-            context: model_context.clone(),
-            cancel: token.clone(),
-        };
-        // The run's handle for a replay's settled signal, given to the port before the run is spawned (its tools' waits count on it).
-        #[cfg(feature = "replay-settled")]
-        let replay_run = mixdog_ai::transport::replay_bytes::Run::default();
-        let port = RunPort {
-            thread: self.id.clone(),
-            turn: turn.clone(),
-            tx: self.ch.prod_tx.clone(),
-            input: input_rx,
-            cancel: token.clone(),
-            ctl: self.cell.ctl_tx.clone(),
-            provider: self.acked.header.get(PROVIDER_STATE).and_then(|state| serde_json::from_value(state.clone()).ok()),
-            call_epoch: self.call_epoch.clone(),
-            meters: self.deps.compaction.clone(),
-            meters_provider: {
-                let cell = self.cell.clone();
-                Arc::new(move || cell.header.load().get("provider").and_then(Value::as_str).unwrap_or_default().to_owned())
-            },
-            shown,
-            titles: self.deps.titles.clone(),
-            signals: self.cell.run.load_full().map(|active| active.signals.clone()).unwrap_or_default(),
-            #[cfg(feature = "replay-settled")]
-            replay_run: replay_run.clone(),
-        };
-        // A session takes moved settings gates at its next turn start (today's
-        // `stageToolAvailability`).
-        self.refresh_surface();
-        // `admitTurnWorkspace` follows the session's live cwd, the one its header carries. The admitted turn then passes the
-        // workspace gate (`prepareTurnWorkspace`) with its submission id and `promptContentText(prompt)`; `turn/start` carries
-        // no `confirmLarge`.
-        let admission = {
-            let (admission, thread, token) = (self.deps.turn_admission.clone(), self.id.clone(), token.clone());
-            let cell = self.cell.clone();
-            let cwd: super::worktree::Cwd = Arc::new(move || cell.header.load().get("cwd").and_then(Value::as_str).unwrap_or_default().to_owned());
-            let start = super::worktree::TurnStart {
-                submission_id: submission_id(&input).unwrap_or_default().to_owned(),
-                prompt: super::pending::content_text(input_body.get("content").unwrap_or(&Value::Null)),
-                confirm_large: false,
-            };
-            async move {
-                let admitted = admission.admit(thread.as_str(), cwd, &token).await?;
-                admission.prepare(thread.as_str(), start, &token).await?;
-                Ok::<_, mixdog_scm::error::ScmFailure>(admitted)
-            }
-        };
-        let mut run_header = Header::clone(&self.acked.header);
-        match admitted_pick {
-            Some(pick) => {
-                run_header.insert("pendingRoute".into(), pick);
-            }
-            None => {
-                run_header.shift_remove("pendingRoute");
-            }
-        }
-        let future = self.deps.runs.start(RunStart {
-            prefix_guard: self.prefix_guard.clone(),
-            cache_tail: self.deps.cache_tail.clone(),
-            agent_turn,
-            lifecycle: self.deps.lifecycle.clone(),
-            skill_selection,
-            goal_reminder,
-            notice,
-            unattended,
-            verb: super::live_end::done_verb(self.turns_closed),
-            thread: self.id.clone(),
-            turn: turn.clone(),
-            input,
-            input_item: input_iid.clone(),
-            input_body,
-            header: run_header,
-            port,
-            context: model_context,
-            surface: self.surface.subscribe(),
-            progress: self.cell.progress.clone(),
-            turn_messages: self.cell.turn_messages.clone(),
-            cancel: token,
-            signal: cancel.clone(),
-            review: review.clone(),
-            transcripts: self.deps.transcripts.clone(),
-        });
-        let ctl = self.cell.ctl_tx.clone();
-        let task = TurnTask {
-            warm,
-            hooks: self.deps.lifecycle.clone(),
-            thread: self.id.clone(),
-            header: self.acked.header.clone(),
-            review,
-            cancel: cancel.clone(),
-            ctl,
-            inbox: self.ch.inbox.clone(),
-            turn,
-        };
-        let run = task.run(admission, future);
-        // A replay's settled signal counts the turn busy until it ends, except while it waits on the model or the user.
-        #[cfg(feature = "replay-settled")]
-        let run = mixdog_ai::transport::replay_bytes::in_run_as(replay_run, run);
-        mixdog_rt::spawn("session-run", TaskClass::Work, run);
-    }
-
-    // ───────────── prompt history ─────────────
-
     fn cwd(&self) -> String {
         self.acked.header.get("cwd").and_then(Value::as_str).unwrap_or_default().to_owned()
     }
 }
 
-#[cfg(test)]
-mod provisional_tool_call_tests {
-    use std::sync::Arc;
-    use std::sync::Mutex;
-    use std::sync::atomic::Ordering::SeqCst;
-
-    use mixdog_core_api::Reply;
-    use mixdog_core_api::ThreadHandle;
-    use mixdog_core_api::call::CallContext;
-    use mixdog_core_api::call::CoreRequest;
-    use mixdog_core_api::ids::ConnectionId;
-    use mixdog_core_api::ids::ItemId;
-    use mixdog_core_api::ids::Method;
-    use mixdog_core_api::ids::OpId;
-    use mixdog_core_api::thread::Stop;
-    use mixdog_protocol::ItemMeta;
-    use mixdog_protocol::ThreadItem;
-    use mixdog_protocol::ToolRun;
-    use mixdog_rt::CancellationToken;
-    use serde_json::Value;
-    use serde_json::json;
-    use tokio::sync::mpsc;
-
-    use crate::session::RunOutcome;
-    use crate::session::SessionDirectory;
-    use crate::session::run::ItemCommit;
-    use crate::session::store::CoreThreadFeeds;
-    use crate::session::testing::Rig;
-    use crate::session::tests::idle;
-    use crate::session::tests::request;
-    use crate::session::tests::start_thread;
-    use crate::session::tests::turn;
-
-    fn provisional_call(id: &str, call_id: &str, name: &str, input: serde_json::Value) -> ThreadItem {
-        ThreadItem::ToolCall {
-            id: ItemId::from(id),
-            name: name.to_owned(),
-            input,
-            output: None,
-            run: Box::new(ToolRun { call_id: Some(call_id.to_owned()), count: Some(1), completed_count: Some(0), live: Some(true), ..Default::default() }),
-            meta: ItemMeta::default(),
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn provisional_tool_call_start_done_commit_and_result_dedup_without_duplicates() {
-        let rig = Rig::new();
-        rig.clock.0.store(10_000, SeqCst);
-        let (stage_tx, mut stage_rx) = mpsc::unbounded_channel::<&'static str>();
-        let (go_tx, go_rx) = mpsc::unbounded_channel::<()>();
-        let steps = Arc::new(Mutex::new(Some((stage_tx, go_rx))));
-        rig.set_script(Arc::new(move |run| {
-            let steps = steps.clone();
-            Box::pin(async move {
-                run.port.input_durable().await.expect("input durable");
-                let Some((stage, mut go)) = steps.lock().unwrap().take() else {
-                    return RunOutcome::Completed(Default::default());
-                };
-                // 1. Provisional start (args still streaming).
-                run.port.item_started(provisional_call("call:c1", "c1", "read", json!({}))).await.expect("provisional start");
-                let _ = stage.send("started");
-                go.recv().await;
-
-                // 2. Provisional done (full parsed args, same id).
-                run.port.item_started(provisional_call("call:c1", "c1", "read", json!({ "file_path": "a.rs" }))).await.expect("provisional done");
-                let _ = stage.send("done");
-                go.recv().await;
-
-                // 3. Committed assistant message with tool call (real RecordTranscript assigns an opaque id,
-                //    which actor.rs remaps to the provisional live id so clients upsert cleanly).
-                let assistant = ItemCommit {
-                    iid: ItemId::from("itm_00000000000000000000000000000001"),
-                    role: Some("assistant".into()),
-                    model: true,
-                    visible: true,
-                    body: json!({
-                        "role": "assistant",
-                        "content": "",
-                        "toolCalls": [{ "id": "c1", "name": "read", "arguments": { "file_path": "a.rs" } }],
-                    }),
-                    prompt: None,
-                };
-                run.port.commit_item(assistant).await.expect("commit assistant");
-                // Late duplicate start after commit must be ignored.
-                run.port.item_started(provisional_call("call:c1", "c1", "read", json!({ "file_path": "a.rs" }))).await.expect("late start ignored");
-                let _ = stage.send("committed");
-                go.recv().await;
-
-                // 4. Committed tool result closes the same card.
-                let result = ItemCommit {
-                    iid: ItemId::from("itm_00000000000000000000000000000002"),
-                    role: Some("tool".into()),
-                    model: true,
-                    visible: true,
-                    body: json!({ "role": "tool", "toolCallId": "c1", "content": "file contents" }),
-                    prompt: None,
-                };
-                run.port.commit_item(result).await.expect("commit result");
-                RunOutcome::Completed(Default::default())
-            })
-        }));
-
-        let mut deps = rig.deps_parts(rig.store.clone());
-        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        let directory = SessionDirectory::new(Arc::new(deps));
-        let handle = start_thread(&directory).await;
-        turn(&handle, "read a.rs", "op-1").await;
-
-        let tool_cards = |handle: &crate::session::SessionHandle| -> Vec<ThreadItem> {
-            handle.cell.view.load_full().items.iter().filter(|item| matches!(item.as_ref(), ThreadItem::ToolCall { .. })).map(|item| (**item).clone()).collect()
-        };
-
-        assert_eq!(stage_rx.recv().await, Some("started"));
-        crate::eventually_on!(&[&handle.cell.stepped], || (tool_cards(&handle).len() == 1).then_some(())).await;
-        let cards = tool_cards(&handle);
-        assert_eq!(cards.len(), 1);
-        let ThreadItem::ToolCall { id, input, run, .. } = &cards[0] else { panic!("tool call") };
-        assert_eq!(id.as_str(), "call:c1");
-        assert_eq!(input, &json!({}));
-        assert_eq!(run.live, Some(true));
-        assert_eq!(run.started_at, Some(10_000));
-
-        // Advance clock before ToolCallDone update: started_at must stay pinned to 10_000.
-        rig.clock.0.store(10_400, SeqCst);
-        go_tx.send(()).expect("advance to done");
-        assert_eq!(stage_rx.recv().await, Some("done"));
-        crate::eventually_on!(&[&handle.cell.stepped], || {
-            tool_cards(&handle)
-                .first()
-                .is_some_and(|card| matches!(card, ThreadItem::ToolCall { input, .. } if input == &json!({ "file_path": "a.rs" })))
-                .then_some(())
-        })
-        .await;
-        let cards = tool_cards(&handle);
-        assert_eq!(cards.len(), 1, "provisional done updates in place without duplicating");
-        let ThreadItem::ToolCall { id, run, .. } = &cards[0] else { panic!("tool call") };
-        assert_eq!(id.as_str(), "call:c1");
-        assert_eq!(run.started_at, Some(10_000), "provisional start time preserved across arg completion");
-
-        // Advance clock before assistant commit: committed card takes over id and started_at with zero duplicates.
-        rig.clock.0.store(10_800, SeqCst);
-        go_tx.send(()).expect("advance to commit");
-        assert_eq!(stage_rx.recv().await, Some("committed"));
-        crate::eventually_on!(&[&handle.cell.stepped], || (handle.cell.unacked.load(SeqCst) == 0).then_some(())).await;
-        let cards = tool_cards(&handle);
-        assert_eq!(cards.len(), 1, "committed assistant tool call replaces provisional live card cleanly");
-        let ThreadItem::ToolCall { id, run, .. } = &cards[0] else { panic!("tool call") };
-        assert_eq!(id.as_str(), "call:c1");
-        assert_eq!(run.started_at, Some(10_000), "committed card preserves original provisional start time");
-        assert!(run.result.is_none());
-
-        // Tool result closes the same card.
-        rig.clock.0.store(11_200, SeqCst);
-        go_tx.send(()).expect("advance to result");
-        crate::eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && handle.cell.unacked.load(SeqCst) == 0).then_some(())).await;
-        let cards = tool_cards(&handle);
-        assert_eq!(cards.len(), 1, "tool result closes existing card without duplicating");
-        let ThreadItem::ToolCall { id, run, .. } = &cards[0] else { panic!("tool call") };
-        assert_eq!(id.as_str(), "call:c1");
-        assert!(run.result.is_some());
-
-        // Immediate frame flush was emitted on item/started for toolCall.
-        let frames = rig.feeds.frames(handle.id.as_str());
-        assert!(frames.iter().any(|(_, method, params)| method == "item/started" && params["item"]["id"] == "call:c1"));
-        assert!(frames.iter().any(|(_, method, params)| method == "thread/frame" && params["structureChanged"] == true));
-        drop(directory);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn positioned_provisional_tool_call_keeps_id_and_started_at_across_commit_and_result() {
-        let data = tempfile::tempdir().expect("data dir");
-        let store = crate::session::tests::real_store(data.path()).await;
-        let rig = Rig::new();
-        rig.clock.0.store(20_000, SeqCst);
-
-        let (stage_tx, mut stage_rx) = mpsc::unbounded_channel::<&'static str>();
-        let (go_tx, go_rx) = mpsc::unbounded_channel::<()>();
-        let steps = Arc::new(std::sync::Mutex::new(Some((stage_tx, go_rx))));
-
-        rig.set_script(Arc::new(move |run| {
-            let steps = steps.clone();
-            Box::pin(async move {
-                run.port.input_durable().await.expect("input durable");
-                let Some((stage, mut go)) = steps.lock().unwrap().take() else {
-                    return RunOutcome::Completed(Default::default());
-                };
-                run.port.item_started(provisional_call("call:p1", "p1", "read", json!({}))).await.expect("start");
-                let _ = stage.send("started");
-                go.recv().await;
-
-                run.port.item_started(provisional_call("call:p1", "p1", "read", json!({ "file_path": "p.rs" }))).await.expect("done");
-                let _ = stage.send("done");
-                go.recv().await;
-
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from("itm_00000000000000000000000000000011"),
-                        role: Some("assistant".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({
-                            "role": "assistant",
-                            "content": "",
-                            "toolCalls": [{ "id": "p1", "name": "read", "arguments": { "file_path": "p.rs" } }],
-                        }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("commit assistant");
-                let _ = stage.send("committed");
-                go.recv().await;
-
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from("itm_00000000000000000000000000000012"),
-                        role: Some("tool".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({ "role": "tool", "toolCallId": "p1", "content": "ok" }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("commit result");
-                RunOutcome::Completed(Default::default())
-            })
-        }));
-
-        let mut deps = rig.deps_parts(store);
-        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        deps.feeds = Arc::new(CoreThreadFeeds::new(&mixdog_app_protocol::limits::Limits::default(), mixdog_rt::testing::tokens().cpu_interactive));
-        let directory = SessionDirectory::new(Arc::new(deps));
-        let handle = start_thread(&directory).await;
-
-        // Attach a real positioned subscription so `thread/transcript/changed` unit frames are delivered.
-        let conn = mixdog_core_api::mock::MockConnection::new(ConnectionId(77), mixdog_core_api::mock::MockLimits::default());
-        let Reply::Subscribe(reply) = handle
-            .request(request("thread/resume", json!({ "threadId": handle.id.as_str(), "window": { "lastItems": 32 }, "positionedWindow": true }), "op-pos-sub"))
-            .await
-            .expect("thread/resume positioned")
-        else {
-            panic!("thread/resume subscribes");
-        };
-        let sub = mixdog_core_api::ids::SubscriptionId::from("sub-pos");
-        let attached = mixdog_core_api::feed::subscribe(&reply.feed, sub.clone(), reply.window, reply.resume_from, &conn).expect("attach positioned");
-        mixdog_core_api::sink::ConnectionSink::send_control_release(&conn, bytes::Bytes::from_static(b"{}"), attached.release).expect("release");
-        let _ = conn.drain_text_until(|frames| frames.iter().any(|f| f.contains("thread/snapshot"))).await;
-
-        let collect_unit_tool_calls = |raw: &[String]| -> Vec<Value> {
-            raw.iter()
-                .filter(|frame| !frame.starts_with("control:"))
-                .filter_map(|frame| frame.split_once(':'))
-                .filter_map(|(_, json)| serde_json::from_str::<Value>(json).ok())
-                .filter(|frame| frame["method"] == "thread/transcript/changed")
-                .filter_map(|frame| frame["params"]["change"]["unit"]["items"].as_array().cloned())
-                .flatten()
-                .filter(|item| item["type"] == "toolCall")
-                .collect()
-        };
-
-        turn(&handle, "read p.rs", "op-pos").await;
-
-        assert_eq!(stage_rx.recv().await, Some("started"));
-        crate::eventually_on!(&[&handle.cell.stepped], || {
-            handle
-                .cell
-                .view
-                .load_full()
-                .items
-                .iter()
-                .any(|item| matches!(item.as_ref(), ThreadItem::ToolCall { id, .. } if id.as_str() == "call:p1"))
-                .then_some(())
-        })
-        .await;
-        rig.clock.0.store(20_500, SeqCst);
-        go_tx.send(()).unwrap();
-        assert_eq!(stage_rx.recv().await, Some("done"));
-        crate::eventually_on!(&[&handle.cell.stepped], || {
-            handle
-                .cell
-                .view
-                .load_full()
-                .items
-                .iter()
-                .any(|item| matches!(item.as_ref(), ThreadItem::ToolCall { id, input, .. } if id.as_str() == "call:p1" && input == &json!({ "file_path": "p.rs" })))
-                .then_some(())
-        })
-        .await;
-        rig.clock.0.store(21_000, SeqCst);
-        go_tx.send(()).unwrap();
-        assert_eq!(stage_rx.recv().await, Some("committed"));
-        let committed_raw =
-            conn.drain_text_until(|frames| collect_unit_tool_calls(frames).iter().any(|item| item["id"] == "call:p1" && item["run"]["result"].is_null())).await;
-        let committed_units = collect_unit_tool_calls(&committed_raw);
-        let first_unit = committed_units.last().expect("committed unit toolCall");
-        assert_eq!(first_unit["id"], "call:p1", "committed positioned unit preserves provisional id");
-        assert_eq!(first_unit["run"]["startedAt"], 20_000, "committed positioned unit preserves startedAt");
-        assert_eq!(first_unit["meta"]["at"], 20_000, "committed positioned unit preserves meta.at");
-
-        // Now deliver tool result which triggers `UnitJob::Record` reread of the assistant record.
-        rig.clock.0.store(21_500, SeqCst);
-        go_tx.send(()).unwrap();
-        let closed_raw = conn.drain_text_until(|frames| collect_unit_tool_calls(frames).iter().any(|item| !item["run"]["result"].is_null())).await;
-        let after_result = collect_unit_tool_calls(&closed_raw);
-        let closed_unit = after_result.iter().rev().find(|item| !item["run"]["result"].is_null()).expect("result unit toolCall");
-        assert_eq!(closed_unit["id"], "call:p1", "reread positioned unit after result preserves provisional id");
-        assert_eq!(closed_unit["run"]["startedAt"], 20_000, "reread positioned unit preserves startedAt");
-        assert_eq!(closed_unit["meta"]["at"], 20_000, "reread positioned unit preserves meta.at");
-        reply.feed.detach(sub);
-        drop(directory);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn background_pending_ask_user_stays_open_until_detached_settle_amends_it() {
-        let data = tempfile::tempdir().expect("data dir");
-        let store = crate::session::tests::real_store(data.path()).await;
-        let rig = Rig::new();
-        rig.clock.0.store(30_000, SeqCst);
-
-        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
-        let ctl_slot = Arc::new(std::sync::Mutex::new(Some(ctl_tx)));
-        let pending_iid = "itm_00000000000000000000000000000022";
-
-        rig.set_script(Arc::new(move |run| {
-            let ctl_slot = ctl_slot.clone();
-            Box::pin(async move {
-                run.port.input_durable().await.expect("input durable");
-                let Some(ctl_tx) = ctl_slot.lock().unwrap().take() else {
-                    return RunOutcome::Completed(Default::default());
-                };
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from("itm_00000000000000000000000000000021"),
-                        role: Some("assistant".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({
-                            "role": "assistant",
-                            "content": "",
-                            "toolCalls": [{ "id": "ask-1", "name": "ask_user", "arguments": { "questions": [{ "question": "Push?", "header": "Push", "options": [{"label": "Yes", "description": "Push"}, {"label": "No", "description": "Hold"}] }] } }],
-                        }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("commit assistant ask_user");
-                run.port.ctl.send(crate::session::control::Ctl::Detach { call_id: "ask-1".into() }).await.expect("detach ask-1");
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from(pending_iid),
-                        role: Some("tool".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({
-                            "role": "tool",
-                            "toolCallId": "ask-1",
-                            "content": "background task\ntask_id: task-1",
-                            "meta": { "backgroundPending": true },
-                        }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("commit pending tool row");
-                let _ = ctl_tx.send(run.port.ctl.clone());
-                RunOutcome::Completed(Default::default())
-            })
-        }));
-
-        let mut deps = rig.deps_parts(store);
-        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        deps.feeds = Arc::new(CoreThreadFeeds::new(&mixdog_app_protocol::limits::Limits::default(), mixdog_rt::testing::tokens().cpu_interactive));
-        let directory = SessionDirectory::new(Arc::new(deps));
-        let handle = start_thread(&directory).await;
-
-        let conn = mixdog_core_api::mock::MockConnection::new(ConnectionId(88), mixdog_core_api::mock::MockLimits::default());
-        let Reply::Subscribe(reply) = handle
-            .request(request("thread/resume", json!({ "threadId": handle.id.as_str(), "window": { "lastItems": 32 }, "positionedWindow": true }), "op-bg-sub"))
-            .await
-            .expect("thread/resume positioned")
-        else {
-            panic!("thread/resume subscribes");
-        };
-        let sub = mixdog_core_api::ids::SubscriptionId::from("sub-bg");
-        let attached = mixdog_core_api::feed::subscribe(&reply.feed, sub.clone(), reply.window, reply.resume_from, &conn).expect("attach positioned");
-        mixdog_core_api::sink::ConnectionSink::send_control_release(&conn, bytes::Bytes::from_static(b"{}"), attached.release).expect("release");
-        let _ = conn.drain_text_until(|frames| frames.iter().any(|f| f.contains("thread/snapshot"))).await;
-
-        let collect_unit_tool_calls = |raw: &[String]| -> Vec<Value> {
-            raw.iter()
-                .filter(|frame| !frame.starts_with("control:"))
-                .filter_map(|frame| frame.split_once(':'))
-                .filter_map(|(_, json)| serde_json::from_str::<Value>(json).ok())
-                .filter(|frame| frame["method"] == "thread/transcript/changed")
-                .filter_map(|frame| frame["params"]["change"]["unit"]["items"].as_array().cloned())
-                .flatten()
-                .filter(|item| item["type"] == "toolCall")
-                .collect()
-        };
-
-        turn(&handle, "ask before push", "op-bg-turn").await;
-        let ctl = ctl_rx.recv().await.expect("actor control sender");
-        crate::eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && handle.cell.unacked.load(SeqCst) == 0).then_some(())).await;
-
-        // While backgrounded, the provisional tool row is stored for model history pairing, yet transcript view keeps
-        // the ask_user card open (run.result is None) so the live question card does not falsely close.
-        let open_cards: Vec<ThreadItem> = handle
-            .cell
-            .view
-            .load_full()
-            .items
-            .iter()
-            .filter(|item| matches!(item.as_ref(), ThreadItem::ToolCall { name, .. } if name == "ask_user"))
-            .map(|item| (**item).clone())
-            .collect();
-        assert_eq!(open_cards.len(), 1);
-        let ThreadItem::ToolCall { run, .. } = &open_cards[0] else { panic!("tool call") };
-        assert!(run.result.is_none(), "backgroundPending provisional row must not close ask_user card: {:?}", run.result);
-
-        // Flush the unit-job line so any turn-end re-read queued by `turn_ended` has delivered before we inspect `conn`,
-        // and verify a fresh post-turn-end positioned snapshot also keeps the detached ask_user open.
-        let Reply::Subscribe(after_turn) = handle
-            .request(request(
-                "thread/resume",
-                json!({ "threadId": handle.id.as_str(), "window": { "lastItems": 32 }, "positionedWindow": true }),
-                "op-bg-after-turn",
-            ))
-            .await
-            .expect("thread/resume after turn end")
-        else {
-            panic!("thread/resume subscribes");
-        };
-        let before_units = conn.drain_text();
-        let pending_unit = collect_unit_tool_calls(&before_units).into_iter().rev().find(|item| item["name"] == "ask_user").expect("ask_user unit");
-        assert!(pending_unit["run"]["result"].is_null(), "positioned unit stays open while backgroundPending: {pending_unit}");
-        assert_ne!(pending_unit["meta"]["status"], "interrupted", "turn-end re-read must not mark detached ask_user interrupted: {pending_unit}");
-        assert_eq!(pending_unit["run"]["completedCount"], 0, "turn-end re-read must keep detached ask_user completedCount at 0: {pending_unit}");
-
-        let conn_after = mixdog_core_api::mock::MockConnection::new(ConnectionId(90), mixdog_core_api::mock::MockLimits::default());
-        let sub_after = mixdog_core_api::ids::SubscriptionId::from("sub-bg-after");
-        let attached_after = mixdog_core_api::feed::subscribe(&after_turn.feed, sub_after.clone(), after_turn.window, after_turn.resume_from, &conn_after)
-            .expect("attach after");
-        mixdog_core_api::sink::ConnectionSink::send_control_release(&conn_after, bytes::Bytes::from_static(b"{}"), attached_after.release)
-            .expect("release after");
-        let after_snap_frames = conn_after.drain_text_until(|frames| frames.iter().any(|f| f.contains("thread/snapshot"))).await;
-        let after_snap = after_snap_frames
-            .iter()
-            .filter(|f| !f.starts_with("control:"))
-            .filter_map(|f| f.split_once(':'))
-            .filter_map(|(_, json)| serde_json::from_str::<Value>(json).ok())
-            .find(|f| f["method"] == "thread/snapshot")
-            .expect("post-turn-end positioned snapshot");
-        let snap_ask = after_snap["params"]["window"]["added"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|added| added["units"].as_array())
-            .flatten()
-            .filter_map(|unit| unit["items"].as_array())
-            .flatten()
-            .find(|item| item["type"] == "toolCall" && item["name"] == "ask_user")
-            .expect("ask_user in post-turn-end snapshot");
-        assert!(snap_ask["run"]["result"].is_null(), "post-turn-end snapshot keeps ask_user open: {snap_ask}");
-        assert_ne!(snap_ask["meta"]["status"], "interrupted", "post-turn-end snapshot must not mark detached ask_user interrupted: {snap_ask}");
-        assert_eq!(snap_ask["run"]["completedCount"], 0, "post-turn-end snapshot must keep detached ask_user completedCount at 0: {snap_ask}");
-        after_turn.feed.detach(sub_after);
-
-        // Now settle the detached call after the turn has ended.
-        ctl.send(crate::session::control::Ctl::SettleDetachedResult {
-            call_id: "ask-1".into(),
-            result_iid: pending_iid.into(),
-            body: json!({
-                "role": "tool",
-                "toolCallId": "ask-1",
-                "content": "{\"answers\":{\"Push\":\"Yes\"}}",
-            }),
-        })
-        .await
-        .expect("settle detached result");
-        ctl.send(crate::session::control::Ctl::Released { call_id: "ask-1".into() }).await.expect("release ask-1");
-
-        crate::eventually_on!(&[&handle.cell.stepped], || {
-            handle
-                .cell
-                .view
-                .load_full()
-                .items
-                .iter()
-                .any(|item| {
-                    matches!(
-                        item.as_ref(),
-                        ThreadItem::ToolCall { name, run, .. }
-                            if name == "ask_user"
-                                && matches!(&run.result, Some(mixdog_protocol::MaybeBlob::Inline(text)) if text.contains("Yes"))
-                    )
-                })
-                .then_some(())
-        })
-        .await;
-
-        let settled_frames = conn
-            .drain_text_until(|frames| {
-                collect_unit_tool_calls(frames)
-                    .iter()
-                    .any(|item| item["name"] == "ask_user" && item["run"]["result"].as_str().is_some_and(|text| text.contains("Yes")))
-            })
-            .await;
-        let settled_calls = collect_unit_tool_calls(&settled_frames);
-        assert!(
-            !settled_calls.iter().any(|item| item["name"] == "ask_user" && item["meta"]["status"] == "interrupted"),
-            "settling then releasing must not emit an interrupted flicker frame: {settled_calls:?}"
-        );
-        let settled_unit = settled_calls.into_iter().rev().find(|item| item["name"] == "ask_user").expect("settled ask_user unit");
-        assert!(
-            settled_unit["run"]["result"].as_str().is_some_and(|text| text.contains("Yes") && !text.contains("background task")),
-            "positioned unit updated with amended final answer: {settled_unit}"
-        );
-
-        let thread_id = handle.id.clone();
-        reply.feed.detach(sub);
-        drop(handle);
-        drop(directory);
-
-        // Cold reload from SQLite verifies FrameKind::Amend persisted the final answer over the provisional row.
-        let store2 = crate::session::tests::real_store(data.path()).await;
-        let rig2 = Rig::new();
-        let mut deps2 = rig2.deps_parts(store2);
-        deps2.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        deps2.feeds = Arc::new(CoreThreadFeeds::new(&mixdog_app_protocol::limits::Limits::default(), mixdog_rt::testing::tokens().cpu_interactive));
-        let directory2 = SessionDirectory::new(Arc::new(deps2));
-        let handle2 = directory2.open_handle(&thread_id, &mixdog_core_api::call::CallContext::internal("bg-reload-test")).await.expect("reopen thread");
-        let conn2 = mixdog_core_api::mock::MockConnection::new(ConnectionId(89), mixdog_core_api::mock::MockLimits::default());
-        let Reply::Subscribe(reply2) = handle2
-            .request(request(
-                "thread/resume",
-                json!({ "threadId": thread_id.as_str(), "window": { "lastItems": 32 }, "positionedWindow": true }),
-                "op-bg-reload",
-            ))
-            .await
-            .expect("thread/resume reload")
-        else {
-            panic!("thread/resume subscribes");
-        };
-        let sub2 = mixdog_core_api::ids::SubscriptionId::from("sub-bg-reload");
-        let attached2 = mixdog_core_api::feed::subscribe(&reply2.feed, sub2.clone(), reply2.window, reply2.resume_from, &conn2).expect("attach reload");
-        mixdog_core_api::sink::ConnectionSink::send_control_release(&conn2, bytes::Bytes::from_static(b"{}"), attached2.release).expect("release reload");
-        let snap_frames = conn2.drain_text_until(|frames| frames.iter().any(|f| f.contains("thread/snapshot"))).await;
-        let snap_json = snap_frames
-            .iter()
-            .filter(|f| !f.starts_with("control:"))
-            .filter_map(|f| f.split_once(':'))
-            .filter_map(|(_, json)| serde_json::from_str::<Value>(json).ok())
-            .find(|f| f["method"] == "thread/snapshot")
-            .expect("reload snapshot");
-        let reloaded_text = serde_json::to_string(&snap_json).expect("serialize snapshot");
-        assert!(reloaded_text.contains("Yes") && !reloaded_text.contains("background task"), "reloaded snapshot keeps amended result: {reloaded_text}");
-        reply2.feed.detach(sub2);
-        drop(directory2);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn background_pending_ask_user_reads_as_ended_when_released_without_settling() {
-        let data = tempfile::tempdir().expect("data dir");
-        let store = crate::session::tests::real_store(data.path()).await;
-        let rig = Rig::new();
-        rig.clock.0.store(30_000, SeqCst);
-
-        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
-        let ctl_slot = Arc::new(std::sync::Mutex::new(Some(ctl_tx)));
-        let pending_iid = "itm_00000000000000000000000000000042";
-
-        rig.set_script(Arc::new(move |run| {
-            let ctl_slot = ctl_slot.clone();
-            Box::pin(async move {
-                run.port.input_durable().await.expect("input durable");
-                let Some(ctl_tx) = ctl_slot.lock().unwrap().take() else {
-                    return RunOutcome::Completed(Default::default());
-                };
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from("itm_00000000000000000000000000000041"),
-                        role: Some("assistant".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({
-                            "role": "assistant",
-                            "content": "",
-                            "toolCalls": [{ "id": "ask-1", "name": "ask_user", "arguments": { "questions": [{ "question": "Push?", "header": "Push", "options": [{"label": "Yes", "description": "Push"}, {"label": "No", "description": "Hold"}] }] } }],
-                        }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("commit assistant ask_user");
-                run.port.ctl.send(crate::session::control::Ctl::Detach { call_id: "ask-1".into() }).await.expect("detach ask-1");
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from(pending_iid),
-                        role: Some("tool".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({
-                            "role": "tool",
-                            "toolCallId": "ask-1",
-                            "content": "background task\ntask_id: task-1",
-                            "meta": { "backgroundPending": true },
-                        }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("commit pending tool row");
-                let _ = ctl_tx.send(run.port.ctl.clone());
-                RunOutcome::Completed(Default::default())
-            })
-        }));
-
-        let mut deps = rig.deps_parts(store);
-        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        deps.feeds = Arc::new(CoreThreadFeeds::new(&mixdog_app_protocol::limits::Limits::default(), mixdog_rt::testing::tokens().cpu_interactive));
-        let directory = SessionDirectory::new(Arc::new(deps));
-        let handle = start_thread(&directory).await;
-
-        let conn = mixdog_core_api::mock::MockConnection::new(ConnectionId(91), mixdog_core_api::mock::MockLimits::default());
-        let Reply::Subscribe(reply) = handle
-            .request(request(
-                "thread/resume",
-                json!({ "threadId": handle.id.as_str(), "window": { "lastItems": 32 }, "positionedWindow": true }),
-                "op-bg-unsettled-sub",
-            ))
-            .await
-            .expect("thread/resume positioned")
-        else {
-            panic!("thread/resume subscribes");
-        };
-        let sub = mixdog_core_api::ids::SubscriptionId::from("sub-bg-unsettled");
-        let attached = mixdog_core_api::feed::subscribe(&reply.feed, sub.clone(), reply.window, reply.resume_from, &conn).expect("attach positioned");
-        mixdog_core_api::sink::ConnectionSink::send_control_release(&conn, bytes::Bytes::from_static(b"{}"), attached.release).expect("release");
-        let _ = conn.drain_text_until(|frames| frames.iter().any(|f| f.contains("thread/snapshot"))).await;
-
-        let collect_unit_tool_calls = |raw: &[String]| -> Vec<Value> {
-            raw.iter()
-                .filter(|frame| !frame.starts_with("control:"))
-                .filter_map(|frame| frame.split_once(':'))
-                .filter_map(|(_, json)| serde_json::from_str::<Value>(json).ok())
-                .filter(|frame| frame["method"] == "thread/transcript/changed")
-                .filter_map(|frame| frame["params"]["change"]["unit"]["items"].as_array().cloned())
-                .flatten()
-                .filter(|item| item["type"] == "toolCall")
-                .collect()
-        };
-
-        turn(&handle, "ask before push", "op-bg-unsettled-turn").await;
-        let ctl = ctl_rx.recv().await.expect("actor control sender");
-        crate::eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && handle.cell.unacked.load(SeqCst) == 0).then_some(())).await;
-
-        let _ = handle
-            .request(request(
-                "thread/resume",
-                json!({ "threadId": handle.id.as_str(), "window": { "lastItems": 32 }, "positionedWindow": true }),
-                "op-bg-unsettled-flush",
-            ))
-            .await
-            .expect("flush unit line after turn end");
-        let before_units = conn.drain_text();
-        let pending_unit = collect_unit_tool_calls(&before_units).into_iter().rev().find(|item| item["name"] == "ask_user").expect("ask_user unit");
-        assert!(pending_unit["run"]["result"].is_null(), "detached ask_user stays open after turn end: {pending_unit}");
-        assert_ne!(pending_unit["meta"]["status"], "interrupted", "detached ask_user must not be interrupted before release: {pending_unit}");
-        assert_eq!(pending_unit["run"]["completedCount"], 0, "detached ask_user completedCount stays 0 before release: {pending_unit}");
-
-        // Release the detached call without settling: its record must be re-read and shown as ended.
-        ctl.send(crate::session::control::Ctl::Released { call_id: "ask-1".into() }).await.expect("release ask-1");
-
-        let ended_frames = conn
-            .drain_text_until(|frames| collect_unit_tool_calls(frames).iter().any(|item| item["name"] == "ask_user" && item["meta"]["status"] == "interrupted"))
-            .await;
-        let ended_unit = collect_unit_tool_calls(&ended_frames).into_iter().rev().find(|item| item["name"] == "ask_user").expect("ended ask_user unit");
-        assert!(ended_unit["run"]["result"].is_null(), "unsettled release keeps null result: {ended_unit}");
-        assert_eq!(ended_unit["meta"]["status"], "interrupted", "unsettled release reads as interrupted: {ended_unit}");
-        assert_eq!(ended_unit["run"]["completedCount"], 1, "unsettled release completes the call count: {ended_unit}");
-
-        reply.feed.detach(sub);
-        drop(handle);
-        drop(directory);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_turn_failing_after_a_detached_answer_settled_keeps_the_answer() {
-        let data = tempfile::tempdir().expect("data dir");
-        let store = crate::session::tests::real_store(data.path()).await;
-        let rig = Rig::new();
-        rig.clock.0.store(30_000, SeqCst);
-
-        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
-        let fail = Arc::new(tokio::sync::Notify::new());
-        let failing = fail.clone();
-        let pending_iid = "itm_00000000000000000000000000000032";
-
-        rig.set_script(Arc::new(move |run| {
-            let ctl_tx = ctl_tx.clone();
-            let failing = failing.clone();
-            Box::pin(async move {
-                run.port.input_durable().await.expect("input durable");
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from("itm_00000000000000000000000000000031"),
-                        role: Some("assistant".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({
-                            "role": "assistant",
-                            "content": "",
-                            "toolCalls": [{ "id": "ask-1", "name": "ask_user", "arguments": { "questions": [{ "question": "Push?", "header": "Push", "options": [{"label": "Yes", "description": "Push"}, {"label": "No", "description": "Hold"}] }] } }],
-                        }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("commit assistant ask_user");
-                run.port.ctl.send(crate::session::control::Ctl::Detach { call_id: "ask-1".into() }).await.expect("detach ask-1");
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from(pending_iid),
-                        role: Some("tool".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({
-                            "role": "tool",
-                            "toolCallId": "ask-1",
-                            "content": "background task\ntask_id: task-1",
-                            "meta": { "backgroundPending": true },
-                        }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("commit pending tool row");
-                let _ = ctl_tx.send(run.port.ctl.clone());
-                failing.notified().await;
-                RunOutcome::Failed(mixdog_protocol::TurnError { message: "provider failed".into(), data: json!({}), provider_error: None })
-            })
-        }));
-
-        let mut deps = rig.deps_parts(store);
-        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        deps.feeds = Arc::new(CoreThreadFeeds::new(&mixdog_app_protocol::limits::Limits::default(), mixdog_rt::testing::tokens().cpu_interactive));
-        let directory = SessionDirectory::new(Arc::new(deps));
-        let handle = start_thread(&directory).await;
-
-        turn(&handle, "ask before push", "op-bg-fail-turn").await;
-        let ctl = ctl_rx.recv().await.expect("actor control sender");
-        ctl.send(crate::session::control::Ctl::SettleDetachedResult {
-            call_id: "ask-1".into(),
-            result_iid: pending_iid.into(),
-            body: json!({ "role": "tool", "toolCallId": "ask-1", "content": "{\"answers\":{\"Push\":\"Yes\"}}" }),
-        })
-        .await
-        .expect("settle detached result");
-        crate::eventually_on!(&[&handle.cell.stepped], || {
-            handle
-                .cell
-                .view
-                .load_full()
-                .items
-                .iter()
-                .any(|item| {
-                    matches!(
-                        item.as_ref(),
-                        ThreadItem::ToolCall { name, run, .. }
-                            if name == "ask_user"
-                                && matches!(&run.result, Some(mixdog_protocol::MaybeBlob::Inline(text)) if text.contains("Yes"))
-                    )
-                })
-                .then_some(())
-        })
-        .await;
-
-        fail.notify_one();
-        crate::eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && handle.cell.unacked.load(SeqCst) == 0).then_some(())).await;
-
-        let thread_id = handle.id.clone();
-        drop(handle);
-        drop(directory);
-
-        let store2 = crate::session::tests::real_store(data.path()).await;
-        let rig2 = Rig::new();
-        let mut deps2 = rig2.deps_parts(store2);
-        deps2.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        deps2.feeds = Arc::new(CoreThreadFeeds::new(&mixdog_app_protocol::limits::Limits::default(), mixdog_rt::testing::tokens().cpu_interactive));
-        let directory2 = SessionDirectory::new(Arc::new(deps2));
-        let handle2 = directory2.open_handle(&thread_id, &mixdog_core_api::call::CallContext::internal("bg-fail-reload-test")).await.expect("reopen thread");
-        let conn2 = mixdog_core_api::mock::MockConnection::new(ConnectionId(90), mixdog_core_api::mock::MockLimits::default());
-        let Reply::Subscribe(reply2) = handle2
-            .request(request(
-                "thread/resume",
-                json!({ "threadId": thread_id.as_str(), "window": { "lastItems": 32 }, "positionedWindow": true }),
-                "op-bg-fail-reload",
-            ))
-            .await
-            .expect("thread/resume reload")
-        else {
-            panic!("thread/resume subscribes");
-        };
-        let sub2 = mixdog_core_api::ids::SubscriptionId::from("sub-bg-fail-reload");
-        let attached2 = mixdog_core_api::feed::subscribe(&reply2.feed, sub2.clone(), reply2.window, reply2.resume_from, &conn2).expect("attach reload");
-        mixdog_core_api::sink::ConnectionSink::send_control_release(&conn2, bytes::Bytes::from_static(b"{}"), attached2.release).expect("release reload");
-        let snapshot = conn2.drain_text_until(|frames| frames.iter().any(|f| f.contains("thread/snapshot"))).await.join("\n");
-        assert!(snapshot.contains("Yes") && !snapshot.contains("background task"), "the failed turn keeps the settled answer: {snapshot}");
-        reply2.feed.detach(sub2);
-        drop(directory2);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stop_after_uncommitted_provisional_tool_call_restores_prompt_and_withdraws_card() {
-        let rig = Rig::new();
-        rig.clock.0.store(30_000, SeqCst);
-
-        let (started_tx, mut started_rx) = mpsc::unbounded_channel::<()>();
-        let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
-
-        rig.set_script(Arc::new(move |run| {
-            let started_tx = started_tx.clone();
-            Box::pin(async move {
-                run.port.input_durable().await.expect("input durable");
-                run.port.item_started(provisional_call("call:abort1", "abort1", "read", json!({}))).await.expect("start");
-                if let Some(tx) = started_tx.lock().unwrap().take() {
-                    let _ = tx.send(());
-                }
-                run.cancel.cancelled().await;
-                let _ = run.port.queue_display_settled(Vec::new(), None).await;
-                RunOutcome::Interrupted
-            })
-        }));
-
-        let mut deps = rig.deps_parts(rig.store.clone());
-        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        let directory = SessionDirectory::new(Arc::new(deps));
-        let handle = start_thread(&directory).await;
-        let ctx = || CallContext::connection(ConnectionId(1), mixdog_protocol::Origin::Local, CancellationToken::new());
-        handle
-            .request(CoreRequest {
-                method: Method("turn/start"),
-                params: json!({
-                    "threadId": handle.id,
-                    "opId": "op-start-restore",
-                    "input": {
-                        "prompt": "please inspect foo.rs",
-                        "options": { "clientSubmissionId": "sub-restore-1" }
-                    }
-                }),
-                op: Some(OpId::from("op-start-restore")),
-                ctx: ctx(),
-            })
-            .await
-            .expect("turn/start");
-
-        assert_eq!(started_rx.recv().await, Some(()));
-        crate::eventually_on!(&[&handle.cell.stepped], || {
-            handle
-                .cell
-                .view
-                .load_full()
-                .items
-                .iter()
-                .any(|item| matches!(item.as_ref(), ThreadItem::ToolCall { id, .. } if id.as_str() == "call:abort1"))
-                .then_some(())
-        })
-        .await;
-
-        let stop_reply = handle.stop(Stop { turn: None, restore_prompt: None, submission_id: None, ctx: ctx() }).await.expect("stop");
-        assert_eq!(stop_reply["aborted"], true);
-        assert_eq!(
-            stop_reply["restoreText"], "please inspect foo.rs",
-            "uncommitted provisional ToolCallStart must NOT prevent Stop from restoring the user prompt"
-        );
-        assert_eq!(stop_reply["restoredSubmissionIds"], json!(["sub-restore-1"]));
-        let frames = crate::eventually_on!(&[&handle.cell.stepped, &*rig.feeds.published], || {
-            let frames = rig.feeds.frames(handle.id.as_str());
-            frames.iter().any(|(_, method, _)| method == "turn/completed").then_some(frames)
-        })
-        .await;
-        let withdrawn = frames.iter().position(|(_, method, params)| {
-            method == "item/completed" && params["item"]["id"] == "call:abort1" && params["item"]["meta"]["ext"]["withdrawn"] == true
-        });
-        let completed = frames.iter().position(|(_, method, _)| method == "turn/completed");
-        assert!(
-            withdrawn.zip(completed).is_some_and(|(withdrawn, completed)| withdrawn < completed),
-            "the stopped turn withdraws its uncommitted provisional tool card before it completes: {:?}",
-            frames.iter().map(|(_, method, _)| method.as_str()).collect::<Vec<_>>()
-        );
-        drop(directory);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn provisional_tool_compat_rename_alias_keeps_single_card_across_commit() {
-        let rig = Rig::new();
-        rig.clock.0.store(12_000, SeqCst);
-        let (stage_tx, mut stage_rx) = mpsc::unbounded_channel::<&'static str>();
-        let (go_tx, go_rx) = mpsc::unbounded_channel::<()>();
-        let steps = Arc::new(Mutex::new(Some((stage_tx, go_rx))));
-        rig.set_script(Arc::new(move |run| {
-            let steps = steps.clone();
-            Box::pin(async move {
-                run.port.input_durable().await.expect("input durable");
-                let Some((stage, mut go)) = steps.lock().unwrap().take() else {
-                    return RunOutcome::Completed(Default::default());
-                };
-                run.port.item_started(provisional_call("call:call_synth", "call_synth", "grep", json!({}))).await.expect("synth start");
-                let _ = stage.send("started");
-                go.recv().await;
-
-                // Compat rename completion reuses synthesized card id while carrying final call_id.
-                run.port.item_started(provisional_call("call:call_synth", "call_real", "grep", json!({ "pattern": "foo" }))).await.expect("renamed done");
-                let _ = stage.send("renamed");
-                go.recv().await;
-
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from("itm_00000000000000000000000000000021"),
-                        role: Some("assistant".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({
-                            "role": "assistant",
-                            "content": "",
-                            "toolCalls": [{ "id": "call_real", "name": "grep", "arguments": { "pattern": "foo" } }],
-                        }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("commit assistant");
-                RunOutcome::Completed(Default::default())
-            })
-        }));
-
-        let mut deps = rig.deps_parts(rig.store.clone());
-        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        let directory = SessionDirectory::new(Arc::new(deps));
-        let handle = start_thread(&directory).await;
-        turn(&handle, "grep foo", "op-rename").await;
-
-        let tool_cards = |handle: &crate::session::SessionHandle| -> Vec<ThreadItem> {
-            handle.cell.view.load_full().items.iter().filter(|item| matches!(item.as_ref(), ThreadItem::ToolCall { .. })).map(|item| (**item).clone()).collect()
-        };
-
-        assert_eq!(stage_rx.recv().await, Some("started"));
-        crate::eventually_on!(&[&handle.cell.stepped], || (tool_cards(&handle).len() == 1).then_some(())).await;
-
-        rig.clock.0.store(12_400, SeqCst);
-        go_tx.send(()).unwrap();
-        assert_eq!(stage_rx.recv().await, Some("renamed"));
-        crate::eventually_on!(&[&handle.cell.stepped], || {
-            tool_cards(&handle)
-                .first()
-                .is_some_and(|card| matches!(card, ThreadItem::ToolCall { run, .. } if run.call_id.as_deref() == Some("call_real")))
-                .then_some(())
-        })
-        .await;
-        let cards = tool_cards(&handle);
-        assert_eq!(cards.len(), 1, "compat rename must update synthesized card in place with no orphan");
-        let ThreadItem::ToolCall { id, run, .. } = &cards[0] else { panic!("tool call") };
-        assert_eq!(id.as_str(), "call:call_synth");
-        assert_eq!(run.call_id.as_deref(), Some("call_real"));
-        assert_eq!(run.started_at, Some(12_000));
-
-        rig.clock.0.store(12_800, SeqCst);
-        go_tx.send(()).unwrap();
-        crate::eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && handle.cell.unacked.load(SeqCst) == 0).then_some(())).await;
-        let cards = tool_cards(&handle);
-        assert_eq!(cards.len(), 1, "committed renamed call keeps single card with no orphan");
-        let ThreadItem::ToolCall { id, run, .. } = &cards[0] else { panic!("tool call") };
-        assert_eq!(id.as_str(), "call:call_synth");
-        assert_eq!(run.call_id.as_deref(), Some("call_real"));
-        assert_eq!(run.started_at, Some(12_000));
-        drop(directory);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn provisional_tool_reused_id_after_withdrawal_gets_fresh_timestamp() {
-        let rig = Rig::new();
-        rig.clock.0.store(30_000, SeqCst);
-        let (stage_tx, mut stage_rx) = mpsc::unbounded_channel::<&'static str>();
-        let (go_tx, go_rx) = mpsc::unbounded_channel::<()>();
-        let steps = Arc::new(Mutex::new(Some((stage_tx, go_rx))));
-
-        rig.set_script(Arc::new(move |run| {
-            let steps = steps.clone();
-            Box::pin(async move {
-                run.port.input_durable().await.expect("input durable");
-                let Some((stage, mut go)) = steps.lock().unwrap().take() else {
-                    return RunOutcome::Completed(Default::default());
-                };
-                // Attempt 1 emits a provisional start that is withdrawn before commit.
-                run.port.item_started(provisional_call("call:retry1", "retry1", "read", json!({}))).await.expect("attempt 1 start");
-                let _ = stage.send("first_started");
-                go.recv().await;
-
-                run.port.queue_display_settled(Vec::new(), None).await.expect("withdraw uncommitted");
-                let _ = stage.send("withdrawn");
-                go.recv().await;
-
-                // Attempt 2 reuses the same call_id after withdrawal: must get a fresh start timestamp.
-                run.port.item_started(provisional_call("call:retry1", "retry1", "read", json!({ "file_path": "r.rs" }))).await.expect("attempt 2 start");
-                let _ = stage.send("retry_started");
-                go.recv().await;
-
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from("itm_00000000000000000000000000000031"),
-                        role: Some("assistant".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({
-                            "role": "assistant",
-                            "content": "",
-                            "toolCalls": [{ "id": "retry1", "name": "read", "arguments": { "file_path": "r.rs" } }],
-                        }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("commit retry assistant");
-                RunOutcome::Completed(Default::default())
-            })
-        }));
-
-        let mut deps = rig.deps_parts(rig.store.clone());
-        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        let directory = SessionDirectory::new(Arc::new(deps));
-        let handle = start_thread(&directory).await;
-        turn(&handle, "read r.rs", "op-retry").await;
-
-        let tool_cards = |handle: &crate::session::SessionHandle| -> Vec<ThreadItem> {
-            handle.cell.view.load_full().items.iter().filter(|item| matches!(item.as_ref(), ThreadItem::ToolCall { .. })).map(|item| (**item).clone()).collect()
-        };
-
-        assert_eq!(stage_rx.recv().await, Some("first_started"));
-        crate::eventually_on!(&[&handle.cell.stepped], || (tool_cards(&handle).len() == 1).then_some(())).await;
-        let ThreadItem::ToolCall { run, meta, .. } = &tool_cards(&handle)[0] else { panic!("tool call") };
-        assert_eq!(run.started_at, Some(30_000));
-        assert_eq!(meta.at, Some(30_000));
-
-        go_tx.send(()).unwrap();
-        assert_eq!(stage_rx.recv().await, Some("withdrawn"));
-        crate::eventually_on!(&[&handle.cell.stepped], || tool_cards(&handle).is_empty().then_some(())).await;
-
-        rig.clock.0.store(35_000, SeqCst);
-        go_tx.send(()).unwrap();
-        assert_eq!(stage_rx.recv().await, Some("retry_started"));
-        crate::eventually_on!(&[&handle.cell.stepped], || (tool_cards(&handle).len() == 1).then_some(())).await;
-        let ThreadItem::ToolCall { run, meta, .. } = &tool_cards(&handle)[0] else { panic!("tool call") };
-        assert_eq!(run.started_at, Some(35_000), "reused id after withdrawal must get fresh started_at");
-        assert_eq!(meta.at, Some(35_000), "reused id after withdrawal must get fresh meta.at");
-
-        rig.clock.0.store(36_000, SeqCst);
-        go_tx.send(()).unwrap();
-        crate::eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && handle.cell.unacked.load(SeqCst) == 0).then_some(())).await;
-        let cards = tool_cards(&handle);
-        assert_eq!(cards.len(), 1);
-        let ThreadItem::ToolCall { run, meta, .. } = &cards[0] else { panic!("tool call") };
-        assert_eq!(run.started_at, Some(35_000), "committed retry preserves fresh retry start timestamp");
-        assert_eq!(meta.at, Some(35_000));
-        drop(directory);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn provisional_tool_partial_rewind_preserves_pre_rewind_timestamps_on_reread() {
-        let data = tempfile::tempdir().expect("data dir");
-        let store = crate::session::tests::real_store(data.path()).await;
-        let rig = Rig::new();
-        let turn_num = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let turn_num_script = turn_num.clone();
-        let (stage_tx, mut stage_rx) = mpsc::unbounded_channel::<&'static str>();
-        let (go_tx, go_rx) = mpsc::unbounded_channel::<()>();
-        let go_rx = Arc::new(tokio::sync::Mutex::new(go_rx));
-
-        rig.set_script(Arc::new(move |run| {
-            let n = turn_num_script.fetch_add(1, SeqCst);
-            let stage_tx = stage_tx.clone();
-            let go_rx = go_rx.clone();
-            Box::pin(async move {
-                run.port.input_durable().await.expect("input durable");
-                let (call_id, assistant_iid, result_iid) = match n {
-                    0 => ("c_keep", "itm_00000000000000000000000000000041", "itm_00000000000000000000000000000042"),
-                    1 => ("c_drop", "itm_00000000000000000000000000000043", "itm_00000000000000000000000000000044"),
-                    _ => ("c_drop", "itm_00000000000000000000000000000045", "itm_00000000000000000000000000000046"),
-                };
-                run.port.item_started(provisional_call(&format!("call:{call_id}"), call_id, "read", json!({}))).await.expect("provisional start");
-                let _ = stage_tx.send(call_id);
-                let _ = go_rx.lock().await.recv().await;
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from(assistant_iid),
-                        role: Some("assistant".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({
-                            "role": "assistant",
-                            "content": "",
-                            "toolCalls": [{ "id": call_id, "name": "read", "arguments": { "file_path": "f.rs" } }],
-                        }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("commit assistant");
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from(result_iid),
-                        role: Some("tool".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({ "role": "tool", "toolCallId": call_id, "content": "ok" }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("commit result");
-                RunOutcome::Completed(Default::default())
-            })
-        }));
-
-        let mut deps = rig.deps_parts(store);
-        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        deps.feeds = Arc::new(CoreThreadFeeds::new(&mixdog_app_protocol::limits::Limits::default(), mixdog_rt::testing::tokens().cpu_interactive));
-        let directory = SessionDirectory::new(Arc::new(deps));
-        let handle = start_thread(&directory).await;
-
-        let run_provisional_turn = |prompt: &'static str, op: &'static str, expected_call: &'static str, start_ms: u64, commit_ms: u64| {
-            let handle = handle.clone();
-            let clock = rig.clock.clone();
-            let go_tx = go_tx.clone();
-            async move {
-                clock.0.store(start_ms, SeqCst);
-                turn(&handle, prompt, op).await;
-                crate::eventually_on!(&[&handle.cell.stepped], || {
-                    handle
-                        .cell
-                        .view
-                        .load_full()
-                        .items
-                        .iter()
-                        .any(|item| {
-                            matches!(
-                                item.as_ref(),
-                                ThreadItem::ToolCall { id, run, .. }
-                                    if id.as_str() == format!("call:{expected_call}") && run.started_at == Some(start_ms as i64)
-                            )
-                        })
-                        .then_some(())
-                })
-                .await;
-                clock.0.store(commit_ms, SeqCst);
-                go_tx.send(()).unwrap();
-                crate::eventually_on!(&[&handle.cell.stepped], || crate::session::tests::settled_idle(&handle).then_some(())).await;
-            }
-        };
-
-        let t1 = run_provisional_turn("first turn", "op-t1", "c_keep", 40_000, 40_500);
-        t1.await;
-        assert_eq!(stage_rx.recv().await, Some("c_keep"));
-
-        let t2 = run_provisional_turn("second turn", "op-t2", "c_drop", 50_000, 50_500);
-        t2.await;
-        assert_eq!(stage_rx.recv().await, Some("c_drop"));
-
-        // Find the second user message to partially rewind back before turn 2 (preserving turn 1).
-        let second_user_id = handle
-            .cell
-            .view
-            .load_full()
-            .items
-            .iter()
-            .filter_map(|item| match item.as_ref() {
-                ThreadItem::UserMessage { id, .. } => Some(id.clone()),
-                _ => None,
-            })
-            .nth(1)
-            .expect("second user message");
-
-        handle
-            .request(request("thread/rewind", json!({ "threadId": handle.id, "opId": "op-rewind", "itemId": second_user_id }), "op-rewind"))
-            .await
-            .expect("partial rewind");
-        crate::eventually_on!(&[&handle.cell.stepped], || {
-            let view = handle.cell.view.load_full();
-            let has_drop = view.items.iter().any(|item| matches!(item.as_ref(), ThreadItem::ToolCall { run, .. } if run.call_id.as_deref() == Some("c_drop")));
-            (crate::session::tests::settled_idle(&handle) && !has_drop).then_some(())
-        })
-        .await;
-
-        // Attach a positioned subscription after the rewind so its snapshot comes from the reread `self.tail`.
-        let conn = mixdog_core_api::mock::MockConnection::new(ConnectionId(88), mixdog_core_api::mock::MockLimits::default());
-        let Reply::Subscribe(reply) = handle
-            .request(request(
-                "thread/resume",
-                json!({ "threadId": handle.id.as_str(), "window": { "lastItems": 32 }, "positionedWindow": true }),
-                "op-pos-after-rewind",
-            ))
-            .await
-            .expect("thread/resume after rewind")
-        else {
-            panic!("thread/resume subscribes");
-        };
-        let sub = mixdog_core_api::ids::SubscriptionId::from("sub-rewind");
-        let attached = mixdog_core_api::feed::subscribe(&reply.feed, sub.clone(), reply.window, reply.resume_from, &conn).expect("attach");
-        mixdog_core_api::sink::ConnectionSink::send_control_release(&conn, bytes::Bytes::from_static(b"{}"), attached.release).expect("release");
-        let snap_raw = conn.drain_text_until(|frames| frames.iter().any(|f| f.contains("thread/snapshot"))).await;
-        let snap_items: Vec<Value> = snap_raw
-            .iter()
-            .filter(|frame| !frame.starts_with("control:"))
-            .filter_map(|frame| frame.split_once(':'))
-            .filter_map(|(_, json)| serde_json::from_str::<Value>(json).ok())
-            .filter(|frame| frame["method"] == "thread/snapshot")
-            .filter_map(|frame| frame["params"]["window"]["added"].as_array().cloned())
-            .flatten()
-            .filter_map(|range| range["units"].as_array().cloned())
-            .flatten()
-            .filter_map(|unit| unit["items"].as_array().cloned())
-            .flatten()
-            .filter(|item| item["type"] == "toolCall")
-            .collect();
-        assert_eq!(snap_items.len(), 1, "only pre-rewind committed tool call survives partial rewind");
-        assert_eq!(snap_items[0]["id"], "call:c_keep", "pre-rewind committed tool call keeps provisional id on reread");
-        assert_eq!(snap_items[0]["run"]["startedAt"], 40_000, "pre-rewind committed tool call keeps original startedAt on reread");
-        assert_eq!(snap_items[0]["meta"]["at"], 40_000, "pre-rewind committed tool call keeps original meta.at on reread");
-        reply.feed.detach(sub);
-
-        // Turn 3 reuses the rewound-away call id (`c_drop`): must be accepted and get its fresh timestamp (60_000).
-        let t3 = run_provisional_turn("third turn", "op-t3", "c_drop", 60_000, 60_500);
-        t3.await;
-        assert_eq!(stage_rx.recv().await, Some("c_drop"));
-        let reused_card = handle
-            .cell
-            .view
-            .load_full()
-            .items
-            .iter()
-            .find_map(|item| match item.as_ref() {
-                ThreadItem::ToolCall { id, run, meta, .. } if run.call_id.as_deref() == Some("c_drop") => Some((id.clone(), run.started_at, meta.at)),
-                _ => None,
-            })
-            .expect("reused post-rewind tool call card");
-        assert_eq!(reused_card.0.as_str(), "call:c_drop");
-        assert_eq!(reused_card.1, Some(60_000), "rewound-away call id must not inherit old pre-rewind timestamp");
-        assert_eq!(reused_card.2, Some(60_000));
-        drop(directory);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn provisional_tool_items_read_matches_item_completed_id() {
-        let data = tempfile::tempdir().expect("data dir");
-        let store = crate::session::tests::real_store(data.path()).await;
-        let rig = Rig::new();
-        rig.clock.0.store(50_000, SeqCst);
-
-        let (stage_tx, mut stage_rx) = mpsc::unbounded_channel::<&'static str>();
-        let (go_tx, go_rx) = mpsc::unbounded_channel::<()>();
-        let steps = Arc::new(Mutex::new(Some((stage_tx, go_rx))));
-
-        rig.set_script(Arc::new(move |run| {
-            let steps = steps.clone();
-            Box::pin(async move {
-                run.port.input_durable().await.expect("input durable");
-                let Some((stage, mut go)) = steps.lock().unwrap().take() else {
-                    return RunOutcome::Completed(Default::default());
-                };
-                // Ordinary provisional call and compat-renamed provisional call in one turn.
-                run.port.item_started(provisional_call("call:read_ok", "read_ok", "read", json!({}))).await.expect("ordinary start");
-                run.port.item_started(provisional_call("call:synth_1", "synth_1", "grep", json!({}))).await.expect("compat start");
-                run.port.item_started(provisional_call("call:synth_1", "real_1", "grep", json!({ "pattern": "x" }))).await.expect("compat rename");
-                let _ = stage.send("started");
-                go.recv().await;
-
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from("itm_00000000000000000000000000000051"),
-                        role: Some("assistant".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({
-                            "role": "assistant",
-                            "content": "",
-                            "toolCalls": [
-                                { "id": "read_ok", "name": "read", "arguments": { "file_path": "a.rs" } },
-                                { "id": "real_1", "name": "grep", "arguments": { "pattern": "x" } }
-                            ],
-                        }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("commit assistant");
-                RunOutcome::Completed(Default::default())
-            })
-        }));
-
-        let mut deps = rig.deps_parts(store);
-        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        let directory = SessionDirectory::new(Arc::new(deps));
-        let handle = start_thread(&directory).await;
-
-        let conn = mixdog_core_api::mock::MockConnection::new(ConnectionId(91), mixdog_core_api::mock::MockLimits::default());
-        let Reply::Subscribe(reply) = handle
-            .request(request("thread/resume", json!({ "threadId": handle.id.as_str(), "window": { "lastItems": 32 } }), "op-sub-read"))
-            .await
-            .expect("thread/resume")
-        else {
-            panic!("thread/resume subscribes");
-        };
-        let sub = mixdog_core_api::ids::SubscriptionId::from("sub-items-read");
-        let attached = mixdog_core_api::feed::subscribe(&reply.feed, sub.clone(), reply.window, reply.resume_from, &conn).expect("attach");
-        mixdog_core_api::sink::ConnectionSink::send_control_release(&conn, bytes::Bytes::from_static(b"{}"), attached.release).expect("release");
-        let _ = conn.drain_text_until(|frames| frames.iter().any(|f| f.contains("thread/snapshot"))).await;
-
-        turn(&handle, "read and grep", "op-items-read").await;
-        assert_eq!(stage_rx.recv().await, Some("started"));
-        crate::eventually_on!(&[&handle.cell.stepped], || {
-            let view = handle.cell.view.load_full();
-            let count = view.items.iter().filter(|item| matches!(item.as_ref(), ThreadItem::ToolCall { .. })).count();
-            (count == 2).then_some(())
-        })
-        .await;
-
-        rig.clock.0.store(50_500, SeqCst);
-        go_tx.send(()).unwrap();
-        let frames = conn.drain_text_until(|frames| frames.iter().filter(|f| f.contains("item/completed") && f.contains("\"toolCall\"")).count() >= 2).await;
-        let completed_ids: Vec<String> = frames
-            .iter()
-            .filter(|frame| !frame.starts_with("control:"))
-            .filter_map(|frame| frame.split_once(':'))
-            .filter_map(|(_, json)| serde_json::from_str::<Value>(json).ok())
-            .filter(|frame| frame["method"] == "item/completed" && frame["params"]["item"]["type"] == "toolCall")
-            .filter_map(|frame| frame["params"]["item"]["id"].as_str().map(str::to_owned))
-            .collect();
-        assert_eq!(completed_ids, vec!["call:read_ok".to_owned(), "call:synth_1".to_owned()]);
-
-        let Reply::Value(read_reply) = mixdog_core_api::ThreadDirectory::request(
-            &directory,
-            request("thread/items/read", json!({ "threadId": handle.id.as_str(), "itemIds": completed_ids }), "op-read-completed"),
-        )
-        .await
-        .expect("thread/items/read must succeed for exact item/completed ids") else {
-            panic!("thread/items/read returns value");
-        };
-        let items = read_reply["items"].as_array().expect("items array");
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0]["id"], "call:read_ok");
-        assert_eq!(items[0]["run"]["callId"], "read_ok");
-        assert_eq!(items[0]["run"]["startedAt"], 50_000);
-        assert_eq!(items[0]["meta"]["at"], 50_000);
-        assert_eq!(items[1]["id"], "call:synth_1");
-        assert_eq!(items[1]["run"]["callId"], "real_1");
-        assert_eq!(items[1]["run"]["startedAt"], 50_000);
-        assert_eq!(items[1]["meta"]["at"], 50_000);
-
-        reply.feed.detach(sub);
-        drop(directory);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn provisional_tool_encode_failure_does_not_block_retry_with_same_id() {
-        struct FailFirstAssistantCodec {
-            failed_once: std::sync::atomic::AtomicBool,
-        }
-        impl crate::session::seams::RecordCodec for FailFirstAssistantCodec {
-            fn encode(
-                &self,
-                lane: &mixdog_rt::InLane<mixdog_rt::CpuInteractive>,
-                record: &mixdog_store::schema::record::Record,
-            ) -> Result<crate::session::seams::EncodedRecord, mixdog_core_api::CoreError> {
-                if let mixdog_store::schema::record::Record::Item(item) = record
-                    && item.role.as_ref().is_some_and(|role| role.as_str() == "assistant")
-                    && !self.failed_once.swap(true, SeqCst)
-                {
-                    return Err(mixdog_core_api::CoreError::ItemTooLarge { limit: 0 });
-                }
-                crate::session::store::StoreCodec.encode(lane, record)
-            }
-        }
-
-        let rig = Rig::new();
-        rig.clock.0.store(70_000, SeqCst);
-        let (stage_tx, mut stage_rx) = mpsc::unbounded_channel::<&'static str>();
-        let (go_tx, go_rx) = mpsc::unbounded_channel::<()>();
-        let steps = Arc::new(Mutex::new(Some((stage_tx, go_rx))));
-
-        rig.set_script(Arc::new(move |run| {
-            let steps = steps.clone();
-            Box::pin(async move {
-                run.port.input_durable().await.expect("input durable");
-                let Some((stage, mut go)) = steps.lock().unwrap().take() else {
-                    return RunOutcome::Completed(Default::default());
-                };
-                // First commit fails during encode: must not poison committed_tool_calls.
-                let first_commit = run
-                    .port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from("itm_00000000000000000000000000000061"),
-                        role: Some("assistant".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({
-                            "role": "assistant",
-                            "content": "",
-                            "toolCalls": [{ "id": "enc_retry_1", "name": "read", "arguments": { "file_path": "x.rs" } }],
-                        }),
-                        prompt: None,
-                    })
-                    .await;
-                assert!(first_commit.is_err(), "first assistant encode must fail");
-                let _ = stage.send("encode_failed");
-                go.recv().await;
-
-                // Retry reuses the exact same tool call id: provisional start must be accepted (not silently dropped).
-                run.port.item_started(provisional_call("call:enc_retry_1", "enc_retry_1", "read", json!({}))).await.expect("retry provisional start");
-                let _ = stage.send("retry_started");
-                go.recv().await;
-
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from("itm_00000000000000000000000000000062"),
-                        role: Some("assistant".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({
-                            "role": "assistant",
-                            "content": "",
-                            "toolCalls": [{ "id": "enc_retry_1", "name": "read", "arguments": { "file_path": "x.rs" } }],
-                        }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("retry commit assistant");
-                RunOutcome::Completed(Default::default())
-            })
-        }));
-
-        let mut deps = rig.deps_parts(rig.store.clone());
-        deps.codec = Arc::new(FailFirstAssistantCodec { failed_once: std::sync::atomic::AtomicBool::new(false) });
-        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        let directory = SessionDirectory::new(Arc::new(deps));
-        let handle = start_thread(&directory).await;
-        turn(&handle, "read x.rs", "op-enc-fail").await;
-
-        assert_eq!(stage_rx.recv().await, Some("encode_failed"));
-        rig.clock.0.store(72_000, SeqCst);
-        go_tx.send(()).unwrap();
-
-        assert_eq!(stage_rx.recv().await, Some("retry_started"));
-        crate::eventually_on!(&[&handle.cell.stepped], || {
-            handle
-                .cell
-                .view
-                .load_full()
-                .items
-                .iter()
-                .any(|item| {
-                    matches!(
-                        item.as_ref(),
-                        ThreadItem::ToolCall { id, run, .. } if id.as_str() == "call:enc_retry_1" && run.started_at == Some(72_000)
-                    )
-                })
-                .then_some(())
-        })
-        .await;
-
-        rig.clock.0.store(73_000, SeqCst);
-        go_tx.send(()).unwrap();
-        crate::eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && handle.cell.unacked.load(SeqCst) == 0).then_some(())).await;
-        let card = handle
-            .cell
-            .view
-            .load_full()
-            .items
-            .iter()
-            .find_map(|item| match item.as_ref() {
-                ThreadItem::ToolCall { id, run, meta, .. } if run.call_id.as_deref() == Some("enc_retry_1") => Some((id.clone(), run.started_at, meta.at)),
-                _ => None,
-            })
-            .expect("committed retry tool call");
-        assert_eq!(card.0.as_str(), "call:enc_retry_1");
-        assert_eq!(card.1, Some(72_000));
-        assert_eq!(card.2, Some(72_000));
-        drop(directory);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn provisional_tool_evicted_renamed_card_reads_and_lists_without_item_not_found() {
-        let rig = Rig::new();
-        rig.clock.0.store(40_000, SeqCst);
-        let _data = tempfile::tempdir().expect("data dir");
-        let store = crate::session::tests::real_store(_data.path()).await;
-        let (stage_tx, mut stage_rx) = mpsc::unbounded_channel::<&'static str>();
-        let (go_tx, go_rx) = mpsc::unbounded_channel::<()>();
-        let steps = Arc::new(Mutex::new(Some((stage_tx, go_rx))));
-
-        rig.set_script(Arc::new(move |run| {
-            let steps = steps.clone();
-            Box::pin(async move {
-                run.port.input_durable().await.expect("input durable");
-                let Some((stage, mut go)) = steps.lock().unwrap().take() else {
-                    return RunOutcome::Completed(Default::default());
-                };
-                // Start with synthesized id, then rename in place to real provider id before committing.
-                run.port.item_started(provisional_call("call:synth_evict", "synth_evict", "grep", json!({}))).await.expect("start");
-                run.port.item_started(provisional_call("call:synth_evict", "real_evict", "grep", json!({ "pattern": "evict" }))).await.expect("rename");
-                let _ = stage.send("started");
-                go.recv().await;
-
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from("itm_00000000000000000000000000000071"),
-                        role: Some("assistant".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({
-                            "role": "assistant",
-                            "content": "",
-                            "toolCalls": [{ "id": "real_evict", "name": "grep", "arguments": { "pattern": "evict" } }],
-                        }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("commit renamed tool call");
-                // Commit additional messages to evict the renamed tool call out of `view.items` (cap = 2).
-                for i in 0..4u8 {
-                    run.port
-                        .commit_item(ItemCommit {
-                            iid: ItemId::from(format!("itm_0000000000000000000000000000007{}", i + 2)),
-                            role: Some("assistant".into()),
-                            model: true,
-                            visible: true,
-                            body: json!({ "role": "assistant", "content": format!("filler message {i}") }),
-                            prompt: None,
-                        })
-                        .await
-                        .expect("commit filler");
-                }
-                RunOutcome::Completed(Default::default())
-            })
-        }));
-
-        let mut deps = rig.deps_parts(store);
-        deps.limits.view_items = 2;
-        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        let directory = SessionDirectory::new(Arc::new(deps));
-        let handle = start_thread(&directory).await;
-        turn(&handle, "evict renamed card", "op-evict").await;
-
-        assert_eq!(stage_rx.recv().await, Some("started"));
-        crate::eventually_on!(&[&handle.cell.stepped], || {
-            handle
-                .cell
-                .view
-                .load_full()
-                .items
-                .iter()
-                .any(|item| matches!(item.as_ref(), ThreadItem::ToolCall { id, run, .. } if id.as_str() == "call:synth_evict" && run.call_id.as_deref() == Some("real_evict")))
-                .then_some(())
-        })
-        .await;
-
-        rig.clock.0.store(45_000, SeqCst);
-        go_tx.send(()).unwrap();
-        crate::eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && handle.cell.unacked.load(SeqCst) == 0).then_some(())).await;
-
-        // Confirm the renamed card has genuinely left the bounded `view.items` sliding window.
-        let view = handle.cell.view.load_full();
-        assert!(
-            !view.items.iter().any(|item| item.id().as_str() == "call:synth_evict"),
-            "renamed tool card must be evicted from view.items before testing durable reads: {:?}",
-            view.items
-        );
-
-        // `thread/items/read` with the exact `item/completed` id must succeed with original timestamps.
-        let Reply::Value(read_reply) = mixdog_core_api::ThreadDirectory::request(
-            &directory,
-            request("thread/items/read", json!({ "threadId": handle.id.as_str(), "itemIds": ["call:synth_evict"] }), "op-evict-read"),
-        )
-        .await
-        .expect("evicted renamed card must still resolve via thread/items/read") else {
-            panic!("thread/items/read returns value");
-        };
-        let read_item = &read_reply["items"][0];
-        assert_eq!(read_item["id"], "call:synth_evict");
-        assert_eq!(read_item["run"]["callId"], "real_evict");
-        assert_eq!(read_item["run"]["startedAt"], 40_000);
-        assert_eq!(read_item["meta"]["at"], 40_000);
-
-        // `thread/items/list` must also project the exact `item/completed` id and original timestamps.
-        let Reply::Value(list_reply) = mixdog_core_api::ThreadDirectory::request(
-            &directory,
-            request("thread/items/list", json!({ "threadId": handle.id.as_str(), "limit": 20 }), "op-evict-list"),
-        )
-        .await
-        .expect("thread/items/list succeeds") else {
-            panic!("thread/items/list returns value");
-        };
-        let listed_tool =
-            list_reply["data"].as_array().expect("data array").iter().find(|item| item["type"] == "toolCall").expect("evicted tool call present in items/list");
-        assert_eq!(listed_tool["id"], "call:synth_evict");
-        assert_eq!(listed_tool["run"]["callId"], "real_evict");
-        assert_eq!(listed_tool["run"]["startedAt"], 40_000);
-        assert_eq!(listed_tool["meta"]["at"], 40_000);
-
-        // `thread/turns/list` with `itemsView: true` must agree too.
-        let Reply::Value(turns_reply) = mixdog_core_api::ThreadDirectory::request(
-            &directory,
-            request("thread/turns/list", json!({ "threadId": handle.id.as_str(), "itemsView": true }), "op-evict-turns"),
-        )
-        .await
-        .expect("thread/turns/list succeeds") else {
-            panic!("thread/turns/list returns value");
-        };
-        let turn_tool = turns_reply["data"]
-            .as_array()
-            .expect("turns array")
-            .iter()
-            .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
-            .find(|item| item["type"] == "toolCall")
-            .expect("evicted tool call present in turns/list");
-        assert_eq!(turn_tool["id"], "call:synth_evict");
-        assert_eq!(turn_tool["run"]["callId"], "real_evict");
-        assert_eq!(turn_tool["run"]["startedAt"], 40_000);
-        assert_eq!(turn_tool["meta"]["at"], 40_000);
-        drop(directory);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn provisional_tool_partial_cut_commit_withdraws_unfinished_b_while_a_proceeds() {
-        let rig = Rig::new();
-        rig.clock.0.store(60_000, SeqCst);
-        let (stage_tx, mut stage_rx) = mpsc::unbounded_channel::<&'static str>();
-        let (go_tx, go_rx) = mpsc::unbounded_channel::<()>();
-        let steps = Arc::new(Mutex::new(Some((stage_tx, go_rx))));
-
-        rig.set_script(Arc::new(move |run| {
-            let steps = steps.clone();
-            Box::pin(async move {
-                run.port.input_durable().await.expect("input durable");
-                let Some((stage, mut go)) = steps.lock().unwrap().take() else {
-                    return RunOutcome::Completed(Default::default());
-                };
-                run.port.item_started(provisional_call("call:cut_a", "cut_a", "read", json!({ "file_path": "a.rs" }))).await.expect("start A");
-                run.port.item_started(provisional_call("call:cut_b", "cut_b", "grep", json!({}))).await.expect("start B");
-                let _ = stage.send("both_started");
-                go.recv().await;
-
-                // Partial-tool recovery commits assistant [A] alone while B was cut mid-stream.
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from("itm_00000000000000000000000000000081"),
-                        role: Some("assistant".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({
-                            "role": "assistant",
-                            "content": "",
-                            "toolCalls": [{ "id": "cut_a", "name": "read", "arguments": { "file_path": "a.rs" } }],
-                        }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("commit A");
-                let _ = stage.send("a_committed");
-                go.recv().await;
-
-                // Now A finishes executing and commits its result.
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from("itm_00000000000000000000000000000082"),
-                        role: Some("tool".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({
-                            "role": "tool",
-                            "toolCallId": "cut_a",
-                            "toolName": "read",
-                            "content": "file contents",
-                        }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("commit A result");
-                RunOutcome::Completed(Default::default())
-            })
-        }));
-
-        let mut deps = rig.deps_parts(rig.store.clone());
-        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        let directory = SessionDirectory::new(Arc::new(deps));
-        let handle = start_thread(&directory).await;
-        turn(&handle, "partial cut", "op-partial-cut").await;
-
-        assert_eq!(stage_rx.recv().await, Some("both_started"));
-        crate::eventually_on!(&[&handle.cell.stepped], || {
-            let view = handle.cell.view.load_full();
-            let count = view.items.iter().filter(|item| matches!(item.as_ref(), ThreadItem::ToolCall { .. })).count();
-            (count == 2).then_some(())
-        })
-        .await;
-
-        rig.clock.0.store(61_000, SeqCst);
-        go_tx.send(()).unwrap();
-        assert_eq!(stage_rx.recv().await, Some("a_committed"));
-        // Before A's result commits or turn closes, B must ALREADY be withdrawn while A remains active.
-        crate::eventually_on!(&[&handle.cell.stepped], || {
-            let frames = rig.feeds.frames(handle.id.as_str());
-            let b_withdrawn = frames.iter().any(|(_, method, params)| {
-                method == "item/completed"
-                    && params["item"]["id"] == "call:cut_b"
-                    && params["item"]["meta"]["status"] == "interrupted"
-                    && params["item"]["meta"]["ext"]["withdrawn"] == true
-            });
-            let view = handle.cell.view.load_full();
-            let b_gone = !view.items.iter().any(|item| item.id().as_str() == "call:cut_b");
-            let a_present = view.items.iter().any(|item| item.id().as_str() == "call:cut_a");
-            (b_withdrawn && b_gone && a_present).then_some(())
-        })
-        .await;
-
-        rig.clock.0.store(62_000, SeqCst);
-        go_tx.send(()).unwrap();
-        crate::eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && handle.cell.unacked.load(SeqCst) == 0).then_some(())).await;
-        let view = handle.cell.view.load_full();
-        let tool_cards: Vec<_> = view
-            .items
-            .iter()
-            .filter_map(|item| match item.as_ref() {
-                ThreadItem::ToolCall { id, run, .. } => Some((id.as_str().to_owned(), run.call_id.clone(), run.started_at, run.result.is_some())),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(tool_cards, vec![("call:cut_a".to_owned(), Some("cut_a".to_owned()), Some(60_000), true)]);
-        drop(directory);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn provisional_tool_window_demand_refits_within_frame_budget_after_id_substitution() {
-        let rig = Rig::new();
-        rig.clock.0.store(80_000, SeqCst);
-        let _data = tempfile::tempdir().expect("data dir");
-        let store = crate::session::tests::real_store(_data.path()).await;
-        let long_call_id = format!("long_{}", "z".repeat(1_024));
-        let long_item_id = format!("call:{long_call_id}");
-        let long_call_for_script = long_call_id.clone();
-        let long_item_for_script = long_item_id.clone();
-        let (stage_tx, mut stage_rx) = mpsc::unbounded_channel::<&'static str>();
-        let (go_tx, go_rx) = mpsc::unbounded_channel::<()>();
-        let steps = Arc::new(Mutex::new(Some((stage_tx, go_rx))));
-
-        rig.set_script(Arc::new(move |run| {
-            let steps = steps.clone();
-            let long_call_id = long_call_for_script.clone();
-            let long_item_id = long_item_for_script.clone();
-            Box::pin(async move {
-                run.port.input_durable().await.expect("input durable");
-                let Some((stage, mut go)) = steps.lock().unwrap().take() else {
-                    return RunOutcome::Completed(Default::default());
-                };
-                // Commit padded assistant records (~15 KiB each) followed by a tool call with a long opaque call id
-                // so the range crosses the 64 KiB frame budget.
-                for i in 0..4u8 {
-                    run.port
-                        .commit_item(ItemCommit {
-                            iid: ItemId::from(format!("itm_0000000000000000000000000000009{i}")),
-                            role: Some("assistant".into()),
-                            model: true,
-                            visible: true,
-                            body: json!({ "role": "assistant", "content": format!("pad-{i}-{}", "a".repeat(15_000)) }),
-                            prompt: None,
-                        })
-                        .await
-                        .expect("commit pad");
-                }
-                run.port.item_started(provisional_call(&long_item_id, &long_call_id, "read", json!({ "file_path": "big.rs" }))).await.expect("start long");
-                let _ = stage.send("started");
-                go.recv().await;
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from("itm_00000000000000000000000000000099"),
-                        role: Some("assistant".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({
-                            "role": "assistant",
-                            "content": "",
-                            "toolCalls": [{ "id": long_call_id, "name": "read", "arguments": { "file_path": "big.rs" } }],
-                        }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("commit long");
-                RunOutcome::Completed(Default::default())
-            })
-        }));
-
-        let mut deps = rig.deps_parts(store);
-        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        let feed_limits = mixdog_core_base::feed::FeedLimits { ring_bytes: 1 << 20, max_snapshot_bytes: 64 << 10 };
-        deps.feeds = Arc::new(CoreThreadFeeds { limits: feed_limits, cpu: mixdog_rt::testing::tokens().cpu_interactive });
-        let directory = SessionDirectory::new(Arc::new(deps));
-        let handle = start_thread(&directory).await;
-
-        turn(&handle, "budget check", "op-budget").await;
-        assert_eq!(stage_rx.recv().await, Some("started"));
-        crate::eventually_on!(&[&handle.cell.stepped], || {
-            handle.cell.view.load_full().items.iter().any(|item| item.id().as_str() == long_item_id).then_some(())
-        })
-        .await;
-        go_tx.send(()).unwrap();
-        crate::eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && handle.cell.unacked.load(SeqCst) == 0).then_some(())).await;
-
-        let limits =
-            mixdog_core_api::mock::MockLimits { queue_bytes: 256 << 10, control_reserve_bytes: 64 << 10, max_snapshot_bytes: 64 << 10, ring_bytes: 1 << 20 };
-        let conn = mixdog_core_api::mock::MockConnection::new(ConnectionId(92), limits);
-        let Reply::Subscribe(reply) = handle
-            .request(CoreRequest {
-                ctx: CallContext::connection(ConnectionId(92), mixdog_protocol::Origin::Local, CancellationToken::new()),
-                ..request("thread/resume", json!({ "threadId": handle.id.as_str(), "window": { "lastItems": 32 }, "positionedWindow": true }), "op-sub-budget")
-            })
-            .await
-            .expect("thread/resume")
-        else {
-            panic!("thread/resume subscribes");
-        };
-        let budget = mixdog_core_api::feed::FeedSource::frame_budget(&*reply.feed);
-        let sub = mixdog_core_api::ids::SubscriptionId::from("sub-budget");
-        let attached = mixdog_core_api::feed::subscribe(&reply.feed, sub.clone(), reply.window, reply.resume_from, &conn).expect("attach");
-        mixdog_core_api::sink::ConnectionSink::send_control_release(&conn, bytes::Bytes::from_static(b"{}"), attached.release).expect("release");
-        let snap_frames = conn.drain_text_until(|frames| frames.iter().any(|f| f.contains("thread/snapshot"))).await;
-        let snapshot: Value = snap_frames
-            .iter()
-            .filter_map(|f| f.split_once(':'))
-            .filter_map(|(_, json)| serde_json::from_str::<Value>(json).ok())
-            .find(|v| v["method"] == "thread/snapshot")
-            .expect("thread/snapshot");
-        let version = snapshot["params"]["window"]["windowVersion"].as_u64().expect("windowVersion");
-
-        let set_req = CoreRequest {
-            ctx: CallContext::connection(ConnectionId(92), mixdog_protocol::Origin::Local, CancellationToken::new()),
-            ..request(
-                "thread/window/set",
-                json!({
-                    "threadId": handle.id.as_str(),
-                    "subscriptionId": "sub-budget",
-                    "requestId": "req-budget-1",
-                    "baseWindowVersion": version,
-                    "want": {
-                        "ranges": [{
-                            "at": "before",
-                            "position": "h1:0:itm_00000000000000000000000000000099",
-                            "rows": 10
-                        }],
-                        "pinned": [],
-                        "followTail": false
-                    }
-                }),
-                "op-window-budget",
-            )
-        };
-        handle.request(set_req).await.expect("thread/window/set succeeds within frame budget");
-
-        let frames = conn.drain_text_until(|frames| frames.iter().any(|f| f.contains("thread/window/changed"))).await;
-        let changed_frame = frames.iter().rev().find(|f| f.contains("thread/window/changed")).expect("thread/window/changed frame");
-        let (_, payload) = changed_frame.split_once(':').expect("prefixed frame");
-        assert!(payload.len() <= budget, "positioned thread/window/changed frame ({} bytes) must stay within transport budget ({budget} bytes)", payload.len());
-        assert!(payload.contains(&long_item_id), "fitted window still carries the substituted opaque call id");
-        reply.feed.detach(sub);
-        drop(directory);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn provisional_tool_cold_resume_publishes_call_id_and_items_read_accepts_both() {
-        let rig = Rig::new();
-        rig.clock.0.store(40_000, SeqCst);
-        let _data = tempfile::tempdir().expect("data dir");
-        let store = crate::session::tests::real_store(_data.path()).await;
-        let (stage_tx, mut stage_rx) = mpsc::unbounded_channel::<&'static str>();
-        let (go_tx, go_rx) = mpsc::unbounded_channel::<()>();
-        let steps = Arc::new(Mutex::new(Some((stage_tx, go_rx))));
-        let canonical_iid = "itm_00000000000000000000000000000081";
-
-        rig.set_script(Arc::new(move |run| {
-            let steps = steps.clone();
-            Box::pin(async move {
-                run.port.input_durable().await.expect("input durable");
-                let Some((stage, mut go)) = steps.lock().unwrap().take() else {
-                    return RunOutcome::Completed(Default::default());
-                };
-                run.port.item_started(provisional_call("call:synth_cold", "synth_cold", "read", json!({}))).await.expect("start");
-                run.port.item_started(provisional_call("call:synth_cold", "real_cold", "read", json!({ "file_path": "cold.rs" }))).await.expect("rename");
-                let _ = stage.send("started");
-                go.recv().await;
-                run.port
-                    .commit_item(ItemCommit {
-                        iid: ItemId::from(canonical_iid),
-                        role: Some("assistant".into()),
-                        model: true,
-                        visible: true,
-                        body: json!({
-                            "role": "assistant",
-                            "content": "",
-                            "toolCalls": [{ "id": "real_cold", "name": "read", "arguments": { "file_path": "cold.rs" } }],
-                            "meta": { "transcript": { "at": 45_000 } }
-                        }),
-                        prompt: None,
-                    })
-                    .await
-                    .expect("commit assistant");
-                RunOutcome::Completed(Default::default())
-            })
-        }));
-
-        let mut deps = rig.deps_parts(store.clone());
-        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        let directory = SessionDirectory::new(Arc::new(deps));
-        let handle = start_thread(&directory).await;
-        let thread_id = handle.id.clone();
-        turn(&handle, "cold resume check", "op-cold").await;
-        assert_eq!(stage_rx.recv().await, Some("started"));
-        crate::eventually_on!(&[&handle.cell.stepped], || {
-            handle
-                .cell
-                .view
-                .load_full()
-                .items
-                .iter()
-                .any(|item| matches!(item.as_ref(), ThreadItem::ToolCall { id, run, .. } if id.as_str() == "call:synth_cold" && run.call_id.as_deref() == Some("real_cold")))
-                .then_some(())
-        })
-        .await;
-        rig.clock.0.store(45_000, SeqCst);
-        go_tx.send(()).unwrap();
-        crate::eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && handle.cell.unacked.load(SeqCst) == 0).then_some(())).await;
-        drop(handle);
-        drop(directory);
-
-        // Cold resume from a brand-new SessionDirectory sharing only the durable store (`directory.rs::open` -> `items_as`).
-        let rig2 = Rig::new();
-        let mut deps2 = rig2.deps_parts(store);
-        deps2.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        let directory2 = SessionDirectory::new(Arc::new(deps2));
-        let resumed = directory2.open_handle(&thread_id, &CallContext::internal("cold-resume-test")).await.expect("cold resume open");
-        let view = resumed.cell.view.load_full();
-        let cold_tool = view
-            .items
-            .iter()
-            .find_map(|item| match item.as_ref() {
-                ThreadItem::ToolCall { id, run, meta, .. } if run.call_id.as_deref() == Some("real_cold") => Some((id.clone(), run.started_at, meta.at)),
-                _ => None,
-            })
-            .expect("cold-resumed view must contain the tool call");
-        assert_eq!(cold_tool.0.as_str(), "call:synth_cold", "cold resume must publish call:* id, not canonical itm_*");
-        assert_eq!(cold_tool.1, Some(40_000), "cold resume must preserve original startedAt");
-        assert_eq!(cold_tool.2, Some(40_000), "cold resume must preserve original meta.at");
-
-        // `thread/items/read` must accept BOTH the cold-resumed `call:*` id AND the canonical `itm_*` id.
-        let Reply::Value(read_reply) = mixdog_core_api::ThreadDirectory::request(
-            &directory2,
-            request("thread/items/read", json!({ "threadId": thread_id.as_str(), "itemIds": ["call:synth_cold", canonical_iid] }), "op-cold-read"),
-        )
-        .await
-        .expect("thread/items/read must accept both call:* and canonical itm_* ids") else {
-            panic!("thread/items/read returns value");
-        };
-        let items = read_reply["items"].as_array().expect("items array");
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0]["id"], "call:synth_cold");
-        assert_eq!(items[1]["id"], "call:synth_cold");
-        assert_eq!(items[0]["run"]["startedAt"], 40_000);
-        drop(resumed);
-        drop(directory2);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn provisional_tool_items_list_byte_budget_counts_full_substituted_arguments() {
-        let rig = Rig::new();
-        rig.clock.0.store(70_000, SeqCst);
-        let _data = tempfile::tempdir().expect("data dir");
-        let store = crate::session::tests::real_store(_data.path()).await;
-        let steps = Arc::new(Mutex::new(true));
-
-        rig.set_script(Arc::new(move |run| {
-            let steps = steps.clone();
-            Box::pin(async move {
-                run.port.input_durable().await.expect("input durable");
-                if !std::mem::replace(&mut *steps.lock().unwrap(), false) {
-                    return RunOutcome::Completed(Default::default());
-                }
-                for i in 0..10u8 {
-                    let call_id = format!("big_call_{i}");
-                    let item_id = format!("call:{call_id}");
-                    let payload = "z".repeat(4_096);
-                    run.port.item_started(provisional_call(&item_id, &call_id, "write", json!({}))).await.expect("start");
-                    run.port
-                        .commit_item(ItemCommit {
-                            iid: ItemId::from(format!("itm_000000000000000000000000000000c{i}")),
-                            role: Some("assistant".into()),
-                            model: true,
-                            visible: true,
-                            body: json!({
-                                "role": "assistant",
-                                "content": "",
-                                "toolCalls": [{ "id": call_id, "name": "write", "arguments": { "content": payload } }],
-                            }),
-                            prompt: None,
-                        })
-                        .await
-                        .expect("commit big tool call");
-                }
-                RunOutcome::Completed(Default::default())
-            })
-        }));
-
-        let mut deps = rig.deps_parts(store);
-        deps.transcript = Arc::new(crate::session::transcript::RecordTranscript);
-        let directory = SessionDirectory::new(Arc::new(deps));
-        let handle = start_thread(&directory).await;
-        turn(&handle, "byte budget check", "op-bytes").await;
-        crate::eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && handle.cell.unacked.load(SeqCst) == 0).then_some(())).await;
-
-        // With 10 substituted ~4 KiB tool rows (+ 1 user row = 11 rows) and byteBudget=5000,
-        // full argument bytes exceed 5000 on the 2nd row so paging must stop at MIN_ROWS (8),
-        // NOT return all 11 rows (which happened when summary display_row bytes overwrote row.bytes).
-        let Reply::Value(list_reply) = mixdog_core_api::ThreadDirectory::request(
-            &directory,
-            request("thread/items/list", json!({ "threadId": handle.id.as_str(), "limit": 50, "byteBudget": 5_000 }), "op-bytes-list"),
-        )
-        .await
-        .expect("thread/items/list succeeds") else {
-            panic!("thread/items/list returns value");
-        };
-        let data = list_reply["data"].as_array().expect("data array");
-        assert_eq!(data.len(), 8, "byteBudget=5000 must clamp substituted 4 KiB tool rows to MIN_ROWS (8), got {}", data.len());
-        assert_eq!(list_reply["hasOlder"], true);
-        drop(directory);
-    }
-
-    #[test]
-    fn strip_ephemeral_approval_media_removes_snapshot_favicon_and_thumbnails_from_persisted_records() {
-        let mut browser_params = json!({
-            "action": "upload",
-            "request": {
-                "id": "b1",
-                "url": "https://app.example/upload",
-                "pageTitle": "Upload Photos",
-                "favicon": "data:image/png;base64,iVBORw0KGgo=",
-                "snapshot": { "dataUrl": "data:image/jpeg;base64,/9j/4AAQ", "width": 640, "height": 360 },
-                "files": [
-                    { "name": "a.png", "path": "/proj/a.png", "size": 100, "outside": false, "thumbnail": "data:image/jpeg;base64,/9j/4AAQ" },
-                    { "name": "b.txt", "path": "/proj/b.txt", "size": 50, "outside": false }
-                ]
-            }
-        });
-        let live_browser = browser_params.clone();
-        super::strip_ephemeral_approval_media(&mut browser_params);
-        assert!(live_browser["request"].get("snapshot").is_some(), "live server request keeps snapshot");
-        assert_eq!(browser_params["request"]["pageTitle"], json!("Upload Photos"));
-        assert!(browser_params["request"].get("snapshot").is_none());
-        assert!(browser_params["request"].get("favicon").is_none());
-        assert!(browser_params["request"]["files"][0].get("thumbnail").is_none());
-        assert_eq!(browser_params["request"]["files"][0]["name"], json!("a.png"));
-
-        let mut handoff_params = json!({
-            "kind": "takeover",
-            "takeover": {
-                "surface": "browser",
-                "pageTitle": "Sign in",
-                "favicon": "data:image/png;base64,iVBORw0KGgo=",
-                "snapshot": { "dataUrl": "data:image/jpeg;base64,/9j/4AAQ", "width": 640, "height": 360 }
-            },
-            "card": {
-                "kind": "takeover",
-                "takeover": {
-                    "surface": "browser",
-                    "pageTitle": "Sign in",
-                    "favicon": "data:image/png;base64,iVBORw0KGgo=",
-                    "snapshot": { "dataUrl": "data:image/jpeg;base64,/9j/4AAQ", "width": 640, "height": 360 }
-                },
-                "secret": {
-                    "surface": "browser",
-                    "pageTitle": "Password",
-                    "favicon": "data:image/png;base64,iVBORw0KGgo=",
-                    "snapshot": { "dataUrl": "data:image/jpeg;base64,/9j/4AAQ", "width": 640, "height": 360 }
-                }
-            }
-        });
-        super::strip_ephemeral_approval_media(&mut handoff_params);
-        for slot in [&handoff_params["takeover"], &handoff_params["card"]["takeover"], &handoff_params["card"]["secret"]] {
-            assert!(slot.get("snapshot").is_none());
-            assert!(slot.get("favicon").is_none());
-            assert!(slot.get("pageTitle").is_some());
-        }
-    }
+/// The live card of `item` while it is an uncommitted provisional call (stamped `provisional`, no result yet).
+fn provisional_card<'a>(live: &'a [super::state::LiveItem], item: &mixdog_core_api::ids::ItemId) -> Option<&'a super::state::LiveItem> {
+    live.iter().find(|live| {
+        matches!(&live.item, ThreadItem::ToolCall { id, output: None, run, meta, .. }
+            if id == item && run.result.is_none() && meta.ext.get("provisional") == Some(&Value::Bool(true)))
+    })
 }
 
 fn assistant_record_has_call_id(record: &Record, call_id: &str) -> bool {

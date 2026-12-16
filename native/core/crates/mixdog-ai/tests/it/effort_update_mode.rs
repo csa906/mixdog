@@ -147,3 +147,47 @@ fn a_custom_route_takes_a_per_request_effort_when_its_protocol_and_row_say_so() 
     assert!(!ask("custom-acme", Some("openai-chat"), &json!({"reasoningLevels": []})), "an explicitly empty list");
     assert!(!ask("custom-acme", Some("openai-chat"), &json!({"id": "m"})), "a row declaring nothing");
 }
+
+#[test]
+fn native_antigravity_cli_supports_auto_effort_when_row_has_ladder() {
+    use mixdog_ai::service::admin_models::{HydrationFacts, auto_effort_capable};
+    use serde_json::Map;
+
+    struct StubFacts {
+        options: Vec<String>,
+        config: Map<String, Value>,
+    }
+    impl HydrationFacts for StubFacts {
+        fn effort_items(&self, _: &str, _: &Value) -> Value {
+            Value::Array(self.options.iter().map(|v| json!({ "value": v })).collect())
+        }
+        fn fast_capable(&self, _: &str, _: &Value) -> bool {
+            false
+        }
+        fn ultrafast_capable(&self, _: &str, _: &Value) -> bool {
+            false
+        }
+        fn effort_configuration_mode(&self, _: &str, _: &str, _: &Value) -> bool {
+            false
+        }
+        fn custom_auto_effort_capable(&self, _: &str, _: Option<&Value>, _: &Value) -> bool {
+            false
+        }
+        fn provider_config(&self, _: &str) -> Map<String, Value> {
+            self.config.clone()
+        }
+    }
+
+    let cfg = Map::new();
+    let row = json!({ "id": "gemini-4-neon", "reasoningLevels": ["low", "high"] });
+    let tiered = StubFacts { options: vec!["low".into(), "high".into()], config: Map::new() };
+    assert!(auto_effort_capable(&cfg, "acp-antigravity", "gemini-4-neon", &row, None, None, &tiered));
+
+    let empty = StubFacts { options: Vec::new(), config: Map::new() };
+    assert!(!auto_effort_capable(&cfg, "acp-antigravity", "claude-opus-5-5", &json!({ "id": "claude-opus-5-5" }), None, None, &empty));
+
+    let mut disabled_cfg = Map::new();
+    disabled_cfg.insert("effortConfigurationEnabled".into(), Value::Bool(false));
+    let disabled = StubFacts { options: vec!["low".into(), "high".into()], config: disabled_cfg };
+    assert!(!auto_effort_capable(&cfg, "acp-antigravity", "gemini-4-neon", &row, None, None, &disabled));
+}

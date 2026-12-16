@@ -1,14 +1,15 @@
-//! Symbol hits: where a name is declared or mentioned, ranked, and the `find_symbol` /
-//! `symbol_search` answers built from them. Declarations come from the native symbol record
+//! Symbol hits: where a name is declared or mentioned, ranked, and the `definition` /
+//! `name_search` answers built from them. Declarations come from the native symbol record
 //! only; mentions are identifier nodes of the parse tree.
 
 use std::cmp::Ordering;
 
 use mixdog_graph::outline::identifier_hits;
+use mixdog_graph_host::wire::SourceSpan;
 use rayon::prelude::*;
 
 use super::graph::{Graph, Node, Source};
-use super::outline::{parent_index, symbol_path};
+use super::outline::{display_path, matching_path, parent_index};
 use super::symbols::Sym;
 use super::util::{head_chars, name_cmp};
 
@@ -255,6 +256,21 @@ fn declaration_hits_on_node_indexed(node: &Node, name: &str, tok_id: u32, out: &
     out.push(hit);
 }
 
+/// The declarations of `leaf` on `node` whose name path matches `name_path`, each with that path.
+fn path_hits_on_node(graph: &Graph, node: &Node, leaf: &str, name_path: &str, absolute: bool, hits: &mut Vec<Hit>) {
+    let parents = parent_index(&node.symbols);
+    for (i, sym) in node.symbols.iter().enumerate().filter(|(_, s)| s.name == leaf) {
+        let Some(path) = matching_path(graph, node, &parents, i, name_path, absolute) else {
+            continue;
+        };
+        if let Some(mut hit) = native_hit(node, &sym) {
+            hit.needs_content = hit.sig.is_none();
+            hit.name_path = Some(path);
+            hits.push(hit);
+        }
+    }
+}
+
 /// Hits of `symbol` restricted to one file `rel`, avoiding scanning the rest of the graph.
 pub(super) fn find_hits_in_file(graph: &Graph, rel: &str, symbol: &str, language: Option<&str>) -> Vec<Hit> {
     let clean = symbol.trim();
@@ -276,21 +292,8 @@ pub(super) fn find_hits_in_file(graph: &Graph, rel: &str, symbol: &str, language
         return Vec::new();
     }
     if clean.contains('/') {
-        let absolute = clean.starts_with('/');
-        let suffix = format!("/{name_path}");
-        let parents = parent_index(&node.symbols);
         let mut hits = Vec::new();
-        for (i, sym) in node.symbols.iter().enumerate().filter(|(_, s)| s.name == leaf) {
-            let path = symbol_path(node, &parents, i);
-            if path != name_path && (absolute || !path.ends_with(&suffix)) {
-                continue;
-            }
-            if let Some(mut hit) = native_hit(node, &sym) {
-                hit.needs_content = hit.sig.is_none();
-                hit.name_path = Some(path);
-                hits.push(hit);
-            }
-        }
+        path_hits_on_node(graph, node, leaf, name_path, clean.starts_with('/'), &mut hits);
         return sorted(hits);
     }
     let mut hits = Vec::new();
@@ -336,7 +339,6 @@ pub(super) fn find_hits(graph: &Graph, symbol: &str, language: Option<&str>) -> 
     let leaf = name_path.rsplit('/').next().unwrap_or("");
     if clean.contains('/') {
         let absolute = clean.starts_with('/');
-        let suffix = format!("/{name_path}");
         let tok_id = graph.token_id(leaf);
         let _ = graph.token_candidates(leaf, language).next();
         let Some(tok_id) = tok_id else {
@@ -344,18 +346,7 @@ pub(super) fn find_hits(graph: &Graph, symbol: &str, language: Option<&str>) -> 
         };
         let mut hits = Vec::new();
         for node in graph.declaring_nodes(leaf, language).filter(|n| n.has_token_id(tok_id)) {
-            let parents = parent_index(&node.symbols);
-            for (i, sym) in node.symbols.iter().enumerate().filter(|(_, s)| s.name == leaf) {
-                let path = symbol_path(node, &parents, i);
-                if path != name_path && (absolute || !path.ends_with(&suffix)) {
-                    continue;
-                }
-                if let Some(mut hit) = native_hit(node, &sym) {
-                    hit.needs_content = hit.sig.is_none();
-                    hit.name_path = Some(path);
-                    hits.push(hit);
-                }
-            }
+            path_hits_on_node(graph, node, leaf, name_path, absolute, &mut hits);
         }
         return sorted(hits);
     }
@@ -376,7 +367,8 @@ pub(super) fn find_hits(graph: &Graph, symbol: &str, language: Option<&str>) -> 
 /// The declaration a callee name resolves to: the same file's, then an imported file's,
 /// else the best-ranked in the same language.
 pub(super) fn callee_declaration(graph: &Graph, name: &str, language: Option<&str>, prefer_rel: &str) -> Option<Hit> {
-    let caller = graph.node(prefer_rel);
+    let caller_idx = graph.node_index(prefer_rel);
+    let caller = caller_idx.map(|idx| &graph.nodes[idx]);
     let effective_lang = language.or_else(|| caller.map(|n| n.lang));
     let clean = name.trim();
     if clean.is_empty() || clean.contains('/') {
@@ -400,26 +392,33 @@ pub(super) fn callee_declaration(graph: &Graph, name: &str, language: Option<&st
             return best(&own);
         }
     }
-    if let Some(caller) = caller
-        && !caller.resolved_imports.is_empty()
-    {
-        let direct: Vec<&Node> = declaring.iter().copied().filter(|n| caller.resolved_imports.contains(&n.rel)).collect();
-        if !direct.is_empty() {
-            let hits: Vec<Hit> = direct.iter().flat_map(|node| decl_hits_of(node)).collect();
-            if !hits.is_empty() {
-                return best(&hits);
+    if let Some(caller_idx) = caller_idx {
+        let caller_imports = graph.import_indices_of(caller_idx);
+        if !caller_imports.is_empty() {
+            let direct: Vec<&Node> =
+                declaring.iter().copied().filter(|n| graph.node_index(&n.rel).is_some_and(|di| caller_imports.contains(&(di as u32)))).collect();
+            if !direct.is_empty() {
+                let hits: Vec<Hit> = direct.iter().flat_map(|node| decl_hits_of(node)).collect();
+                if !hits.is_empty() {
+                    return best(&hits);
+                }
             }
-        }
-        // One re-export hop (e.g. Rust `mod.rs` or JS barrel): prefer a declaration imported by one of the caller's imports.
-        let transitive: Vec<&Node> = declaring
-            .iter()
-            .copied()
-            .filter(|n| caller.resolved_imports.iter().any(|imp| graph.node(imp).is_some_and(|m| m.resolved_imports.contains(&n.rel))))
-            .collect();
-        if !transitive.is_empty() {
-            let hits: Vec<Hit> = transitive.iter().flat_map(|node| decl_hits_of(node)).collect();
-            if !hits.is_empty() {
-                return best(&hits);
+            // One re-export hop (e.g. Rust `mod.rs` or JS barrel): prefer a declaration imported by one of the caller's imports.
+            let transitive: Vec<&Node> = declaring
+                .iter()
+                .copied()
+                .filter(|n| {
+                    graph.node_index(&n.rel).is_some_and(|di| {
+                        let di = di as u32;
+                        caller_imports.iter().any(|&imp| graph.import_indices_of(imp as usize).contains(&di))
+                    })
+                })
+                .collect();
+            if !transitive.is_empty() {
+                let hits: Vec<Hit> = transitive.iter().flat_map(|node| decl_hits_of(node)).collect();
+                if !hits.is_empty() {
+                    return best(&hits);
+                }
             }
         }
     }
@@ -453,7 +452,7 @@ pub(super) fn format_body(text: &str, start_line: u32, end_line: u32) -> String 
     let all: Vec<&str> = text.split('\n').collect();
     let start = start_line.max(1) as usize;
     let end = (end_line as usize).max(start).min(all.len());
-    (start..=end).filter_map(|n| all.get(n - 1).map(|l| format!("{n}: {l}"))).collect::<Vec<_>>().join("\n")
+    (start..=end).filter_map(|n| all.get(n - 1).map(|l| format!("{n}\t{l}"))).collect::<Vec<_>>().join("\n")
 }
 
 /// End line of a brace-delimited declaration found by indentation, when the record has none.
@@ -527,14 +526,11 @@ fn format_outside(o: &Outside) -> String {
 /// The declaration a scoped query points at but the scope excludes: first the module the
 /// scope's files import it from, then any other declaration the graph knows.
 pub(super) fn declaration_outside_scope(graph: &Graph, symbol: &str, language: Option<&str>, file_rel: &str) -> Option<Outside> {
-    if let Some(node) = graph.node(file_rel) {
-        for target in &node.resolved_imports {
-            let Some(known) = graph.node(target) else {
-                continue;
-            };
+    if let Some(node_idx) = graph.node_index(file_rel) {
+        for &target_idx in graph.import_indices_of(node_idx) {
+            let known = &graph.nodes[target_idx as usize];
             if let Some(sym) = known.symbols.iter().find(|s| s.name == symbol) {
-                let mut hit = native_hit(known, &sym)?;
-                hit.apply_facts(&sym);
+                let hit = native_hit(known, &sym)?;
                 return Some(Outside { rel: known.rel.clone(), line: sym.start_line, lang: known.lang.to_string(), facts: hit.facts() });
             }
         }
@@ -553,7 +549,7 @@ pub(super) struct FindOptions<'a> {
     /// True when the caller fixed `limit` internally (e.g. `references` declaration header), so raising `limit` has no effect.
     pub fixed_limit: bool,
     pub file_rel: Option<&'a str>,
-    pub body: bool,
+    pub body: Option<&'a mut Vec<SourceSpan>>,
     pub check_outside: bool,
     /// Set when the answer needs project-wide graph state (outside-scope declarations, full node count, or casing hints).
     pub needs_full_graph: Option<&'a std::cell::Cell<bool>>,
@@ -568,13 +564,54 @@ fn no_symbol_matches(graph: &Graph, symbol: &str, cwd: &str, opts: &FindOptions<
     if !variants.is_empty() {
         lines.push(format!("hint: indexed under different casing: {}", variants.join(", ")));
     }
+    lines.extend(owner_candidates(graph, symbol, opts.language));
     if !outside_line.is_empty() {
         lines.push(outside_line);
     }
     lines.join("\n")
 }
 
-fn best_declaration_lines(graph: &Graph, primary: &Hit, with_body: bool, lines: &mut Vec<String>) {
+/// The name a `Type/method` path declares; the name itself when it has no owner.
+pub(super) fn leaf_of(symbol: &str) -> &str {
+    symbol.trim().trim_matches('/').rsplit('/').next().unwrap_or("")
+}
+
+/// For an owner-qualified name (`Type/method`) that no declaration carries: the declarations of its last segment, each with
+/// its owner and place, so the miss names what does exist. Nothing for a plain name, a segment declared nowhere, or a path
+/// that is declared, only outside the requested files.
+fn owner_candidates(graph: &Graph, symbol: &str, language: Option<&str>) -> Option<String> {
+    const SHOWN: usize = 10;
+    let leaf = leaf_of(symbol);
+    let asked = symbol.trim().trim_matches('/');
+    if leaf.is_empty() || leaf == asked {
+        return None;
+    }
+    let mut found: Vec<(String, Hit)> = Vec::new();
+    for node in graph.declaring_nodes(leaf, language) {
+        let parents = parent_index(&node.symbols);
+        for (i, sym) in node.symbols.iter().enumerate().filter(|(_, s)| s.name == leaf) {
+            if matching_path(graph, node, &parents, i, asked, false).is_some() {
+                return None;
+            }
+            if let Some(hit) = native_hit(node, &sym) {
+                found.push((display_path(graph, node, &parents, i), hit));
+            }
+        }
+    }
+    if found.is_empty() {
+        return None;
+    }
+    found.sort_by(|a, b| compare_hits(&a.1, &b.1));
+    let owner_of = |path: &str| path.strip_suffix(leaf).and_then(|p| p.strip_suffix('/')).filter(|o| !o.is_empty()).unwrap_or("(none)").to_owned();
+    let mut lines = vec![format!("# no declaration has the path '{asked}', but '{leaf}' is declared {} time(s); its owners:", found.len())];
+    lines.extend(found.iter().take(SHOWN).map(|(path, hit)| format!("owner={}\t{}:{}", owner_of(path), hit.rel, hit.line)));
+    if found.len() > SHOWN {
+        lines.push(format!("... +{} more", found.len() - SHOWN));
+    }
+    Some(lines.join("\n"))
+}
+
+fn best_declaration_lines(graph: &Graph, primary: &Hit, body: Option<&mut Vec<SourceSpan>>, lines: &mut Vec<String>) {
     lines.push("# best declaration candidate".to_string());
     let name_path = primary.name_path.as_ref().map(|p| format!(", path={p}")).unwrap_or_default();
     let facts = primary.facts();
@@ -585,21 +622,25 @@ fn best_declaration_lines(graph: &Graph, primary: &Hit, with_body: bool, lines: 
         if facts.is_empty() { String::new() } else { format!(", {facts}") },
         primary.match_count
     ));
-    let mut body_emitted = false;
-    if with_body && let Some(source) = graph.node(&primary.rel).map(|n| n.read()).filter(|s| !s.text().is_empty()) {
+    if let Some(spans) = body
+        && let Some((node, source)) = graph.node(&primary.rel).map(|node| (node, node.read())).filter(|(_, s)| !s.text().is_empty())
+    {
         let all_lines: Vec<&str> = source.text().split('\n').collect();
         let start = primary.line.max(1);
         let end = primary.end_line.filter(|e| *e >= start).or_else(|| infer_span_end(&all_lines, start)).unwrap_or(start);
-        lines.push(format_body(source.text(), start, end));
-        body_emitted = true;
+        let text = format_body(source.text(), start, end);
+        let first = lines.iter().map(|line| line.split('\n').count()).sum::<usize>();
+        spans.push(SourceSpan { path: graph.root().join(&primary.rel), raw: node.digest, rows: first..first + text.lines().count() });
+        lines.push(text);
+        return;
     }
     let text = summary_for(graph, primary);
-    if !body_emitted && !text.is_empty() {
+    if !text.is_empty() {
         lines.push(format!("{}{text}", if primary.sig.is_some() { "signature: " } else { "" }));
     }
 }
 
-pub(super) fn find_symbol_across_graph(graph: &Graph, symbol: &str, cwd: &str, opts: FindOptions<'_>) -> String {
+pub(super) fn definition_across_graph(graph: &Graph, symbol: &str, cwd: &str, opts: FindOptions<'_>) -> String {
     // Fast path: when scoped to one file, only inspect that file; when unscoped, check declaring
     // files via CSR `SymbolIndex` first so non-declaring mention files are never read or parsed
     // when at least one declaration exists.
@@ -690,7 +731,7 @@ pub(super) fn find_symbol_across_graph(graph: &Graph, symbol: &str, cwd: &str, o
         ));
     }
     if decl_count > 1 && decl_count > candidates.len() {
-        let advice = if opts.fixed_limit { "narrow files or use find_symbol" } else { "narrow file or raise limit" };
+        let advice = if opts.fixed_limit { "pass files, or use mode:\"definition\"" } else { "pass files or raise limit" };
         lines.push(format!("  ... {} more declarations; {advice}", decl_count - candidates.len()));
     }
     for hit in type_faces.iter().take(3) {
@@ -704,7 +745,7 @@ pub(super) fn find_symbol_across_graph(graph: &Graph, symbol: &str, cwd: &str, o
         let outside_line = outside_line();
         lines.push(String::new());
         lines.push(if outside_line.is_empty() {
-            format!("(no user declaration found; likely a global/builtin identifier — all {} hits are references)", hits.len())
+            format!("(mentions only; no indexed declaration — all {} hits are references)", hits.len())
         } else {
             format!("{outside_line}\n(the {} hit(s) in the requested scope are imports/references)", hits.len())
         });
@@ -728,7 +769,7 @@ pub(super) fn augment_no_hit(result: String, empty_token: &str, graph: &Graph, c
             decl.location()
         ),
         None => format!(
-            "{empty_token}\n# '{symbol}' not present in graph rooted at {cwd} ({} files indexed). If it should exist, the target is likely outside this cwd — pass an explicit 'cwd' (repo root) or 'file' anchor, or switch Project with the session tool (set-project).",
+            "{empty_token}\n# '{symbol}' not present in graph rooted at {cwd} ({} files indexed). If it should exist, the target is likely outside this cwd — pass an explicit 'cwd' (repo root) or 'files' anchor, or switch Project with the session tool (set-project).",
             graph.nodes.len()
         ),
     }

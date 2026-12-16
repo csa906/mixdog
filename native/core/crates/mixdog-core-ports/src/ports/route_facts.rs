@@ -19,6 +19,13 @@ use mixdog_core_api::domain::provider::{ProviderAdapter, Usage};
 use mixdog_core_config::config::Config;
 use serde_json::Value;
 
+/// A quota stop an agent reported for a route: when it resets and what it covers, and the agent's own words of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentQuotaStop {
+    pub info: mixdog_core_api::domain::provider::QuotaExhaustionInfo,
+    pub said: String,
+}
+
 /// What the route services ask of the provider catalog and readiness (Node's `lookupModelMeta`,
 /// `ensureProvidersReady`, `isKnownProvider` and the capability checks), and who sends on a route.
 #[async_trait]
@@ -84,6 +91,11 @@ pub trait RouteFacts: Send + Sync {
     fn registered(&self, _provider: &str) -> Option<Arc<dyn ProviderAdapter>> {
         None
     }
+    /// The last quota stop the agent serving a route on `provider` reported for `model`, with its reset: a route an agent
+    /// serves has no provider whose quota could be read. `None` for every other route, and for one with no stop known.
+    fn agent_quota_stop(&self, _provider: &str, _model: &str) -> Option<AgentQuotaStop> {
+        None
+    }
     /// Why the provider of a route could not be made ready, as its initialization recorded it.
     fn init_error(&self, _provider: &str) -> Option<String> {
         None
@@ -111,31 +123,24 @@ pub fn clamp_chain_entry(facts: &dyn RouteFacts, config: &Obj, selected: Obj) ->
         Some(&meta),
         window.as_ref(),
         |route| {
-            let route_provider = mixdog_ai::service::admin_route::clean(route.get("provider"));
-            let route_model = mixdog_ai::service::admin_route::clean(route.get("model"));
-            let params = route.get("modelParameters").cloned().unwrap_or(Value::Null);
-            let provider_effort = mixdog_ai::effort::configured_provider_effort(config, &route_provider).or_else(|| facts.provider_effort(&route_provider));
-            let rejected = facts.effort_rejection(&route_provider, &route_model);
-            let effort_meta = facts.effort_meta(&route_provider, &route_model);
+            let params = route.get("modelParameters").unwrap_or(&Value::Null);
+            let provider_effort = mixdog_ai::effort::configured_provider_effort(config, &provider).or_else(|| facts.provider_effort(&provider));
+            let rejected = facts.effort_rejection(&provider, &model);
+            let effort_meta = facts.effort_meta(&provider, &model);
             let effort = mixdog_ai::effort::resolve_route_effort(&mixdog_ai::effort::EffortResolveInput {
-                provider: &route_provider,
-                model: &route_model,
+                provider: &provider,
+                model: &model,
                 route_effort: route.get("effort").and_then(Value::as_str),
                 provider_effort: provider_effort.as_deref(),
                 model_meta: Some(effort_meta.as_ref().unwrap_or(&meta)),
                 rejected: rejected.as_ref(),
                 fast: route.get("fast") == Some(&Value::Bool(true)),
-                model_parameters: Some(&params),
+                model_parameters: Some(params),
                 ..mixdog_ai::effort::EffortResolveInput::default()
             });
-            facts.fast_capable(&route_provider, &meta, effort.as_deref(), &params)
+            facts.fast_capable(&provider, &meta, effort.as_deref(), params)
         },
-        |route| {
-            let route_provider = mixdog_ai::service::admin_route::clean(route.get("provider"));
-            let route_model = mixdog_ai::service::admin_route::clean(route.get("model"));
-            let params = route.get("modelParameters").cloned().unwrap_or(Value::Null);
-            facts.auto_effort_capable(&route_provider, &route_model, &meta, &params)
-        },
+        |route| facts.auto_effort_capable(&provider, &model, &meta, route.get("modelParameters").unwrap_or(&Value::Null)),
     )
 }
 
@@ -164,10 +169,22 @@ pub trait AgentAsk: Send + Sync {
     /// Asks `prompt` under the instructions `system`, on the route's `model` and `effort`. `Err` tells why no answer was made.
     async fn ask(&self, model: &str, effort: Option<&str>, system: &str, prompt: &str) -> Result<AgentAnswer, String>;
 
-    /// [`Self::ask`], answered under account `account` of the account pool the agent is started from, whichever account
-    /// the pool would choose. An agent started from no pool has no account to name.
-    async fn ask_under(&self, account: &str, _model: &str, _effort: Option<&str>, _system: &str, _prompt: &str) -> Result<AgentAnswer, String> {
-        Err(format!("the agent of this route is started from no account pool; it cannot answer under account {account}"))
+    async fn ask_routed(&self, model: &str, effort: Option<&str>, system: &str, prompt: &str) -> Result<AgentAnswer, AgentAskError> {
+        self.ask(model, effort, system, prompt).await.map_err(AgentAskError::Failed)
+    }
+}
+
+#[derive(Debug)]
+pub enum AgentAskError {
+    Unavailable(String),
+    Failed(String),
+}
+
+impl AgentAskError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Unavailable(message) | Self::Failed(message) => message,
+        }
     }
 }
 
@@ -256,6 +273,14 @@ impl RouteFacts for CatalogFacts {
     }
 
     fn effort_meta(&self, provider: &str, model: &str) -> Option<Value> {
+        if provider == "openai-oauth" {
+            let mut row = self.catalog.cached_row(provider, model).filter(|row| row["id"] == model)?;
+            // A route refresh overlays these levels onto its previous metadata.
+            if !row["reasoningLevels"].is_array() {
+                Arc::make_mut(&mut row)["reasoningLevels"] = Value::Array(Vec::new());
+            }
+            return Some(Arc::unwrap_or_clone(row));
+        }
         matches!(provider, "anthropic" | "anthropic-oauth").then(|| self.catalog.anthropic_route_effort_row(model))
     }
 

@@ -17,6 +17,7 @@ use mixdog_scm::worktree::isolated::CreateWorkerRequest;
 use mixdog_scm::worktree::isolated::IntegrateWorkerRequest;
 use mixdog_scm::worktree::isolated::IntegratedContent;
 use mixdog_scm::worktree::isolated::IntegratedFileChange;
+use mixdog_scm::worktree::isolated::IsolatedWorkerRecord;
 use mixdog_scm::worktree::isolated::IsolatedWorkers;
 use mixdog_scm::worktree::isolated::IsolationError;
 use mixdog_scm::worktree::isolated::IsolationLimits;
@@ -36,6 +37,34 @@ impl ScmIsolationPort {
     pub fn with_turn_review(mut self, review: Arc<dyn TurnReviewApi>) -> Self {
         self.review = Some(review);
         self
+    }
+
+    /// What an integrate wrote into Lead's tree, recorded in `owner`'s turn review: the changes within its content budget, the
+    /// written paths as changed.
+    async fn record_review(&self, owner: Option<&str>, lead_cwd: &str, changes: impl IntoIterator<Item = IntegratedFileChange>, abs_paths: &[PathBuf]) {
+        let Some(review) = &self.review else { return };
+        let changes: Vec<_> = changes.into_iter().map(into_review_change).collect();
+        if let Some(owner) = owner
+            && !changes.is_empty()
+        {
+            review.record_tool_changes_within_budget(owner, lead_cwd, changes).await;
+        }
+        if !abs_paths.is_empty() {
+            let abs: Vec<String> = abs_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            review.note_change(Some(&abs));
+        }
+    }
+}
+
+fn worker_info(record: IsolatedWorkerRecord, cleanup_on_failure: bool) -> IsolatedWorkerInfo {
+    IsolatedWorkerInfo {
+        worker_id: record.id,
+        worktree_root: record.worktree_root,
+        effective_cwd: record.effective_cwd,
+        source_cwd: record.lead_cwd,
+        build_dir: record.build_dir,
+        worker_session_id: record.worker_session_id,
+        cleanup_on_failure,
     }
 }
 
@@ -111,14 +140,7 @@ impl IsolationPort for ScmIsolationPort {
             )
             .await
             .map_err(map_error)?;
-        Ok(IsolatedWorkerInfo {
-            worker_id: record.id,
-            worktree_root: record.worktree_root,
-            effective_cwd: record.effective_cwd,
-            build_dir: record.build_dir,
-            worker_session_id: record.worker_session_id,
-            cleanup_on_failure: true,
-        })
+        Ok(worker_info(record, true))
     }
 
     async fn integrate(
@@ -148,33 +170,11 @@ impl IsolationPort for ScmIsolationPort {
         {
             Ok(res) => res,
             Err(err) => {
-                if let Some(review) = &self.review {
-                    if let Some(owner) = owner
-                        && !err.partial_changes.is_empty()
-                    {
-                        let changes = err.partial_changes.iter().cloned().map(into_review_change).collect();
-                        review.record_tool_changes_within_budget(owner, lead_cwd, changes).await;
-                    }
-                    if !err.partial_abs_paths.is_empty() {
-                        let abs: Vec<String> = err.partial_abs_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-                        review.note_change(Some(&abs));
-                    }
-                }
+                self.record_review(owner, lead_cwd, err.partial_changes.iter().cloned(), &err.partial_abs_paths).await;
                 return Err(map_error(err));
             }
         };
-        if let Some(review) = &self.review {
-            if let Some(owner) = owner
-                && !res.applied_changes.is_empty()
-            {
-                let changes = res.applied_changes.into_iter().map(into_review_change).collect();
-                review.record_tool_changes_within_budget(owner, lead_cwd, changes).await;
-            }
-            if !res.applied_abs_paths.is_empty() {
-                let abs: Vec<String> = res.applied_abs_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-                review.note_change(Some(&abs));
-            }
-        }
+        self.record_review(owner, lead_cwd, res.applied_changes, &res.applied_abs_paths).await;
         Ok(IntegrateView {
             worker_id: res.worker_id,
             tag: (!res.worker_tag.is_empty()).then_some(res.worker_tag),
@@ -193,14 +193,7 @@ impl IsolationPort for ScmIsolationPort {
         if !asking.is_empty() && record.worker_session_id.as_deref() == Some(asking) {
             return None;
         }
-        Some(IsolatedWorkerInfo {
-            worker_id: record.id,
-            worktree_root: record.worktree_root,
-            effective_cwd: record.effective_cwd,
-            build_dir: record.build_dir,
-            worker_session_id: record.worker_session_id,
-            cleanup_on_failure: false,
-        })
+        Some(worker_info(record, false))
     }
 
     async fn worker_for_session(&self, session_id: &str, cancel: &CancellationToken) -> Option<IsolatedWorkerInfo> {
@@ -208,14 +201,7 @@ impl IsolationPort for ScmIsolationPort {
             return None;
         }
         let record = self.workers.find_worker_by_session(session_id, cancel).await.ok()??;
-        Some(IsolatedWorkerInfo {
-            worker_id: record.id,
-            worktree_root: record.worktree_root,
-            effective_cwd: record.effective_cwd,
-            build_dir: record.build_dir,
-            worker_session_id: record.worker_session_id,
-            cleanup_on_failure: false,
-        })
+        Some(worker_info(record, false))
     }
 
     async fn worker_for_tag(&self, owner_session_id: &str, tag: &str, lead_cwd: &str, cancel: &CancellationToken) -> Option<IsolatedWorkerInfo> {
@@ -224,14 +210,7 @@ impl IsolationPort for ScmIsolationPort {
         }
         let cwd = (!lead_cwd.trim().is_empty()).then(|| std::path::Path::new(lead_cwd));
         let record = self.workers.find_worker_by_tag(owner_session_id, tag, cwd, cancel).await.ok()??;
-        Some(IsolatedWorkerInfo {
-            worker_id: record.id,
-            worktree_root: record.worktree_root,
-            effective_cwd: record.effective_cwd,
-            build_dir: record.build_dir,
-            worker_session_id: record.worker_session_id,
-            cleanup_on_failure: false,
-        })
+        Some(worker_info(record, false))
     }
 
     async fn bind_worker_session(&self, worker_id: &str, session_id: &str, cancel: &CancellationToken) -> Result<(), IsolationFailure> {
@@ -347,6 +326,15 @@ mod tests {
         assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
     }
 
+    #[allow(clippy::disallowed_methods, reason = "git test fixture setup")]
+    fn init_repo(dir: &Path) {
+        crate::session::worktree::worktree_tests::copy_empty_repo(dir);
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").expect("set HEAD");
+        let mut cfg = std::fs::OpenOptions::new().append(true).open(dir.join(".git/config")).expect("open .git/config");
+        std::io::Write::write_all(&mut cfg, b"\n[user]\n\tname = Mixdog Test\n\temail = test@mixdog.local\n[core]\n\tautocrlf = false\n")
+            .expect("write .git/config");
+    }
+
     #[allow(clippy::disallowed_methods, reason = "temp dir test fixture")]
     fn make_workers(data_dir: &Path) -> Arc<IsolatedWorkers> {
         let tokens = mixdog_rt::testing::tokens();
@@ -365,10 +353,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         let data = tmp.path().join("data");
-        std::fs::create_dir_all(&repo).unwrap();
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["config", "user.name", "Mixdog Test"]);
-        git(&repo, &["config", "user.email", "test@mixdog.local"]);
+        init_repo(&repo);
         std::fs::write(repo.join("app.txt"), "base\n").unwrap();
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-m", "base"]);
@@ -488,14 +473,11 @@ mod tests {
         (workers, review)
     }
 
-    /// Regression for release 1.5.4 duplicate changes-card entries (`src/math.ts +4` and
-    /// `math.ts +4`) after isolated-worker integration: verifies at the meeting point of
-    /// `ScmIsolationPort::integrate` and `TurnReview` (real Git shadow snapshot + recovery) that
-    /// one integrated edit yields exactly one revertable entry with the project/repo-relative path
-    /// across nested folders, renames, subfolder projects, and unintegrated copies.
+    /// After isolated-worker integration a nested file edit produces one revertable entry with the
+    /// repo-relative path, not two changes-card entries (`src/math.ts +4` and `math.ts +4`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::disallowed_methods, reason = "temp dir test fixture")]
-    async fn isolated_integrate_reports_single_project_relative_entry_for_nested_renames_and_subfolder_projects() {
+    async fn isolated_integrate_reports_single_project_relative_entry_for_nested_edit() {
         use mixdog_agent::agent_tool::isolation::IsolationPort;
         use mixdog_core_api::turn_review::CallChange;
         use mixdog_core_api::turn_review::ChangesRead;
@@ -508,19 +490,10 @@ mod tests {
         let port = super::ScmIsolationPort::new(workers).with_turn_review(review.clone());
         let cancel = CancellationToken::new();
 
-        // 1. Standard Git repo: nested file edit (`src/math.ts` +4 lines) produces one entry.
         let repo = tmp.path().join("repo");
+        init_repo(&repo);
         std::fs::create_dir_all(repo.join("src")).unwrap();
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["config", "user.name", "Mixdog Test"]);
-        git(&repo, &["config", "user.email", "test@mixdog.local"]);
-        git(&repo, &["config", "core.autocrlf", "false"]);
         std::fs::write(repo.join("src/math.ts"), "export const a = 1;\n").unwrap();
-        std::fs::write(
-            repo.join("src/old.ts"),
-            "export const old1 = 1;\nexport const old2 = 2;\nexport const old3 = 3;\nexport const old4 = 4;\nexport const old5 = 5;\n",
-        )
-        .unwrap();
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-m", "base"]);
         let repo_str = repo.to_string_lossy().into_owned();
@@ -560,8 +533,39 @@ mod tests {
         assert_eq!(files1[0]["revertable"], true);
         assert!(files1[0].get("outside").is_none());
         assert!(files1[0].get("outsideTools").is_none());
+    }
 
-        // 2. Deeply nested addition + rename with edit produces one entry per change (no stray oldPath row) and undoes cleanly.
+    /// Deeply nested addition + rename with edit produces one entry per change (no stray oldPath
+    /// row) and undoes cleanly via turn review.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::disallowed_methods, reason = "temp dir test fixture")]
+    async fn isolated_integrate_reports_single_project_relative_entry_for_nested_add_and_rename() {
+        use mixdog_agent::agent_tool::isolation::IsolationPort;
+        use mixdog_core_api::turn_review::ChangesRead;
+        use mixdog_core_api::turn_review::TurnOpen;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let (workers, review) = make_isolated_review_rig(&data);
+        let port = super::ScmIsolationPort::new(workers).with_turn_review(review.clone());
+        let cancel = CancellationToken::new();
+
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/math.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(
+            repo.join("src/old.ts"),
+            "export const old1 = 1;\nexport const old2 = 2;\nexport const old3 = 3;\nexport const old4 = 4;\nexport const old5 = 5;\n",
+        )
+        .unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "base"]);
+        // Match the dirty-Lead starting state left by an earlier turn so create_worker runs on a dirty checkout.
+        let after_math = "export const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const d = 4;\nexport const e = 5;\n";
+        std::fs::write(repo.join("src/math.ts"), after_math).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+
         let tok2 = review.begin_turn(&repo_str, "lead", TurnOpen { checkpoint_id: "cp-2".into() }).await;
         let w2 = port.create_worker(&repo_str, "lead", "w2", &cancel).await.unwrap();
         port.bind_worker_session(&w2.worker_id, "sess-w2", &cancel).await.unwrap();
@@ -607,20 +611,33 @@ mod tests {
         assert!(repo.join("src/old.ts").exists(), "undo must restore renamed source");
         assert!(!repo.join("src/nested/renamed.ts").exists(), "undo must remove renamed destination");
         assert!(!repo.join("packages/core/deep/util.ts").exists(), "undo must remove nested addition");
+    }
 
-        // 3. Project that is a subfolder of its Git repository: one entry per edit/rename with repo-root-relative paths matching record root.
+    /// Project that is a subfolder of its Git repository produces one entry per edit/rename with
+    /// repo-root-relative paths matching record root.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::disallowed_methods, reason = "temp dir test fixture")]
+    async fn isolated_integrate_reports_single_project_relative_entry_for_subfolder_project() {
+        use mixdog_agent::agent_tool::isolation::IsolationPort;
+        use mixdog_core_api::turn_review::ChangesRead;
+        use mixdog_core_api::turn_review::TurnOpen;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let (workers, review) = make_isolated_review_rig(&data);
+        let port = super::ScmIsolationPort::new(workers).with_turn_review(review.clone());
+        let cancel = CancellationToken::new();
+
         let sub_repo = tmp.path().join("sub_repo");
+        init_repo(&sub_repo);
         let sub_project = sub_repo.join("apps/web");
         std::fs::create_dir_all(sub_project.join("src")).unwrap();
-        git(&sub_repo, &["init", "-b", "main"]);
-        git(&sub_repo, &["config", "user.name", "Mixdog Test"]);
-        git(&sub_repo, &["config", "user.email", "test@mixdog.local"]);
-        git(&sub_repo, &["config", "core.autocrlf", "false"]);
         std::fs::write(sub_project.join("src/math.ts"), "export const a = 1;\n").unwrap();
         std::fs::write(sub_project.join("src/old.ts"), "export const old = 1;\n").unwrap();
         git(&sub_repo, &["add", "."]);
         git(&sub_repo, &["commit", "-m", "base"]);
         let sub_project_str = sub_project.to_string_lossy().into_owned();
+        let after_math = "export const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const d = 4;\nexport const e = 5;\n";
 
         let tok_sub = review.begin_turn(&sub_project_str, "lead-sub", TurnOpen { checkpoint_id: "cp-sub".into() }).await;
         let w_sub = port.create_worker(&sub_project_str, "lead-sub", "wsub", &cancel).await.unwrap();
@@ -649,8 +666,34 @@ mod tests {
         assert_eq!(sub_ren["revertable"], true);
         assert!(sub_ren.get("outside").is_none());
         assert!(sub_ren.get("outsideTools").is_none());
+    }
 
-        // 4. Unintegrated isolated worker leaves Lead's turn changes empty.
+    /// Unintegrated isolated worker leaves Lead's turn changes empty.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::disallowed_methods, reason = "temp dir test fixture")]
+    async fn isolated_unintegrated_worker_leaves_lead_turn_changes_empty() {
+        use mixdog_agent::agent_tool::isolation::IsolationPort;
+        use mixdog_core_api::turn_review::CallChange;
+        use mixdog_core_api::turn_review::ChangesRead;
+        use mixdog_core_api::turn_review::ReviewContent;
+        use mixdog_core_api::turn_review::TurnOpen;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let (workers, review) = make_isolated_review_rig(&data);
+        let port = super::ScmIsolationPort::new(workers).with_turn_review(review.clone());
+        let cancel = CancellationToken::new();
+
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/math.ts"), "export const a = 1;\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "base"]);
+        let after_math = "export const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const d = 4;\nexport const e = 5;\n";
+        std::fs::write(repo.join("src/math.ts"), after_math).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+
         let tok_unmerged = review.begin_turn(&repo_str, "lead", TurnOpen { checkpoint_id: "cp-unmerged".into() }).await;
         let w_unmerged = port.create_worker(&repo_str, "lead", "w-unmerged", &cancel).await.unwrap();
         port.bind_worker_session(&w_unmerged.worker_id, "sess-unmerged", &cancel).await.unwrap();
@@ -675,7 +718,7 @@ mod tests {
         let _ = port.remove_worker(&w_unmerged.worker_id, &cancel).await;
     }
 
-    /// Finding 1: when an integrate's changed files exceed the tracker's remaining
+    /// When an integrate's changed files exceed the tracker's remaining
     /// `MAX_TRACKED_CONTENT_BYTES` budget, oversized paths are left to seal-time recovery instead
     /// of invalidating Lead's tracker, so Lead's own earlier edits remain measured and revertable.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -696,10 +739,7 @@ mod tests {
         let cancel = CancellationToken::new();
 
         let repo = tmp.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["config", "user.name", "Mixdog Test"]);
-        git(&repo, &["config", "user.email", "test@mixdog.local"]);
+        init_repo(&repo);
         std::fs::write(repo.join("lead.txt"), "lead-v1\n").unwrap();
         std::fs::write(repo.join("worker_big.txt"), "x".repeat(2048)).unwrap();
         git(&repo, &["add", "."]);
@@ -775,7 +815,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.join("worker_big.txt")).unwrap(), "x".repeat(2048));
     }
 
-    /// Finding 5: replacing a regular file with a folder of the same name (`D a` + `A a/b`) in an
+    /// Replacing a regular file with a folder of the same name (`D a` + `A a/b`) in an
     /// isolated worker records `a` in `createdDirs` and undoes/reapplies cleanly via turn review.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::disallowed_methods, reason = "temp dir test fixture")]
@@ -791,11 +831,7 @@ mod tests {
         let cancel = CancellationToken::new();
 
         let repo = tmp.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["config", "user.name", "Mixdog Test"]);
-        git(&repo, &["config", "user.email", "test@mixdog.local"]);
-        git(&repo, &["config", "core.autocrlf", "false"]);
+        init_repo(&repo);
         std::fs::write(repo.join("a"), "original-file\n").unwrap();
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-m", "base"]);
@@ -886,11 +922,7 @@ mod tests {
         let cancel = CancellationToken::new();
 
         let repo = tmp.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["config", "user.name", "Mixdog Test"]);
-        git(&repo, &["config", "user.email", "test@mixdog.local"]);
-        git(&repo, &["config", "core.autocrlf", "false"]);
+        init_repo(&repo);
         std::fs::write(repo.join("base.txt"), "base\n").unwrap();
         std::fs::write(repo.join("other.txt"), "other\n").unwrap();
         std::fs::write(repo.join("to_link.txt"), "regular-before\n").unwrap();
@@ -1054,11 +1086,8 @@ mod tests {
         let cancel = CancellationToken::new();
 
         let repo = tmp.path().join("repo");
+        init_repo(&repo);
         std::fs::create_dir_all(repo.join("sub")).unwrap();
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["config", "user.name", "Mixdog Test"]);
-        git(&repo, &["config", "user.email", "test@mixdog.local"]);
-        git(&repo, &["config", "core.autocrlf", "false"]);
         std::fs::write(repo.join("a_first.txt"), "a1\n").unwrap();
         std::fs::write(repo.join("sub/z_locked.txt"), "z1\n").unwrap();
         git(&repo, &["add", "."]);

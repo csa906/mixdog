@@ -186,11 +186,15 @@ test('separate test batches share tools but retain their own session data', asyn
       const data = mkdtempSync(join(tmpdir(), 'session-'));
       const cache = process.env.MIXDOG_TEST_OOXML_CACHE_DIR;
       assert.ok(cache);
+      assert.equal(process.env.MIXDOG_TEST_BUNDLE_CACHE_DIR, join(process.cwd(), 'gate-bundles'));
+      assert.equal(process.env.MIXDOG_GATE_BUNDLE_CACHE_DIR, undefined);
       appendFileSync('paths.jsonl', JSON.stringify({ data, cache }) + '\\n');
     });
   `;
   const cwd = await fixture(t, { 'a.test.mjs': child, 'b.test.mjs': child });
   const probe = `
+    import { join } from 'node:path';
+    process.env.MIXDOG_GATE_BUNDLE_CACHE_DIR = join(process.cwd(), 'gate-bundles');
     const { runNodeTests } = await import(${JSON.stringify(runNodeTestsUrl)});
     await runNodeTests(['--test'], ['a.test.mjs', 'b.test.mjs'], { argBudget: 1 });
   `;
@@ -273,7 +277,7 @@ test('a process a test leaves running is killed, while one that only names the s
   const cwd = await fixture(t, {
     'leak.test.mjs': `
       import { spawn } from 'node:child_process';
-      import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+      import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
       import { join } from 'node:path';
       import test from 'node:test';
       import { waitForFile } from ${JSON.stringify(waitForFileUrl)};
@@ -287,7 +291,8 @@ test('a process a test leaves running is killed, while one that only names the s
           stdio: 'ignore',
         });
         child.unref();
-        writeFileSync('leak.json', JSON.stringify({ pid: child.pid, scratch: process.env.TEMP }));
+        writeFileSync('leak.tmp', JSON.stringify({ pid: child.pid, scratch: process.env.TEMP }));
+        renameSync('leak.tmp', 'leak.json');
         await waitForFile('bystander.ready');
       });
     `,

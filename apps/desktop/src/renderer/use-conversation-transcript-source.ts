@@ -49,11 +49,6 @@ export function useConversationTranscriptSource({
     history.historyActive ? null : (snapshot.streamingTail as TranscriptItem | null | undefined),
     settledItems
   );
-  const requestEarlierTranscript = history.requestEarlier;
-  const requestLaterTranscript = history.requestLater;
-  const transcriptReaderAt = history.readerAt;
-  const resetTranscriptToLive = history.resetToLive;
-  const transcriptHistoryActive = history.historyActive;
   const identity = useConversationTranscriptIdentity({
     transcriptSessionKey,
     transcriptPending,
@@ -68,17 +63,27 @@ export function useConversationTranscriptSource({
     activeStreamingTail,
     liveItemCount,
     settledRowItems,
-    requestEarlierTranscript,
-    requestLaterTranscript,
+    requestEarlierTranscript: history.requestEarlier,
+    requestLaterTranscript: history.requestLater,
     /** A positioned transcript's paging: told the first and last items in the reader's view; null for a window paged by
      *  scroll offsets (`requestEarlierTranscript`, `requestLaterTranscript`). */
-    transcriptReaderAt,
-    resetTranscriptToLive,
-    transcriptHistoryActive,
+    transcriptReaderAt: history.readerAt,
+    resetTranscriptToLive: history.resetToLive,
+    transcriptHistoryActive: history.historyActive,
+    /** Older rows exist above the ones shown (undefined: the host does not say). */
+    transcriptHasOlder: history.hasOlder,
+    /** A draft has no older rows, including while its new session's first snapshot is on the way. */
+    transcriptHistoryStart: !historySessionId || history.atStart,
     /** A read of older rows is out: its page lands above the rows shown. */
     transcriptOlderReading: history.olderReading,
+    /** The rows around a record the pane is to open at are read (a search hit outside the window). */
+    transcriptAroundReading: history.aroundReading,
     /** Bot room only: older history exists above the window retention bound while no visible rows fill the pane. */
     transcriptOlderCapped: history.olderCapped,
+    /** A read the visit waited on (the rows around a record opened, the page above a tail that shows nothing) failed or
+     *  went unanswered: the rows in hand are shown, and `retryTranscriptHistory` asks again. */
+    transcriptHistoryFailed: history.historyFailed,
+    retryTranscriptHistory: history.retryHistory,
     transcriptHistoryRevision: history.revision,
     ...identity,
   };

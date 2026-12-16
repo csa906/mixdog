@@ -1,5 +1,5 @@
 //! Function-length summary for a check/fix run. Spans come from the code-graph engine's outline
-//! records (the rows `code_graph mode:"symbols"` prints as `kind name (Lstart-end)`), so the counts
+//! records (the rows `code_graph mode:"outline"` prints as `kind name (Lstart-end)`), so the counts
 //! match what the graph reports. Reading the graph is behind [`OutlineSource`].
 
 use std::collections::HashMap;
@@ -59,9 +59,7 @@ pub async fn summarize_function_lengths(source: &dyn OutlineSource, cwd: &Path, 
         let rel = file.replace('\\', "/");
         seen.entry(rel.clone()).or_insert_with(|| extension(&rel));
     }
-    let mut not_measured: Vec<String> =
-        seen.values().filter(|l| !spanned.contains(*l)).cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-    not_measured.sort();
+    let not_measured: Vec<String> = seen.values().filter(|l| !spanned.contains(*l)).cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     let over = |limit: i64| functions.iter().filter(|f| f.2 > limit).count();
     let total = functions.len();
     let (o50, o100, o150) = (over(50), over(100), over(150));

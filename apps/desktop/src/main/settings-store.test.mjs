@@ -29,6 +29,7 @@ test('desktop settings read the canonical agent section and desktop defaults', (
     browserHidDevices: false,
     browserPermissions: defaultBrowserPermissionPolicy(),
     saveChatLogins: true,
+    autoCleanupFinished: true,
     computerInstalled: false,
     browserInstalled: false,
   });
@@ -44,6 +45,7 @@ test('desktop settings read the canonical agent section and desktop defaults', (
         turnNotifications: false,
         notificationVolume: 250,
         usagePinned: false,
+        autoCleanupFinished: false,
       },
     }),
     {
@@ -68,6 +70,7 @@ test('desktop settings read the canonical agent section and desktop defaults', (
       browserHidDevices: false,
       browserPermissions: defaultBrowserPermissionPolicy(),
       saveChatLogins: true,
+      autoCleanupFinished: false,
       computerInstalled: false,
       browserInstalled: false,
     }
@@ -170,6 +173,22 @@ test('desktop capability validation accepts explicit voice enablement only', () 
       }),
     /requires a boolean/
   );
+});
+
+test('desktop capability validation takes the voice vocabulary only as an array of strings', () => {
+  const terms = ['Kubernetes', '', ' 김서연 '];
+  assert.deepEqual(requiredDesktopCapabilityRequest({ capability: 'setVoiceVocabulary', args: [terms] }), {
+    capability: 'setVoiceVocabulary',
+    args: [terms],
+  });
+  assert.deepEqual(requiredDesktopCapabilityRequest({ capability: 'setVoiceVocabulary', args: [[]] }).args, [[]]);
+  for (const bad of ['Kubernetes', null, { 0: 'a' }, ['a', 1], [null]]) {
+    assert.throws(
+      () => requiredDesktopCapabilityRequest({ capability: 'setVoiceVocabulary', args: [bad] }),
+      /vocabulary terms must be an array of strings/,
+      JSON.stringify(bad)
+    );
+  }
 });
 
 /** A port that records what the store asks of the core. */
@@ -278,4 +297,69 @@ test('activity rail pins are read and saved through the core', async () => {
   assert.deepEqual(await store.readActivityRailPins(), { pins: ['sessions'], revision: 2 });
   assert.deepEqual(await store.updateActivityRailPins(['sessions'], true), { pins: ['sessions'], revision: 3 });
   assert.deepEqual(calls[1].slice(1), ['updateActivityRailPins', [['sessions'], true]]);
+});
+
+test('watch with emitInitial shares the initial read once, preserves changes while waiting, and cleans up on failure or stop', async () => {
+  let ready;
+  const cold = recordingPort({ readSettings: () => ({ keepAwake: false }) });
+  cold.port.whenReady = () =>
+    new Promise((resolve) => {
+      ready = resolve;
+    });
+  const coldSeen = [];
+  const coldWatching = new DesktopSettingsStore(cold.port).watch((next) => coldSeen.push(next), undefined, {
+    emitInitial: true,
+  });
+  ready();
+  for (const listener of cold.watchers) listener();
+  const stopCold = await coldWatching;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(cold.calls.length, 1);
+  assert.deepEqual(coldSeen, [{ keepAwake: false }]);
+  stopCold();
+  assert.equal(cold.watchers.size, 0);
+
+  let releaseInitial;
+  let step = 0;
+  const { port, watchers } = recordingPort({
+    readSettings: () => {
+      step += 1;
+      if (step === 1) {
+        return new Promise((resolve) => {
+          releaseInitial = resolve;
+        });
+      }
+      if (step === 2) return { keepAwake: false };
+      if (step === 3) return Promise.reject(new Error('transient'));
+      return { keepAwake: true };
+    },
+  });
+  const seen = [];
+  const errors = [];
+  const watching = new DesktopSettingsStore(port).watch(
+    (next) => seen.push(next),
+    (err) => errors.push(err),
+    { emitInitial: true }
+  );
+  for (const listener of watchers) listener();
+  releaseInitial({ keepAwake: true });
+  const stop = await watching;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(seen, [{ keepAwake: true }, { keepAwake: false }]);
+
+  for (const listener of watchers) listener();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(errors.length, 1);
+  for (const listener of watchers) listener();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(seen, [{ keepAwake: true }, { keepAwake: false }, { keepAwake: true }]);
+  stop();
+  assert.equal(watchers.size, 0);
+
+  const failing = recordingPort({ readSettings: () => Promise.reject(new Error('core down')) });
+  await assert.rejects(
+    new DesktopSettingsStore(failing.port).watch(() => undefined, undefined, { emitInitial: true }),
+    /core down/
+  );
+  assert.equal(failing.watchers.size, 0);
 });

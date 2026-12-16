@@ -11,8 +11,7 @@
 /* Values follow the reference skins the user supplied: the workspace shows
    the picture nearly untouched under a faint wash, the side panel carries a
    heavier wash, and the prompt card is near-opaque. */
-/* Tinted-plate model (design/mockups/skin-tune/dream.html, after Codex Dream
-   Skin): the workspace shows the picture untouched; readability comes from
+/* Tinted-plate model (design/mockups/skin-tune/dream.html): the workspace shows the picture untouched; readability comes from
    plates in the picture's own cast (--mx-skin-hue/--mx-skin-sat, set by
    desktop-skin.ts) — the side panel at a light tint, messages and the prompt
    card at a strong one — and the ink takes the same hue. */
@@ -199,6 +198,12 @@ html[data-mixdog-skin] {
   --mx-syntax-function: var(--mx-tone-dark-syntax-function);
   --mx-syntax-variable: var(--mx-tone-dark-syntax-variable);
   --mx-syntax-meta: var(--mx-tone-dark-syntax-meta);
+}
+/* The destructive pair of the plate's tone, its ink fitted by desktop-skin.ts to read on its wash under the skin's
+   hover and press fills (the theme's pair steps aside with the theme's plates). Same (0,4,0), after the tone blocks. */
+:root[data-mixdog-skin][data-mixdog-skin-plate][data-mixdog-theme] {
+  --mx-danger: var(--mx-skin-danger);
+  --mx-danger-bg: var(--mx-skin-danger-bg);
 }
 html[data-mixdog-skin] body {
   background: var(--mx-sheet-ink);
@@ -440,6 +445,7 @@ html[data-mixdog-skin]
   .transcript-virtual-row-content
   :is(
     .question-card:not([data-agent-mode]),
+    .question-card[data-agent-mode],
     .ask-user-record,
     .turn-changes-card,
     .transcript-visualize-turn,
@@ -452,6 +458,12 @@ html[data-mixdog-skin]
    under a skin it sits on the plate (the skin's ink is read on the plate). */
 :root[data-mixdog-skin][data-mixdog-mobile-tabs] .tool-activity :is(.tool-activity-reveal, .tool-activity-content) {
   background: transparent;
+}
+/* The date divider stands on the picture too: its pill on the same plate. */
+html[data-mixdog-skin] .transcript-day-divider > time {
+  background: var(--mx-skin-card);
+  backdrop-filter: blur(18px);
+  box-shadow: inset 0 0 0 var(--mx-hairline, 1px) var(--mx-skin-edge);
 }
 /* The plate is the boundary mark; the trailing rule would dangle inside it. */
 html[data-mixdog-skin] .compaction-divider:not(.message.assistant *, .mx-chat-row *)::after {
@@ -482,4 +494,29 @@ html[data-mixdog-skin] :is(.composer-island-button-primary, .composer-island-but
 html[data-mixdog-skin] .send-button:not(.stop):not([hidden]) {
   color: var(--mx-skin-on-accent);
   background-color: var(--mx-skin-accent);
+}
+/* Persistent reasoning's mark (the ∞ and its name, wherever they show) sits on its own opaque chip, a fixed
+   fill and ink pair (01-tokens.css), so it reads alike over every plate, wash and picture. The margins take
+   back the chip's padding: rows keep their height and names their room. */
+html[data-mixdog-skin] :is(.persistent-label, .live-activity-persistent) {
+  margin-inline: -4px;
+  padding-inline: 4px;
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-persistent-chip-ink);
+  background: var(--mx-persistent-chip);
+}
+/* The picker button is as wide as its name: the chip keeps its room before the chevron. */
+html[data-mixdog-skin] .model-trigger .persistent-label {
+  margin-right: 0;
+}
+html[data-mixdog-skin] .live-activity-persistent {
+  width: 20px;
+  flex-basis: 20px;
+  margin-inline: -2px;
+  padding-inline: 2px;
+}
+/* The effort row's value clips at its edges: it lends the chip the gaps beside it. */
+html[data-mixdog-skin] .route-sheet-value:has(> .persistent-label) {
+  margin-inline: -4px;
+  padding-inline: 4px;
 }
