@@ -115,6 +115,14 @@ async function runStageWeb() {
   }
   rmSync(webDir, { recursive: true, force: true });
   cpSync(rendererDist, webDir, { recursive: true });
+  // Desktop-only first-screen hints (including query-suffixed Electron fonts) are skipped on the
+  // web/phone surface by boot.js and push the relay's /readyz asset walk over its strict checks.
+  const webIndexPath = join(webDir, 'index.html');
+  const webIndex = readFileSync(webIndexPath, 'utf8').replace(
+    /<link\b[^>]*\bdata-mixdog-surface="desktop"[^>]*>/gi,
+    ''
+  );
+  writeFileSync(webIndexPath, webIndex, 'utf8');
   mkdirSync(cacheDir, { recursive: true });
 
   const targets = [...walk(webDir)].filter((file) => COMPRESSIBLE.has(extname(file).toLowerCase()));
