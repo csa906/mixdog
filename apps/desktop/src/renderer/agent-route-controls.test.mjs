@@ -123,6 +123,31 @@ test("an agent session names its agent's default model and leaves its model cont
   assert.match(card, /Compact context/);
 });
 
+test("the session panel's Model row follows the slider preference as the composer's trigger does", async (t) => {
+  const { setModelPickerStyle } = await import('./model-picker-style-preference.ts');
+  setModelPickerStyle('slider');
+  t.after(() => setModelPickerStyle('list'));
+  const { host, root } = mountHost(t);
+  await act(async () =>
+    root.render(
+      React.createElement(ModelSelector, {
+        ...route,
+        effort: 'high',
+        fast: false,
+        fastCapable: true,
+        modelDisabled: false,
+        tuningDisabled: false,
+        invokeResult: (work) => work(),
+        applySnapshot() {},
+        onOpenSettings() {},
+        triggerRowLabel: 'Model',
+      })
+    )
+  );
+  await act(async () => host.querySelector('.session-rail-pick').click());
+  assert.ok(document.querySelector('.route-sheet .route-slider-model'));
+});
+
 test("the composer's trigger and the session panel's Info row name an agent's model as a provider's", async (t) => {
   const listProviderModels = window.mixdogDesktop.listProviderModels;
   window.mixdogDesktop.listProviderModels = async () =>

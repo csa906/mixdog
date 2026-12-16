@@ -941,8 +941,7 @@ export const ModelSelector = memo(function ModelSelector({
         align={sheetAlign}
         placement={sheetPlacement}
         triggerRowLabel={triggerRowLabel}
-        // The preference is the composer's; the session panel's Model row keeps the list.
-        pickerStyle={triggerRowLabel ? 'list' : pickerStyle}
+        pickerStyle={pickerStyle}
       />
     </div>
   );
