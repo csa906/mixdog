@@ -168,7 +168,7 @@ auto to the first request of each turn.
 ## Remote judge (TypeSafe Jev)
 
 Instead of the local model, the judgment can go to a remote decision model:
-TypeSafe's System One API, which `typesafe/jev-1.14.0` answers on.
+TypeSafe's System One API, which `typesafe/jev-1.16.0` answers on.
 
 Choose it in **Settings → Work style → Auto reasoning judge**: pick
 **TypeSafe Jev (remote)**, keep or edit the model id, paste the API key and
@@ -182,7 +182,7 @@ starts:
 
 | Variable                                | Meaning                                      | Default                                             |
 | --------------------------------------- | -------------------------------------------- | --------------------------------------------------- |
-| `MIXDOG_EFFORT_JUDGE_REMOTE`            | Model, `typesafe/jev-1.14.0` or `jev-1.14.0` | unset: the local judge                              |
+| `MIXDOG_EFFORT_JUDGE_REMOTE`            | Model, `typesafe/jev-1.16.0` or `jev-1.16.0` | unset: the local judge                              |
 | `MIXDOG_EFFORT_JUDGE_REMOTE_KEY`        | API key                                      | `TYPESAFE_API_KEY`                                  |
 | `MIXDOG_EFFORT_JUDGE_REMOTE_URL`        | API base URL                                 | `TYPESAFE_BASE_URL`, else `https://api.typesafe.ai` |
 | `MIXDOG_EFFORT_JUDGE_REMOTE_TIMEOUT_MS` | Deadline of one judgment                     | `3000`                                              |

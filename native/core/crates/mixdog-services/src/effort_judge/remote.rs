@@ -1,5 +1,5 @@
 //! A remote decision model as the effort judge: TypeSafe's System One API (`POST {base}/v1/systemone`),
-//! the API `typesafe/jev-1.14.0` answers on. Settings → Work style → Auto reasoning judge names the
+//! the API `typesafe/jev-1.16.0` answers on. Settings → Work style → Auto reasoning judge names the
 //! model (the agent config's `effortJudge`) and saves its key in the secret store
 //! ([`REMOTE_KEY_ACCOUNT`]); `MIXDOG_EFFORT_JUDGE_REMOTE` names it where the settings have not. The
 //! judge then asks it instead of loading the local ONNX model.
@@ -11,7 +11,7 @@
 //!
 //! | variable | meaning | default |
 //! |---|---|---|
-//! | `MIXDOG_EFFORT_JUDGE_REMOTE` | the model, `typesafe/jev-1.14.0` or `jev-1.14.0`, where the settings name none | unset: the local judge |
+//! | `MIXDOG_EFFORT_JUDGE_REMOTE` | the model, `typesafe/jev-1.16.0` or `jev-1.16.0`, where the settings name none | unset: the local judge |
 //! | `MIXDOG_EFFORT_JUDGE_REMOTE_KEY` | the API key, where the settings saved none | `TYPESAFE_API_KEY` |
 //! | `MIXDOG_EFFORT_JUDGE_REMOTE_URL` | the API base URL | `TYPESAFE_BASE_URL`, else `https://api.typesafe.ai` |
 //! | `MIXDOG_EFFORT_JUDGE_REMOTE_TIMEOUT_MS` | one judgment's deadline | 3000 |

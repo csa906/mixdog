@@ -328,7 +328,7 @@ impl ToolModules {
         let model = mixdog_js::js_trim(model).to_owned();
         if !value::effort_judge_model_valid(&model) {
             return Err(ToolModulesError::InvalidArgument(format!(
-                "Auto reasoning judge must be `{LOCAL_EFFORT_JUDGE}` or a TypeSafe model id such as jev-1.14.0."
+                "Auto reasoning judge must be `{LOCAL_EFFORT_JUDGE}` or a TypeSafe model id such as jev-1.16.0."
             )));
         }
         if let Some(key) = api_key {

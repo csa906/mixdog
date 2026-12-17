@@ -319,7 +319,7 @@ function AutoEffortBaseSetting({
   );
 }
 
-const EFFORT_JUDGE_DEFAULT_MODEL = 'jev-1.14.0';
+const EFFORT_JUDGE_DEFAULT_MODEL = 'jev-1.16.0';
 // The same rule as the desktop's and the core's `setEffortJudge` validation.
 const EFFORT_JUDGE_MODEL = /^[A-Za-z0-9._/:-]{1,200}$/;
 

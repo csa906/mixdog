@@ -414,6 +414,24 @@ async fn a_reported_premium_tier_without_published_rates_stays_at_standard() {
     assert_eq!(ledger.0.lock().unwrap()[0].cost_usd, Some(1.0));
 }
 
+/// TypeSafe Jev, which no fetched catalog lists, bills input at $0.042/M and output free.
+#[tokio::test]
+async fn a_remote_effort_judgment_is_priced_from_typesafes_rates() {
+    let (service, _dir) = catalog(json!({})).await;
+    let pricing = CatalogPricing(service);
+    for model in ["jev-1.16.0", "jev-1.14.0", "jev-latest"] {
+        let args = UsageArgs {
+            provider: "typesafe".into(),
+            model: model.into(),
+            input_tokens: 1_000_000.0,
+            input_tokens_inclusive: Some(true),
+            output_tokens: 31.0,
+            ..UsageArgs::default()
+        };
+        assert_eq!(pricing.price_usage(&args).cost_usd, Some(0.042), "{model}");
+    }
+}
+
 /// A send ended after its last attempt failed books the failure under that attempt's own tier.
 #[tokio::test]
 async fn a_surfaced_failure_is_grouped_under_its_own_attempt() {

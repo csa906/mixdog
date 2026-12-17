@@ -105,7 +105,12 @@ pub static PRICING_OVERRIDES: LazyLock<Value> = LazyLock::new(|| {
   "gemini-4-hydrogen": {"litellm_provider": "gemini", "max_output_tokens": 65536, "mode": "chat", "supports_vision": true, "supports_function_calling": true, "supports_prompt_caching": true},
   "deepseek-flash": {"litellm_provider": "deepseek", "input_cost_per_token": 3e-7, "output_cost_per_token": 1.2e-6, "cache_read_input_token_cost": 6e-9, "off_peak_multiplier": 0.5, "max_input_tokens": 1000000, "max_output_tokens": 384000, "mode": "chat", "supports_vision": true, "supports_function_calling": true, "supports_prompt_caching": true},
   "deepseek-v4-flash": {"litellm_provider": "deepseek", "input_cost_per_token": 3e-7, "output_cost_per_token": 1.2e-6, "cache_read_input_token_cost": 6e-9, "off_peak_multiplier": 0.5, "max_input_tokens": 1000000, "max_output_tokens": 384000, "mode": "chat", "supports_function_calling": true, "supports_prompt_caching": true},
-  "deepseek-v4-pro": {"litellm_provider": "deepseek", "input_cost_per_token": 1.32e-6, "output_cost_per_token": 3.96e-6, "cache_read_input_token_cost": 4.4e-8, "off_peak_multiplier": 0.5, "max_input_tokens": 1000000, "max_output_tokens": 384000, "mode": "chat", "supports_function_calling": true, "supports_prompt_caching": true}
+  "deepseek-v4-pro": {"litellm_provider": "deepseek", "input_cost_per_token": 1.32e-6, "output_cost_per_token": 3.96e-6, "cache_read_input_token_cost": 4.4e-8, "off_peak_multiplier": 0.5, "max_input_tokens": 1000000, "max_output_tokens": 384000, "mode": "chat", "supports_function_calling": true, "supports_prompt_caching": true},
+  "jev-1.16.0": {"litellm_provider": "typesafe", "input_cost_per_token": 4.2e-8, "output_cost_per_token": 0},
+  "jev-1.14.0": {"litellm_provider": "typesafe", "input_cost_per_token": 4.2e-8, "output_cost_per_token": 0},
+  "jev-1.13.0": {"litellm_provider": "typesafe", "input_cost_per_token": 4.2e-8, "output_cost_per_token": 0},
+  "jev-latest": {"litellm_provider": "typesafe", "input_cost_per_token": 4.2e-8, "output_cost_per_token": 0},
+  "jev-preview": {"litellm_provider": "typesafe", "input_cost_per_token": 4.2e-8, "output_cost_per_token": 0}
 }"#,
     )
 });

@@ -140,12 +140,12 @@ test('choosing TypeSafe Jev opens the form; Save sends the model and the typed k
   await openAutoEffort(t, run, local);
   await pick(1);
   assert.deepEqual(judge(), []);
-  assert.equal(field('Judge model').value, 'jev-1.14.0');
+  assert.equal(field('Judge model').value, 'jev-1.16.0');
   assert.equal(field('TypeSafe API key').placeholder, translate('TypeSafe API key'));
   assert.equal(button('Forget key'), undefined);
   await type(field('TypeSafe API key'), ' tsk-secret ');
   await act(async () => button('Save').click());
-  assert.deepEqual(judge(), [['setEffortJudge', ['jev-1.14.0', 'tsk-secret']]]);
+  assert.deepEqual(judge(), [['setEffortJudge', ['jev-1.16.0', 'tsk-secret']]]);
   assert.equal(field('TypeSafe API key').value, '');
 });
 

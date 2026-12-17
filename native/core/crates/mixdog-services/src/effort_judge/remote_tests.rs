@@ -252,7 +252,7 @@ fn mean_level(probs: &[f64]) -> f64 {
 #[ignore = "asks the real TypeSafe API"]
 async fn live_jev_rates_a_race_above_a_rename() {
     let config = RemoteConfig::from_env(&|name| match name {
-        "MIXDOG_EFFORT_JUDGE_REMOTE" => Some(std::env::var(name).unwrap_or_else(|_| "typesafe/jev-1.14.0".into())),
+        "MIXDOG_EFFORT_JUDGE_REMOTE" => Some(std::env::var(name).unwrap_or_else(|_| "typesafe/jev-1.16.0".into())),
         _ => std::env::var(name).ok(),
     })
     .unwrap();
