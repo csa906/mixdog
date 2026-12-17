@@ -1128,6 +1128,9 @@
               90
             ]
           },
+          "sessionAutoDeleteCheckpoints": {
+            "type": "boolean"
+          },
           "botOverlay": {
             "type": "object",
             "additionalProperties": false,

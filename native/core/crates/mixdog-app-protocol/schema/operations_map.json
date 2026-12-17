@@ -3596,6 +3596,14 @@
     },
     {
       "list": "actions",
+      "name": "getProjectUndoSnapshots",
+      "target": {
+        "kind": "method",
+        "target": "project/getProjectUndoSnapshots"
+      }
+    },
+    {
+      "list": "actions",
       "name": "getAgentAlwaysAllowedTools",
       "target": {
         "kind": "method",
@@ -5228,6 +5236,14 @@
       "target": {
         "kind": "method",
         "target": "project/setProjectConnectorEnabled"
+      }
+    },
+    {
+      "list": "actions",
+      "name": "clearProjectUndoSnapshots",
+      "target": {
+        "kind": "method",
+        "target": "project/clearProjectUndoSnapshots"
       }
     },
     {

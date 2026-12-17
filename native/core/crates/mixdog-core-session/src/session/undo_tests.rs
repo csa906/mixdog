@@ -432,6 +432,28 @@ async fn wait_until(mut cond: impl FnMut() -> bool) {
     }
 }
 
+async fn wait_for_undo_retry(handle: &SessionHandle) {
+    mixdog_rt::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if handle.cell.view.load_full().state.pending_undo.as_ref().is_some_and(|p| p.phase == PendingUndoPhase::NeedsAttention) {
+                let (tx, rx) = oneshot::channel();
+                handle.inbox.send(super::actor::Inbox::UndoSnapshot { tx }).await.expect("request undo snapshot");
+                if !rx.await.expect("undo snapshot").undo_in_flight {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("recovery releases the NeedsAttention undo for retry");
+}
+
+async fn wait_for_undo_unlock(handle: &SessionHandle) {
+    // A receipt can be visible before the actor publishes the unlock used by delete and new turns.
+    wait_until(|| !handle.cell.undo_blocking.load(Ordering::SeqCst)).await;
+}
+
 fn user_position_at(handle: &SessionHandle, idx: usize) -> String {
     handle
         .cell
@@ -1249,7 +1271,7 @@ async fn undo_unresolvable_crash_becomes_needs_attention_and_retry_recovers() {
     drop(handle);
     let reopened = env.restart_and_reopen_with_named_devices(&thread_id).await;
 
-    wait_until(|| reopened.cell.view.load_full().state.pending_undo.as_ref().is_some_and(|p| p.phase == PendingUndoPhase::NeedsAttention)).await;
+    wait_for_undo_retry(&reopened).await;
 
     let pending = reopened.cell.view.load_full().state.pending_undo.clone().unwrap();
     let receipt = pending.receipt.as_ref().expect("needsAttention receipt");
@@ -1720,10 +1742,8 @@ async fn undo_pending_lock_blocks_delete_compact_ask_side_and_queue_edits() {
     );
     assert_undo_pending("thread/clear", reopened.request(request("thread/clear", json!({ "threadId": thread_id, "opId": "op-clr" }), "op-clr")).await);
 
-    // Abandon clears the lock and explicit thread/delete now succeeds.
     env.abandon(&reopened, "op-lock-all").await.expect("abandon clears lock");
-    // The lock a delete reads is published at the end of the actor's step, after the abandon's reply.
-    wait_until(|| !reopened.cell.undo_blocking.load(std::sync::atomic::Ordering::SeqCst)).await;
+    wait_for_undo_unlock(&reopened).await;
     let deleted = reopened.request(request("thread/delete", json!({ "threadId": thread_id, "opId": "op-del-after" }), "op-del-after")).await;
     assert!(deleted.is_ok(), "thread/delete must succeed after abandon, got {deleted:?}");
 }
@@ -1838,7 +1858,7 @@ async fn undo_tokenless_retry_and_replay_after_cleared_receipt() {
     let thread_id = handle.id.clone();
     drop(handle);
     let reopened = env.restart_and_reopen(&thread_id).await;
-    wait_until(|| reopened.cell.view.load_full().state.pending_undo.as_ref().is_some_and(|p| p.phase == PendingUndoPhase::NeedsAttention)).await;
+    wait_for_undo_retry(&reopened).await;
 
     // Resolve disk file and retry with ONLY `{ threadId, opId }` (no previewToken, position, mode).
     env.write_ws("a.txt", "v2\n");
@@ -1854,6 +1874,7 @@ async fn undo_tokenless_retry_and_replay_after_cleared_receipt() {
     assert_eq!(committed.removed_turns, 1);
 
     // Start a new turn so the settled `pendingUndo` receipt is cleared from the header.
+    wait_for_undo_unlock(&reopened).await;
     env.run_turn(&reopened, "t3", "sub-3").await;
     assert!(reopened.cell.view.load_full().state.pending_undo.is_none(), "settled receipt cleared by new turn");
 
@@ -2621,6 +2642,8 @@ async fn abandon_explicit_on_rollback_conflict_settles_abandoned_and_keeps_op_di
 
     // Explicit abandon must restore b.txt, leave a.txt untouched, settle Abandoned { paths: ["a.txt"] },
     // unlock the thread, and preserve the operation directory on disk.
+    let proof = find_first_op_dir(&env.review_dir).join("settled.sha256");
+    std::fs::create_dir(&proof).unwrap();
     let abandoned = env.abandon(&reopened, "op-abandon-conflict").await.expect("abandon settles Abandoned");
     match &abandoned.outcome {
         UndoOutcome::Abandoned { reason, paths, .. } => {
@@ -2639,6 +2662,14 @@ async fn abandon_explicit_on_rollback_conflict_settles_abandoned_and_keeps_op_di
     // Thread is unlocked: a new turn starts and completes cleanly.
     env.run_turn(&reopened, "t3", "sub-3").await;
     assert_eq!(rows(&reopened).len(), 6);
+    assert!(reopened.cell.view.load_full().state.pending_undo.is_none());
+    std::fs::remove_dir(&proof).unwrap();
+    drop(reopened);
+    let restarted = env.restart_and_reopen(&thread_id).await;
+    wait_until(|| proof.is_file()).await;
+    assert_eq!(env.read_ws("a.txt").as_deref(), Some("user-third-version\n"));
+    assert_eq!(env.undo_ops_entries(), 1);
+    assert!(restarted.cell.view.load_full().state.pending_undo.is_none());
 }
 
 /// Findings 7 & 11 regression: preview exposes aggregated final per-path classification in `files`
@@ -2892,7 +2923,7 @@ async fn retry_after_manifest_missing_never_downgrades_to_never_prepared() {
     std::fs::remove_file(op_dir.join("manifest.json")).expect("remove manifest.json");
 
     let reopened = env.restart_and_reopen(&thread_id).await;
-    wait_until(|| reopened.cell.view.load_full().state.pending_undo.as_ref().is_some_and(|p| p.phase == PendingUndoPhase::NeedsAttention)).await;
+    wait_for_undo_retry(&reopened).await;
 
     // Tokenless retry must stay NeedsAttention(ManifestMissing) and must NOT reset files_prepared.
     let retry_reply = reopened
@@ -3677,10 +3708,6 @@ impl ThreadStore for FailingUndoStore {
     }
 }
 
-/// Defect 1: after conversation cut, a failed settle leaves `NeedsAttention` with `conversation_cut=true`
-/// where retry re-lands in `NeedsAttention` (file modified, corrupt manifest, or substituted root).
-/// Calling abandon must unlock while keeping the conversation cut, accepting workspace bytes,
-/// keeping the op dir on disk, and listing unreverted files.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repro_defect1_post_cut_needs_attention_has_unlock_exit_keeping_cut_and_op_dir() {
     let mut env = UndoTestEnv::new();
@@ -3708,6 +3735,7 @@ async fn repro_defect1_post_cut_needs_attention_has_unlock_exit_keeping_cut_and_
     let reopened = env.restart_and_reopen(&thread_id).await;
     wait_until(|| reopened.cell.view.load_full().state.pending_undo.as_ref().is_some_and(|p| p.phase == PendingUndoPhase::NeedsAttention)).await;
 
+    assert!(reopened.deps.turn_review.purge_session_checkpoints(thread_id.as_str()).await.is_err());
     // Retry re-lands in NeedsAttention because b.txt has other bytes.
     let retry_reply = reopened
         .request(request("thread/undo", json!({ "threadId": thread_id, "opId": "op-post-cut-lock" }), "op-post-cut-lock"))
@@ -3716,6 +3744,8 @@ async fn repro_defect1_post_cut_needs_attention_has_unlock_exit_keeping_cut_and_
     let Reply::Value(val) = retry_reply else { panic!("expected value") };
     let retry_resp: ThreadUndoResponse = serde_json::from_value(val).unwrap();
     assert!(matches!(retry_resp.outcome, UndoOutcome::NeedsAttention { .. }), "retry must stay NeedsAttention: {retry_resp:?}");
+    // The retry queues UndoFlightEnded before replying, but abandon must not race its delivery.
+    caught_up(&reopened).await;
 
     // Exit via abandon: keeps conversation cut, accepts workspace as-is, keeps op dir, unlocks.
     let exit = env.abandon(&reopened, "op-post-cut-lock").await.expect("post-cut NeedsAttention must have an unlock exit instead of UndoAlreadyCut");
@@ -3728,14 +3758,24 @@ async fn repro_defect1_post_cut_needs_attention_has_unlock_exit_keeping_cut_and_
 
     let pending = reopened.cell.view.load_full().state.pending_undo.clone().expect("settled receipt");
     assert!(!super::undo::is_blocking(&pending), "thread must be unlocked");
+    wait_for_undo_unlock(&reopened).await;
 
-    // New turn and delete are both unblocked after exit; restart must also keep op dir and stay unlocked.
+    let proof = find_first_op_dir(&env.review_dir).join("settled.sha256");
+    std::fs::remove_file(&proof).unwrap();
+    std::fs::create_dir(&proof).unwrap();
+    env.rig.store.listed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let blocked = reopened.request(request("thread/delete", json!({ "threadId": thread_id, "opId": "op-del-blocked" }), "op-del-blocked")).await.unwrap();
+    assert!(matches!(blocked, Reply::Value(serde_json::Value::Bool(false))), "the last settlement receipt must survive a write error");
+    std::fs::remove_dir(&proof).unwrap();
     drop(reopened);
     let reopened2 = env.restart_and_reopen(&thread_id).await;
     caught_up(&reopened2).await;
     assert_eq!(env.undo_ops_entries(), 1, "restart must keep preserved op dir");
     let deleted = reopened2.request(request("thread/delete", json!({ "threadId": thread_id, "opId": "op-del-post-cut" }), "op-del-post-cut")).await;
-    assert!(deleted.is_ok(), "thread/delete must succeed after unlock exit, got {deleted:?}");
+    assert!(matches!(deleted, Ok(Reply::Value(serde_json::Value::Bool(true)))), "thread/delete must succeed after unlock exit, got {deleted:?}");
+    reopened2.deps.turn_review.purge_session_checkpoints(thread_id.as_str()).await.expect("accepted undo cannot block checkpoint cleanup");
+    assert_eq!(env.undo_ops_entries(), 1);
+    assert_eq!(env.read_ws("b.txt").as_deref(), Some("b-third-version\n"));
 }
 
 /// Defect 2: a message queued after preview opened must invalidate the preview token, and queued
@@ -5571,9 +5611,7 @@ async fn rollback_crash_window_does_not_lock_session() {
         // The receipt is stored before the directory is reclaimed, so the reclaim lands after it.
         wait_until(|| env.undo_ops_entries() == 0).await;
         assert_eq!(env.read_ws("a.txt").as_deref(), Some("v2\n"));
-        // Session must accept new work cleanly.
-        // New work is admitted once the restart's recovery has let go of the session, after its receipt shows.
-        wait_until(|| !reopened.cell.undo_blocking.load(std::sync::atomic::Ordering::SeqCst)).await;
+        wait_for_undo_unlock(&reopened).await;
         env.run_turn(&reopened, "t3-after-d1a", "sub-3").await;
     }
 
@@ -5609,8 +5647,7 @@ async fn rollback_crash_window_does_not_lock_session() {
         );
         assert!(!super::undo::is_blocking(&pending), "session must stay unlocked: {pending:?}");
         assert_eq!(env.read_ws("a.txt").as_deref(), Some("v2\n"));
-        // New work is admitted once the restart's recovery has let go of the session, after its receipt shows.
-        wait_until(|| !reopened.cell.undo_blocking.load(std::sync::atomic::Ordering::SeqCst)).await;
+        wait_for_undo_unlock(&reopened).await;
         env.run_turn(&reopened, "t3-after-d1b", "sub-3").await;
     }
 }
